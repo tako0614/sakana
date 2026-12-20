@@ -1,0 +1,487 @@
+import { execFileSync } from 'node:child_process';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { INITIAL_CONSTITUTION, type ConstitutionalPolicy } from './charter.js';
+import type {
+  AmendmentTier,
+  ConstitutionalGateCheck,
+  ConstitutionalGateRequest,
+  ConstitutionalGateVerdict,
+  ConstitutionalHumanAction,
+  ObserverTally,
+} from './types.js';
+
+/**
+ * Isolated Constitutional Amendment Gatekeeper (憲法保護門番).
+ *
+ * CRITICAL INVARIANTS:
+ * - ZERO external npm dependencies (Node built-ins + sibling constitution files ONLY).
+ * - Runs inside an isolated temp directory containing ONLY H_old's `constitution/`.
+ * - Neither H_new nor any file in `laws/` is ever executed by this gatekeeper.
+ * - Enforces:
+ *   1. `host/**` cannot be altered by AI patches (`forbidden`).
+ *   2. `constitution/**` + root manifests require Tier 3 Constitutional Amendment
+ *      (strict closure + tests + 24h window + explicit Observer majority `approve > reject`).
+ *   3. `laws/rules/**` & public contracts (`api.ts`) require Tier 2 pre-veto window
+ *      (Observer majority `reject > approve` vetoes; 0 votes = passes).
+ *   4. Other `laws/**` patches enact immediately under Tier 1 with 72h post-veto window
+ *      (Observer majority `reject > approve` triggers rollback; 0 votes = stays enacted).
+ */
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(rec[key])}`).join(',')}}`;
+}
+
+export function verifyPhysicalSignature(action: ConstitutionalHumanAction, signingKey: string): boolean {
+  if (!signingKey || !action || typeof action.signature !== 'string' || !/^[0-9a-f]{64}$/.test(action.signature)) {
+    return false;
+  }
+  const preimage = canonicalJson({
+    actionId: action.actionId,
+    kind: action.kind,
+    guildId: action.guildId,
+    actorUserId: action.actorUserId,
+    actorRoleIds: [...action.actorRoleIds].sort(),
+    targetId: action.targetId,
+    source: action.source,
+    timestampMs: action.timestampMs,
+    data: action.data,
+  });
+  const expectedHex = createHmac('sha256', signingKey).update(preimage).digest('hex');
+  const actual = Buffer.from(action.signature, 'hex');
+  const expected = Buffer.from(expectedHex, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function runGit(repoDir: string, args: readonly string[]): string {
+  return execFileSync('git', args, {
+    cwd: repoDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 16 * 1024 * 1024,
+  }).trim();
+}
+
+export function classifyAmendmentTier(
+  changedFiles: readonly string[],
+  policy: ConstitutionalPolicy = INITIAL_CONSTITUTION,
+): AmendmentTier {
+  if (changedFiles.length === 0) return 'ordinary';
+
+  for (const file of changedFiles) {
+    for (const prefix of policy.forbiddenPatchPrefixes) {
+      if (file === prefix || file.startsWith(prefix)) {
+        return 'forbidden';
+      }
+    }
+  }
+
+  for (const file of changedFiles) {
+    for (const protectedPath of policy.constitutionalProtectedPaths) {
+      if (protectedPath.endsWith('/') ? file.startsWith(protectedPath) : file === protectedPath) {
+        return 'constitutional';
+      }
+    }
+  }
+
+  for (const file of changedFiles) {
+    if (file.startsWith('laws/rules/') || file.endsWith('/api.ts') || file === 'laws/api.ts') {
+      return 'restricted';
+    }
+  }
+
+  return 'ordinary';
+}
+
+const IMPORT_PATTERN =
+  /(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/gm;
+
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '');
+}
+
+/**
+ * Verifies Constitutional Closure on commit `commit`:
+ * - Every file in `constitution/**` may ONLY import `node:*` built-ins or sibling `./*` files inside `constitution/`.
+ * - ZERO imports pointing to `laws/`, `host/`, `src/`, parent `../`, or third-party npm packages!
+ */
+export function verifyConstitutionalClosure(repoDir: string, commit: string): ConstitutionalGateCheck {
+  let filesRaw = '';
+  try {
+    filesRaw = runGit(repoDir, ['ls-tree', '-r', '--name-only', commit, 'constitution']);
+  } catch (error) {
+    return {
+      name: 'constitutional_closure',
+      passed: false,
+      detail: `Failed to list constitution/ at ${commit}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+
+  const files = filesRaw.split('\n').map((s) => s.trim()).filter((f) => /\.(ts|js|mjs)$/.test(f));
+  if (files.length === 0) {
+    return { name: 'constitutional_closure', passed: false, detail: `Commit ${commit} has no constitution/ files` };
+  }
+  if (!files.includes('constitution/amendment.ts')) {
+    return { name: 'constitutional_closure', passed: false, detail: `Commit ${commit} deleted constitution/amendment.ts` };
+  }
+
+  const violations: string[] = [];
+  for (const file of files) {
+    const src = runGit(repoDir, ['show', `${commit}:${file}`]);
+    const stripped = stripComments(src);
+    IMPORT_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = IMPORT_PATTERN.exec(stripped)) !== null) {
+      const spec = match[1] ?? match[2] ?? '';
+      if (!spec) continue;
+      if (spec.startsWith('node:')) continue;
+      if (spec.startsWith('./') && !spec.includes('..')) continue;
+      violations.push(`${file} imports forbidden module "${spec}"`);
+    }
+  }
+
+  if (violations.length > 0) {
+    return {
+      name: 'constitutional_closure',
+      passed: false,
+      detail: `Closure violation: ${violations.slice(0, 5).join('; ')}`,
+    };
+  }
+  return {
+    name: 'constitutional_closure',
+    passed: true,
+    detail: `Verified ${files.length} constitutional files (zero outward or external imports)`,
+  };
+}
+
+/**
+ * Tallies verified physically signed Observer votes for a given proposal.
+ * - Each Observer's latest signed action wins (allowing vote changes during the window).
+ * - Unverified signatures or actors lacking `observerRoleId` (when configured) are ignored.
+ */
+export function tallyVerifiedObserverVotes(
+  actions: readonly ConstitutionalHumanAction[],
+  options: {
+    readonly guildId: string;
+    readonly proposalId: string;
+    readonly observerRoleId: string | null;
+    readonly signingKey: string;
+  },
+): ObserverTally {
+  const latestByUser = new Map<string, { choice: 'approve' | 'reject'; timestampMs: number }>();
+
+  for (const action of actions) {
+    if (action.guildId !== options.guildId || action.targetId !== options.proposalId) continue;
+    if (
+      action.kind !== 'observer_vote_approve' &&
+      action.kind !== 'observer_vote_reject' &&
+      action.kind !== 'observer_rollback'
+    ) {
+      continue;
+    }
+    if (!verifyPhysicalSignature(action, options.signingKey)) continue;
+    if (options.observerRoleId && !action.actorRoleIds.includes(options.observerRoleId)) continue;
+
+    const choice: 'approve' | 'reject' = action.kind === 'observer_vote_approve' ? 'approve' : 'reject';
+    const prev = latestByUser.get(action.actorUserId);
+    if (!prev || action.timestampMs >= prev.timestampMs) {
+      latestByUser.set(action.actorUserId, { choice, timestampMs: action.timestampMs });
+    }
+  }
+
+  let approve = 0;
+  let reject = 0;
+  const voterIds: string[] = [];
+  for (const [userId, vote] of latestByUser.entries()) {
+    voterIds.push(userId);
+    if (vote.choice === 'approve') approve += 1;
+    else reject += 1;
+  }
+  return { approve, reject, voterIds: voterIds.sort() };
+}
+
+export function evaluateGateRequest(
+  request: ConstitutionalGateRequest,
+  signingKey: string,
+  policy: ConstitutionalPolicy = INITIAL_CONSTITUTION,
+): ConstitutionalGateVerdict {
+  const { evidence } = request;
+  const checks: ConstitutionalGateCheck[] = [];
+
+  const tally = tallyVerifiedObserverVotes(evidence.signedActions, {
+    guildId: evidence.guildId,
+    proposalId: evidence.proposalId,
+    observerRoleId: evidence.observerRoleId,
+    signingKey,
+  });
+
+  // Post-veto rollback evaluation (for already-enacted Tier 1 proposals):
+  // Simple majority: rollback ONLY if reject > approve (0 votes = stays enacted).
+  if (evidence.mode === 'post_veto_check') {
+    const rollbackTriggered = tally.reject > tally.approve;
+    checks.push({
+      name: 'observer_post_veto_majority',
+      passed: !rollbackTriggered,
+      detail: `approve=${tally.approve}, reject=${tally.reject} (${rollbackTriggered ? 'majority rejected -> rollback' : 'stands enacted'})`,
+    });
+    return {
+      approved: !rollbackTriggered,
+      tier: 'ordinary',
+      reason: rollbackTriggered
+        ? `Observer post-veto majority rejected (${tally.reject} reject vs ${tally.approve} approve)`
+        : `Post-veto check passed (${tally.approve} approve vs ${tally.reject} reject)`,
+      changedFiles: [],
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+      rollbackTriggered,
+    };
+  }
+
+  let changedFiles: string[] = [];
+  try {
+    const diffOut = runGit(request.repoDir, ['diff', '--name-only', `${request.oldCommit}..${request.newCommit}`]);
+    changedFiles = diffOut.split('\n').map((s) => s.trim()).filter(Boolean);
+  } catch (error) {
+    return {
+      approved: false,
+      tier: 'forbidden',
+      reason: `Failed to compute git diff ${request.oldCommit}..${request.newCommit}: ${error instanceof Error ? error.message : String(error)}`,
+      changedFiles: [],
+      tally,
+      checks: [{ name: 'git_diff', passed: false, detail: 'Unable to diff commits' }],
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  if (changedFiles.length === 0) {
+    return {
+      approved: false,
+      tier: 'ordinary',
+      reason: 'Empty diff between oldCommit and newCommit',
+      changedFiles: [],
+      tally,
+      checks: [{ name: 'non_empty_diff', passed: false, detail: 'No files changed' }],
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  const tier = classifyAmendmentTier(changedFiles, policy);
+
+  if (tier === 'forbidden') {
+    const forbiddenHits = changedFiles.filter((f) =>
+      policy.forbiddenPatchPrefixes.some((p) => f === p || f.startsWith(p)),
+    );
+    checks.push({
+      name: 'host_immutability',
+      passed: false,
+      detail: `AI patches may not modify host paths: ${forbiddenHits.join(', ')}`,
+    });
+    return {
+      approved: false,
+      tier,
+      reason: `Forbidden modification of host/immutable paths: ${forbiddenHits.join(', ')}`,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  const closureCheck = verifyConstitutionalClosure(request.repoDir, request.newCommit);
+  checks.push(closureCheck);
+  if (!closureCheck.passed) {
+    return {
+      approved: false,
+      tier,
+      reason: closureCheck.detail,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  checks.push({
+    name: 'automated_tests',
+    passed: evidence.testsPassed,
+    detail: evidence.testsPassed ? 'All automated tests passed' : `Tests failed: ${evidence.testSummary.slice(0, 200)}`,
+  });
+  if (!evidence.testsPassed) {
+    return {
+      approved: false,
+      tier,
+      reason: 'Candidate commit did not pass automated verification tests',
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  const elapsedMs = Math.max(0, evidence.evaluatedAtMs - evidence.proposedAtMs);
+
+  // Tier 3: Constitutional Code Protection
+  // Requires cooling-off/voting window + explicit Observer majority approval (`approve > reject`, 0 votes = REJECT).
+  if (tier === 'constitutional') {
+    const windowOk = elapsedMs >= policy.constitutionalApprovalWindowMs;
+    checks.push({
+      name: 'constitutional_window',
+      passed: windowOk,
+      detail: `elapsed=${elapsedMs}ms, required=${policy.constitutionalApprovalWindowMs}ms`,
+    });
+    const majorityApproved = tally.approve > tally.reject;
+    checks.push({
+      name: 'constitutional_observer_approval',
+      passed: majorityApproved,
+      detail: `approve=${tally.approve}, reject=${tally.reject} (explicit approve > reject required)`,
+    });
+    if (!windowOk) {
+      return {
+        approved: false,
+        tier,
+        reason: `Constitutional amendment voting window has not elapsed (${elapsedMs}ms < ${policy.constitutionalApprovalWindowMs}ms)`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+    if (!majorityApproved) {
+      return {
+        approved: false,
+        tier,
+        reason: `Constitutional amendment requires explicit Observer majority approval (approve=${tally.approve}, reject=${tally.reject})`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+    return {
+      approved: true,
+      tier,
+      reason: `Constitutional amendment approved by Observer majority (${tally.approve} approve vs ${tally.reject} reject)`,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  // Tier 1 & Tier 2 require Court review approval.
+  checks.push({
+    name: 'court_review',
+    passed: evidence.courtApproved,
+    detail: evidence.courtApproved ? 'Court approved patch' : `Court rejected: ${evidence.courtNotes.slice(0, 200)}`,
+  });
+  if (!evidence.courtApproved) {
+    return {
+      approved: false,
+      tier,
+      reason: `Court review did not approve patch: ${evidence.courtNotes.slice(0, 200)}`,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  // Tier 2: Restricted / rules / public API contract changes
+  // Requires 24h pre-veto window; simple majority veto (`reject > approve`), 0 votes = PASS.
+  if (tier === 'restricted') {
+    const vetoed = tally.reject > tally.approve;
+    const windowOk = elapsedMs >= policy.restrictedPreVetoWindowMs;
+    checks.push({
+      name: 'restricted_pre_veto_window',
+      passed: windowOk,
+      detail: `elapsed=${elapsedMs}ms, required=${policy.restrictedPreVetoWindowMs}ms`,
+    });
+    checks.push({
+      name: 'observer_veto_majority',
+      passed: !vetoed,
+      detail: `approve=${tally.approve}, reject=${tally.reject} (0 votes passes)`,
+    });
+    if (vetoed) {
+      return {
+        approved: false,
+        tier,
+        reason: `Restricted patch vetoed by Observer majority (${tally.reject} reject vs ${tally.approve} approve)`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+    if (!windowOk) {
+      return {
+        approved: false,
+        tier,
+        reason: `Restricted patch pre-veto window still open (${elapsedMs}ms < ${policy.restrictedPreVetoWindowMs}ms)`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+    return {
+      approved: true,
+      tier,
+      reason: `Restricted patch passed pre-veto window (${tally.approve} approve vs ${tally.reject} reject)`,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  // Tier 1: Ordinary non-restrictive improvements
+  // Enacts immediately if not already majority-rejected, with 72h post-veto rollback window.
+  const preRejected = tally.reject > tally.approve;
+  checks.push({
+    name: 'observer_pre_check',
+    passed: !preRejected,
+    detail: `approve=${tally.approve}, reject=${tally.reject}`,
+  });
+  if (preRejected) {
+    return {
+      approved: false,
+      tier,
+      reason: `Ordinary patch rejected by Observer majority (${tally.reject} reject vs ${tally.approve} approve)`,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+  return {
+    approved: true,
+    tier,
+    reason: 'Ordinary patch approved for immediate enactment with post-veto rollback window',
+    changedFiles,
+    tally,
+    checks,
+    requiresPostVetoWindowMs: policy.ordinaryPostVetoWindowMs,
+  };
+}
+
+// CLI entrypoint invoked by host/watchdog/gate.ts inside isolated temp directory.
+const isDirectMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isDirectMain) {
+  const gateIdx = process.argv.indexOf('--gate');
+  if (gateIdx >= 0 && process.argv[gateIdx + 1]) {
+    const reqPath = process.argv[gateIdx + 1]!;
+    const req = JSON.parse(readFileSync(reqPath, 'utf8')) as ConstitutionalGateRequest;
+    const signingKey = process.env.POLITY_SIGNING_KEY ?? '';
+    const verdict = evaluateGateRequest(req, signingKey, INITIAL_CONSTITUTION);
+    process.stdout.write(`${JSON.stringify(verdict)}\n`);
+    process.exit(0);
+  }
+}

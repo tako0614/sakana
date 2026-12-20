@@ -1,4 +1,5 @@
 import { handleWiki } from './wiki/router.ts';
+import { handlePolityRequest } from './polity.js';
 import {
   renderConstitution,
   renderLaw,
@@ -337,6 +338,11 @@ export default {
     if (wiki) return wiki;
     const url = new URL(request.url);
     const guildId = url.searchParams.get('guild') ?? env.DEFAULT_GUILD_ID ?? '';
+
+    if (url.pathname.startsWith('/polity') || url.pathname.startsWith('/api/polity/')) {
+      const polity = await handlePolityRequest(request, env, url, { guildId, isAuthorized: authorized(request, env) });
+      if (polity) return polity;
+    }
 
     if (request.method === 'POST' && url.pathname === '/v1/law-names') {
       if (!authorized(request, env)) return json({error:'unauthorized'}, {status:401});

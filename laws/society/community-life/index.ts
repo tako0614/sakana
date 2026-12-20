@@ -1,0 +1,363 @@
+import {
+  EmbedBuilder,
+  MessageFlags,
+  SlashCommandBuilder,
+  type ChatInputCommandInteraction,
+  type Client,
+  type GuildMember,
+  type Message,
+} from 'discord.js';
+import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
+import type { PolityStorage } from '../../../host/physics/storage.js';
+import { handleDesireRequest, isDesireRequest } from '../../../src/desire.js';
+import { handleEmotionRequest, isEmotionRequest } from '../../../src/emotion.js';
+import type { CommunityLifeLawApi, CommunityLifePolicy, XpLeaderboardEntry } from './api.js';
+
+/**
+ * Self-amendable Society Policy for daily community life.
+ * Parliament may evolve wording, XP rates, welcome channel, or add daily perks via Tier 1 Law Patches.
+ */
+export const COMMUNITY_LIFE_POLICY: CommunityLifePolicy = {
+  textXpCooldownMs: 60_000,
+  textXpMin: 15,
+  textXpMax: 25,
+  voiceXpMinPerMin: 15,
+  voiceXpMaxPerMin: 25,
+  welcomeGuildId: process.env.WELCOME_GUILD_ID ?? '1255359848644608035',
+  welcomeChannelId: process.env.WELCOME_CHANNEL_ID ?? '1487488490697658408',
+  welcomeIntroChannelUrl:
+    process.env.WELCOME_INTRO_URL ?? 'https://discord.com/channels/1255359848644608035/1445478071221223515',
+  ossTargetUsername: process.env.OSS_TARGET_USERNAME ?? 'kurage.1',
+  ossTriggerText: process.env.OSS_TRIGGER_TEXT ?? 'oss',
+  ossResponseText: process.env.OSS_RESPONSE_TEXT ?? 'oss!',
+};
+
+function ensureXpTables(storage: PolityStorage): void {
+  const db = storage.getDatabaseDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS guild_users (
+      guild_id TEXT,
+      user_id TEXT,
+      xp_text INTEGER DEFAULT 0,
+      xp_voice INTEGER DEFAULT 0,
+      PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS xp_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT,
+      user_id TEXT,
+      type TEXT,
+      amount INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+}
+
+function periodFilter(period: string): string {
+  if (period === 'day') return "AND created_at >= datetime('now', '-1 day')";
+  if (period === 'week') return "AND created_at >= datetime('now', '-7 days')";
+  if (period === 'month') return "AND created_at >= datetime('now', '-30 days')";
+  return '';
+}
+
+function addXp(storage: PolityStorage, guildId: string, userId: string, type: 'text' | 'voice', amount: number): void {
+  const db = storage.getDatabaseDb();
+  if (type === 'text') {
+    db.prepare(`
+      INSERT INTO guild_users (guild_id, user_id, xp_text, xp_voice) VALUES (?, ?, ?, 0)
+      ON CONFLICT(guild_id, user_id) DO UPDATE SET xp_text = xp_text + excluded.xp_text
+    `).run(guildId, userId, amount);
+  } else {
+    db.prepare(`
+      INSERT INTO guild_users (guild_id, user_id, xp_text, xp_voice) VALUES (?, ?, 0, ?)
+      ON CONFLICT(guild_id, user_id) DO UPDATE SET xp_voice = xp_voice + excluded.xp_voice
+    `).run(guildId, userId, amount);
+  }
+  db.prepare(`INSERT INTO xp_log (guild_id, user_id, type, amount) VALUES (?, ?, ?, ?)`).run(guildId, userId, type, amount);
+}
+
+function queryTopXp(
+  storage: PolityStorage,
+  guildId: string,
+  type: 'text' | 'voice',
+  period: string,
+  limit = 5,
+): XpLeaderboardEntry[] {
+  const db = storage.getDatabaseDb();
+  const rows = db
+    .prepare(
+      `SELECT user_id AS userId, SUM(amount) AS xp
+       FROM xp_log
+       WHERE guild_id = ? AND type = ? ${periodFilter(period)}
+       GROUP BY user_id
+       HAVING xp > 0
+       ORDER BY xp DESC
+       LIMIT ?`,
+    )
+    .all(guildId, type, limit) as Array<{ userId: string; xp: number }>;
+  return rows.map((r) => ({ userId: String(r.userId), xp: Number(r.xp) }));
+}
+
+function queryUserRank(
+  storage: PolityStorage,
+  guildId: string,
+  userId: string,
+  type: 'text' | 'voice',
+  period: string,
+): { rank: number | '-'; xp: number } {
+  const db = storage.getDatabaseDb();
+  const filter = periodFilter(period);
+  const totalRow = db
+    .prepare(`SELECT SUM(amount) AS xp FROM xp_log WHERE guild_id = ? AND user_id = ? AND type = ? ${filter}`)
+    .get(guildId, userId, type) as { xp?: number | null } | undefined;
+  const xp = Number(totalRow?.xp ?? 0);
+  if (!xp) return { rank: '-', xp: 0 };
+  const rankRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM (
+         SELECT SUM(amount) AS total_xp FROM xp_log WHERE guild_id = ? AND type = ? ${filter} GROUP BY user_id
+       ) WHERE total_xp > ?`,
+    )
+    .get(guildId, type, xp) as { count?: number } | undefined;
+  return { rank: Number(rankRow?.count ?? 0) + 1, xp };
+}
+
+function randInt(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+const topCommandBuilder = new SlashCommandBuilder()
+  .setName('top')
+  .setDescription('サーバーのスコアランキングを表示します。')
+  .addStringOption((o) =>
+    o
+      .setName('type')
+      .setDescription('確認したいランキングの種類 (text/voice)')
+      .setRequired(false)
+      .addChoices({ name: 'text', value: 'text' }, { name: 'voice', value: 'voice' }, { name: 'all', value: 'all' }),
+  )
+  .addStringOption((o) =>
+    o
+      .setName('period')
+      .setDescription('確認したい期間 (day/week/month/all)')
+      .setRequired(false)
+      .addChoices(
+        { name: 'day (1日)', value: 'day' },
+        { name: 'week (1週間)', value: 'week' },
+        { name: 'month (1ヶ月)', value: 'month' },
+        { name: 'all (全期間)', value: 'all' },
+      ),
+  );
+
+export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
+  const textCooldowns = new Map<string, number>();
+  const voiceSessions = new Map<string, number>();
+  let storageRef: PolityStorage | null = null;
+  let lastLeaderboardDay = '';
+
+  const api: CommunityLifeLawApi = {
+    getPolicy: () => COMMUNITY_LIFE_POLICY,
+    getTopXp: (guildId, type, period, limit = 5) => {
+      if (!storageRef) return [];
+      ensureXpTables(storageRef);
+      return queryTopXp(storageRef, guildId, type, period, limit);
+    },
+  };
+
+  return {
+    manifest: {
+      domain: 'society/community-life',
+      category: 'society',
+      title: '社会生活法（XP・歓迎・日常応答）',
+      version: '1.0.0',
+      statuteSummary: 'Text/Voice XP、/topランキング、日次通知、新規歓迎、oss!・きもち・よっきゅう応答を定義。',
+      capabilities: ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
+      schedules: [{ id: 'daily-leaderboard-check', intervalMs: 60_000, timeoutMs: 30_000 }],
+      eventTimeoutMs: 10_000,
+    },
+    api,
+    commands: [
+      {
+        name: 'top',
+        dataJson: topCommandBuilder.toJSON() as unknown as Record<string, unknown>,
+        async execute(rawInteraction, ctx) {
+          const interaction = rawInteraction as ChatInputCommandInteraction;
+          const storage = ctx.host.storage as PolityStorage;
+          storageRef = storage;
+          ensureXpTables(storage);
+          if (!interaction.guildId) {
+            await interaction.reply({ content: 'このコマンドはサーバー内でのみ使用できます。', flags: MessageFlags.Ephemeral });
+            return;
+          }
+          const type = interaction.options.getString('type') || 'all';
+          const period = interaction.options.getString('period') || 'all';
+          const periodLabel =
+            period === 'day' ? '(Past 24h)' : period === 'week' ? '(Past 7d)' : period === 'month' ? '(Past 30d)' : '';
+
+          const formatField = (list: XpLeaderboardEntry[], self: { rank: number | '-'; xp: number }): string => {
+            if (list.length === 0) return `該当なし\n**#${self.rank} | <@${interaction.user.id}> XP:** \`${self.xp}\``;
+            const lines = list.map((u, idx) => {
+              const entry = `#${idx + 1} | <@${u.userId}> XP: \`${u.xp}\``;
+              return u.userId === interaction.user.id ? `**${entry}**` : entry;
+            });
+            if (!list.some((u) => u.userId === interaction.user.id)) {
+              lines.push(`**#${self.rank} | <@${interaction.user.id}> XP:** \`${self.xp}\``);
+            }
+            return lines.join('\n');
+          };
+
+          const embed = new EmbedBuilder().setColor('#2b2d31').setTitle(`📋 Guild Score Leaderboards ${periodLabel}`.trim());
+          if (type === 'all' || type === 'text') {
+            const limit = type === 'text' ? 10 : 5;
+            embed.addFields({
+              name: 'TOP TEXT 💬',
+              value: formatField(
+                queryTopXp(storage, interaction.guildId, 'text', period, limit),
+                queryUserRank(storage, interaction.guildId, interaction.user.id, 'text', period),
+              ),
+              inline: type === 'all',
+            });
+          }
+          if (type === 'all' || type === 'voice') {
+            const limit = type === 'voice' ? 10 : 5;
+            embed.addFields({
+              name: 'TOP VOICE 🎙️',
+              value: formatField(
+                queryTopXp(storage, interaction.guildId, 'voice', period, limit),
+                queryUserRank(storage, interaction.guildId, interaction.user.id, 'voice', period),
+              ),
+              inline: type === 'all',
+            });
+          }
+          await interaction.reply({ embeds: [embed] });
+        },
+      },
+    ],
+    onReconcile(ctx) {
+      storageRef = ctx.host.storage as PolityStorage;
+      if (storageRef) ensureXpTables(storageRef);
+    },
+    async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
+      const storage = ctx.host.storage as PolityStorage | null;
+      if (storage) {
+        storageRef = storage;
+        ensureXpTables(storage);
+      }
+
+      if (event.type === 'messageCreate') {
+        const snap = event.message as {
+          guildId: string;
+          authorId: string;
+          authorUsername: string;
+          authorIsBot: boolean;
+          content: string;
+          isThreadStarter: boolean;
+          raw: unknown;
+        };
+        if (!snap || snap.authorIsBot || snap.isThreadStarter) return;
+
+        if (storage) {
+          const now = ctx.now();
+          const key = `${snap.guildId}-${snap.authorId}`;
+          const last = textCooldowns.get(key) ?? 0;
+          if (now - last >= COMMUNITY_LIFE_POLICY.textXpCooldownMs) {
+            addXp(storage, snap.guildId, snap.authorId, 'text', randInt(COMMUNITY_LIFE_POLICY.textXpMin, COMMUNITY_LIFE_POLICY.textXpMax));
+            textCooldowns.set(key, now);
+          }
+        }
+
+        const rawMsg = snap.raw as Message | undefined;
+        if (rawMsg && typeof rawMsg.inGuild === 'function') {
+          if (isEmotionRequest(rawMsg)) {
+            await handleEmotionRequest(rawMsg);
+            return;
+          }
+          if (isDesireRequest(rawMsg)) {
+            await handleDesireRequest(rawMsg);
+            return;
+          }
+          if (
+            snap.authorUsername === COMMUNITY_LIFE_POLICY.ossTargetUsername &&
+            snap.content.trim().toLowerCase() === COMMUNITY_LIFE_POLICY.ossTriggerText.toLowerCase() &&
+            'send' in rawMsg.channel
+          ) {
+            await rawMsg.channel.send(COMMUNITY_LIFE_POLICY.ossResponseText).catch(() => {});
+          }
+        }
+        return;
+      }
+
+      if (event.type === 'voiceStateUpdate') {
+        const guildId = String(event.guildId ?? '');
+        const userId = String(event.userId ?? '');
+        const isBot = Boolean(event.isBot);
+        const oldCh = (event.oldChannelId as string | null) ?? null;
+        const newCh = (event.newChannelId as string | null) ?? null;
+        if (!guildId || !userId || isBot || !storage) return;
+
+        const key = `${guildId}-${userId}`;
+        if ((!oldCh && newCh) || (oldCh && newCh && oldCh !== newCh && !voiceSessions.has(key))) {
+          voiceSessions.set(key, ctx.now());
+        } else if (oldCh && !newCh) {
+          const joinedAt = voiceSessions.get(key);
+          voiceSessions.delete(key);
+          if (joinedAt) {
+            const mins = Math.floor((ctx.now() - joinedAt) / 60_000);
+            if (mins > 0) {
+              let xp = 0;
+              for (let i = 0; i < mins; i++) {
+                xp += randInt(COMMUNITY_LIFE_POLICY.voiceXpMinPerMin, COMMUNITY_LIFE_POLICY.voiceXpMaxPerMin);
+              }
+              addXp(storage, guildId, userId, 'voice', xp);
+            }
+          }
+        }
+        return;
+      }
+
+      if (event.type === 'guildMemberAdd') {
+        const member = event.raw as GuildMember | undefined;
+        if (!member || member.guild?.id !== COMMUNITY_LIFE_POLICY.welcomeGuildId) return;
+        const ch = await member.guild.channels.fetch(COMMUNITY_LIFE_POLICY.welcomeChannelId).catch(() => null);
+        if (ch && ch.isTextBased()) {
+          await ch
+            .send({
+              content: `<@${member.id}> さん\nEvex Developersへようこそ！\nここで自己紹介してって言ってほしいかも\n${COMMUNITY_LIFE_POLICY.welcomeIntroChannelUrl}`,
+              allowedMentions: { users: [member.id] },
+            })
+            .catch(() => {});
+        }
+      }
+    },
+    async onSchedule(scheduleId, ctx) {
+      if (scheduleId !== 'daily-leaderboard-check') return;
+      const channelId = process.env.LEADERBOARD_CHANNEL_ID;
+      const client = (ctx.host.discord as { client?: Client } | null)?.client;
+      const storage = ctx.host.storage as PolityStorage | null;
+      if (!channelId || !client?.isReady() || !storage) return;
+
+      // Fire once per day at 00:00 JST (15:00 UTC) or local midnight when process TZ is JST.
+      const now = new Date(ctx.now());
+      if (now.getHours() !== 0 || now.getMinutes() !== 0) return;
+      const dayKey = now.toISOString().slice(0, 10);
+      if (dayKey === lastLeaderboardDay) return;
+      lastLeaderboardDay = dayKey;
+
+      const ch = await client.channels.fetch(channelId).catch(() => null);
+      if (!ch || !ch.isTextBased() || ch.isDMBased()) return;
+      ensureXpTables(storage);
+      const topText = queryTopXp(storage, ch.guildId, 'text', 'day', 5);
+      const topVoice = queryTopXp(storage, ch.guildId, 'voice', 'day', 5);
+      const fmt = (list: XpLeaderboardEntry[]) =>
+        list.length ? list.map((u, i) => `#${i + 1} | <@${u.userId}> XP: \`${u.xp}\``).join('\n') : '該当なし';
+      const embed = new EmbedBuilder()
+        .setColor('#2b2d31')
+        .setTitle('📋 Daily Guild Score Leaderboards (Past 24h)')
+        .addFields(
+          { name: 'TOP 5 TEXT 💬', value: fmt(topText), inline: true },
+          { name: 'TOP 5 VOICE 🎙️', value: fmt(topVoice), inline: true },
+        );
+      await ch.send({ embeds: [embed] }).catch(() => {});
+    },
+  };
+}

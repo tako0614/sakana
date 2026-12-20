@@ -1,0 +1,27 @@
+[Unit]
+Description=Sakana Polity OS A/B Watchdog
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/root/sakana
+Environment=POLITY_RUNTIME_ROOT=/root/sakana-polity
+Environment=POLITY_SIGNING_KEY_PATH=/root/sakana-polity/keys/signing.key
+Environment=POLITY_DB_PATH=/root/sakana/data/polity.sqlite
+Environment=DATABASE_PATH=/root/sakana/data/database.sqlite
+Environment=ARCHIVE_DB_PATH=/root/sakana/data/archive.sqlite
+Environment=MEMORY_DB_PATH=/root/sakana/data/memory.sqlite
+ExecStart=/usr/bin/node --import tsx host/watchdog/runner.ts
+SuccessExitStatus=143
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sakana-watchdog
+
+[Install]
+WantedBy=multi-user.target

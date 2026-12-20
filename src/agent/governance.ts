@@ -1,6 +1,5 @@
 import { isChannelAllowed } from '../archive/search.js';
-import { runV3GovernanceInfo } from '../governance-v3/index.js';
-import { GovernanceHistoryReader, historyProperties } from './boundary.js';
+import { GovernanceHistoryReader, historyProperties, queryPolityGovernanceInfo } from './boundary.js';
 import type { AgentContext, ToolArgs, ToolDefinition } from './types.js';
 
 type GovernanceContext = Pick<AgentContext, 'guild' | 'member' | 'viewer' | 'channelScope'>;
@@ -9,7 +8,7 @@ export function chatGovernanceHistory(ctx: GovernanceContext): GovernanceHistory
   return new GovernanceHistoryReader(ctx.guild.id, {
     guild: ctx.guild,
     viewer: ctx.viewer ?? ctx.member,
-    allowed: (id) =>
+    allowed: (id: string) =>
       ctx.channelScope?.mode === 'include'
         ? ctx.channelScope.ids.includes(id)
         : isChannelAllowed(id, ctx.channelScope),
@@ -21,7 +20,7 @@ export const governanceDefinition: ToolDefinition = {
   function: {
     name: 'governance',
     description:
-      'サーバーの憲法・法律・議案・事件・執行記録を読む。過去の履歴は action=history と kind を指定。書込み・投票不可。',
+      'Sakana Polity OS の憲法・法律モジュール・改正パッチ・全ログ歴史白書・公開監査連鎖を読む。書込み・投票不可。',
     parameters: {
       type: 'object',
       properties: {
@@ -44,8 +43,8 @@ export const governanceDefinition: ToolDefinition = {
           ],
         },
         ...historyProperties,
-        offset: { type: 'integer', description: 'history の長い結果は他の引数を変えず nextOffset から続きを読む' },
-        title: { type: 'string', description: '人が読める法律名・議案名・事件概要' },
+        offset: { type: 'integer', description: '長い結果の継続読み取りオフセット' },
+        title: { type: 'string', description: '検索したい法令名・改正パッチ名' },
       },
       required: ['action'],
     },
@@ -55,7 +54,7 @@ export const governanceDefinition: ToolDefinition = {
 export function runGovernanceInfo(
   ctx: GovernanceContext,
   args: ToolArgs,
-  history?: GovernanceHistoryReader,
+  _history?: GovernanceHistoryReader,
 ): string {
-  return runV3GovernanceInfo(ctx, args, history);
+  return queryPolityGovernanceInfo(ctx.guild.id, args as Record<string, unknown>);
 }
