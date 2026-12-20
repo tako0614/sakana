@@ -224,14 +224,23 @@ const sections = [...first.matchAll(/^## (.+)$/gm)].map((match) => match[1]);
 if (sections.join('|') !== '役割と口調|返す範囲|判断の例|書き方|会話と根拠|ツール') {
   fail('口調と依頼の判断を先に置き、文体と参照資料の扱いをツールの説明から区別する');
 }
-if (!first.includes('「どうだった？」') || !first.includes(`${formatModule.CHAT_REPLY_CHARS}文字以内が目安`) || !first.includes('送信側がスレッドに入れる')) {
-  fail('短い質問と会話の続きには答え、必要な詳しい返事はスレッドに送る');
+if (!first.includes('「どうだった？」') || !first.includes(`${formatModule.CHAT_REPLY_CHARS}文字以内が目安`) || !first.includes('短くするのは送る文章')) {
+  fail('会話の続きには答え、文字数の目安は送る文章にだけ適用する');
+}
+if (!first.includes('判断の決め手になった具体的な事実') || !first.includes('確認できたことと推測を分ける') || !first.includes('前後や続報を読む')) {
+  fail('理由や進捗を答えるときは具体的な根拠を確かめ、推測と区別する');
 }
 if (!first.includes('話のまとまりごとに適度に改行') || !first.includes('Markdownはコードや出典リンクなど必要な箇所に使う')) {
   fail('適度な改行を使い、Markdownは必要な箇所に絞る');
 }
-if (!first.includes('作業を丸ごと任されたらツールは使わず') || !first.includes('作業一式の依頼には、先の一言で返す')) {
-  fail('調査レポートの依頼には、調べず会話として一言返す指示を渡す');
+if (/作業を丸ごと任されたらツールは使わず|調査を始めず一言で返す|調査は始めない/.test(first)) {
+  fail('広い調査依頼を、調べず一言ツッコんで断る指示が残っている');
+}
+if (!first.includes('調査・比較・一覧化') || !first.includes('範囲を区切って') || !first.includes('調べた範囲と未確認の点')) {
+  fail('明示的な調査依頼では、範囲を区切って実際に調べ、確認範囲も示す');
+}
+if (!first.includes('冗談・自称・引用') || !first.includes('実際に確認できた行為') || !first.includes('犯罪の事実だと断定しない')) {
+  fail('人物や事件の調査では、発言と確認できた行為を区別して根拠を読む');
 }
 if (!first.includes('軽い下ネタやブラックジョーク') || !first.includes('答えられる部分には普通に返し')) {
   fail('きわどい雑談にも、その場で返せる範囲で普通に返す指示を渡す');
@@ -674,13 +683,13 @@ const { chunkForDiscord } = await import('../src/agent/format.js');
   const opening = '答え。\n\n';
   const atLimit = opening + 'あ'.repeat(300 - footer.length - opening.length);
   if (CHAT_REPLY_CHARS !== 300 || clipChatReply(atLimit, footer.length) !== atLimit) fail('モデル名込みで300文字の本文は改行ごとそのまま返す');
-  if (!clipChatReply(`${atLimit}い`, footer.length).includes('以降を省略')) fail('スレッドを作れない場合は301文字から短縮する');
+  if (!clipChatReply(`${atLimit}い`, footer.length).includes('以降を省略')) fail('スレッドが無い場合は301文字から短縮する');
   const body = clipChatReply(`最初の話 [1]。${'🐙'.repeat(400)}後の話 [2]。`, footer.length);
   const bounded = expandCitationsDetailed(body, tableOf(2), { label: 'test-model', labels: { below: true } });
   if (bounded.text.length > CHAT_REPLY_CHARS || !bounded.text.endsWith(footer) || !bounded.text.isWellFormed()) fail('短い返信に収め、文字とモデル名を保つ');
   if (!bounded.text.includes('以降を省略') || bounded.messages.map((m) => m.url).join() !== msgUrl(1)) fail('省略を明示し、表示した範囲だけに根拠を付ける');
   const clippedCode = clipChatReply(`\`\`\`js\n${code}\n\`\`\``);
-  if ((clippedCode.match(/```/g) ?? []).length !== 2) fail('スレッドが作れなくてもコードフェンスを閉じる');
+  if ((clippedCode.match(/```/g) ?? []).length !== 2) fail('短縮した本文でもコードフェンスを閉じる');
 }
 
 console.log('chunking ok (コードブロックを跨いで壊さない)');
@@ -703,18 +712,19 @@ const { isAgentNotice, sendLongReply } = await import('../src/agent/index.js');
     reply: async (payload) => { calls.push(['reply', payload]); return { id: `p${calls.length}` }; } };
   const body = { content: 'あ'.repeat(2050), components: [{ example: true }] };
   const remember = (outgoing) => sent.push(outgoing.id);
-  if (!await sendLongReply(message, {}, body, remember)) fail('長文を親から作ったスレッドで送信する');
-  if (calls.map(([action]) => action).join() !== 'create,thread,thread,reply') fail('親に残すのはスレッドの案内だけ');
-  if (calls[1][1].components || calls[2][1].components !== body.components || calls[3][1].components) fail('根拠は本文の最後に一度だけ付ける');
-  if (!calls[3][1].content.includes('<#thread>') || sent.join() !== 't2,t3,p4') fail('スレッドを案内し、どの返信からでも続けられる');
+  if (await sendLongReply(message, {}, body, remember) || calls.length) fail('通常チャンネルでは新しいスレッドを作らず、短い返信に戻す');
+  if (!await sendLongReply({ ...message, thread, hasThread: true }, {}, body, remember)) fail('依頼にある既存のスレッドで長文を送信する');
+  if (calls.map(([action]) => action).join() !== 'thread,thread') fail('親チャンネルへ案内しない');
+  if (calls[0][1].components || calls[1][1].components !== body.components) fail('根拠は本文の最後に一度だけ付ける');
+  if (sent.join() !== 't1,t2') fail('スレッド内の返信から会話を続けられる');
 
   calls.length = 0;
   if (!await sendLongReply({ ...message, channel: thread }, {}, body, remember) || calls.map(([action]) => action).join() !== 'reply,thread') fail('既存のスレッドで聞かれたらその中で返す');
   calls.length = 0;
-  if (!await sendLongReply({ ...message, hasThread: true }, {}, body, remember) || calls.map(([action]) => action).join() !== 'fetch,thread,thread,reply') fail('キャッシュに無い既存スレッドを取り直す');
+  if (!await sendLongReply({ ...message, hasThread: true }, {}, body, remember) || calls.map(([action]) => action).join() !== 'fetch,thread,thread') fail('キャッシュに無い既存スレッドを取り直し、スレッドだけに送る');
   calls.length = 0;
-  const blocked = { ...parent, permissionsFor: () => ({ has: () => false }) };
-  if (await sendLongReply({ ...message, channel: blocked }, {}, body, remember) || calls.length) fail('スレッド権限がなければ長文を送信しない');
+  const blocked = { ...thread, permissionsFor: () => ({ has: () => false }) };
+  if (await sendLongReply({ ...message, thread: blocked, hasThread: true }, {}, body, remember) || calls.length) fail('既存スレッドへ投稿する権限がなければ短い返信に戻す');
 
   const interrupted = { ...thread, send: async (payload) => {
     if (calls.length) throw new Error('simulated send failure');

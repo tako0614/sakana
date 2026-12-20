@@ -156,11 +156,31 @@ export interface Panels<P extends Panel = Panel> {
 
 export type Workflows = Record<WorkflowKey, LegalProcedure>;
 
+/** 成立済み手続法が明示的に選んだ通常法の市民採決。 */
+export interface CivicPolicy {
+  version: 1;
+  voteMode: 'observer' | 'all';
+  observerRoleId: string | null;
+  recentDays: number;
+  discussionHours: number;
+  reviewHours: number;
+  proposalsPerDay: number;
+  ballotHours: number;
+  maxBallots: number;
+  hourJst: number;
+}
+
 export interface ParliamentRules {
+  openDiscussion?: true;
+  /** 1時間ごとの常設調査を通常法で許可する。 */
+  standingReview?: true;
+  /** 知覚・自律パトロール警察・待ち時間なしの自律立法閉ループを通常法で許可する。 */
+  autonomousLoop?: true;
   sessionInterval: string;
   agendaLimit: number;
   logScan: boolean;
   maximumDeferrals?: number;
+  civic?: CivicPolicy;
 }
 
 export interface GeneralElectorate {
@@ -217,6 +237,8 @@ export interface SanctionRules {
   allowed: SanctionType[];
   restrictionPrimitives: RestrictionPrimitive[];
   maximumRestriction: string;
+  /** Separate legislative authority for renewable, judicially reviewed terms. */
+  maximumLifeReview?: string;
   timeout: { discordMaximum: string; maximum: string; immediateMaximum: string };
   approvals: { timeoutAboveImmediate: number; kick: number; ban: number };
   appeals: { timeoutAtLeast: string; types: SanctionType[]; duration: string };
@@ -360,6 +382,7 @@ export interface JudiciaryPolicy {
   banApprovals: number;
   appealTimeoutMinimumSeconds: number;
   maximumRestrictionSeconds: number;
+  maximumLifeReviewSeconds?: number;
   allowedSanctions: SanctionType[];
   restrictionPrimitives: RestrictionPrimitive[];
   policeProcedure?: PoliceProcedurePolicy;
@@ -548,6 +571,10 @@ export function isProposalBody(value: unknown): value is ProposalBody {
 // ---------------------------------------------------------------------------
 
 export interface PublicVoteRecord {
+  card?: { channelId:string; messageId:string; epoch:number; rosterHash:string };
+  firstOpenedAt?: number;
+  resultPublishedAt?: number;
+  resultMessageId?: string;
   state: string;
   targetHash: string;
   openedAt: number;
@@ -619,6 +646,7 @@ export interface GovernanceGuildRow {
   court_forum_id: string;
   court_chat_channel_id: string;
   statute_forum_id: string;
+  records_channel_id?: string;
   procedure_channel_id: string;
   procedure_message_id: string;
   operations_thread_id: string;
@@ -799,6 +827,8 @@ export interface LawRow {
   status: string;
   effective_at: number;
   ended_at: number | null;
+  enacted_at?: number | null;
+  published_at?: number | null;
   root_law_id: number | null;
   supersedes_law_id: number | null;
   version: number;

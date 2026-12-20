@@ -184,7 +184,7 @@ RUNNER = f'''# /// script
 # requires-python = ">=3.10"
 # dependencies = ["torch", "numpy", "sentencepiece", "huggingface_hub"]
 # ///
-"""evex-3.5 を GPU で回す。Kaggle でも HF Jobs でも同じものが動く。
+"""evex の一段階を GPU で回す。Kaggle でも HF Jobs でも同じものが動く。
 
 HF Jobs:
     hf jobs uv run --flavor l4x1 --secrets HF_TOKEN --timeout 2h dist/evex-3-run.py
@@ -201,15 +201,28 @@ CUDA が同梱されているので、それでそのまま GPU が使える。
     from huggingface_hub import hf_hub_download
     exec(open(hf_hub_download("{DATASET}", "runner/run.py",
          repo_type="dataset", token=os.environ["HF_TOKEN"])).read())
+
+runner/config.json の必須項目: EVEX_DATASET_REPO, EVEX_CORPUS,
+EVEX_PUSH_REPO, EVEX_SHAPE, EVEX_STAGE, EVEX_TOTAL_EPOCHS。別セッションで同じ段階を
+続けるときだけ EVEX_RESUME_REPO, EVEX_RESUME_PATH を指定する。
+Kaggle private dataset に置く場合は EVEX_INPUT_ROOT 直下の runner-config.json と
+token cache を使う。EVEX_DATASET_REPO はその dataset の識別子として記録する。
+EVEX_RESUME_PATH は保存済み latest.pt か ckpt-eN.pt の repo 内パス。
+段階間の重み引き継ぎは EVEX_INIT_REPO, EVEX_INIT_PATH で別に指定する。
+前回の Kaggle Save Version の出力または HF のコミットを確認してから再開する。
 """
 
+import hashlib
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
-
-from huggingface_hub import HfApi, snapshot_download
 
 DATASET = "{DATASET}"
 
@@ -220,27 +233,129 @@ DATASET = "{DATASET}"
 # 出しておけば、**ノートブックを触らずに何を回すかを変えられる**。
 # 環境変数が既に立っていればそちらを優先する (ジョブ側の指定を上書きしない)。
 def _apply_config():
-    from huggingface_hub import hf_hub_download
-    try:
-        path = hf_hub_download("{DATASET}", "runner/config.json", repo_type="dataset",
-                               token=os.environ["HF_TOKEN"])
-    except Exception as error:
-        print(f"runner/config.json は無い ({{type(error).__name__}})。環境変数だけで回す",
-              flush=True)
+    input_root = os.environ.get("EVEX_INPUT_ROOT")
+    if input_root and os.environ.get("EVEX_USE_NOTEBOOK_CONFIG") == "1":
+        print("Notebook の明示設定を使用", flush=True)
         return
+    if input_root:
+        path = Path(input_root) / "runner-config.json"
+        if not path.is_file():
+            raise SystemExit(f"Kaggle 入力に runner-config.json が無い: {{path}}")
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download("{DATASET}", "runner/config.json", repo_type="dataset",
+                                   token=os.environ["HF_TOKEN"])
+        except Exception as error:
+            print(f"runner/config.json は無い ({{type(error).__name__}})。環境変数だけで回す",
+                  flush=True)
+            return
     import json as _json
-    loaded = _json.loads(open(path, encoding="utf8").read())
+    loaded = _json.loads(Path(path).read_text(encoding="utf8"))
+    if not isinstance(loaded, dict):
+        raise SystemExit("runner/config.json は JSON object にする")
     for key, value in loaded.items():
+        if not key.startswith("EVEX_"):
+            raise SystemExit(f"runner/config.json に許可していないキー: {{key}}")
         os.environ.setdefault(key, str(value))
-    print("config.json:", " ".join(f"{{k}}={{v}}" for k, v in sorted(loaded.items())), flush=True)
+    print("config.json のキー:", ", ".join(sorted(loaded)), flush=True)
 
 
 _apply_config()
-# 押し先。**世代ごとに分ける。**1 つのリポジトリに溜め続けると、commit の
-# メタデータが上限に当たって `413 Payload Too Large` になる (実際になった)
-PUSH = os.environ.get("EVEX_PUSH_REPO", "{EVEX_PUSH}")
-CORPUS = os.environ.get("EVEX_CORPUS", "{CORPUS_DIR}")
-TOKEN = os.environ["HF_TOKEN"]
+PERSIST_MODE = os.environ.get("EVEX_PERSIST_MODE", "hf_private")
+if PERSIST_MODE not in ("hf_private", "kaggle_output"):
+    raise SystemExit("EVEX_PERSIST_MODE は hf_private または kaggle_output")
+TOKEN = os.environ.get("HF_TOKEN")
+if PERSIST_MODE == "hf_private" and not TOKEN:
+    raise SystemExit("HF private checkpoint 保存には HF_TOKEN が必要")
+if PERSIST_MODE == "kaggle_output" and not os.environ.get("EVEX_INPUT_ROOT"):
+    raise SystemExit("kaggle_output は Kaggle 入力datasetが必要")
+if PERSIST_MODE == "hf_private":
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+
+def required(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"runner/config.json または環境変数に {{name}} が必要")
+    return value
+
+
+# 生成済み notebook に設定が残っても別世代へ勝手に保存しない。
+DATASET = required("EVEX_DATASET_REPO")
+CORPUS = required("EVEX_CORPUS")
+if Path(CORPUS).is_absolute() or ".." in Path(CORPUS).parts:
+    raise SystemExit("EVEX_CORPUS は dataset 内の相対ディレクトリにする")
+PUSH = required("EVEX_PUSH_REPO") if PERSIST_MODE == "hf_private" else "kaggle-output"
+STAGE = required("EVEX_STAGE")
+if STAGE not in ("pretrain", "finetune", "reacted", "control"):
+    raise SystemExit(f"EVEX_STAGE が不正: {{STAGE}}")
+TOTAL_EPOCHS = int(required("EVEX_TOTAL_EPOCHS"))
+if TOTAL_EPOCHS < 1:
+    raise SystemExit("EVEX_TOTAL_EPOCHS は 1 以上")
+
+
+def artifact(kind):
+    repo = os.environ.get(f"EVEX_{{kind}}_REPO", "").strip()
+    path = os.environ.get(f"EVEX_{{kind}}_PATH", "").strip()
+    revision = os.environ.get(f"EVEX_{{kind}}_REVISION", "").strip() or None
+    if bool(repo) != bool(path):
+        raise SystemExit(f"EVEX_{{kind}}_REPO と EVEX_{{kind}}_PATH は両方指定する")
+    if revision and not repo:
+        raise SystemExit(f"EVEX_{{kind}}_REVISION に対応する repo/path が無い")
+    if not repo:
+        return None
+    if not path.endswith(".pt") or path.startswith("/") or ".." in Path(path).parts:
+        raise SystemExit(f"EVEX_{{kind}}_PATH は repo 内の .pt 相対パスにする")
+    return repo, path, revision
+
+
+RESUME_ARTIFACT = artifact("RESUME")
+INIT_ARTIFACT = artifact("INIT")
+if RESUME_ARTIFACT and INIT_ARTIFACT:
+    raise SystemExit("同一段階の --resume と段階間の --init は同時指定できない")
+RESUME_LOCAL = os.environ.get("EVEX_RESUME_LOCAL_PATH", "").strip()
+INIT_LOCAL = os.environ.get("EVEX_INIT_LOCAL_PATH", "").strip()
+if (RESUME_LOCAL or INIT_LOCAL) and PERSIST_MODE != "kaggle_output":
+    raise SystemExit("local checkpoint 入力は kaggle_output のみ")
+if (RESUME_LOCAL or INIT_LOCAL) and (RESUME_ARTIFACT or INIT_ARTIFACT):
+    raise SystemExit("HF checkpoint 入力と local checkpoint 入力は併用できない")
+if PERSIST_MODE == "kaggle_output" and (RESUME_ARTIFACT or INIT_ARTIFACT):
+    raise SystemExit("kaggle_output の checkpoint 入力は local path のみ")
+if RESUME_LOCAL and INIT_LOCAL:
+    raise SystemExit("local resume と init は同時指定できない")
+
+
+def local_artifact(value, kind):
+    if not value:
+        return None
+    try:
+        saved = Path(value).resolve(strict=True)
+    except FileNotFoundError as error:
+        raise SystemExit(f"{{kind}} の Kaggle Output が mount されていない: {{value}}") from error
+    mounted_output = str(saved).startswith("/kaggle/input/")
+    current_session_init = (kind == "init" and
+                            os.environ.get("EVEX_ALLOW_WORKING_INIT") == "1" and
+                            str(saved).startswith("/kaggle/working/"))
+    if not saved.is_file() or saved.suffix != ".pt" or not (mounted_output or current_session_init):
+        raise SystemExit(f"{{kind}} は mount 済み Output または明示許可した同session init の .pt 絶対パスにする")
+    expected = os.environ.get(f"EVEX_{{kind.upper()}}_SHA256", "").strip()
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise SystemExit(f"EVEX_{{kind.upper()}}_SHA256 に保存版で確認した hash が必要")
+    digest = sha256_file(saved)
+    if digest != expected:
+        raise SystemExit(f"{{kind}} checkpoint hash が一致しない")
+    print(f"{{kind}} 入力 {{saved}} sha256={{digest}}", flush=True)
+    return str(saved)
+
+
+def download_artifact(spec, kind):
+    repo, path, revision = spec
+    # local_dir を使わない。HF cache の immutable snapshot に固定し、出力先と
+    # 分離する。再開元をダウンロードで上書きしない。
+    saved = hf_hub_download(repo_id=repo, filename=path, revision=revision, token=TOKEN)
+    print(f"{{kind}} 入力: {{repo}}/{{path}} @ {{revision or 'main'}} → {{saved}}", flush=True)
+    return saved
 
 # 実トークン数 (train-tokenizer.py が測った値)。持ち時間から epoch を逆算する。
 # コーパスを作り直したら stats.json から取り直す
@@ -252,24 +367,50 @@ REACTED_TOKENS = 692_050            # 段3: **使わない** (evex-4 で噛み�
 Path("model.py").write_text(MODEL_PY, encoding="utf8")
 Path("train.py").write_text(TRAIN_PY, encoding="utf8")
 
-# **speakers.json は入っていない** (userId と表示名が入っているので手元だけ)
-snapshot_download(repo_id=DATASET, repo_type="dataset", local_dir=".",
-                  allow_patterns=[CORPUS + "/*"], token=TOKEN)
+# Kaggle private dataset は読み取り専用で mount される。事前に token cache
+# (*.u16.npy) を同梱してあるので、作業dirにリンクしても train.py は書かない。
+# HF dataset 経路は以前の runner と同じ。
+if os.environ.get("EVEX_INPUT_ROOT"):
+    source = Path(os.environ["EVEX_INPUT_ROOT"]).resolve()
+    if not (source / "tok.model").is_file():
+        raise SystemExit(f"Kaggle 入力の tokenizer が無い: {{source}}")
+    target = Path(CORPUS)
+    if target.exists() or target.is_symlink():
+        raise SystemExit(f"既存の corpus path を上書きしない: {{target}}")
+    target.symlink_to(source, target_is_directory=True)
+else:
+    # **speakers.json は入っていない** (userId と表示名が入っているので手元だけ)
+    snapshot_download(repo_id=DATASET, repo_type="dataset", local_dir=".",
+                      allow_patterns=[CORPUS + "/*"], token=TOKEN)
 print("corpus:", sorted(p.name for p in Path(CORPUS).iterdir()), flush=True)
 
-api = HfApi(token=TOKEN)
-api.create_repo(PUSH, private=True, exist_ok=True)
+api = HfApi(token=TOKEN) if PERSIST_MODE == "hf_private" else None
+_output_ready = False
+
+
+def ensure_private_output():
+    global _output_ready
+    if PERSIST_MODE != "hf_private":
+        return
+    if not _output_ready:
+        api.create_repo(PUSH, private=True, exist_ok=True)
+        if not api.repo_info(PUSH).private:
+            raise SystemExit(f"出力先 {{PUSH}} が private ではないので停止")
+        _output_ready = True
 
 
 def env_for(size):
-    d_model, layers, heads, context = size
+    d_model, layers, heads, context = size[:4]
+    kv_heads, ffn_dim = size[4:] if len(size) > 4 else (0, 0)
     return {{**os.environ,
             "LLM_DMODEL": str(d_model), "LLM_LAYERS": str(layers),
             "LLM_HEADS": str(heads), "LLM_CONTEXT": str(context),
+            "LLM_KV_HEADS": str(kv_heads), "LLM_FFN_DIM": str(ffn_dim),
+            "LLM_GQA_BACKEND": GQA_BACKEND,
             # evex-5 の形。**既定は切ってある** — 環境変数で入れる
             "LLM_PLE": os.environ.get("EVEX_PLE", "0"),
             "LLM_DPLE": os.environ.get("EVEX_DPLE", "64"),
-            "LLM_QK_NORM": os.environ.get("EVEX_QK_NORM", "0"),
+            "LLM_QK_NORM": os.environ.get("EVEX_QK_NORM", "1" if kv_heads else "0"),
             # **断片化で落ちるのを防ぐ。**30M / batch 48 は bench (200 step) を
             # 通ったのに本番の 1 step 目で OOM した。空きは 838 MiB あるのに
             # 「reserved but unallocated が 962 MiB」という典型的な断片化で、
@@ -284,7 +425,29 @@ def env_for(size):
 #   batch 48 + compile  74,140 tok/s  ← compile は速いだけでなくメモリも減る
 #   batch 96 + compile  OOM
 BATCH = int(os.environ.get("EVEX_BATCH", 48))
-COMPILE = os.environ.get("EVEX_COMPILE", "1") == "1"
+COMPILE_SETTING = os.environ.get("EVEX_COMPILE", "1")
+if COMPILE_SETTING not in ("0", "1"):
+    raise SystemExit("EVEX_COMPILE は 0 または 1")
+COMPILE = COMPILE_SETTING == "1"
+WD_MODE = os.environ.get("EVEX_WD")
+if WD_MODE is not None and WD_MODE not in ("all", "matrices"):
+    raise SystemExit("EVEX_WD は all または matrices")
+EVAL_ITERS = os.environ.get("EVEX_EVAL_ITERS")
+if EVAL_ITERS is not None and (not EVAL_ITERS.isdecimal() or int(EVAL_ITERS) < 1):
+    raise SystemExit("EVEX_EVAL_ITERS は正の整数")
+DEVICE = os.environ.get("EVEX_DEVICE", "cuda")
+if DEVICE not in ("cuda", "cpu"):
+    raise SystemExit("EVEX_DEVICE は cuda または cpu")
+DATA_DEVICE = os.environ.get("EVEX_DATA_DEVICE", "cpu" if os.environ.get("EVEX_INPUT_ROOT") else "auto")
+if DATA_DEVICE not in ("auto", "cpu"):
+    raise SystemExit("EVEX_DATA_DEVICE は auto または cpu")
+LENGTH_BUCKETS = os.environ.get("EVEX_LENGTH_BUCKETS", "0")
+if LENGTH_BUCKETS not in ("0", "1"):
+    raise SystemExit("EVEX_LENGTH_BUCKETS は 0 または 1")
+GQA_BACKEND = os.environ.get("EVEX_GQA_BACKEND", "auto")
+if GQA_BACKEND not in ("auto", "native", "repeat"):
+    raise SystemExit("EVEX_GQA_BACKEND は auto/native/repeat")
+BENCH_DEADLINE = None
 
 
 def bench(size, batch=BATCH, compile_on=COMPILE, strict=True):
@@ -293,7 +456,31 @@ def bench(size, batch=BATCH, compile_on=COMPILE, strict=True):
     Kaggle の週枠は 30 時間で、残りが 1 時間ということが普通にある。
     速度を測らずに epoch を決め打ちすると、押す前に切られて全部消える。
     """
-    cmd = [sys.executable, "train.py", "--corpus", CORPUS, "--batch", str(batch), "--bench"]
+    cmd = [sys.executable, "train.py", "--corpus", CORPUS, "--batch", str(batch),
+           "--device", DEVICE, "--data-device", DATA_DEVICE, "--bench",
+           "--eval-batch", os.environ.get("EVEX_EVAL_BATCH", "2"),
+           "--train-name", {{"pretrain": "pretrain", "finetune": "train",
+                            "reacted": "reacted", "control": "train"}}[STAGE]]
+    if EVAL_ITERS is not None:
+        cmd += ["--eval-iters", EVAL_ITERS]
+    if WD_MODE is not None:
+        cmd += ["--wd-mode", WD_MODE]
+    keep = (os.environ.get("EVEX_KEEP_MASK") if STAGE == "pretrain"
+            else os.environ.get("EVEX_FT_KEEP_MASK"))
+    if keep:
+        cmd += ["--keep-mask", f"{{CORPUS}}/{{keep}}"]
+    if os.environ.get("EVEX_VAL_KEEP_MASK"):
+        cmd += ["--val-keep-mask", f"{{CORPUS}}/{{os.environ['EVEX_VAL_KEEP_MASK']}}"]
+    if os.environ.get("EVEX_TRAIN_WINDOWS"):
+        cmd += ["--train-windows", f"{{CORPUS}}/{{os.environ['EVEX_TRAIN_WINDOWS']}}"]
+    if os.environ.get("EVEX_VAL_WINDOWS"):
+        cmd += ["--val-windows", f"{{CORPUS}}/{{os.environ['EVEX_VAL_WINDOWS']}}"]
+    if os.environ.get("EVEX_DOC_MASK") == "1":
+        cmd += ["--doc-mask"]
+    if os.environ.get("EVEX_LOSS_CHUNKS"):
+        cmd += ["--loss-chunks", os.environ["EVEX_LOSS_CHUNKS"]]
+    if LENGTH_BUCKETS == "1":
+        cmd += ["--length-buckets"]
     if compile_on:
         cmd += ["--compile"]
     print("\\n$ " + " ".join(cmd), flush=True)
@@ -304,21 +491,31 @@ def bench(size, batch=BATCH, compile_on=COMPILE, strict=True):
     rate = None
     proc = subprocess.Popen(cmd, env=env_for(size), stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
-    for line in proc.stdout:
-        print(line.rstrip(), flush=True)
-        if line.startswith("実測"):
-            rate = float(line.split()[1].replace(",", "").replace("tok/s", ""))
+    timer = None
+    if BENCH_DEADLINE is not None:
+        left = BENCH_DEADLINE - time.monotonic()
+        if left <= 0:
+            proc.terminate()
+            proc.wait()
+            raise SystemExit("benchmark の時間上限に達した")
+        timer = threading.Timer(left, proc.terminate)
+        timer.daemon = True
+        timer.start()
+    try:
+        for line in proc.stdout:
+            print(line.rstrip(), flush=True)
+            if line.startswith("実測"):
+                rate = float(line.split()[1].replace(",", "").replace("tok/s", ""))
+    finally:
+        if timer is not None:
+            timer.cancel()
     proc.wait()
-    if rate is None:
+    if rate is None or proc.returncode != 0:
         # 速度の振りでは OOM も情報なので、止めずに None を返せるようにする
         if not strict:
             return None
         raise RuntimeError("bench の tok/s を読めなかった")
 
-    # **GPU に乗らなかったら止める。**CPU で回すと 1 本 10 時間コースで、
-    # 課金だけ進んで何も残らない
-    if rate < 20_000 and strict:
-        raise SystemExit(f"{{rate:,.0f}} tok/s しか出ていない。GPU に乗っていない可能性が高いので止める")
     return rate
 
 
@@ -331,22 +528,26 @@ def pick_batch(size):
     bench は 200 step なので、1 段あたり数分の保険で済む。
     """
     batch = BATCH
-    while batch >= 8:
+    while batch >= 1:
         rate = bench(size, batch=batch, compile_on=COMPILE, strict=False)
-        if rate and rate >= 20_000:
+        if rate and rate > 0:
             print(f"batch {{batch}} で {{rate:,.0f}} tok/s", flush=True)
             # **bench を通っても本番で落ちることがある。**bench は train.txt を
             # 200 step 回すだけで、途中保存も勾配フックも無い。実際 30M は
             # bench を通ってから本番の 1 step 目で OOM した。ぎりぎりを避けて
             # 1 段下げる余地を残す (EVEX_BATCH_MARGIN=0 で切れる)
-            if os.environ.get("EVEX_BATCH_MARGIN", "1") == "1" and batch > 8:
-                print(f"  安全側に batch {{batch // 2}} で回す "
+            if os.environ.get("EVEX_BATCH_MARGIN", "1") == "1" and batch > 1:
+                safe_batch = max(1, batch // 2)
+                print(f"  安全側に batch {{safe_batch}} で回す "
                       f"(EVEX_BATCH_MARGIN=0 で無効化)", flush=True)
-                return batch // 2, rate * 0.95
+                safe_rate = bench(size, batch=safe_batch, compile_on=COMPILE, strict=False)
+                if safe_rate is None:
+                    raise SystemExit(f"安全側 batch {{safe_batch}} の bench が失敗")
+                return safe_batch, safe_rate
             return batch, rate
         print(f"batch {{batch}} は乗らなかった。半分にする", flush=True)
         batch //= 2
-    raise SystemExit("batch 8 でも乗らない。形かハードを見直す")
+    raise SystemExit("batch 1 でも乗らない。形かハードを見直す")
 
 
 def epochs_for(rate, minutes, tokens=TRAIN_TOKENS, hi=6):
@@ -366,26 +567,28 @@ def epochs_for(rate, minutes, tokens=TRAIN_TOKENS, hi=6):
 
 
 def run(size, epochs, batch=BATCH, lr="1e-3", train_name="train", init=None, tag="",
-        max_tokens=0, save_steps=0, push_to=None):
-    """学習して出力ディレクトリを返す。
-
-    **落ちても例外にしない。**train.py は epoch ごとにチェックポイントを書くので、
-    途中で死んでもそこまでの重みは残っている。ここで上げると push まで進まず、
-    回した時間が丸ごと消える (epoch 1 のサンプル生成で落ちて実際に消した)。
-    """
+        max_tokens=0, save_steps=0, push_to=None, resume=None, max_hours=0,
+        save_every_minutes=15, require_complete=False):
+    """安定保存を受けた時点で HF に置き、読み返してから学習を続ける。"""
     d_model, layers = size[0], size[1]
     out = f"out-{{d_model}}x{{layers}}{{tag}}"
     cmd = [sys.executable, "train.py", "--corpus", CORPUS, "--batch", str(batch),
            "--lr", lr, "--out", out, "--epochs", str(epochs),
-           "--train-name", train_name]
+           "--train-name", train_name, "--stage-id", push_to or train_name,
+           "--device", DEVICE, "--data-device", DATA_DEVICE,
+           "--eval-batch", os.environ.get("EVEX_EVAL_BATCH", "2")]
+    if EVAL_ITERS is not None:
+        cmd += ["--eval-iters", EVAL_ITERS]
     if init:
         cmd += ["--init", init]
+    if resume:
+        cmd += ["--resume", resume]
     # 等計算量で振るときの上限 (実測 tok/s × 分)
     if max_tokens:
         cmd += ["--max-tokens", str(max_tokens)]
     # 振りの軸。環境変数で渡してここで train.py の引数に直す
-    if os.environ.get("EVEX_WD"):
-        cmd += ["--wd-mode", os.environ["EVEX_WD"]]
+    if WD_MODE is not None:
+        cmd += ["--wd-mode", WD_MODE]
     if os.environ.get("EVEX_SPEAKER_LR"):
         cmd += ["--speaker-lr-cap", os.environ["EVEX_SPEAKER_LR"]]
     if COMPILE:
@@ -413,27 +616,71 @@ def run(size, epochs, batch=BATCH, lr="1e-3", train_name="train", init=None, tag
             else os.environ.get("EVEX_FT_KEEP_MASK"))
     if keep:
         cmd += ["--keep-mask", f"{{CORPUS}}/{{keep}}"]
+    if os.environ.get("EVEX_VAL_KEEP_MASK"):
+        cmd += ["--val-keep-mask", f"{{CORPUS}}/{{os.environ['EVEX_VAL_KEEP_MASK']}}"]
+    if os.environ.get("EVEX_TRAIN_WINDOWS"):
+        cmd += ["--train-windows", f"{{CORPUS}}/{{os.environ['EVEX_TRAIN_WINDOWS']}}"]
+    if os.environ.get("EVEX_VAL_WINDOWS"):
+        cmd += ["--val-windows", f"{{CORPUS}}/{{os.environ['EVEX_VAL_WINDOWS']}}"]
+    if LENGTH_BUCKETS == "1":
+        cmd += ["--length-buckets"]
     # 長い epoch の途中でも書く。段1 は 179M トークンを 1 epoch で回すので、
     # 33 分のあいだ 1 度も書かないと事故で全部消える (実際に消した)
     if save_steps:
         cmd += ["--save-steps", str(save_steps)]
+    cmd += ["--save-every-minutes", str(save_every_minutes)]
+    if max_hours:
+        cmd += ["--max-hours", str(max_hours)]
 
     print("\\n$ " + " ".join(cmd), flush=True)
 
-    # **epoch ごとに押す。**まとめて最後に押す作りだったせいで、外から
-    # SIGTERM を受けたときに段2 の 4 epoch (約 70 分) がまるごと消えた。
-    # 段1 には途中保存を入れたのに、押す側が最後だけだったので意味が無かった。
-    # 出力を 1 行ずつ見て、epoch が終わるたびに押す
     proc = subprocess.Popen(cmd, env=env_for(size), stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
-    for line in proc.stdout:
-        print(line.rstrip(), flush=True)
-        if line.startswith("--- epoch") and push_to:
-            push(out, push_to)
+    uploaded_tokenizer = False
+    completed = False
+    saved_checkpoints = 0
+    numeric_failure = None
+    try:
+        for line in proc.stdout:
+            print(line.rstrip(), flush=True)
+            if line.strip() == "TRAIN_COMPLETE":
+                completed = True
+            if line.startswith("TRAIN_NUMERIC_FAILURE "):
+                numeric_failure = line.strip()
+            if line.startswith("CHECKPOINT_READY ") and push_to:
+                ready = Path(line.removeprefix("CHECKPOINT_READY ").strip()).resolve()
+                if ready.parent != Path(out).resolve() or ready.name not in (
+                        "latest.pt",) and not (
+                            ready.name.startswith("ckpt-e") and ready.name.endswith(".pt")
+                            and ready.stem.removeprefix("ckpt-e").isdigit()):
+                    raise RuntimeError(f"train.py の保存通知パスが不正: {{ready}}")
+                if not uploaded_tokenizer:
+                    push(Path(CORPUS) / "tok.model", push_to)
+                    uploaded_tokenizer = True
+                # train.py は次の save で latest.pt を原子的に差し替える。
+                # 同じ inode を別名で保持し、転送中も通知された内容を固定する。
+                with tempfile.TemporaryDirectory(prefix=".upload-", dir=out) as staging:
+                    stable = Path(staging) / ready.name
+                    os.link(ready, stable)
+                    push(stable, push_to)
+                    saved_checkpoints += 1
+    except BaseException:
+        proc.terminate()
+        proc.wait()
+        raise
     proc.wait()
     if proc.returncode != 0:
-        print(f"⚠ train.py が {{proc.returncode}} で終了。"
-              f"押してあるところまでは残っている", flush=True)
+        if PERSIST_MODE == "kaggle_output" and require_complete:
+            reason = (numeric_failure or
+                      f"train.py exit={{proc.returncode}} "
+                      f"{{'after' if saved_checkpoints else 'before'}} verified checkpoint")
+            print(f"TRAIN_FAILED: {{reason}}", flush=True)
+            return out, ("failed", reason)
+        raise RuntimeError(f"train.py が {{proc.returncode}} で終了。最後の読み返し済み保存を確認する")
+    if require_complete:
+        if not completed and saved_checkpoints == 0:
+            raise RuntimeError("train.py は未完了で終了し、確認済み checkpoint が無い")
+        return out, (("complete", None) if completed else ("paused", None))
     return out
 
 
@@ -468,37 +715,84 @@ def best_ckpt(out):
     return str(found) if found.exists() else last_ckpt(out)
 
 
-def push(out, prefix):
-    """**1 本終わるたびに押す。**まとめて最後にすると枠切れで全部消える。
+def push(path, prefix):
+    """単一ファイルを upload し、同一 commit のファイル情報を読み返す。"""
+    ensure_private_output()
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    remote = f"{{prefix}}/{{path.name}}"
+    size = path.stat().st_size
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            hasher.update(block)
+    digest = hasher.hexdigest()
+    if PERSIST_MODE == "kaggle_output":
+        target = Path(OUTPUT_DIR) / path.name
+        if path.suffix == ".pt":
+            if not target.is_file() or sha256_file(target) != digest:
+                raise RuntimeError(f"{{target}} の安定保存読み返しが一致しない")
+            next_config = {{
+                "EVEX_DATASET_REPO": DATASET, "EVEX_CORPUS": CORPUS,
+                "EVEX_PERSIST_MODE": PERSIST_MODE, "EVEX_SHAPE": SHAPE,
+                "EVEX_STAGE": STAGE, "EVEX_TOTAL_EPOCHS": TOTAL_EPOCHS,
+                **globals().get("RUN_CONFIG", {{}}),
+                "EVEX_RESUME_LOCAL_PATH": f"<mounted notebook Output>/{{target}}",
+                "EVEX_RESUME_SHA256": digest,
+            }}
+            Path("resume-config.json").write_text(json.dumps(next_config, indent=2) + "\\n",
+                                                  encoding="utf8")
+            print(f"LOCAL_CHECKPOINT_READY {{target}} sha256={{digest}}; "
+                  "Kaggle Save Version 完了後に Output から readback して再開", flush=True)
+        else:
+            shutil.copy2(path, target)
+            if sha256_file(target) != digest:
+                raise RuntimeError(f"{{target}} の tokenizer copy が一致しない")
+        return None
+    # **上げる前に LFS に乗ることを確かめる。**Kaggle の huggingface_hub が古いと
+    # 103MB の重みを**コミットの本文に詰めて**送り、`413 Payload Too Large` で
+    # 毎 epoch 落ちる (evex-5.3 の 1 回目がこれで 3 epoch ぶん消えた)。
+    # ノートブック側で `-U huggingface_hub` を入れるのが本筋だが、
+    # 入れ忘れても気付けるように版を出しておく
+    import huggingface_hub as _hub
+    print(f"huggingface_hub {{_hub.__version__}} で押す", flush=True)
+    commit = api.upload_file(path_or_fileobj=str(path), path_in_repo=remote,
+                             repo_id=PUSH, commit_message=f"evex {{remote}}")
+    oid = commit.oid
+    files = api.get_paths_info(PUSH, [remote], revision=oid, expand=True)
+    if len(files) != 1 or files[0].path != remote or files[0].size != size:
+        raise RuntimeError(f"{{remote}} の upload 読み返しが一致しない: {{files}}")
+    lfs = getattr(files[0], "lfs", None)
+    remote_sha = lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
+    if size >= 10 * 1024 * 1024 and not (remote_sha or getattr(files[0], "xet_hash", None)):
+        raise RuntimeError(f"{{remote}} が LFS/Xet として確認できない")
+    if remote_sha is not None and remote_sha != digest:
+        raise RuntimeError(f"{{remote}} の SHA256 が一致しない")
+    print(f"保存確認 {{PUSH}}/{{remote}} @ {{oid}} bytes={{size}} "
+          f"local_sha256={{digest}}", flush=True)
+    if path.suffix == ".pt":
+        example = {{
+            "EVEX_DATASET_REPO": DATASET, "EVEX_CORPUS": CORPUS,
+            "EVEX_PUSH_REPO": PUSH, "EVEX_SHAPE": SHAPE, "EVEX_STAGE": STAGE,
+            "EVEX_TOTAL_EPOCHS": TOTAL_EPOCHS,
+        }}
+        example.update(globals().get("RUN_CONFIG", {{}}))
+        example.update({{"EVEX_RESUME_REPO": PUSH, "EVEX_RESUME_PATH": remote,
+                        "EVEX_RESUME_REVISION": oid}})
+        Path("resume-config.json").write_text(json.dumps(example, indent=2) + "\\n",
+                                              encoding="utf8")
+        print("次の Kaggle Save Version の runner/config.json:",
+              json.dumps(example, ensure_ascii=False), flush=True)
+    return oid
 
-    **押せなくても学習は殺さない。**epoch ごとに押すようにしたら、push の
-    413 (リポジトリに溜めすぎ) がそのままジョブを落として 38 分が消えた。
-    押すのは保険であって本体ではないので、失敗しても続ける。
-    """
-    found = sorted(Path(out).glob("ckpt-e*.pt")) if Path(out).exists() else []
-    if not found:
-        print(f"⚠ {{out}} にチェックポイントが無いので押さない", flush=True)
-        return
 
-    # **最新の 1 本だけ上げる。**`upload_folder` はフォルダ内の全チェックポイントを
-    # 毎回上げ直すので、epoch が進むほどコミットが膨らんで
-    # `413 Payload Too Large` になる (epoch 1 は通って 2 以降が全部落ちた)。
-    # 1 ファイルずつなら 103MB で収まる
-    newest = max(found, key=lambda p: int(p.stem.removeprefix("ckpt-e")))
-    try:
-        api.upload_file(path_or_fileobj=str(newest), path_in_repo=f"{{prefix}}/{{newest.name}}",
-                        repo_id=PUSH, commit_message=f"evex {{prefix}} {{newest.name}}")
-        # tokenizer と履歴は小さいので毎回上げ直して構わない
-        for small in (Path(out) / "history.json", Path(f"{{CORPUS}}/tok.model")):
-            path = small
-            if path.exists():
-                api.upload_file(path_or_fileobj=str(path),
-                                path_in_repo=f"{{prefix}}/{{path.name}}", repo_id=PUSH,
-                                commit_message=f"evex {{prefix}} {{path.name}}")
-        print(f"pushed {{prefix}}/{{newest.name}} → https://huggingface.co/{{PUSH}}", flush=True)
-    except Exception as error:
-        print(f"⚠ push に失敗したが学習は続ける: {{type(error).__name__}} "
-              f"{{str(error)[:160]}}", flush=True)
+def sha256_file(path):
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
 
 
 # 形。**振りの候補**でもある (d_model, layers, heads, context)。
@@ -507,12 +801,53 @@ SHAPES = {{
     "30M": (448, 10, 7, 1024),
     "45M": (512, 12, 8, 1024),
     "19M-c2048": (384, 8, 6, 2048),
+    # v24 tokenizer の実測語彙 24576 を前提に 68,830,336 unique parameters。
+    # tokenizer が未確定の corpus にこの数値を一般化しない。
+    "69M": (640, 12, 10, 1024, 2, 1792),
+    # 69M と同じ GQA 本体 + PLE64。v24 語彙で 89,179,328 unique params。
+    "89M-PLE": (640, 12, 10, 1024, 2, 1792),
+    "69M-fallback": (512, 12, 8, 1024, 2, 1408),
 }}
-SIZE = SHAPES[os.environ.get("EVEX_SHAPE", "19M")]
+SHAPE = required("EVEX_SHAPE")
+if SHAPE not in SHAPES:
+    raise SystemExit(f"EVEX_SHAPE={{SHAPE}} は未実装。対応: {{', '.join(SHAPES)}}")
+SIZE = SHAPES[SHAPE]
+OUTPUT_DIR = f"out-{{SIZE[0]}}x{{SIZE[1]}}-{{STAGE}}" + ("-ple" if SHAPE == "89M-PLE" else "")
+if SHAPE.startswith("69M") and (
+        os.environ.get("EVEX_PLE", "0") != "0" or
+        os.environ.get("EVEX_QK_NORM", "1") != "1"):
+    raise SystemExit("69M 系は PLE=0 / QK_NORM=1 に固定する")
+if SHAPE == "89M-PLE" and (
+        os.environ.get("EVEX_PLE", "0") != "1" or
+        os.environ.get("EVEX_DPLE", "64") != "64" or
+        os.environ.get("EVEX_QK_NORM", "1") != "1"):
+    raise SystemExit("89M-PLE は PLE=1 / DPLE=64 / QK_NORM=1 に固定する")
 
-# **既に押してある重みから続ける。**段1 をやり直さないための経路。
-#   EVEX_RESUME=evex35   … evex-3.5/evex35 の最終 epoch から段2 を延長する
-RESUME = os.environ.get("EVEX_RESUME")
+if os.environ.get("EVEX_BENCH_ONLY") == "1":
+    # 初回はこれで止め、実GPUの速度・使用量を見て総epochを決める。
+    import numpy as np
+    bench_hours = float(os.environ.get("EVEX_MAX_HOURS", "0"))
+    if os.environ.get("EVEX_INPUT_ROOT") and not (0 < bench_hours <= 1):
+        raise SystemExit("Kaggle benchmark の EVEX_MAX_HOURS は 0 超、1 以下")
+    if bench_hours:
+        BENCH_DEADLINE = time.monotonic() + bench_hours * 3600
+    train_name = {{"pretrain": "pretrain", "finetune": "train",
+                  "reacted": "reacted", "control": "train"}}[STAGE]
+    token_file = Path(CORPUS, f"{{train_name}}.u16.npy")
+    if not token_file.is_file():
+        raise SystemExit(f"bench 用 token cache が無い: {{token_file}}")
+    batch, rate = pick_batch(SIZE)
+    windows_file = os.environ.get("EVEX_TRAIN_WINDOWS")
+    if windows_file:
+        import math
+        windows = len(np.load(Path(CORPUS, windows_file), mmap_mode="r"))
+        effective_tokens = math.ceil(windows / batch) * batch * SIZE[3]
+    else:
+        effective_tokens = len(np.load(token_file, mmap_mode="r"))
+    minutes = effective_tokens * TOTAL_EPOCHS / rate / 60
+    print(f"BENCH_COMPLETE batch={{batch}} rate={{rate:,.0f}} tok/s "
+          f"{{TOTAL_EPOCHS}} epoch の目安={{minutes:.0f}}分", flush=True)
+    raise SystemExit(0)
 
 # 持ち時間 (分)。**トークン数ではなく分で配る。**段1 のデータが 7.7 倍になっても、
 # 分で配れば段1 の epoch が減るだけで evex に使う割合は動かない。
@@ -527,6 +862,14 @@ FT_MINUTES = float(os.environ.get("EVEX_FT_MIN", 58))
 PRE_LR = os.environ.get("EVEX_PRE_LR", "1.4e-3")
 FT_LR = os.environ.get("EVEX_FT_LR", "4.2e-4")
 S3_LR = os.environ.get("EVEX_S3_LR", "1.4e-4")
+for label, value in (("EVEX_PRE_LR", PRE_LR), ("EVEX_FT_LR", FT_LR),
+                     ("EVEX_S3_LR", S3_LR), ("EVEX_LR", os.environ.get("EVEX_LR", PRE_LR))):
+    try:
+        valid = math.isfinite(float(value)) and float(value) > 0
+    except ValueError:
+        valid = False
+    if not valid:
+        raise SystemExit(f"{{label}} は正の有限な学習率")
 
 # --- 速度を振る ---
 #
@@ -600,6 +943,8 @@ if os.environ.get("EVEX_SPEED"):
 # 方が低かったが、生成を見たら噛み合いの差は +3.4pt しか無かった。
 # ここで出すのは段1 の val だけ。生成側の判定は段2 まで通してから。
 if os.environ.get("EVEX_SWEEP"):
+    if os.environ.get("EVEX_TRAIN_WINDOWS") or os.environ.get("EVEX_VAL_WINDOWS"):
+        raise SystemExit("whole-view windows と旧 --max-tokens sweep は併用できない")
     minutes = float(os.environ.get("EVEX_SWEEP_MIN", 15))
     names = os.environ.get("EVEX_SWEEP_SHAPES", "19M,30M,45M").split(",")
     results = []
@@ -612,7 +957,9 @@ if os.environ.get("EVEX_SWEEP"):
               f"= {{budget:,}} トークン", flush=True)
         out = run(size, 1, lr="1e-3", train_name="pretrain", tag=f"-sw-{{name}}",
                   max_tokens=budget)
-        push(out, f"sweep-{{name}}")
+        latest = last_ckpt(out)
+        if latest:
+            push(latest, f"sweep-{{name}}")
 
         history = Path(out, "history.json")
         val = None
@@ -628,75 +975,85 @@ if os.environ.get("EVEX_SWEEP"):
               f"{{rate:>7,.0f}} tok/s  {{budget:>12,}} tok  val {{shown}}", flush=True)
     raise SystemExit(0)
 
-BATCH, rate = pick_batch(SIZE)
+if os.environ.get("EVEX_RESUME"):
+    raise SystemExit("旧 EVEX_RESUME は重み初期化であり完全再開ではない。"
+                     "EVEX_RESUME_REPO/PATH に変更する")
 
-# 段2 の epoch。**分から逆算すると多すぎる。**19M で 58 分配ったら 8 epoch に
-# なり、val は epoch 1 が底で残り 7 epoch は悪化させただけだった (約 $0.25 の無駄)。
-# 段1 が強い今は 1〜2 で足りるので、既定は 2 にして分の逆算は上限としてだけ使う
-# **段2 は 8 epoch。**val は epoch 1 が底だが、噛み合いは epoch 8 が最良だった
-# (26.7% → 30.0% → 53.3%)。val は短い相槌の予測に支配されるので選択には使えない
-ft_epochs = int(os.environ.get("EVEX_FT_EPOCHS", 8))
+train_name = {{"pretrain": "pretrain", "finetune": "train",
+              "reacted": "reacted", "control": "train"}}[STAGE]
+resume_path = (local_artifact(RESUME_LOCAL, "resume") if RESUME_LOCAL else
+               download_artifact(RESUME_ARTIFACT, "resume") if RESUME_ARTIFACT else None)
+init_path = (local_artifact(INIT_LOCAL, "init") if INIT_LOCAL else
+             download_artifact(INIT_ARTIFACT, "init") if INIT_ARTIFACT else None)
+if STAGE in ("finetune", "reacted") and not (resume_path or init_path or
+                                           os.environ.get("EVEX_ALLOW_SCRATCH") == "1"):
+    raise SystemExit(f"{{STAGE}} には EVEX_INIT_REPO/PATH または EVEX_RESUME_REPO/PATH が必要")
 
-if RESUME:
-    # 押してある重みを落として初期値にする。lr は段2 の続きなので低めから
-    # **取りに行く先と押す先は別。**世代ごとに押し先を分けたので、
-    # 段1 は前の世代のリポジトリに置いてあることがある
-    got = snapshot_download(repo_id=os.environ.get("EVEX_RESUME_REPO", PUSH),
-                            local_dir="resume",
-                            allow_patterns=[RESUME + "/*"], token=TOKEN)
-    found = sorted(Path(got, RESUME).glob("ckpt-e*.pt"),
-                   key=lambda p: int(p.stem.removeprefix("ckpt-e")))
-    if not found:
-        raise SystemExit(f"{{RESUME}} にチェックポイントが無い")
-    # EVEX_TAG で押し先を分ける。段2 の延長なら "-long"、段3 なら "-anon" など
-    tag = os.environ.get("EVEX_TAG", "long")
-    lr = os.environ.get("EVEX_LR", "1.5e-4")
-    print(f"\\n{{RESUME}} の続き {{ft_epochs}} epoch / lr {{lr}} / 初期値 {{found[-1]}} / "
-          f"corpus {{CORPUS}}", flush=True)
-    push(run(SIZE, ft_epochs, lr=lr, init=str(found[-1]), tag="-" + tag,
-             push_to=RESUME + "-" + tag), RESUME + "-" + tag)
-
+# 同一段階の再開では保存済み batch が契約の一部。bench による再選択をしない。
+if resume_path or os.environ.get("EVEX_BENCH_CONFIRMED") == "1":
+    chosen_batch = BATCH
 else:
-    # **段1: 外部の会話 + 素の evex で土台を作る。**
-    pre_epochs = epochs_for(rate, PRE_MINUTES, tokens=PRETRAIN_TOKENS, hi=3)
-    print(f"\\n段1 {{rate:,.0f}} tok/s → {{PRE_MINUTES:.0f}} 分で {{pre_epochs}} epoch", flush=True)
-    stage1 = run(SIZE, pre_epochs, lr=PRE_LR, train_name="pretrain", tag="-pre",
-                 save_steps=int(os.environ.get("EVEX_SAVE_STEPS", 500)),
-                 push_to="pretrain")
-    push(stage1, "pretrain")
+    chosen_batch, _ = pick_batch(SIZE)
 
-    init = last_ckpt(stage1)
-    if init is None:
-        raise SystemExit("段1 のチェックポイントが無いので段2 に進めない")
+lr = os.environ.get("EVEX_LR", {{"pretrain": PRE_LR, "finetune": FT_LR,
+                                "reacted": S3_LR, "control": PRE_LR}}[STAGE])
+save_steps = int(os.environ.get("EVEX_SAVE_STEPS", "0"))
+save_every_minutes = float(os.environ.get("EVEX_SAVE_EVERY_MINUTES", "15"))
+max_hours = float(os.environ.get("EVEX_MAX_HOURS", "0"))
+if (save_steps < 0 or not math.isfinite(save_every_minutes) or save_every_minutes < 0 or
+        not math.isfinite(max_hours) or max_hours < 0):
+    raise SystemExit("保存間隔と上限時間は 0 以上にする")
+if os.environ.get("EVEX_INPUT_ROOT") and max_hours > 10.5:
+    raise SystemExit("Kaggle の EVEX_MAX_HOURS は 0 (独自の時間制限なし) または 10.5 以下にする")
 
-    # **段2 A: 段1 から続ける (本命)。**lr は段1 の 1/3 から
-    print(f"\\n段2 A (段1 から) {{FT_MINUTES:.0f}} 分で {{ft_epochs}} epoch / 初期値 {{init}}", flush=True)
-    stage2 = run(SIZE, ft_epochs, lr=FT_LR, init=init, tag="-ft", push_to="evex4-s2")
-    push(stage2, "evex4-s2")
+# 次セッションの設定は、bench の結果や段階固有の学習設定も固定する。
+# 特に batch は再開時に自動選択しないので実効値を残す。
+RUN_CONFIG = {{key: os.environ[key] for key in (
+    "EVEX_PLE", "EVEX_DPLE", "EVEX_QK_NORM", "EVEX_WD", "EVEX_SPEAKER_LR",
+    "EVEX_OPTIMIZER", "EVEX_SCHEDULE", "EVEX_Z_LOSS", "EVEX_LOSS_CHUNKS",
+    "EVEX_DECAY_FRAC", "EVEX_DOC_MASK", "EVEX_KEEP_MASK", "EVEX_FT_KEEP_MASK",
+    "EVEX_VAL_KEEP_MASK", "EVEX_TRAIN_WINDOWS", "EVEX_VAL_WINDOWS",
+    "EVEX_ALLOW_SCRATCH", "EVEX_EVAL_BATCH", "EVEX_EVAL_ITERS",
+    "EVEX_PRE_LR", "EVEX_FT_LR", "EVEX_LENGTH_BUCKETS", "EVEX_GQA_BACKEND",
+) if key in os.environ}}
+RUN_CONFIG.update({{"EVEX_BATCH": chosen_batch, "EVEX_LR": lr,
+                   "EVEX_COMPILE": int(COMPILE), "EVEX_DEVICE": DEVICE,
+                   "EVEX_DATA_DEVICE": DATA_DEVICE,
+                   "EVEX_SAVE_STEPS": save_steps,
+                   "EVEX_SAVE_EVERY_MINUTES": save_every_minutes,
+                   "EVEX_MAX_HOURS": max_hours}})
 
-    # **段3: リアクションの付いた切り出しだけ。**サーバーが実際に反応した発言で
-    # 仕上げる。0.69M トークンしか無いので**過学習しやすい** — lr を段2 の 1/3 に
-    # 落として 2 epoch。**逐語コピー (20字以上) で必ず確かめる**。上がるなら捨てる。
-    #
-    # 段2 の重みは別名 (evex4-s2) で押してあるので、段3 が悪ければそちらに戻せる
-    # 既定で切る。evex-4 で段3 を掛けたら噛み合いが 53.3% → 36.7% に落ちた
-    if os.environ.get("EVEX_STAGE3", "0") == "1":
-        init2 = best_ckpt(stage2)
-        if init2 is None:
-            print("⚠ 段2 のチェックポイントが無いので段3 は飛ばす", flush=True)
-        else:
-            s3_epochs = int(os.environ.get("EVEX_S3_EPOCHS", 2))
-            print(f"\\n段3 (リアクション {{REACTED_TOKENS:,}} tok) {{s3_epochs}} epoch / "
-                  f"初期値 {{init2}}", flush=True)
-            push(run(SIZE, s3_epochs, lr=S3_LR, train_name="reacted", init=init2,
-                     tag="-re"), "evex4")
+output_label = (f"{{PUSH}}/{{STAGE}}" if PERSIST_MODE == "hf_private"
+                else f"Kaggle Output: {{OUTPUT_DIR}}")
+print(f"段階={{STAGE}} 入力={{DATASET}}/{{CORPUS}} 出力={{output_label}} "
+      f"合計={{TOTAL_EPOCHS}} epoch batch={{chosen_batch}} lr={{lr}}", flush=True)
+if DEVICE == "cuda":
+    import torch
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA GPU が無い。Kaggle Accelerator を確認する")
+    try:
+        probe = torch.zeros((16, 16), device="cuda")
+        (probe @ probe).sum().item()
+    except Exception as error:
+        raise SystemExit(f"CUDA kernel が起動しない: {{error}}") from error
+ensure_private_output()
+_, stage_result = run(SIZE, TOTAL_EPOCHS, batch=chosen_batch, lr=lr,
+                      train_name=train_name, init=init_path, resume=resume_path,
+                      tag="-" + STAGE + ("-ple" if SHAPE == "89M-PLE" else ""),
+                      save_steps=save_steps,
+                      save_every_minutes=save_every_minutes,
+                      max_hours=max_hours, push_to=STAGE, require_complete=True)
+stage_status, stage_reason = stage_result
+if stage_status == "failed":
+    print(f"PIPELINE_FAILED stage={{STAGE}} reason={{stage_reason}}", flush=True)
+    # Kaggle must finish normally to retain the notebook Output. The explicit
+    # failure marker is consumed by the stage controller and remains visible.
+    raise SystemExit(0)
+if stage_status == "paused":
+    print("TRAIN_PAUSED: 段階は未完了。確認済み checkpoint から同じ段階を再開する", flush=True)
+    raise SystemExit(0)
+print("\\n段階の目標まで完了", flush=True)
 
-    # **段2 B: ゼロから (対照)。**これが無いと外部データが効いたか分からない
-    if os.environ.get("EVEX_CONTROL", "1") == "1":
-        print(f"\\n段2 B (ゼロから / 対照) {{ft_epochs}} epoch", flush=True)
-        push(run(SIZE, ft_epochs, lr=PRE_LR, tag="-scratch"), "control")
-
-print("\\n完了", flush=True)
 '''
 
 

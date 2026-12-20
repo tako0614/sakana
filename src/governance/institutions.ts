@@ -1,4 +1,5 @@
 import type { Guild } from 'discord.js';
+import { getCivicPolicy } from './civic-policy.js';
 import { createLegalTask, getActiveConstitution, getConstitution, getLegalSnapshot, listLegalTasks,
   listLaws, recordInstitutionEffect, saveLegalSnapshot, updateLegalTask, enqueueAction, ensureLegalRecoveryProposal } from './db.js';
 import { legalDuration } from './legal-system.js';
@@ -81,8 +82,17 @@ export async function runInstitutionProcedures(guild: Guild, now = Date.now()): 
             const institutionName = definition.config.institution;
             const institution = institutionName === undefined ? undefined : rules.institutions[institutionName];
             if (!institution) throw new Error('法律で機関が設置されていません。');
+            const civic = Boolean(getCivicPolicy(constitution));
+            const rawLaws = listLaws(guild.id, { activeOnly: civic, limit: 10000 });
+            const lawsForReview = civic
+              ? rawLaws.map((law) =>
+                law.code === 'GOVERNANCE-ORGANIZATION'
+                  ? { id: law.id, code: law.code, version: law.version, title: law.title, text: law.text, amendableByAi: false }
+                  : law
+              )
+              : rawLaws;
             const result = institutionResult(await runInstitutionTask({ guildId: guild.id, constitution, institution, procedure,
-              input: { ...(isRecord(context.input) ? context.input : {}), laws: listLaws(guild.id, { limit: 10000 }) } }));
+              input: { ...(isRecord(context.input) ? context.input : {}), laws: lawsForReview } }));
             const effect = recordInstitutionEffect({ task, eventKey: key, result, effect: definition.config.effect, constitution: active });
             enqueueAction({ guildId: guild.id, actionType: 'institution_notice', targetId: task.id,
               payload: { text: `${institution.name}: ${result.output.title}\n${result.output.summary}\n${result.output.reasons.join('\n')}` },

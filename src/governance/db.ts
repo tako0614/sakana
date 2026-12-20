@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { db } from '../db.js';
+import { getCivicPolicy } from './civic-policy.js';
+import { civicManifestReservesRole } from './civic-role-manifest.js';
+import { assertCivicPenaltyCompatibility, civicSentencingContext } from './civic-penalties.js';
+import { rebaseCivicIssue, verifyCivicReview } from './civic-store.js';
+import type { CivicPolicy } from './types.js';
+import { civicTimeForAct } from './civic-legality.js';
+import { assertCivicBallotEnactable, blockCivicBallot, retireCivicBallot } from './civic-ballots.js';
 import { OPERATIONAL_SETTING_DEFAULTS, isOperationalSettingKey, type OperationalSettingKey } from './config.js';
 import { DAY_MS, canonicalJson, sha256 } from './policy.js';
 import { closeGovernanceVote, compileConstitution, compileLegalSystem } from './rules.js';
@@ -32,6 +39,87 @@ function columnNames(table: string): Set<string> {
 type ColumnSpec = [name: string, definition: string];
 interface CountRow { count: number }
 interface ShortCountRow { c: number }
+
+db.exec(`CREATE TABLE IF NOT EXISTS governance_civic_judgments(
+  case_id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL,user_id TEXT NOT NULL,law_id INTEGER NOT NULL,
+  law_hash TEXT NOT NULL, offense_code TEXT NOT NULL,panels_json TEXT NOT NULL,state TEXT NOT NULL,
+  appeal_until INTEGER, started_at INTEGER, ends_at INTEGER, resumed_by INTEGER, live INTEGER NOT NULL, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS civic_judgments_active ON governance_civic_judgments(guild_id,state,user_id);
+  CREATE TABLE IF NOT EXISTS civic_role_receipts (
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, role_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('adding', 'owned')),
+    registration_json TEXT NOT NULL, profile_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id, role_id)
+  );
+CREATE TABLE IF NOT EXISTS civic_effect_roles (
+  case_id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL, user_id TEXT NOT NULL, role_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS civic_effect_member ON civic_effect_roles(guild_id,user_id,role_id);
+-- This link belongs to one Discord grant. Reusing an id after a confirmed removal
+-- must never make a previous judgment look as if it has become effective again.
+CREATE TRIGGER IF NOT EXISTS civic_effect_released AFTER DELETE ON civic_role_receipts BEGIN
+  DELETE FROM civic_effect_roles WHERE guild_id=OLD.guild_id AND user_id=OLD.user_id AND role_id=OLD.role_id;
+END;
+CREATE TABLE IF NOT EXISTS civic_preservations (
+  case_id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL, user_id TEXT NOT NULL,role_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('requested','applying','active','releasing','released','declined')),
+  request_json TEXT NOT NULL,notice_id TEXT NOT NULL,order_id INTEGER,message_id TEXT,message_text TEXT,
+  started_at INTEGER,ends_at INTEGER,confirmed_at INTEGER,stop_requested_at INTEGER,released_at INTEGER);
+  CREATE INDEX IF NOT EXISTS civic_preservations_member ON civic_preservations(guild_id,user_id,state);
+  CREATE UNIQUE INDEX IF NOT EXISTS civic_one_preservation ON civic_preservations(guild_id,user_id)
+    WHERE state IN ('requested','applying','active','releasing');
+CREATE TABLE IF NOT EXISTS civic_role_member_leases (
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, token TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+  );
+CREATE INDEX IF NOT EXISTS civic_receipts_by_role ON civic_role_receipts(guild_id,role_id,state);
+CREATE TABLE IF NOT EXISTS civic_judgment_notices (
+  case_id INTEGER NOT NULL, panel_id TEXT NOT NULL, thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  announced_at INTEGER NOT NULL, deadline INTEGER, PRIMARY KEY(case_id,panel_id)
+ );
+CREATE TABLE IF NOT EXISTS civic_initial_hearings (
+  case_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, message_id TEXT NOT NULL, announced_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS civic_defense_notices (
+  case_id INTEGER NOT NULL, phase TEXT NOT NULL, round INTEGER NOT NULL,
+  thread_id TEXT NOT NULL, message_id TEXT NOT NULL, announced_at INTEGER NOT NULL, deadline INTEGER NOT NULL,
+  closed_at INTEGER, completed_at INTEGER, PRIMARY KEY(case_id,phase,round)
+);
+CREATE TABLE IF NOT EXISTS civic_evidence_notices (
+  case_id INTEGER NOT NULL, evidence_id INTEGER NOT NULL, thread_id TEXT NOT NULL,
+  message_id TEXT NOT NULL, content_hash TEXT NOT NULL,
+  PRIMARY KEY(case_id,evidence_id)
+);`);
+
+// Existing databases retain old view definitions across CREATE VIEW IF NOT EXISTS.
+// Upgrade both dependent views atomically, keeping all role receipts intact.
+db.transaction(() => {
+  const existing = db.prepare<[], {sql:string}>(
+    "SELECT sql FROM sqlite_master WHERE type='view' AND name='civic_pending_releases'"
+  ).get();
+  if (existing && !existing.sql.includes("'pardoned'")) {
+    db.exec('DROP VIEW IF EXISTS civic_unreleased_roles; DROP VIEW civic_pending_releases;');
+  }
+  db.exec(`
+CREATE VIEW IF NOT EXISTS civic_pending_releases AS
+  SELECT e.* FROM civic_effect_roles e
+  JOIN civic_role_receipts r USING(guild_id,user_id,role_id)
+  JOIN governance_civic_judgments j USING(case_id,guild_id,user_id)
+  WHERE j.state IN ('expired','revoked','overturned','unenforceable','pardoned')
+    AND NOT EXISTS (
+      SELECT 1 FROM civic_effect_roles other
+      JOIN governance_civic_judgments needed USING(case_id,guild_id,user_id)
+      WHERE other.guild_id=e.guild_id AND other.user_id=e.user_id AND other.role_id=e.role_id
+      AND needed.state IN ('active','applying')
+    );
+CREATE VIEW IF NOT EXISTS civic_unreleased_roles AS
+  SELECT guild_id,user_id,role_id FROM civic_pending_releases
+  UNION
+  SELECT guild_id,user_id,role_id FROM civic_preservations
+    WHERE state='releasing' OR (stop_requested_at IS NOT NULL AND state IN ('applying','active'));
+`);
+}).immediate();
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS governance_schema_migrations (
@@ -161,6 +249,8 @@ db.exec(`
     status TEXT NOT NULL,
     effective_at INTEGER NOT NULL,
     ended_at INTEGER,
+    enacted_at INTEGER,
+    published_at INTEGER,
     UNIQUE (guild_id, code, effective_at)
   );
   CREATE INDEX IF NOT EXISTS idx_gov_laws_active ON governance_laws(guild_id, status, effective_at);
@@ -296,6 +386,12 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_gov_sanctions_status ON governance_sanctions(guild_id, status, appeal_deadline);
 
+  CREATE TABLE IF NOT EXISTS civic_reviews (
+    id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL, level INTEGER NOT NULL CHECK(level IN (2,3)),
+    appellant_id TEXT NOT NULL, grounds TEXT NOT NULL, status TEXT NOT NULL,
+    panel_id TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER,
+    UNIQUE(case_id,level), UNIQUE(case_id,panel_id)
+  );
   CREATE TABLE IF NOT EXISTS governance_appeals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id INTEGER NOT NULL UNIQUE,
@@ -419,6 +515,11 @@ db.exec(`
 if (!columnNames('governance_sanctions').has('definition_code')) {
   db.exec('ALTER TABLE governance_sanctions ADD COLUMN definition_code TEXT');
 }
+if (!columnNames('governance_votes').has('last_operation_id')) {
+  db.exec('ALTER TABLE governance_votes ADD COLUMN last_operation_id TEXT');
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS governance_vote_operation ON governance_votes(last_operation_id) WHERE last_operation_id IS NOT NULL');
+
 if (!columnNames('governance_sanctions').has('profile_json')) {
   db.exec('ALTER TABLE governance_sanctions ADD COLUMN profile_json TEXT');
 }
@@ -727,7 +828,9 @@ db.prepare('INSERT OR IGNORE INTO governance_schema_migrations (version, applied
   for (const [name, definition] of [
     ['root_law_id', 'INTEGER'],
     ['supersedes_law_id', 'INTEGER'],
-    ['version', 'INTEGER NOT NULL DEFAULT 1']
+    ['version', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enacted_at', 'INTEGER'],
+    ['published_at', 'INTEGER']
   ] satisfies ColumnSpec[]) {
     if (!lawColumns.has(name)) db.exec(`ALTER TABLE governance_laws ADD COLUMN ${name} ${definition}`);
   }
@@ -1155,6 +1258,9 @@ db.exec(`
     result_json TEXT NOT NULL, created_at INTEGER NOT NULL
   );
 `);
+if (!columnNames('governance_guilds').has('records_channel_id')) {
+  db.exec("ALTER TABLE governance_guilds ADD COLUMN records_channel_id TEXT NOT NULL DEFAULT ''");
+}
 if (!columnNames('governance_workflow_instances').has('legal_snapshot_hash')) {
   db.exec('ALTER TABLE governance_workflow_instances ADD COLUMN legal_snapshot_hash TEXT');
 }
@@ -1410,6 +1516,7 @@ export interface BootstrapGovernanceInput {
   courtForumId: string;
   courtChatChannelId: string;
   statuteForumId?: string;
+  recordsChannelId?: string;
   procedureChannelId?: string;
   procedureMessageId?: string;
   operationsThreadId?: string;
@@ -1452,9 +1559,9 @@ export const bootstrapGovernanceGuild = db.transaction((input: BootstrapGovernan
       guild_id, status, enforcement_mode, trusted_role_id, appeal_role_id,
       legislature_role_id, judiciary_role_id, category_id,
       parliament_forum_id, court_forum_id, court_chat_channel_id, statute_forum_id,
-      procedure_channel_id, procedure_message_id, operations_thread_id,
+      records_channel_id, procedure_channel_id, procedure_message_id, operations_thread_id,
       active_constitution_id, created_at, updated_at
-    ) VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     input.guildId,
     input.enforcementMode,
@@ -1467,6 +1574,7 @@ export const bootstrapGovernanceGuild = db.transaction((input: BootstrapGovernan
     input.courtForumId,
     input.courtChatChannelId,
     input.statuteForumId ?? '',
+    input.recordsChannelId ?? '',
     input.procedureChannelId ?? '',
     input.procedureMessageId ?? '',
     input.operationsThreadId ?? '',
@@ -1483,7 +1591,7 @@ export const bootstrapGovernanceGuild = db.transaction((input: BootstrapGovernan
       (guild_id, kind, source, title, summary, body_json, status, proposer_id, constitution_id, vote_scope, created_at, updated_at)
       VALUES (?, 'law', 'founding', ?, ?, ?, 'enacted', ?, ?, 'none', ?, ?)`)
       .run(input.guildId, law.title, law.summary, canonicalJson(law), input.enactedBy, constitutionId, now, now);
-    enactLaw({ ...law, guildId: input.guildId, constitutionId, proposalId: Number(proposal.lastInsertRowid), effectiveAt: now });
+    insertLaw({ ...law, guildId: input.guildId, constitutionId, proposalId: Number(proposal.lastInsertRowid), effectiveAt: now }, 'founding');
   }
   writeAudit({
     guildId: input.guildId,
@@ -1497,12 +1605,44 @@ export const bootstrapGovernanceGuild = db.transaction((input: BootstrapGovernan
   return { guild: getGovernanceGuild(input.guildId), constitution: getConstitution(constitutionId) };
 });
 
+/** A known outage invalidates the opportunity to vote, never the legal text, roster or votes. */
+export const interruptCivicVoting = db.transaction((guildId: string, reason: string): number => {
+  const rows = db.prepare<[string],{proposal_id:number}>(`SELECT proposal_id FROM governance_civic_issues
+    WHERE guild_id=? AND ended_at IS NULL AND slot_at IS NOT NULL AND proposal_id IS NOT NULL`).all(guildId);
+  let count = 0;
+  for (const row of rows) {
+    const proposal = getProposal(row.proposal_id);
+    if (!proposal || proposal.guild_id !== guildId || proposal.workflow_handler !== 'public_vote') continue;
+    const instance = getWorkflowInstance('proposal',proposal.id);
+    if (!instance || instance.status !== 'active' || instance.context.publicVote?.closed) continue;
+    const vote = instance.context.publicVote;
+    const policy = civicProposalPolicy(proposal);
+    if (!policy) continue;
+    if (policy.voteMode === 'observer') {
+      const ballot = db.prepare<[string,number],{id:number;status:string}>(`SELECT id,status FROM governance_civic_ballots
+        WHERE guild_id=? AND proposal_id=? AND status<>'retired' ORDER BY id DESC LIMIT 1`).get(guildId,proposal.id);
+      if (ballot?.status === 'closed') continue;
+      if (ballot && ballot.status !== 'blocked') blockCivicBallot(ballot.id,reason,Date.now());
+    }
+    const suspended = policy.voteMode === 'all' && vote
+      ? { ...vote, announced:false, deadline:0,
+        ...(vote.card && vote.deadline>0 ? {card:{...vote.card,epoch:vote.card.epoch+1}} : {}) }
+      : null;
+    transitionWorkflowInstance({subjectType:'proposal',subjectId:proposal.id,toState:instance.current_state,
+      eventType:'civic.voting_interrupted',actorType:'system',payload:{reason},
+      context:{...instance.context,publicVote:suspended,civicInterruption:randomUUID()},wakeAt:null});
+    updateProposal(proposal.id,{stage_ends_at:null});
+    count++;
+  }
+  return count;
+});
+
 export function updateGovernanceGuild(guildId: string, patch: Patch): GovernanceGuild | null {
   const allowed = new Set([
     'status', 'enforcement_mode', 'trusted_role_id', 'appeal_role_id',
     'legislature_role_id', 'judiciary_role_id', 'category_id',
     'parliament_forum_id', 'court_forum_id', 'court_chat_channel_id', 'statute_forum_id',
-    'procedure_channel_id', 'procedure_message_id', 'operations_thread_id',
+    'records_channel_id', 'procedure_channel_id', 'procedure_message_id', 'operations_thread_id',
     'active_constitution_id', 'last_session_at', 'session_retry_after',
     'session_failure_count', 'session_last_error', 'enforcement_thread_id',
     'parliament_thread_id'
@@ -1510,9 +1650,14 @@ export function updateGovernanceGuild(guildId: string, patch: Patch): Governance
   const entries = Object.entries(patch).filter(([key]) => allowed.has(key));
   if (entries.length === 0) return getGovernanceGuild(guildId);
   const sql = entries.map(([key]) => `${key} = @${key}`).join(', ');
-  db.prepare(`UPDATE governance_guilds SET ${sql}, updated_at = @updated_at WHERE guild_id = @guild_id`)
-    .run({ guild_id: guildId, updated_at: Date.now(), ...Object.fromEntries(entries) });
-  return getGovernanceGuild(guildId);
+  return db.transaction(() => {
+    if (patch.status !== undefined && patch.status !== 'active' && getGovernanceGuild(guildId)?.status === 'active') {
+      interruptCivicVoting(guildId,'運営が受付を一時停止しました。');
+    }
+    db.prepare(`UPDATE governance_guilds SET ${sql}, updated_at = @updated_at WHERE guild_id = @guild_id`)
+      .run({ guild_id: guildId, updated_at: Date.now(), ...Object.fromEntries(entries) });
+    return getGovernanceGuild(guildId);
+  })();
 }
 
 export function getConstitution(id: Id | null | undefined): Constitution | null {
@@ -1653,7 +1798,8 @@ export const recordInstitutionEffect = db.transaction(({ task, eventKey, result,
     const rules = requireRecord(constitution.rules, '機関の適用法令');
     const proposal = createProposal({ guildId: task.guild_id, kind: 'law', source: `institution:${task.id}`,
       title: result.output.title, summary: result.output.summary, proposerId: null,
-      status: rules.workflows.law.initial, constitutionId: constitution.id, voteScope: constitution.policy.voting.defaultScope });
+      status:rules.workflows.law.initial,constitutionId:constitution.id,
+      voteScope:getCivicPolicy(constitution)?.voteMode === 'all' ? 'all' : constitution.policy.voting.defaultScope });
     recorded = { type: 'proposal', id: proposal.id };
   } else {
     const act = createAdministrativeAct({ guildId: task.guild_id, kind: 'institution_report', actorType: 'ai',
@@ -1679,6 +1825,20 @@ export function constitutionForSubject(type: string, record: GovernedSubject): C
   const snapshot = getLegalSnapshot(instance.legal_snapshot_hash);
   if (!snapshot || !constitution || snapshot.guildId !== record.guild_id || snapshot.constitutionId !== constitution.id) throw new Error('案件の適用法令snapshotが不正です。');
   return { ...constitution, rules: snapshot.rules, policy: snapshot.policy, rules_hash: snapshot.rulesHash };
+}
+
+/** Always resolve the rules pinned to this proposal; a change of electorate cannot rewrite an open vote. */
+export function civicProposalPolicy(proposal: Proposal): CivicPolicy | null {
+  if (proposal.kind !== 'law' || proposal.source === 'constitutional_repair') return null;
+  const pinned = constitutionForSubject('proposal', proposal);
+  return pinned?.rules?.recovery ? null : getCivicPolicy(pinned);
+}
+
+function requireTraditionalBallot(id: Id): void {
+  const proposal = getProposal(id);
+  if (proposal && civicProposalPolicy(proposal)?.voteMode === 'observer') {
+    throw new Error('この案は専用のobserver採決カードから投票してください。');
+  }
 }
 
 export function listConstitutions(guildId: Id, { limit = 50 }: { limit?: number } = {}): Constitution[] {
@@ -2267,8 +2427,9 @@ export function getActivityMessage(guildId: Id, messageId: Id): ActivityMessage 
 }
 
 // 既出の投稿の前後を読む。同じ channel_id の中だけを時刻で辿る。
-export function activityContext(guildId: Id, messageId: Id, { before = 5, after = 5 }: { before?: number; after?: number } = {}): ActivityMessage[] {
-  const anchor = getActivityMessage(guildId, messageId);
+export function activityContext(guildId: Id, messageId: Id, { before = 5, after = 5 }: { before?: number; after?: number } = {},
+  verifiedPost?: ActivityMessage): ActivityMessage[] {
+  const anchor = verifiedPost?.message_id === messageId ? verifiedPost : getActivityMessage(guildId, messageId);
   if (!anchor) return [];
   const earlier = db.prepare<[string, string, number, number, string, number], ActivityMessage>(`
     SELECT message_id, channel_id, parent_id, user_id, content_hash, content, created_at
@@ -2684,7 +2845,7 @@ export function createProposal(input: ProposalInput): Proposal {
     stateEnteredAt: proposal.stage_started_at,
     wakeAt: proposal.stage_ends_at
   });
-  const aiSource = ['weekly', 'log_scan'].includes(input.source)
+  const aiSource = ['weekly', 'log_scan', 'civic_review'].includes(input.source)
     || ['mention_investigation:', 'institution:'].some((prefix) => String(input.source).startsWith(prefix));
   writeAudit({ guildId: input.guildId, actorType: aiSource ? 'ai' : 'member', actorId: aiSource ? null : input.proposerId, action: 'proposal.created', targetType: 'proposal', targetId: proposal.id, detail: { kind: proposal.kind, source: proposal.source, voteScope: proposal.vote_scope } });
   return requireRecord(getProposal(proposal.id), '作成した案件');
@@ -2918,6 +3079,15 @@ export function listProposals(guildId: string, { statuses = null, limit = 25 }: 
     .all(guildId, limit).map((row) => hydrateProposal(row));
 }
 
+/** A busy server must not strand older open proposals behind recent terminal rows. */
+export function listPendingProposals(guildId: string): Proposal[] {
+  const rows = db.prepare<[string], ProposalRow>(`SELECT p.* FROM governance_proposals p
+    LEFT JOIN governance_workflow_instances w ON w.subject_type='proposal' AND w.subject_id=CAST(p.id AS TEXT)
+    WHERE p.guild_id=? AND (w.id IS NULL OR w.status <> 'completed')
+    ORDER BY p.id`).all(guildId);
+  return rows.map((row) => hydrateProposal(row)).filter((p) => p.workflow_handler !== 'terminal');
+}
+
 export const repairInstitutionProposalScope = db.transaction((id: Id): Proposal | null => {
   const proposal = getProposal(id);
   if (proposal?.vote_scope !== 'none' || !proposal.source.startsWith('institution:') || proposal.workflow_handler === 'terminal') return proposal;
@@ -3009,8 +3179,11 @@ export const rebaseProposalLegalSystem = db.transaction((id: Id, { kind = null, 
   db.prepare(`UPDATE governance_proposals SET kind = ?, constitution_id = ?, status = ?, revision = revision + 1,
     stage_ends_at = NULL, retry_after = NULL, last_error = NULL, target_type = NULL, target_id = NULL, target_hash = NULL WHERE id = ?`)
     .run(nextKind, current.id, initial, id);
+  const legalHash = saveLegalSnapshot(current);
+  retireCivicBallot(proposal.guild_id, proposal.id, reason);
+  rebaseCivicIssue(proposal.id, legalHash, Date.now());
   db.prepare(`UPDATE governance_workflow_instances SET constitution_id = ?, workflow_key = ?, legal_snapshot_hash = ? WHERE id = ?`)
-    .run(current.id, key, saveLegalSnapshot(current), instance.id);
+    .run(current.id, key, legalHash, instance.id);
   return getProposal(id);
 });
 
@@ -3059,7 +3232,13 @@ export interface VoterSnapshotRow {
 }
 
 export const snapshotProposalVoters = db.transaction((proposalId: Id, rows: readonly VoterSnapshotRow[]): number => {
+  requireTraditionalBallot(proposalId);
   const instance = getWorkflowInstance('proposal', proposalId);
+  const proposal = getProposal(proposalId);
+  if (proposal && civicProposalPolicy(proposal)?.voteMode === 'all' &&
+      (instance?.context.publicVote || proposalElectorate(proposalId).length)) {
+    throw new Error('確定した全体投票の名簿は差し替えられません。');
+  }
   if (instance?.legal_snapshot_hash) {
     if (listProposalVotes(proposalId).length) transitionWorkflowInstance({ subjectType: 'proposal', subjectId: proposalId,
       toState: instance.current_state, wakeAt: instance.wake_at, eventType: 'vote.superseded',
@@ -3081,7 +3260,10 @@ export function proposalVoter(proposalId: Id, userId: Id): ProposalVoterRow | nu
     .get(Number(proposalId), String(userId)) ?? null;
 }
 
-export const castProposalVote = db.transaction((proposalId: Id, userId: string, choice: string) => {
+interface PublicVoteReceipt { operationId: string; messageId: string; channelId: string }
+
+export const castProposalVote = db.transaction((proposalId: Id, userId: string, choice: string, receipt?: PublicVoteReceipt) => {
+  requireTraditionalBallot(proposalId);
   if (!['yes', 'no', 'abstain'].includes(choice)) throw new Error('無効な票です。');
   const voter = proposalVoter(proposalId, userId);
   if (!voter?.eligible_general) throw new Error('この投票scopeの有権者ではありません。');
@@ -3092,15 +3274,34 @@ export const castProposalVote = db.transaction((proposalId: Id, userId: string, 
   }
   assertVotingRights(proposal.guild_id, userId);
   const instance = getWorkflowInstance('proposal', proposalId);
-  if (instance?.legal_snapshot_hash && (!instance.context.publicVote?.announced
+  if (instance?.legal_snapshot_hash && (!instance.context.publicVote?.announced || instance.context.publicVote.closed
     || instance.context.publicVote.targetHash !== sha256(canonicalJson(proposal.body)))) throw new Error('投票対象の全文公開が完了していません。');
+  const civicAll = civicProposalPolicy(proposal)?.voteMode === 'all';
+  if (civicAll) {
+    const vote = instance?.context.publicVote;
+    if (!vote?.card || vote.card.rosterHash !== civicAllRosterHash(proposal.id)
+      || vote.deadline !== proposal.stage_ends_at || vote.openedAt > Date.now() || vote.deadline <= Date.now()) {
+      throw new Error('全体投票の公示・名簿・受付期間が一致しません。');
+    }
+    if (!receipt || !/^\d{15,22}$/.test(receipt.operationId) || vote.card.messageId !== receipt.messageId
+      || vote.card.channelId !== receipt.channelId || receipt.channelId !== getGovernanceGuild(proposal.guild_id)?.procedure_channel_id) {
+      throw new Error('全体投票の操作と現在のカードが一致しません。');
+    }
+    const prior = db.prepare<[Id,string], { last_operation_id: string | null }>(
+      'SELECT last_operation_id FROM governance_votes WHERE proposal_id = ? AND user_id = ?'
+    ).get(proposalId, userId);
+    if (prior?.last_operation_id && BigInt(prior.last_operation_id) >= BigInt(receipt.operationId)) {
+      throw new Error('受理済みの票より古い操作または再送です。');
+    }
+  }
   const old = db.prepare<[Id, string], Pick<ProposalVoteRow, 'choice'>>('SELECT choice FROM governance_votes WHERE proposal_id = ? AND user_id = ?')
     .get(proposalId, userId)?.choice ?? null;
   const now = Date.now();
   db.prepare(`
-    INSERT INTO governance_votes (proposal_id, user_id, choice, cast_at, updated_at) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(proposal_id, user_id) DO UPDATE SET choice = excluded.choice, updated_at = excluded.updated_at
-  `).run(proposalId, userId, choice, now, now);
+    INSERT INTO governance_votes (proposal_id, user_id, choice, cast_at, updated_at, last_operation_id) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(proposal_id, user_id) DO UPDATE SET choice = excluded.choice, updated_at = excluded.updated_at,
+      last_operation_id = excluded.last_operation_id
+  `).run(proposalId, userId, choice, now, now, civicAll ? receipt?.operationId : null);
   db.prepare('INSERT INTO governance_vote_history (proposal_id, user_id, old_choice, new_choice, created_at) VALUES (?, ?, ?, ?, ?)')
     .run(proposalId, userId, old, choice, now);
   return { proposal, voter, oldChoice: old, choice };
@@ -3156,6 +3357,12 @@ export function proposalElectorate(proposalId: Id): ProposalElectorateRow[] {
   `).all(Number(proposalId));
 }
 
+export function civicAllRosterHash(proposalId: number): string {
+  const electorate = proposalElectorate(proposalId);
+  if (!electorate.length) throw new Error('全体投票の確定名簿が空です。');
+  return sha256(canonicalJson(electorate));
+}
+
 export function listProposalVotes(proposalId: Id): ProposalVoteRow[] {
   return db.prepare<[Id], ProposalVoteRow>(`
     SELECT v.user_id, v.choice, v.updated_at, e.trusted
@@ -3179,16 +3386,54 @@ export interface EnactLawInput {
   targetHash?: string | null;
 }
 
-export const enactLaw = db.transaction((input: EnactLawInput): Law => {
+/** A role awaiting verified removal must stay out of every decision-making roster,
+ * even after the operator removes its old entry from the manifest. */
+// An interrupted add is ambiguous only if its member lease is no longer valid.
+// A release incident on one role must never block removing that or any other role.
+const unresolvedCivicRole = db.prepare(`SELECT 1 FROM civic_unreleased_roles
+  WHERE guild_id=@guild AND role_id=@role
+  UNION ALL
+  SELECT 1 FROM civic_role_receipts r
+    WHERE r.guild_id=@guild AND r.role_id=@role AND state='adding' AND updated_at<=@cutoff
+      AND NOT EXISTS (SELECT 1 FROM civic_role_member_leases l
+        WHERE l.guild_id=r.guild_id AND l.user_id=r.user_id AND l.expires_at>=@at)
+  LIMIT 1`);
+export function civicRolePaused(guild:string,role:string,at=Date.now()):boolean {
+  return Boolean(unresolvedCivicRole.get({guild,role,at,cutoff:at-120_000}));
+}
+
+export function civicRestrictionRoleReserved(guildId:string,id:string):boolean{
+  return Boolean(db.prepare('SELECT 1 FROM civic_role_receipts WHERE guild_id=? AND role_id=? LIMIT 1').get(guildId,id))
+    || civicManifestReservesRole(guildId,id);
+}
+
+// Only the original bootstrap transaction writes the already compiled founding
+// documents. Ordinary enactment, including a later procedure switch, is checked.
+export const enactLaw = db.transaction((input: EnactLawInput): Law => insertLaw(input, 'ordinary'));
+
+function insertLaw(input: EnactLawInput, origin: 'founding' | 'ordinary'): Law {
+  const enactedAt = Date.now();
+  const effectiveAt = input.effectiveAt ?? enactedAt;
   const text = String(input.text);
   const provisions = input.provisions;
-  const constitution = getConstitution(getGovernanceGuild(input.guildId)?.active_constitution_id ?? input.constitutionId);
+  const prior = origin === 'ordinary' ? getActiveConstitution(input.guildId) : null;
+  const constitution = prior ?? getConstitution(getGovernanceGuild(input.guildId)?.active_constitution_id ?? input.constitutionId);
+  let adoptingCivic = false;
   if (constitution?.policy?.autonomous) {
     // 法令定義の制度では、成立後の法体系全体が組み立てられることを確かめてから成立させる。
     if (!isEffectiveLegalSystem(constitution.rules)) throw new Error('現行憲法の法体系を読めません。');
     const prospective: LawInput[] = listLaws(input.guildId, { limit: 10000 }).filter((law) => Number(law.id) !== Number(input.supersedesLawId));
     prospective.push({ code: input.code, text, provisions });
-    compileLegalSystem({ authority: constitution.rules.authority, laws: prospective });
+    const future = compileLegalSystem({ authority: constitution.rules.authority, laws: prospective });
+    const observer=getCivicPolicy(future)?.observerRoleId;
+    if(observer && civicRestrictionRoleReserved(input.guildId,observer))
+      throw new Error('制限用ロールはobserverに指定できません。');
+    adoptingCivic = origin === 'ordinary' && !!getCivicPolicy(future) && !getCivicPolicy(prior);
+    if (origin === 'ordinary' && (getCivicPolicy(future) || getCivicPolicy(prior))) {
+      assertCivicPenaltyCompatibility({ code: input.code, title: input.title, summary: input.summary, text, provisions },
+        input.supersedesLawId ? getLaw(input.supersedesLawId) : null,
+        civicSentencingContext(getGovernanceGuild(input.guildId), constitution.policy, getCivicPolicy(future), future.rules));
+    }
   }
   const superseded = input.supersedesLawId ? getLaw(input.supersedesLawId) : null;
   if (input.supersedesLawId && (!superseded || superseded.guild_id !== input.guildId || superseded.status !== 'active')) {
@@ -3202,8 +3447,8 @@ export const enactLaw = db.transaction((input: EnactLawInput): Law => {
   const result = db.prepare(`
     INSERT INTO governance_laws
       (guild_id, proposal_id, code, title, text, provisions_json, content_hash, constitution_id,
-       status, effective_at, root_law_id, supersedes_law_id, version)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+       status, effective_at, enacted_at, root_law_id, supersedes_law_id, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
   `).run(
     input.guildId,
     input.proposalId,
@@ -3213,7 +3458,8 @@ export const enactLaw = db.transaction((input: EnactLawInput): Law => {
     canonicalJson(provisions),
     sha256(`${text}\n${canonicalJson(provisions)}`),
     input.constitutionId,
-    input.effectiveAt ?? Date.now(),
+    effectiveAt,
+    enactedAt,
     rootLawId,
     superseded?.id ?? null,
     version
@@ -3221,14 +3467,20 @@ export const enactLaw = db.transaction((input: EnactLawInput): Law => {
   const lawId = Number(result.lastInsertRowid);
   if (superseded) {
     db.prepare("UPDATE governance_laws SET status = 'superseded', ended_at = ? WHERE id = ?")
-      .run(input.effectiveAt ?? Date.now(), superseded.id);
+      .run(effectiveAt, superseded.id);
   } else {
     db.prepare('UPDATE governance_laws SET root_law_id = id WHERE id = ?').run(lawId);
   }
   const law = requireRecord(getLaw(lawId), '成立した法律');
   registerSanctionDefinitions(law);
+  // The operator's legacy live setting never authorizes first use of the new execution model.
+  if (adoptingCivic && getGovernanceGuild(input.guildId)?.enforcement_mode === 'live') {
+    updateGovernanceGuild(input.guildId,{enforcement_mode:'shadow'});
+    writeAudit({guildId:input.guildId,actorType:'system',action:'civic.adoption.shadow',targetType:'law',
+      targetId:law.id,detail:{before:'live',after:'shadow'}});
+  }
   return law;
-});
+}
 
 export const registerSanctionDefinitions = db.transaction((law: Law | null): number => {
   const definitions = Array.isArray(law?.provisions?.sanctionDefinitions)
@@ -3333,6 +3585,57 @@ export interface StatutePublicationInput {
   contentHash: string;
 }
 
+export interface LawPromulgationReceipt {
+  guildId: string;
+  lawId: number;
+  contentHash: string;
+  forumThreadId: string;
+  forumMessageId: string;
+  publishedAt: number;
+}
+
+/** Persist an observed Discord law notice without replacing a different version or timestamp. */
+export const recordLawPromulgation = db.transaction((receipt: LawPromulgationReceipt): Law => {
+  const law = getLaw(receipt.lawId);
+  if (!law || law.guild_id !== receipt.guildId || law.status !== 'active'
+    || law.content_hash !== receipt.contentHash) throw new Error('正式公示の対象法令版が一致しません。');
+  if (!Number.isSafeInteger(law.enacted_at) || law.enacted_at! < 0
+    || !Number.isSafeInteger(receipt.publishedAt) || receipt.publishedAt < law.enacted_at!
+    || !receipt.forumThreadId || !receipt.forumMessageId) {
+    throw new Error('正式公示の実時刻またはDiscord投稿を確認できません。');
+  }
+  if (law.published_at != null && law.published_at !== receipt.publishedAt) {
+    throw new Error('正式公示時刻の競合を検出しました。');
+  }
+  const existing = getStatutePublication(receipt.guildId, 'law', receipt.lawId);
+  if (existing && (existing.content_hash !== receipt.contentHash
+    || existing.forum_thread_id !== receipt.forumThreadId
+    || existing.forum_message_id !== receipt.forumMessageId)) {
+    throw new Error('正式公示の投稿が既存記録と一致しません。');
+  }
+  if (!existing) {
+    const recordedAt = Date.now();
+    db.prepare(`INSERT INTO governance_statute_publications
+      (guild_id, instrument_type, instrument_id, forum_thread_id, forum_message_id,
+       publication_status, content_hash, created_at, updated_at)
+      VALUES (?, 'law', ?, ?, ?, '現行法', ?, ?, ?)`).run(
+      receipt.guildId, String(receipt.lawId), receipt.forumThreadId,
+      receipt.forumMessageId, receipt.contentHash, recordedAt, recordedAt
+    );
+  }
+  if (law.published_at == null) {
+    const updated = db.prepare(`UPDATE governance_laws SET published_at = ?
+      WHERE id = ? AND guild_id = ? AND content_hash = ? AND status = 'active' AND published_at IS NULL`)
+      .run(receipt.publishedAt, receipt.lawId, receipt.guildId, receipt.contentHash);
+    if (updated.changes !== 1) throw new Error('正式公示の法令版が記録中に変わりました。');
+    writeAudit({ guildId: receipt.guildId, actorType: 'system', action: 'law.promulgated',
+      targetType: 'law', targetId: receipt.lawId,
+      detail: { contentHash: receipt.contentHash, forumThreadId: receipt.forumThreadId,
+        forumMessageId: receipt.forumMessageId, publishedAt: receipt.publishedAt } });
+  }
+  return requireRecord(getLaw(receipt.lawId), '公示した法律');
+});
+
 export function upsertStatutePublication(input: StatutePublicationInput): StatutePublicationRow | null {
   const now = Date.now();
   db.prepare(`
@@ -3363,9 +3666,17 @@ export function lawAtTime(id: Id, occurredAt: number): Law | null {
   `).get(Number(id), Number(occurredAt), Number(occurredAt)));
 }
 
+/** Strict temporal lookup for civic intake/detection; no scope or guilt conclusion. */
+export function civicLawAtTime(guildId: string, lawId: Id, occurredAt: number | null | undefined): Law | null {
+  const law = getLaw(lawId);
+  if (!law || law.guild_id !== guildId || !['active', 'superseded'].includes(law.status)) return null;
+  if (sha256(`${law.text}\n${canonicalJson(law.provisions)}`) !== law.content_hash) return null;
+  return civicTimeForAct(law, occurredAt).allowed ? law : null;
+}
+
 // A normal amendment preserves the immutable law applicable to the alleged act.
 // Suspension, repeal and unconstitutionality require relief, not silent revival.
-export function lawForCase(record: Pick<CaseRecord, 'law_id' | 'alleged_at' | 'guild_id'>): Law {
+export function lawForCase(record: Pick<CaseRecord, 'id' | 'constitution_id' | 'law_id' | 'alleged_at' | 'guild_id'>): Law {
   const law = getLaw(record.law_id);
   const at = Number(record.alleged_at);
   if (!law || law.guild_id !== record.guild_id || !['active', 'superseded'].includes(law.status)) {
@@ -3373,6 +3684,9 @@ export function lawForCase(record: Pick<CaseRecord, 'law_id' | 'alleged_at' | 'g
   }
   if (record.alleged_at == null || !Number.isFinite(at) || at < law.effective_at
     || (law.ended_at != null && at >= law.ended_at)) throw new Error('行為時に有効な法律を確認できません。');
+  if (getCivicPolicy(constitutionForSubject('case', record)) && !civicLawAtTime(record.guild_id, law.id, record.alleged_at)) {
+    throw new Error('行為時の成立・正式公示・施行と法令版を確認できません。');
+  }
   return law;
 }
 
@@ -3412,6 +3726,37 @@ export interface LegislationProof {
   review?: unknown;
 }
 
+// Enacting an unrelated law also changes rules_hash (lawVersions). A published
+// ordinary ballot retains its own procedure and electorate across civic adoption.
+// The live constitution, the target version, and all other operative rules must
+// still agree. enactLaw separately compiles the complete prospective system.
+function compatiblePublishedBallot(proposal: Proposal, pinned: Constitution, current: ActiveConstitution): boolean {
+  const before = pinned.rules;
+  const after = current.rules;
+  if (proposal.kind !== 'law' || !isEffectiveLegalSystem(before) || !isEffectiveLegalSystem(after)
+    || before.recovery || after.recovery || pinned.id !== current.id || pinned.content_hash !== current.content_hash
+    || (!getCivicPolicy(pinned) && !getCivicPolicy(current))) return false;
+  const vote = proposal.workflow_context.publicVote;
+  if (!vote?.announced || !vote.closed || vote.targetHash !== sha256(canonicalJson(proposal.body))) return false;
+  if (proposal.target_type === 'law') {
+    const target = getCurrentLawVersion(proposal.target_id);
+    if (!target || target.guild_id !== proposal.guild_id || String(target.id) !== proposal.target_id
+      || target.content_hash !== proposal.target_hash || target.effective_at > Date.now()) return false;
+  }
+  const operative = (rules: typeof before) => {
+    const { lawVersions, sources, parliament, institutions, procedures, ...other } = rules;
+    const { civic, sessionInterval, autonomousLoop: _autonomousLoop, ...remaining } = parliament;
+    // Unreferenced additions do not affect the procedure. A changed binding,
+    // changed existing institution, or missing procedure still invalidates it.
+    const established = <T>(previous: Record<string,T>, present: Record<string,T>) =>
+      Object.fromEntries(Object.keys(previous).map((key) => [key,present[key] ?? null]));
+    return canonicalJson({ ...other, parliament: remaining,
+      institutions: established(before.institutions,institutions),
+      procedures: established(before.procedures,procedures) });
+  };
+  return operative(before) === operative(after);
+}
+
 export const commitReviewedLegislation = db.transaction((proposalId: Id, proof: LegislationProof): { kind: string; id: number } => {
   const proposal = getProposal(proposalId);
   if (!proposal?.body) throw new Error('成立対象の本文がありません。');
@@ -3427,7 +3772,8 @@ export const commitReviewedLegislation = db.transaction((proposalId: Id, proof: 
   if (current?.rules?.recovery && (proposal.source !== 'constitutional_repair' || proposal.kind !== 'law')) {
     throw new Error('暫定権限で成立できるのは制度修復法だけです。');
   }
-  if (!pinned?.policy.autonomous || !current || current.content_hash !== pinned.content_hash || current.rules_hash !== pinned.rules_hash) {
+  if (!pinned?.policy.autonomous || !current || current.content_hash !== pinned.content_hash
+    || (current.rules_hash !== pinned.rules_hash && !compatiblePublishedBallot(proposal, pinned, current))) {
     throw Object.assign(new Error('適用法令が審議中に変わりました。最新の法令で再検討します。'), { code: 'LEGAL_STALE' });
   }
   const pinnedRules = pinned.rules;
@@ -3452,12 +3798,30 @@ export const commitReviewedLegislation = db.transaction((proposalId: Id, proof: 
   };
   check(proof.adoption, 'adoption', 'approve', 'ai_ratification', 'approve');
   check(proof.review, 'pre', 'constitutional', 'constitutional_panel', 'constitutional');
-  if (Object.values(procedure.states).some((state) => state.handler === 'public_vote')) {
+  const civic = civicProposalPolicy(proposal);
+  if (civic) {
+    const legalHash = instance.legal_snapshot_hash;
+    if (!legalHash) throw new Error('この議案に適用する手続法を確認できません。');
+    const issue = verifyCivicReview(proposal.id, legalHash, hash);
+    if (issue.guild_id !== proposal.guild_id || issue.thread_id !== proposal.forum_thread_id || !issue.ready_at || !issue.slot_at) {
+      throw new Error('事案に対する採択・審査と採決枠を確認できません。');
+    }
+    if (civic.voteMode === 'observer') assertCivicBallotEnactable({
+      guildId: proposal.guild_id, proposalId: proposal.id, policy: civic, legalHash, targetHash: hash, now: Date.now()
+    });
+  }
+  if (civic?.voteMode === 'all' && proposal.vote_scope !== 'all') throw new Error('全体投票の選挙人を確認できません。');
+  if (civic?.voteMode === 'all' || (!civic && Object.values(procedure.states).some((state) => state.handler === 'public_vote'))) {
     const vote = instance.context.publicVote;
     const summary = proposalVoteSummary(proposalId);
     const rule = pinnedRules.votes[key];
     const early = !rule.humanVeto && rule.earlyClose === 'all_ballots_cast' && summary.electorate > 0
       && summary.yes + summary.no + summary.abstain === summary.electorate;
+    if (civic?.voteMode === 'all' && (!vote?.card || !vote.resultPublishedAt
+      || vote.card.rosterHash !== civicAllRosterHash(proposal.id) || vote.card.channelId !== getGovernanceGuild(proposal.guild_id)?.procedure_channel_id
+      || canonicalJson(vote.summary) !== canonicalJson(summary))) {
+      throw new Error('投票結果の公開・確定名簿・集計を確認できません。');
+    }
     if (!vote?.announced || !vote.closed || vote.targetHash !== hash
       || procedure.states[vote.state]?.handler !== 'public_vote'
       || (Date.now() < vote.deadline && !early)
@@ -3469,7 +3833,7 @@ export const commitReviewedLegislation = db.transaction((proposalId: Id, proof: 
       proposalId, enactedBy: 'ai', targetConstitutionId: proposal.target_id, targetHash: proposal.target_hash });
   } else {
     record = enactLaw({ guildId: proposal.guild_id, proposalId,
-      code: `LAW-${proposalId}-R${proposal.revision}`, title: body.title,
+      code: `LAW-${proposalId}-R${proposal.revision}`, title: body.title, summary: body.summary,
       text: body.text, provisions: body.provisions, constitutionId: pinned.id,
       supersedesLawId: proposal.target_type === 'law' ? Number(proposal.target_id) : null,
       targetHash: proposal.target_hash });
@@ -3507,6 +3871,17 @@ export interface CaseInput {
 export function createCase(input: CaseInput): CaseRecord {
   if (input.kind !== 'constitutional' && getActiveConstitution(input.guildId)?.rules?.recovery) {
     throw new Error('制度修復中は新しい処罰手続を開始できません。');
+  }
+  if (input.kind !== 'constitutional') {
+    const active = getActiveConstitution(input.guildId);
+    if (getCivicPolicy(active) && input.constitutionId != null && input.constitutionId !== active?.id) {
+      throw new Error('新しい事件に過去の憲法版を指定できません。');
+    }
+    const caseConstitution = input.constitutionId && active?.id !== input.constitutionId
+      ? getConstitution(input.constitutionId) : active;
+    if (getCivicPolicy(caseConstitution) && !civicLawAtTime(input.guildId, input.lawId ?? 0, input.allegedAt)) {
+      throw new Error('行為時の成立・正式公示・施行と法令版を確認できません。');
+    }
   }
   const now = Date.now();
   const result = db.prepare(`
@@ -3803,7 +4178,10 @@ export const setCaseApproval = db.transaction((caseId: Id, userId: string, decis
   if (legal?.policy.autonomous && (!caseRecord || caseRecord.workflow_handler !== 'human_approval' || !approval
     || approval.deadline <= Date.now() || !approval.members.includes(String(userId))
     || !sanction || approval.sanctionHash !== sanctionApprovalHash(sanction))) throw new Error('法令で定める承認の対象・資格・期限を満たしません。');
-  if (caseRecord) assertVotingRights(caseRecord.guild_id, String(userId));
+  if (caseRecord) {
+    assertLegacyEffectAllowed(caseRecord.guild_id, caseRecord);
+    assertVotingRights(caseRecord.guild_id, String(userId));
+  }
   // 被告・通報者は自分の事件の執行を承認も拒否もできない (旧制度でも法令定義の制度でも)。
   if (caseRecord && [caseRecord.accused_id, caseRecord.reporter_id].includes(String(userId))) {
     throw new Error('被告・通報者は執行承認できません。');
@@ -3863,8 +4241,10 @@ function humanVetoRound(subjectType: string, subjectId: Id) {
     : caseSanction ? sanctionApprovalHash(caseSanction) : null;
   const expectedHash = subjectType === 'proposal' ? instance?.context.publicVote?.targetHash : instance?.context.approval?.sanctionHash;
   const valid = Boolean(record && period?.veto && targetHash === expectedHash);
-  return { record, period, targetHash, valid,
-    key: sha256(canonicalJson({ subjectType, subjectId, targetHash, openedAt: period?.openedAt ?? null })) };
+  const firstOpenedAt = (subjectType === 'proposal' ? instance?.context.publicVote?.firstOpenedAt : null)
+    ?? period?.openedAt ?? null;
+  return { record, period, targetHash, valid, firstOpenedAt,
+    key: sha256(canonicalJson({subjectType,subjectId,targetHash,openedAt:firstOpenedAt})) };
 }
 
 export function humanVetoResult(subjectType: string, subjectId: Id): { count: number; vetoed: boolean } {
@@ -3877,16 +4257,17 @@ export function humanVetoResult(subjectType: string, subjectId: Id): { count: nu
     WHERE subject_type = ? AND subject_id = ? AND round_key = ? AND target_hash = ?`)
     .all(subjectType, subjectId, round.key, round.targetHash);
   const count = rows.filter((row) => veto.members.includes(row.user_id)
-    && row.created_at >= period.openedAt && row.created_at < period.deadline).length;
+    && row.created_at >= (round.firstOpenedAt ?? period.openedAt) && row.created_at < period.deadline).length;
   return { count, vetoed: count >= Number(veto.required) };
 }
 
 export const castHumanVeto = db.transaction((subjectType: string, subjectId: Id, userId: string): { count: number; vetoed: boolean } => {
+  if (subjectType === 'proposal') requireTraditionalBallot(subjectId);
   const round = humanVetoRound(subjectType, subjectId);
   const { record, period } = round;
   const handler = subjectType === 'proposal' ? 'public_vote' : 'human_approval';
   if (!round.valid || !record || !period?.veto || record.workflow_handler !== handler || period.deadline <= Date.now()
-    || !period.veto.members.includes(String(userId)) || (subjectType === 'proposal' && !period.announced)) throw new Error('拒否権の対象・資格・行使期間を満たしません。');
+    || !period.veto.members.includes(String(userId)) || (subjectType === 'proposal' && (!period.announced || period.closed))) throw new Error('拒否権の対象・資格・行使期間を満たしません。');
   assertVotingRights(record.guild_id, String(userId));
   const inserted = db.prepare(`INSERT OR IGNORE INTO governance_human_vetoes
     (subject_type, subject_id, round_key, target_hash, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
@@ -3917,7 +4298,18 @@ export interface SanctionInput {
   profile?: unknown;
 }
 
+// An old case keeps its law and appeal rights. It cannot create new legacy
+// effects once the guild has switched, even if the request was already queued.
+function assertLegacyEffectAllowed(guildId: Id, record: CaseRecord | null): void {
+  if (record && record.guild_id !== String(guildId)) throw new Error('処分と事件のサーバーが異なります。');
+  if (getCivicPolicy(getActiveConstitution(guildId)) || (record && getCivicPolicy(constitutionForSubject('case', record)))) {
+    throw Object.assign(new Error('市民手続では旧方式の処分を新たに執行できません。'),
+      { code: 'CIVIC_ROLE_REGISTRATION_MISSING' });
+  }
+}
+
 export function createSanction(input: SanctionInput): Sanction | null {
+  assertLegacyEffectAllowed(input.guildId, getCase(input.caseId));
   const executionKey = input.executionKey ?? `case:${input.caseId}:${input.type}`;
   const result = db.prepare(`
     INSERT INTO governance_sanctions
@@ -4012,6 +4404,8 @@ export interface RestrictionActivation {
 }
 
 export function activateRestriction({ sanctionId, guildId, userId, definitionId, profile, startedAt, endsAt }: RestrictionActivation): void {
+  const sanction = getSanction(sanctionId);
+  assertLegacyEffectAllowed(guildId, sanction ? getCase(sanction.case_id) : null);
   db.prepare(`
     INSERT INTO governance_active_restrictions
       (sanction_id, guild_id, user_id, definition_id, profile_json, started_at, ends_at, status)
@@ -4042,6 +4436,8 @@ export function restrictionRules(restriction: Pick<ActiveRestriction, 'profile'>
 // 制裁で投票権を止められた人 (block_voting・拘留中) は、投票・執行承認・拒否権のどれも行使できない。
 // restrictions.ts の governanceActionAllowed(…, 'vote') と同じ判定を、票を書き込む場所でも確かめる。
 function assertVotingRights(guildId: string, userId: string, now: number = Date.now()): void {
+  // The legacy restriction layer is also suspended for interactions checked at the SQL boundary.
+  if (getCivicPolicy(getActiveConstitution(guildId))) return;
   const suspended = activeDetentions(guildId, userId, now).length > 0
     || activeRestrictions(guildId, userId, now).some((restriction) => restrictionRules(restriction, 'block_voting').length > 0);
   if (suspended) throw new Error('投票権が制裁により停止されています。');
@@ -4074,6 +4470,7 @@ export interface DetentionInput {
 
 // 拘留は罰ではない保全なので、刑ではなく事件へ紐づけて時間だけを持つ。
 export function createDetention({ caseId, guildId, userId, reason, durationSeconds, startedAt, endsAt, status }: DetentionInput): DetentionRow | null {
+  assertLegacyEffectAllowed(guildId, getCase(caseId));
   const now = Date.now();
   db.prepare(`
     INSERT INTO governance_detentions
@@ -4244,7 +4641,13 @@ export function createAppeal(caseId: Id, appellantId: string, grounds: string): 
   return { id: Number(result.lastInsertRowid), caseId, appellantId, grounds, status: 'pending', panelId };
 }
 
+export function civicReview(caseId:Id,level?:number) {
+  return db.prepare<[number,number|null,number|null],AppealRow & {level:number}>(`SELECT * FROM civic_reviews
+    WHERE case_id=? AND (? IS NULL OR level=?) ORDER BY level DESC LIMIT 1`).get(Number(caseId),level??null,level??null);
+}
 export function getAppeal(caseId: Id): AppealRow | null {
+  const current=civicReview(caseId);
+  if(current)return current;
   return db.prepare<[number], AppealRow>('SELECT * FROM governance_appeals WHERE case_id = ?').get(Number(caseId)) ?? null;
 }
 
@@ -4253,6 +4656,11 @@ export function updateAppeal(caseId: Id, patch: Patch): AppealRow | null {
   const entries = Object.entries(patch).filter(([key]) => allowed.has(key));
   if (!entries.length) return getAppeal(caseId);
   const sql = entries.map(([key]) => `${key} = @${key}`).join(', ');
+  const review=civicReview(caseId);
+  if(review){
+    db.prepare(`UPDATE civic_reviews SET ${sql} WHERE id=@id AND status='pending'`).run({id:review.id,...Object.fromEntries(entries)});
+    return getAppeal(caseId);
+  }
   db.prepare(`UPDATE governance_appeals SET ${sql} WHERE case_id = @case_id`)
     .run({ case_id: Number(caseId), ...Object.fromEntries(entries) });
   return getAppeal(caseId);
@@ -4525,7 +4933,7 @@ export function enqueueAction({ guildId, actionType, targetId = null, payload, i
 
 export function pendingActions(limit = 25): OutboxAction[] {
   return db.prepare<[number, number], OutboxRow>(`SELECT * FROM governance_outbox WHERE status IN ('pending', 'error')
-    AND (attempts < 5 OR action_type = 'sanction_reverse') AND (retry_after IS NULL OR retry_after <= ?)
+    AND (attempts < 5 OR action_type IN ('sanction_reverse','civic_court_notice','constitutional_notice')) AND (retry_after IS NULL OR retry_after <= ?)
     ORDER BY id LIMIT ?`).all(Date.now(), limit).map((row) => ({ ...row, payload: parseRecord(row.payload_json, {}) }));
 }
 
@@ -4547,7 +4955,7 @@ export function retryFailedActions(guildId: Id): number {
 
 export function markActionRunning(id: Id): boolean {
   return db.prepare(`UPDATE governance_outbox SET status = 'running', attempts = attempts + 1 WHERE id = ?
-    AND status IN ('pending', 'error') AND (attempts < 5 OR action_type = 'sanction_reverse')
+    AND status IN ('pending', 'error') AND (attempts < 5 OR action_type IN ('sanction_reverse','civic_court_notice','constitutional_notice'))
     AND (retry_after IS NULL OR retry_after <= ?)`).run(id, Date.now()).changes === 1;
 }
 
@@ -4558,7 +4966,7 @@ export function completeAction(id: Id): void {
 
 export function failAction(id: Id, error: unknown): void {
   const action = db.prepare<[Id], Pick<OutboxRow, 'action_type' | 'attempts'>>('SELECT action_type, attempts FROM governance_outbox WHERE id = ?').get(id);
-  const retryAfter = action?.action_type === 'sanction_reverse'
+  const retryAfter = action && ['sanction_reverse','civic_court_notice','constitutional_notice'].includes(action.action_type)
     ? Date.now() + Math.min(3600000, 60000 * 2 ** Math.min(action.attempts - 1, 6)) : null;
   db.prepare("UPDATE governance_outbox SET status = 'error', last_error = ?, retry_after = ? WHERE id = ?")
     .run(String(error).slice(0, 500), retryAfter, id);

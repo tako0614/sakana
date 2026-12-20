@@ -1,7 +1,5 @@
 // vex (会話に自分から入る・名前で呼ばれたら動く) の設定。すべて環境変数で、既定はオフ。
 //
-// 判定は OpenRouter の Decisions API (判定モデル: 文章を作らず、はい/いいえの確率を1回で返す)。
-// 費用は 100 万トークンあたり $0.01〜0.04 で、1回 約 $0.000003 (docs/vex.md)。
 import { providerConfig } from '../ai/provider.js';
 
 function number(value: string | undefined, fallback: number): number {
@@ -16,6 +14,7 @@ function list(value: string | undefined): string[] {
   return String(value ?? '').split(/[\s,]+/).filter(Boolean);
 }
 
+const directOpenAI = providerConfig.directOpenAI;
 const origin = (() => {
   try { return new URL(providerConfig.baseUrl).origin; } catch { return 'https://openrouter.ai'; }
 })();
@@ -40,6 +39,7 @@ export interface VexConfig {
   /** 自発参加してよいチャンネル。空なら自発参加はどこでもしない。 */
   channels: Set<string>;
   model: string;
+  directOpenAI: boolean;
   fallbacks: string[];
   endpoint: string;
   apiKey: string;
@@ -75,9 +75,10 @@ export function loadVexConfig(env: NodeJS.ProcessEnv = process.env): VexConfig {
     ambient: flag(env.VEX_AMBIENT, false),
     arbiter: flag(env.VEX_ARBITER, true),
     channels: new Set(list(env.VEX_CHANNELS)),
-    model: env.VEX_MODEL ?? 'perplexity/pplx-decider-flash-v1.2',
-    fallbacks: list(env.VEX_FALLBACK_MODELS ?? 'typesafe/jev-1.14,inception/mercury-decide:free'),
-    endpoint: env.VEX_API_URL ?? `${origin}/api/alpha/decisions`,
+    model: directOpenAI ? providerConfig.model : env.VEX_MODEL ?? 'perplexity/pplx-decider-flash-v1.2',
+    fallbacks: directOpenAI ? [] : list(env.VEX_FALLBACK_MODELS ?? 'typesafe/jev-1.14,inception/mercury-decide:free'),
+    directOpenAI,
+    endpoint: directOpenAI ? `${origin}/api/alpha/decisions` : env.VEX_API_URL ?? `${origin}/api/alpha/decisions`,
     apiKey: providerConfig.apiKey,
     threshold: number(env.VEX_THRESHOLD, 0.6),
     nameThreshold: number(env.VEX_NAME_THRESHOLD, 0.45),

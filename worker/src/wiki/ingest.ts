@@ -86,6 +86,16 @@ export function parseNode(value: unknown): NodePayload {
       const l = record(link, 'link');
       return { dst: str(l.dst, 'dst', 300), weight: int(l.weight ?? 0, 'link weight') };
     }),
+    sourceLinks: array(o.sourceLinks ?? [], 'sourceLinks', 1000).map((entry) => {
+      const part = record(entry, 'paragraph source');
+      return {
+        paragraphOrd: int(part.paragraphOrd, 'paragraphOrd'),
+        sources: array(part.sources ?? [], 'paragraph sources', 3).map((source) => {
+          const link = record(source, 'source link');
+          return { messageId: str(link.messageId, 'messageId', 32), channelId: str(link.channelId, 'channelId', 32) };
+        })
+      };
+    }),
     contentHash: str(o.contentHash, 'contentHash', 64)
   };
 }
@@ -111,6 +121,8 @@ export function parseEpisode(value: unknown): EpisodePayload {
       return {
         messageId: str(q.messageId, 'messageId', 32),
         channelId: str(q.channelId, 'quote channelId', 32),
+        authorId: str(q.authorId ?? '', 'authorId', 32, { empty: true }),
+        channelName: str(q.channelName ?? '', 'channelName', 100, { empty: true }),
         authorName: str(q.authorName, 'authorName', 80, { empty: true }),
         content: str(q.content, 'content', 1200, { empty: true }),
         createdAt: int(q.createdAt, 'createdAt'),
@@ -132,18 +144,18 @@ export async function writeNodes(db: D1Database, guild: string, nodes: readonly 
     db.prepare(`DELETE FROM memory_nodes WHERE guild_id = ?1 AND EXISTS (
       SELECT 1 FROM json_each(?2) j WHERE json_extract(j.value, '$.path') = memory_nodes.path AND json_extract(j.value, '$.id') <> memory_nodes.id)`).bind(guild, payload),
     db.prepare(`INSERT INTO memory_nodes (guild_id, id, path, parent, name, depth, summary, body, pending, pending_count, aliases, weight,
-        first_at, last_at, updated_at, child_count, episode_count, content_hash)
+        first_at, last_at, updated_at, child_count, episode_count, content_hash, source_links)
       SELECT ?1, json_extract(value, '$.id'), json_extract(value, '$.path'), json_extract(value, '$.parent'), json_extract(value, '$.name'),
         json_extract(value, '$.depth'), json_extract(value, '$.summary'), json_extract(value, '$.body'), json_extract(value, '$.pending'),
         json_extract(value, '$.pendingCount'), json_extract(value, '$.aliases'), json_extract(value, '$.weight'), json_extract(value, '$.firstAt'),
         json_extract(value, '$.lastAt'), json_extract(value, '$.updatedAt'), json_extract(value, '$.childCount'), json_extract(value, '$.episodeCount'),
-        json_extract(value, '$.contentHash')
+        json_extract(value, '$.contentHash'), coalesce(json_extract(value, '$.sourceLinks'), '[]')
       FROM json_each(?2) WHERE true
       ON CONFLICT (guild_id, id) DO UPDATE SET path = excluded.path, parent = excluded.parent, name = excluded.name, depth = excluded.depth,
         summary = excluded.summary, body = excluded.body, pending = excluded.pending, pending_count = excluded.pending_count,
         aliases = excluded.aliases, weight = excluded.weight, first_at = excluded.first_at, last_at = excluded.last_at,
         updated_at = excluded.updated_at, child_count = excluded.child_count, episode_count = excluded.episode_count,
-        content_hash = excluded.content_hash`).bind(guild, payload),
+        content_hash = excluded.content_hash, source_links = excluded.source_links`).bind(guild, payload),
     db.prepare(`DELETE FROM memory_links WHERE guild_id = ?1 AND src IN (SELECT json_extract(value, '$.path') FROM json_each(?2))`).bind(guild, payload),
     db.prepare(`INSERT OR REPLACE INTO memory_links (guild_id, src, dst, weight)
       SELECT ?1, json_extract(n.value, '$.path'), json_extract(l.value, '$.dst'), json_extract(l.value, '$.weight')
@@ -173,8 +185,9 @@ export async function writeEpisodes(db: D1Database, guild: string, episodes: rea
       SELECT ?1, json_extract(e.value, '$.id'), n.value FROM json_each(?2) e, json_each(e.value, '$.nodes') n`).bind(guild, payload),
     db.prepare(`INSERT OR IGNORE INTO memory_episode_links (guild_id, from_id, to_id)
       SELECT ?1, json_extract(e.value, '$.id'), b.value FROM json_each(?2) e, json_each(e.value, '$.before') b`).bind(guild, payload),
-    db.prepare(`INSERT OR REPLACE INTO memory_quotes (guild_id, episode_id, message_id, channel_id, author_name, content, created_at, highlight)
+    db.prepare(`INSERT OR REPLACE INTO memory_quotes (guild_id, episode_id, message_id, channel_id, author_id, channel_name, author_name, content, created_at, highlight)
       SELECT ?1, json_extract(e.value, '$.id'), json_extract(q.value, '$.messageId'), json_extract(q.value, '$.channelId'),
+        coalesce(json_extract(q.value, '$.authorId'), ''), coalesce(json_extract(q.value, '$.channelName'), ''),
         json_extract(q.value, '$.authorName'), json_extract(q.value, '$.content'), json_extract(q.value, '$.createdAt'), json_extract(q.value, '$.highlight')
       FROM json_each(?2) e, json_each(e.value, '$.quotes') q`).bind(guild, payload)
   ]);
@@ -193,11 +206,13 @@ export async function prune(db: D1Database, guild: string, nodeIds: readonly num
 }
 
 /** 同期の終わり。消えたページに残った行 (つながり・出来事との結び目) を掃除し、同期した時刻を記録する。 */
-export async function finish(db: D1Database, guild: string, now: number): Promise<void> {
+export async function finish(db: D1Database, guild: string, now: number, v3 = false): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM memory_links WHERE guild_id = ?1 AND (src NOT IN (SELECT path FROM memory_nodes WHERE guild_id = ?1) OR dst NOT IN (SELECT path FROM memory_nodes WHERE guild_id = ?1))').bind(guild),
     db.prepare('DELETE FROM memory_episode_nodes WHERE guild_id = ?1 AND path NOT IN (SELECT path FROM memory_nodes WHERE guild_id = ?1)').bind(guild),
-    db.prepare("INSERT INTO memory_meta (guild_id, key, value) VALUES (?1, 'synced_at', ?2) ON CONFLICT (guild_id, key) DO UPDATE SET value = excluded.value").bind(guild, String(now))
+    db.prepare("INSERT INTO memory_meta (guild_id, key, value) VALUES (?1, 'synced_at', ?2) ON CONFLICT (guild_id, key) DO UPDATE SET value = excluded.value").bind(guild, String(now)),
+    db.prepare("INSERT INTO memory_meta (guild_id, key, value) SELECT ?1, 'v3_mode', '1' WHERE ?2 = 1 ON CONFLICT (guild_id, key) DO UPDATE SET value = '1'").bind(guild, v3 ? 1 : 0),
+    db.prepare("INSERT INTO memory_meta (guild_id, key, value) SELECT ?1, 'v3_publishing', '0' WHERE ?2 = 1 ON CONFLICT (guild_id, key) DO UPDATE SET value = '0'").bind(guild, v3 ? 1 : 0)
   ]);
 }
 
@@ -251,7 +266,16 @@ export async function handleIngest(request: Request, env: Env, now = Date.now())
       await store.setSiteAccess(env.LAWS, guild, access, by, now);
       return json({ ok: true, guildId: guild, access });
     }
+    if (url.pathname === '/v1/memory/begin') {
+      await env.LAWS.batch([
+        env.LAWS.prepare("INSERT INTO memory_meta (guild_id, key, value) VALUES (?1, 'v3_mode', '1') ON CONFLICT (guild_id, key) DO UPDATE SET value = '1'").bind(guild),
+        env.LAWS.prepare("INSERT INTO memory_meta (guild_id, key, value) VALUES (?1, 'v3_publishing', '1') ON CONFLICT (guild_id, key) DO UPDATE SET value = '1'").bind(guild)
+      ]);
+      return json({ ok: true });
+    }
     if (url.pathname === '/v1/memory/batch') {
+      const publication = await store.v3PublicationState(env.LAWS, guild, now);
+      if (publication.v3 && (body.v3 !== true || !publication.publishing)) return json({ error: 'V3 publication must be begun' }, 409);
       const nodes = array(body.nodes ?? [], 'nodes', MAX_ITEMS).map(parseNode);
       const episodes = array(body.episodes ?? [], 'episodes', MAX_ITEMS).map(parseEpisode);
       await writeNodes(env.LAWS, guild, nodes);
@@ -259,13 +283,17 @@ export async function handleIngest(request: Request, env: Env, now = Date.now())
       return json({ ok: true, nodes: nodes.length, episodes: episodes.length });
     }
     if (url.pathname === '/v1/memory/prune') {
+      const publication = await store.v3PublicationState(env.LAWS, guild, now);
+      if (publication.v3 && (body.v3 !== true || !publication.publishing)) return json({ error: 'V3 publication must be begun' }, 409);
       const nodeIds = array(body.nodeIds ?? [], 'nodeIds', 5000).map((id) => int(id, 'nodeId'));
       const episodeIds = array(body.episodeIds ?? [], 'episodeIds', 5000).map((id) => int(id, 'episodeId'));
       await prune(env.LAWS, guild, nodeIds, episodeIds);
       return json({ ok: true, nodes: nodeIds.length, episodes: episodeIds.length });
     }
     if (url.pathname === '/v1/memory/finish') {
-      await finish(env.LAWS, guild, now);
+      const publication = await store.v3PublicationState(env.LAWS, guild, now);
+      if (publication.v3 && (body.v3 !== true || !publication.publishing)) return json({ error: 'V3 publication must be begun' }, 409);
+      await finish(env.LAWS, guild, now, body.v3 === true);
       return json({ ok: true });
     }
     return json({ error: 'not found' }, 404);

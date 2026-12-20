@@ -2,7 +2,7 @@ import { ChannelType, type Client, type Guild } from 'discord.js';
 import type { Statement } from 'better-sqlite3';
 import { db as archive } from '../archive/db.js';
 import { publicChannels } from '../archive/visibility.js';
-import { includedChannels, savePublicChannels } from './store.js';
+import { includedChannels, savePublicChannels, setState } from './store.js';
 
 // builder は Discord につながらないので、どのチャンネルを読んでよいかは bot が控えておく。
 // 権限が変わったら次の控えで反映される (非公開になったチャンネルは以後読まない)。
@@ -50,6 +50,16 @@ export function snapshotPublicChannels(client: Client): void {
       const ids = readableChannels(guild);
       // 空の控えで「全部読むな」と上書きしない (キャッシュが揃う前の起動直後など)
       if (ids.length > 0) savePublicChannels(guild.id, ids);
+      const publicIds = publicChannels(guild.id, guild).filter((id) => {
+        const channel = guild.channels.cache.get(id);
+        const parent = channel?.parentId ? guild.channels.cache.get(channel.parentId) : null;
+        const archiveParent = !channel ? archive.prepare<[string], { parent_id: string | null }>('SELECT parent_id FROM channels WHERE channel_id = ?').get(id)?.parent_id : null;
+        const source = channel ?? (archiveParent ? guild.channels.cache.get(archiveParent) : null);
+        const candidate = source as { nsfw?: boolean } | null | undefined;
+        const parentCandidate = parent as { nsfw?: boolean } | null | undefined;
+        return !!source && !candidate?.nsfw && !parentCandidate?.nsfw;
+      });
+      setState(`site-public-channels:${guild.id}`, { at: Date.now(), channelIds: publicIds });
     } catch (error) {
       console.error(`Memory channel snapshot failed for ${guild.id}:`, error);
     }
@@ -59,4 +69,12 @@ export function snapshotPublicChannels(client: Client): void {
 export function startMemorySnapshots(client: Client): void {
   snapshotPublicChannels(client);
   setInterval(() => snapshotPublicChannels(client), INTERVAL_MS).unref();
+  let pending: ReturnType<typeof setTimeout> | null = null;
+  const refresh = (): void => {
+    if (pending) clearTimeout(pending);
+    pending = setTimeout(() => { pending = null; snapshotPublicChannels(client); }, 2_000);
+    pending.unref();
+  };
+  for (const event of ['channelCreate', 'channelUpdate', 'channelDelete', 'threadCreate', 'threadUpdate', 'threadDelete',
+    'roleCreate', 'roleUpdate', 'roleDelete', 'guildMemberUpdate'] as const) client.on(event, refresh);
 }

@@ -3,7 +3,7 @@ import {
   type EpisodeHit, type NodeName
 } from './store.js';
 import { MODALITY_LABEL, TYPE_LABEL, monthOf } from './claims.js';
-import { meaningOf, type Meaning, type MeaningChunk, type MeaningTrace } from './vectors.js';
+import { meaningOf, memoizeMeaningScope, type Meaning, type MeaningChunk, type MeaningScope, type MeaningTrace } from './vectors.js';
 
 // 思い出す。会話に出た名前や言葉を手がかりに、関係するページと出来事を数件だけ引く。
 // 同期の recallFor は名前・別名の照合 + 全文検索。手がかりから1段だけ
@@ -129,7 +129,10 @@ function chunkLine(chunk: MeaningChunk, room: number): string {
   const { claim } = chunk;
   if (claim) {
     const modality = claim.modality === 'self_report' ? '本人申告' : MODALITY_LABEL[claim.modality] ?? claim.modality;
-    const tags = [TYPE_LABEL[claim.type] ?? claim.type, modality, claim.hedged ? '根拠弱' : ''].filter(Boolean).join('・');
+    const relations = claim.relations?.map(({ kind, episodeId, direction }) => kind === 'corrects'
+      ? direction === 'newer' ? `後続 e${episodeId}で訂正` : `e${episodeId}を訂正`
+      : direction === 'newer' ? `後続 e${episodeId}あり` : `e${episodeId}から続報`).join('・') ?? '';
+    const tags = [TYPE_LABEL[claim.type] ?? claim.type, modality, claim.hedged ? '根拠弱' : '', relations].filter(Boolean).join('・');
     const prefix = `- ${claim.who ? `${claim.who} ` : ''}(${monthOf(claim.asOf)}・${tags})`;
     const citation = claim.episodeId !== null ? `[e${claim.episodeId}]` : `[[${claim.path}]]`;
     const full = `${prefix} ${claim.text} ${citation}`;
@@ -148,9 +151,10 @@ function chunkLine(chunk: MeaningChunk, room: number): string {
 }
 
 /** 意味で引いた行を組み立てる。予算は各行の先頭の改行込み。 */
-export function meaningLines(meaning: Meaning | null, available = Infinity): string[] {
-  if (!meaning) return [];
+function meaningPack(meaning: Meaning | null, available = Infinity): { lines: string[]; sourceIds: string[] } {
+  if (!meaning) return { lines: [], sourceIds: [] };
   const lines: string[] = [];
+  const sourceIds = new Set<string>();
   const append = (line: string): boolean => {
     if (line.length + 1 > available) return false;
     available -= line.length + 1;
@@ -162,15 +166,35 @@ export function meaningLines(meaning: Meaning | null, available = Infinity): str
   for (const chunk of meaning.chunks) {
     if (!append(chunkLine(chunk, available - 1))) continue;
     paths.add(chunk.path);
+    for (const id of chunk.sourceIds ?? chunk.claim?.sourceIds ?? []) sourceIds.add(id);
     for (const id of chunk.episodeIds.slice(0, CHUNK_EPISODES)) episodes.add(id);
   }
   for (const node of meaning.nodes) {
     if (!paths.has(node.path)) append(`  [[${node.path}]]`);
   }
+  let highlighted = false;
   for (const episode of meaning.episodes) {
-    if (!episodes.has(episode.id)) append(`  e${episode.id} ${date(episode.atMs)}${episode.kind ? ` [${episode.kind}]` : ''} ${episode.title}`);
+    const represented = episodes.has(episode.id);
+    const relations = episode.relations?.map(({ kind, episodeId, direction }) => kind === 'corrects'
+      ? direction === 'older' ? `（e${episodeId}を訂正）` : `（e${episodeId}で訂正）`
+      : direction === 'older' ? `（e${episodeId}の続報）` : `（e${episodeId}へ続く）`).join('') ?? '';
+    const line = `  e${episode.id} ${date(episode.atMs)}${episode.kind ? ` [${episode.kind}]` : ''} ${episode.title}${relations}`;
+    const appended = (!represented || !!relations) && append(line);
+    if (appended) for (const id of episode.sourceIds ?? []) sourceIds.add(id);
+    const highlight = episode.highlights?.[0];
+    if (highlighted || !highlight || (!represented && !appended) || (!episode.directMatch && !episode.relations?.length)) continue;
+    const prefix = '    原文の一言: 「';
+    const suffix = `」 [e${episode.id}]`;
+    const quoteRoom = Math.min(80, available - prefix.length - suffix.length - 1);
+    if (quoteRoom < Math.min(12, highlight.text.length) || !append(`${prefix}${clip(highlight.text, quoteRoom)}${suffix}`)) continue;
+    highlighted = true;
+    for (const id of highlight.sourceIds) sourceIds.add(id);
   }
-  return lines;
+  return { lines, sourceIds: [...sourceIds] };
+}
+
+export function meaningLines(meaning: Meaning | null, available = Infinity): string[] {
+  return meaningPack(meaning, available).lines;
 }
 
 const RECALL_SCORE = Number(process.env.MEMORY_AUTO_RECALL_FLOOR || 0.86);
@@ -204,20 +228,40 @@ function needsRecentContext(text: string, callNames: readonly string[]): boolean
 
 /** 依頼・思考・ツール結果から、モデルを呼ぶ前に同じ局所検索を行う。 */
 export function memoryReader(guildId: string, {
-  request, reply = '', recent = [], callNames = [], timeoutMs = 2000, maxChars = RECALL_CHARS, onTrace
+  request, reply = '', recent = [], callNames = [], timeoutMs = 2000, maxChars = RECALL_CHARS, onTrace, filterMeaning, scope
 }: {
   request: string; reply?: string; recent?: readonly string[]; callNames?: readonly string[];
   timeoutMs?: number; maxChars?: number; onTrace?: (trace: MeaningTrace) => void;
-}): (input: { observations: string[]; reasoning?: string | undefined; thought?: string | undefined; readTarget?: string | null | undefined }) => Promise<{ text: string } | null> {
+  filterMeaning?: (result: Meaning) => Meaning;
+  scope?: MeaningScope;
+}): (input: { observations: string[]; reasoning?: string | undefined; thought?: string | undefined; readTarget?: string | null | undefined }) => Promise<{ text: string; sourceIds: string[] } | null> {
   let base: string | undefined;
   let mentionedUserIds: readonly string[] = [];
   // 依頼だけの結果を控えておくと、単発の memory_focus が終わっても再検索せず戻れる。
-  let initial: { text: string } | null | undefined;
-  let latest: { query: string; result: { text: string } | null } | undefined;
+  let initial: Meaning | null | undefined;
+  let initialRendered: { text: string; sourceIds: string[] } | null | undefined;
+  let latest: { query: string; result: Meaning | null; rendered: { text: string; sourceIds: string[] } | null } | undefined;
   const timedOutQueries = new Set<string>();
+  const render = (meaning: Meaning | null, activeScope = scope): { text: string; sourceIds: string[] } | null => {
+    if (!meaning) return null;
+    let filtered = meaning;
+    if (activeScope) {
+      const chunks = meaning.chunks.filter((chunk) => (!chunk.claim || activeScope.allowClaim(chunk.claim.id))
+        && (!chunk.path || activeScope.allowPage(chunk.path)) && chunk.episodeIds.every(activeScope.allowEpisode) && activeScope.allowChunk(chunk));
+      const episodes = meaning.episodes.filter((episode) => activeScope.allowEpisode(episode.id));
+      const nodes = meaning.nodes.filter((node) => activeScope.allowPage(node.path));
+      const sourceIds = [...new Set([...chunks.flatMap((chunk) => chunk.sourceIds ?? []), ...episodes.flatMap((episode) => episode.sourceIds ?? [])])];
+      filtered = { ...meaning, nodes, episodes, chunks, sourceIds };
+    }
+    if (filterMeaning) filtered = filterMeaning(filtered);
+    const pack = meaningPack(filtered, maxChars - RECALL_HEAD.length);
+    return pack.lines.length ? { text: [RECALL_HEAD, ...pack.lines].join('\n'), sourceIds: pack.sourceIds } : null;
+  };
+  const initialValue = (activeScope = scope): { text: string; sourceIds: string[] } | null => activeScope || filterMeaning ? render(initial ?? null, activeScope) : initialRendered ?? null;
   return async ({ observations, reasoning, thought, readTarget }) => {
     if (maxChars <= RECALL_HEAD.length) return null;
     try {
+      const activeScope = scope ? memoizeMeaningScope(scope) : undefined;
       if (base === undefined) {
         const message = requestClue(guildId, request);
         // 明示された返信先を優先し、短い指示語付きの質問にだけ周辺の一発言を借りる。
@@ -244,20 +288,20 @@ export function memoryReader(guildId: string, {
       const anchorText = base;
       const query = [anchorText, ...hints.filter((hint) => hint && !anchorText.includes(hint))].filter(Boolean).join(' ');
       if (!query) return null;
-      if (query === base && initial !== undefined) return initial;
-      if (query === latest?.query) return latest.result;
+      if (query === base && initial !== undefined) return initialValue(activeScope);
+      if (query === latest?.query) return activeScope || filterMeaning ? render(latest.result, activeScope) : latest.rendered;
       let timeout = false;
       const found = await meaningOf(guildId, query, {
         nodeLimit: 0, episodeLimit: 2, chunkLimit: 4, minScore: RECALL_SCORE, timeoutMs,
         autoRecall: { anchorText, mentionedUserIds },
+        ...(activeScope ? { scope: activeScope } : {}),
         onTrace: (trace) => { timeout = trace.status === 'cold_or_timeout'; onTrace?.(trace); }
       });
-      const lines = meaningLines(found, maxChars - RECALL_HEAD.length);
-      const result = lines.length ? { text: [RECALL_HEAD, ...lines].join('\n') } : (query !== base ? initial ?? null : null);
+      const result = render(found, activeScope) ?? (query !== base && initial ? initialValue(activeScope) : null);
       // コールドスタートの失敗なら、モデルが起きる次の往復で同じ検索を一度だけ試せる。
       if (!timeout || timedOutQueries.has(query)) {
-        latest = { query, result };
-        if (query === base) initial = result;
+        latest = { query, result: found, rendered: result };
+        if (query === base) { initial = found; initialRendered = result; }
       } else {
         timedOutQueries.add(query);
       }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import { requestModel, type MaxPrice, type ReasoningOptions } from '../ai/provider.js';
+import { providerConfig, requestModel, type MaxPrice, type ReasoningOptions } from '../ai/provider.js';
 import { db as archive } from '../archive/db.js';
 import { ensureModelBudget } from '../ai/cost.js';
 import {
@@ -49,7 +49,7 @@ function priceOf(value: string | undefined): Required<MaxPrice> | null {
 }
 
 export const treeConfig = {
-  models: list(process.env.MEMORY_TREE_MODELS, 'z-ai/glm-5.3-flash,inclusionai/ling-3.0-flash'),
+  models: providerConfig.directOpenAI ? [providerConfig.model] : list(process.env.MEMORY_TREE_MODELS, 'z-ai/glm-5.3-flash,inclusionai/ling-3.0-flash'),
   // 有料の route を使うには月の上限 (USD、UTC の暦月ごと) が要る。0 なら :free しか使わない。
   // 読み終えた後も新着を読み続けるので、通算の上限だといずれ止まる
   budgetUsd: Number(process.env.MEMORY_TREE_BUDGET_USD || 0),

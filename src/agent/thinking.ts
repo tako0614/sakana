@@ -14,8 +14,11 @@
 
 import type { Message, MessageCreateOptions, MessageEditOptions } from 'discord.js';
 import { agentConfig } from './config.js';
+import { INDICATOR_PREFIX } from './format.js';
 import { forgetIndicator, rememberIndicator } from './indicators.js';
 import { errorCode, errorStatus, stringField } from './types.js';
+
+export { INDICATOR_PREFIX, isIndicatorMessage } from './format.js';
 
 const NO_MENTIONS = { parse: [], repliedUser: false } satisfies MessageCreateOptions['allowedMentions'];
 
@@ -53,16 +56,6 @@ export function toolLabel(name: string, args: unknown = {}): string {
  * 編集レート (5回/5秒あたり) を食い潰していた。
  * 結果、編集が走るのは「ツールが切り替わったとき」だけになる。
  */
-// 経過表示の本文の頭。これで「自分の経過表示」を見分ける。
-// 落ちた実行が消し損ねたぶんはチャンネルに残り続けるので、ID だけでは足りない。
-export const INDICATOR_PREFIX = '-# thinking ';
-
-/** その発言が経過表示かどうか。直近の会話に混ぜないために使う。 */
-export function isIndicatorMessage(message: { authorId?: string; content?: string } | null | undefined, selfId: string | null | undefined): boolean {
-  if (!selfId || message?.authorId !== selfId) return false;
-  return String(message?.content ?? '').startsWith(INDICATOR_PREFIX);
-}
-
 /** 経過表示を出す先。送れて、id を持っていればいい。 */
 export interface IndicatorChannel {
   id: string;

@@ -11,8 +11,6 @@ import {
   AttachmentBuilder,
   ChannelType,
   MessageReferenceType,
-  PermissionFlagsBits,
-  ThreadAutoArchiveDuration,
   type AnyThreadChannel,
   type Client,
   type GuildMember,
@@ -24,7 +22,7 @@ import { canBotAttach, canBotSpeak, canManageIndex, getChannelScope, getPublicCh
 import { memoryReader } from '../memory/recall.js';
 import { citeControl } from '../memory/explore.js';
 import { getEpisode, getNode, nameOf } from '../memory/store.js';
-import type { MeaningTrace } from '../memory/vectors.js';
+import type { AgentMemory } from '../ai/runtime.js';
 import { db as archiveDb } from '../archive/db.js';
 import { isChannelAllowed } from '../archive/search.js';
 import { isSelfHosted } from '../mimic/client.js';
@@ -49,6 +47,7 @@ import {
 } from './format.js';
 import { runAgent } from './llm.js';
 import { buildSystemPrompt, buildUserContent } from './prompt.js';
+import { ragExecutionId } from './rag.js';
 import {
   finalizeCall,
   getTunable,
@@ -70,7 +69,7 @@ import type { AmbientJoin } from '../vex/ambient.js';
 import { isBareNameCall, nameHandling } from '../vex/call.js';
 import { vexConfig } from '../vex/config.js';
 import { AMBIENT_HINT, CONTINUE_HINT, isPassAnswer } from '../vex/pass.js';
-import { buildToolset } from './tools.js';
+import { articleConversationContext, buildToolset } from './tools.js';
 import {
   errorCode,
   errorMessage,
@@ -206,7 +205,7 @@ export function stripMention(content: unknown, clientId: string): string {
     .replace(new RegExp(mention, 'g'), ' ');
 }
 
-const GOVERNANCE_TOPIC_PATTERN = /(憲法|法令集|官報|法律|現行法|法案|改憲|立法|司法|裁判|判決|違憲|上訴|処分|制裁|行政行為|統治)/;
+const GOVERNANCE_TOPIC_PATTERN = /(憲法|法令|官報|法律|現行法|旧法|法改正|法案|改憲|立法|審議|議案|議会|国会|司法|裁判|判決|判例|採決|否決|違憲|上訴|控訴|処分|制裁|行政行為|統治)/;
 
 /**
  * 統治に関する自然文は、選択中の雑談用mimic modelでは処理しない。
@@ -271,34 +270,29 @@ function attemptLimitMessage(reservation: GovernanceReservation): string {
  * (エラー文の返信も同じ理由で失敗するので、ユーザーには何も出ないままトークンだけ払う)。
  * 返信先が消えていても答えは残す。
  */
-async function replyOrSend(message: Message<true>, payload: MessageReplyOptions): Promise<Message<true> | null> {
+async function replyOrSend(message: Message<true>, payload: MessageReplyOptions, beforeSend?: () => void): Promise<Message<true> | null> {
+  beforeSend?.();
   try {
     return await message.reply(payload);
   } catch (error) {
     console.error('reply failed, sending to the channel instead:', errorMessage(error));
+    beforeSend?.();
     return await message.channel.send(payload).catch(() => null);
   }
 }
 
-/** 長い返事は既存のスレッド内か、依頼メッセージから作ったスレッドに送る。 */
+/** 長い返事は現在のスレッドか、依頼にすでに付いているスレッドに直接送る。 */
 export async function sendLongReply(
   message: Message<true>,
   me: GuildMember,
   payload: MessageReplyOptions & { content: string },
-  onSent: (message: Message<true>) => void
+  onSent: (message: Message<true>) => void,
+  beforeSend?: () => void
 ): Promise<boolean> {
   const channel = message.channel;
   let thread: AnyThreadChannel | null = channel.isThread() ? channel : message.thread;
-  if (!thread && (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildAnnouncement)) {
-    if (message.hasThread) {
-      thread = await channel.threads.fetch(message.id).catch(() => null);
-    } else if (channel.permissionsFor(me)?.has([PermissionFlagsBits.CreatePublicThreads, PermissionFlagsBits.SendMessagesInThreads])) {
-      thread = await message.startThread({ name: 'Vexちゃんの回答', autoArchiveDuration: ThreadAutoArchiveDuration.OneHour })
-        .catch((error: unknown) => {
-          console.warn('Could not open an answer thread:', errorMessage(error));
-          return null;
-        });
-    }
+  if (!thread && message.hasThread && (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildAnnouncement)) {
+    thread = await channel.threads.fetch(message.id).catch(() => null);
   }
   if (!thread || thread.locked || !canBotSpeak(thread, me)) return false;
   const inThread = thread.id === channel.id;
@@ -314,18 +308,18 @@ export async function sendLongReply(
       ...(last && payload.files?.length ? { files: payload.files } : {}),
       ...(last && payload.components?.length ? { components: payload.components } : {})
     };
-    const sent = inThread && index === 0
-      ? await replyOrSend(message, parts)
-      : await thread.send(parts).catch((error: unknown) => {
+    let sent: Message<true> | null;
+    if (inThread && index === 0) {
+      sent = await replyOrSend(message, parts, beforeSend);
+    } else {
+      beforeSend?.();
+      sent = await thread.send(parts).catch((error: unknown) => {
         console.warn('Could not send in an answer thread:', errorMessage(error));
         return null;
       });
+    }
     if (!sent) return false;
     onSent(sent);
-  }
-  if (!inThread) {
-    const link = await replyOrSend(message, { content: `詳しい返事は <#${thread.id}> に置いたよ。`, allowedMentions: PING_ASKER });
-    if (link) onSent(link);
   }
   return true;
 }
@@ -505,12 +499,21 @@ export async function handleAgentRequest(
   let indicator: Indicator | null = null;
   let ctx: AgentContext | null = null;
   const timings: Record<string, number> = {};
-  const recallOutcomes = new Map<MeaningTrace['status'], number>();
+  const recallOutcomes = new Map<string, number>();
   let recallCandidates = 0;
   let recallSelected = 0;
   let recallShown = 0;
   let modelCalls = 0;
   let outcome = 'failed';
+  const traceRecall = ({ status, embedMs, searchMs, candidates, selected }: {
+    status: string; embedMs: number; searchMs: number; candidates: number; selected: number;
+  }): void => {
+    recallOutcomes.set(status, (recallOutcomes.get(status) ?? 0) + 1);
+    timings.recall_embed = (timings.recall_embed ?? 0) + embedMs;
+    timings.recall_search = (timings.recall_search ?? 0) + searchMs;
+    recallCandidates += candidates;
+    recallSelected += selected;
+  };
   const measure = async <T>(phase: string, work: () => Promise<T>): Promise<T> => {
     const start = performance.now();
     try { return await work(); }
@@ -580,27 +583,38 @@ export async function handleAgentRequest(
     runContext.recent = recent;
     runContext.thread = replyChain;
 
-    const system = buildSystemPrompt(runContext, toolset);
     const request = stripMention(message.content, client.user.id);
     const bareCall = !ambient && replyChain.length === 0 && vexConfig.call && isBareNameCall(request);
     const requestMessage = { ...fromDiscordMessage(message), referenceState: replyChain.referenceState };
     const canBorrowContext = requestMessage.structure?.reference.kind === 'none'
       && isChannelAllowed(message.channelId, runContext.channelScope);
-    const recall = toolset.memoryAvailable ? memoryReader(guild.id, {
+    const recallContext = {
       request: bareCall ? '' : request,
       reply: replyChain.at(-1)?.content ?? '',
       recent: canBorrowContext ? recent.filter((entry) => !entry.isBot && !entry.structure?.webhookId && !entry.deleted
         && entry.createdAt <= requestMessage.createdAt && entry.createdAt > requestMessage.createdAt - 15 * 60_000)
-        .slice(-3).map((entry) => entry.content) : [],
-      callNames: vexConfig.call ? vexConfig.names : [],
-      onTrace: ({ status, embedMs, searchMs, candidateCounts, selectedCounts }) => {
-        recallOutcomes.set(status, (recallOutcomes.get(status) ?? 0) + 1);
-        timings.recall_embed = (timings.recall_embed ?? 0) + embedMs;
-        timings.recall_search = (timings.recall_search ?? 0) + searchMs;
-        recallCandidates += candidateCounts.episode + candidateCounts.claim + candidateCounts.chunk;
-        recallSelected += selectedCounts.episode + selectedCounts.claim + selectedCounts.chunk;
-      }
-    }) : null;
+        .slice(-3).map((entry) => entry.content) : []
+    };
+    const { articleRecall } = toolset;
+    if (articleRecall) runContext.requestMessage = { ...requestMessage, content: recallContext.request };
+    const recall: AgentMemory['read'] = articleRecall
+      ? ({ thought, reasoning, readTarget }) => articleRecall.auto({
+        conversation: articleConversationContext(runContext),
+        thought,
+        localThought: reasoning,
+        readTarget,
+        onTrace: traceRecall
+      })
+      : toolset.memoryAvailable ? memoryReader(guild.id, {
+        ...recallContext,
+        callNames: vexConfig.call ? vexConfig.names : [],
+        scope: toolset.memoryScope,
+        onTrace: ({ status, embedMs, searchMs, candidateCounts, selectedCounts }) => {
+          traceRecall({ status, embedMs, searchMs,
+            candidates: candidateCounts.episode + candidateCounts.claim + candidateCounts.chunk,
+            selected: selectedCounts.episode + selectedCounts.claim + selectedCounts.chunk });
+        }
+      }) : undefined;
     const userContent = buildUserContent({
       ctx: runContext,
       requestText: request,
@@ -610,6 +624,7 @@ export async function handleAgentRequest(
       requestMessage,
       refs
     });
+    const system = buildSystemPrompt(runContext, toolset);
 
     let toolUsed = false;
     const result = await runAgent({
@@ -617,7 +632,7 @@ export async function handleAgentRequest(
       guildId: guild.id,
       // 初回も途中も runtime がモデルを呼ぶ前に同じ検索を使う。
       ...(recall ? { memory: { read: async (query) => {
-        const memory = await measure('recall', () => recall(query));
+        const memory = await measure('recall', async () => recall(query));
         if (memory) recallShown++;
         return memory;
       } } } : {}),
@@ -625,8 +640,11 @@ export async function handleAgentRequest(
       // run resumes from its checkpoint instead of starting over. Completed
       // runs still use the runtime's default reuseCompleted=false behavior if
       // the event is handled again.
-      runId: chatRunId({ guildId: guild.id, channelId: message.channelId,
-        memberId: member.id, messageId: message.id }),
+      // The runtime fingerprints the prompt and tool schema. An unfinished
+      // pre-history chat has a different fingerprint and must not be replayed.
+      runId: ragExecutionId(chatRunId({ guildId: guild.id, channelId: message.channelId,
+        memberId: member.id, messageId: message.id }), toolset.ragState)
+        + (toolset.governanceAvailable ? ':governance-history-v1' : ''),
       system,
       userContent,
       toolset,
@@ -683,14 +701,20 @@ export async function handleAgentRequest(
       : '';
     const label = modelLabel(model);
     const body = softenUnverifiedQuotes(stripAddressNarration(dropRestartedAnswer(text), member.displayName), result.observed);
-    // 出典は本文に残さず、回答の下の「根拠」に並べる (モデルは [3] / [e12] / [p:people/たこ] を書くだけ。ラベルはコードが作る)。
-    // 発言は元の発言へ飛ぶリンクボタン、出来事・記事はメニューから Discord の中で開く (サイトが無くても開ける)
+    // 記事の参照は本文で記事名に置き換える。記事を開く操作と発言の出典は回答の下にまとめる。
     const renderReply = (content: string) => {
       const expanded = content ? expandCitationsDetailed(content, refs, {
         label, selfId: client.user.id,
-        labels: { below: true, message: (entry) => citedMessageLabel(guild, entry), episode: (id) => memoryEpisodeLabel(guild.id, id), page: (path) => memoryPageLabel(guild.id, path) }
+        labels: {
+          below: true,
+          message: (entry) => citedMessageLabel(guild, entry),
+          ...(articleRecall ? { article: (path: string) => articleRecall.citation(path) } : toolset.memoryAvailable ? {
+            episode: (id: number) => toolset.memoryScope?.allowEpisode(id) === false ? null : memoryEpisodeLabel(guild.id, id),
+            page: (path: string) => toolset.memoryScope?.allowPage(path) === false ? null : memoryPageLabel(guild.id, path)
+          } : {})
+        }
       }) : null;
-      const evidence = expanded ? citeControl(guild.id, expanded) : null;
+      const evidence = expanded ? citeControl(guild.id, expanded, toolset.memoryScope) : null;
       const rendered = expanded?.text ?? 'うまく答えをまとめられませんでした。条件を絞ってもう一度聞いてください。';
       return { content: rendered + imageNotice, ...(evidence ? { components: [evidence] } : {}) };
     };
@@ -716,9 +740,10 @@ export async function handleAgentRequest(
     const full = renderReply(body);
     const long = full.content.length > CHAT_REPLY_CHARS;
     const attachments = files.length ? { files } : {};
-    if (!long || ambient || !(await sendLongReply(message, me, { ...full, ...attachments }, onSent))) {
+    const beforeSend = toolset.assertCurrent ? () => { toolset.assertCurrent!(); } : undefined;
+    if (!long || ambient || !(await sendLongReply(message, me, { ...full, ...attachments }, onSent, beforeSend))) {
       const reply = long ? renderReply(clipChatReply(body, `\n\n-# ${label}`.length + imageNotice.length)) : full;
-      const sent = await replyOrSend(message, { ...reply, ...attachments, allowedMentions: ambient ? NO_MENTIONS : PING_ASKER });
+      const sent = await replyOrSend(message, { ...reply, ...attachments, allowedMentions: ambient ? NO_MENTIONS : PING_ASKER }, beforeSend);
       if (sent) onSent(sent);
     }
     outcome = timings.first_reply === undefined ? 'send_failed' : 'sent';

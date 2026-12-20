@@ -16,7 +16,7 @@ import { bestLine, chunkText, syncChunks } from './chunks.js';
 import { allClaims, claimEmbedText, hasClaims, loadClaims, type ClaimView } from './claims.js';
 import { memoryDb } from './store.js';
 
-type Kind = 'node' | 'episode' | 'chunk' | 'claim';
+type Kind = 'node' | 'episode' | 'chunk' | 'claim' | 'v3paragraph';
 type EmbedFn = (texts: readonly string[], kind: 'passage' | 'query') => Promise<{ dim: number; vectors: string[] }>;
 
 const defaultEmbed: EmbedFn = async (texts, kind) => {
@@ -36,7 +36,9 @@ const hashOf = (text: string): string => createHash('sha1').update(modelKey()).u
 
 // ---- 何を埋め込むか -------------------------------------------------------------
 
-const plain = (text: string): string => text.replace(/\[\[([^\]]*)\]\]/g, '$1').replace(/\[e\d+\]/g, '').replace(/\s+/g, ' ').trim();
+const plain = (text: string): string => text
+  .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_match, path: string, label?: string) => label ?? path)
+  .replace(/\[e\d+\]/g, '').replace(/\s+/g, ' ').trim();
 
 function parseAliases(raw: string): string[] {
   try {
@@ -89,7 +91,27 @@ function itemsOf(guildId: string): Item[] {
     const text = claimEmbedText(claim);
     items.push({ kind: 'claim', id: claim.id, text, hash: hashOf(text) });
   }
+  // V3 article paragraphs keep their own evidence IDs and are searchable through
+  // the same vector matrix and MeaningChunk result as legacy chunks/claims.
+  if (hasTable('v3_article_paragraphs')) {
+    for (const paragraph of db.prepare<[string], { id: number; text: string; path: string }>(`
+      SELECT p.rowid AS id, p.text, p.path FROM v3_article_paragraphs p
+      WHERE p.guild_id = ? AND p.revision = (SELECT MAX(current.revision) FROM v3_article_sources current
+        WHERE current.guild_id = p.guild_id AND current.path = p.path)` ).all(guildId)) {
+      const text = `${paragraph.path}\n${plain(paragraph.text)}`;
+      if (plain(paragraph.text)) items.push({ kind: 'v3paragraph', id: paragraph.id, text, hash: hashOf(text) });
+    }
+  }
   return items;
+}
+
+function hasTable(name: string): boolean {
+  return Boolean(memoryDb().prepare<[string], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+}
+
+function isV3Guild(guildId: string): boolean {
+  return hasTable('v3_meta') && Boolean(memoryDb().prepare<[string], { guild_id: string }>(
+    'SELECT guild_id FROM v3_meta WHERE guild_id = ?').get(guildId));
 }
 
 // ---- ベクトルの形 ---------------------------------------------------------------
@@ -317,10 +339,46 @@ export async function embedQuery(text: string, { timeoutMs = 3000 }: { timeoutMs
 }
 
 export interface MeaningNode { path: string; summary: string; score: number }
-export interface MeaningEpisode { id: number; kind: string; title: string; atMs: number; score: number }
+export interface MeaningEpisode {
+  id: number; kind: string; title: string; atMs: number; score: number; sourceIds?: string[];
+  relations?: Array<{ kind: 'corrects' | 'continues'; episodeId: number; direction: 'newer' | 'older' }>;
+  highlights?: Array<{ text: string; sourceIds: string[] }>;
+  directMatch?: boolean;
+}
 /** ページの中の1つの知識 (まとめた断片なら、その中で質問にいちばん近い行を line に)。episodeIds は根拠の出来事 (開くと原文までたどれる)。 */
-export interface MeaningChunk { id: number; path: string; heading: string; text: string; line: string; episodeIds: number[]; score: number; more: number; claim?: ClaimView }
-export interface Meaning { nodes: MeaningNode[]; episodes: MeaningEpisode[]; chunks: MeaningChunk[] }
+export interface MeaningChunk {
+  id: number; path: string; heading: string; text: string; line: string; episodeIds: number[]; score: number; more: number;
+  claim?: ClaimView; sourceIds?: string[];
+}
+export interface Meaning { nodes: MeaningNode[]; episodes: MeaningEpisode[]; chunks: MeaningChunk[]; sourceIds?: string[] }
+export interface MeaningScope {
+  allowPage(path: string): boolean;
+  allowEpisode(id: number): boolean;
+  allowClaim(id: number): boolean;
+  allowChunk(chunk: MeaningChunk): boolean;
+}
+
+const memoizedScopes = new WeakSet<object>();
+/** Memoize permission checks only for one caller-selected validation round. */
+export function memoizeMeaningScope(scope: MeaningScope): MeaningScope {
+  if (memoizedScopes.has(scope)) return scope;
+  const pages = new Map<string, boolean>();
+  const episodes = new Map<number, boolean>();
+  const claims = new Map<number, boolean>();
+  const chunks = new Map<string, boolean>();
+  const cached: MeaningScope = {
+    allowPage: (path) => { if (!pages.has(path)) pages.set(path, scope.allowPage(path)); return pages.get(path)!; },
+    allowEpisode: (id) => { if (!episodes.has(id)) episodes.set(id, scope.allowEpisode(id)); return episodes.get(id)!; },
+    allowClaim: (id) => { if (!claims.has(id)) claims.set(id, scope.allowClaim(id)); return claims.get(id)!; },
+    allowChunk: (chunk) => {
+      const key = `${chunk.claim ? 'claim' : 'chunk'}:${chunk.path}:${chunk.id}:${chunk.heading}`;
+      if (!chunks.has(key)) chunks.set(key, scope.allowChunk(chunk));
+      return chunks.get(key)!;
+    }
+  };
+  memoizedScopes.add(cached);
+  return cached;
+}
 export interface MeaningTrace {
   status: 'no_vectors' | 'cold_or_timeout' | 'embed_failure' | 'no_candidates' | 'below_cutoff' | 'matched';
   embedMs: number;
@@ -381,21 +439,44 @@ function anchorBonus(text: string, atMs: number, evidence: AnchorEvidence, perso
 }
 
 function autoMeaning(guildId: string, query: Float32Array, anchor: AutoRecallAnchor,
-  { episodeLimit, chunkLimit, excludeEpisodes, excludeChunks, minScore }: {
+  { episodeLimit, chunkLimit, excludeEpisodes, excludeChunks, minScore, scope }: {
     episodeLimit: number; chunkLimit: number; excludeEpisodes?: ReadonlySet<number>; excludeChunks?: ReadonlySet<number>; minScore?: number;
+    scope?: MeaningScope;
   }, counts: MeaningTrace['candidateCounts']): Meaning {
   const db = memoryDb();
-  const episodeRaw = episodeLimit > 0 ? nearest(guildId, 'episode', query, { limit: 32, exclude: excludeEpisodes }) : [];
-  const claimRaw = chunkLimit > 0 ? nearest(guildId, 'claim', query, { limit: 64, exclude: excludeChunks }) : [];
+  const v3Data = !!scope || isV3Guild(guildId) || hasKind(guildId, 'v3paragraph');
+  const episodeRaw = episodeLimit > 0 ? nearest(guildId, 'episode', query, { limit: v3Data ? 128 : 32, exclude: excludeEpisodes }) : [];
+  const claimRaw = chunkLimit > 0 ? nearest(guildId, 'claim', query, { limit: v3Data ? 128 : 64, exclude: excludeChunks }) : [];
+  const paragraphRaw = chunkLimit > 0 && hasKind(guildId, 'v3paragraph') ? nearest(guildId, 'v3paragraph', query, { limit: 128, exclude: excludeChunks }) : [];
   counts.episode = episodeRaw.length;
-  counts.claim = claimRaw.length;
+  counts.claim = claimRaw.length + paragraphRaw.length;
   const evidence = anchorEvidence(anchor);
-  const bestClaim = claimRaw[0]?.score ?? -Infinity;
+  const claims = loadClaims(guildId, claimRaw.map((hit) => hit.id));
+  const relationRows = hasTable('v3_event_relations') ? db.prepare<[string, number, number], { from_id: number; to_id: number; relation: string }>(
+    'SELECT from_id, to_id, relation FROM v3_event_relations WHERE guild_id = ? AND (from_id = ? OR to_id = ?) LIMIT 8') : null;
+  const hasEventSource = hasTable('v3_event_sources') ? db.prepare<[string, number], { found: number }>(
+    'SELECT 1 AS found FROM v3_event_sources WHERE guild_id = ? AND episode_id = ? LIMIT 1') : null;
+  for (const claim of claims.values()) {
+    if (!claim.sourceIds || claim.episodeId === null || !relationRows) continue;
+    claim.relations = relationRows.all(guildId, claim.episodeId, claim.episodeId).flatMap((edge) => {
+      if (edge.relation !== 'corrects' && edge.relation !== 'continues') return [];
+      const relatedId = edge.from_id === claim.episodeId ? edge.to_id : edge.from_id;
+      if (!hasEventSource?.get(guildId, relatedId) || (scope && !scope.allowEpisode(relatedId))) return [];
+      return [{ kind: edge.relation, episodeId: relatedId, direction: edge.from_id === claim.episodeId ? 'older' as const : 'newer' as const }];
+    });
+  }
+  const eligibleClaims = claimRaw.filter((hit) => {
+    const claim = claims.get(hit.id);
+    if (!claim || (!claim.path && claim.episodeId === null) || (scope && !scope.allowClaim(hit.id))) return false;
+    const chunk: MeaningChunk = { id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text,
+      episodeIds: claim.episodeId === null ? [] : [claim.episodeId], score: hit.score, more: 0, claim, sourceIds: claim.sourceIds };
+    return !scope || scope.allowChunk(chunk);
+  });
+  const bestClaim = eligibleClaims[0]?.score ?? -Infinity;
   const base = minScore ?? chunkFloor;
   const hasClaimAnchor = evidence.quoted.length > 0 || evidence.latin.length > 0 || evidence.people.size > 0;
-  const possibleClaims = claimRaw.filter((hit) =>
+  const possibleClaims = eligibleClaims.filter((hit) =>
     (hit.score >= base && hit.score >= bestClaim - chunkGap) || (hasClaimAnchor && hit.score >= base - 0.02));
-  const claims = loadClaims(guildId, possibleClaims.map((hit) => hit.id));
   const ranked = possibleClaims.flatMap((hit) => {
     const claim = claims.get(hit.id);
     if (!claim || (!claim.path && claim.episodeId === null)) return [];
@@ -426,18 +507,45 @@ function autoMeaning(guildId: string, query: Float32Array, anchor: AutoRecallAnc
     used.add(claim.id);
     if (claim.path) perPage.set(claim.path, (perPage.get(claim.path) ?? 0) + 1);
     if (source !== null) perEpisode.set(source, (perEpisode.get(source) ?? 0) + 1);
-    chunks.push({ id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text, episodeIds: source === null ? [] : [source], score, more: 0, claim });
+    chunks.push({ id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text, episodeIds: source === null ? [] : [source], score, more: 0, claim, sourceIds: claim.sourceIds });
+  }
+  if (paragraphRaw.length && chunks.length < chunkLimit) {
+    const read = db.prepare<[string, number], { id: number; path: string; text: string; source_ids: string; episode_ids: string }>(`
+      SELECT p.id, p.path, p.text, p.source_ids,
+        COALESCE((SELECT episode_ids FROM v3_article_sources s WHERE s.guild_id = p.guild_id AND s.path = p.path
+          AND s.revision = p.revision AND s.paragraph_ord = p.paragraph_ord), '[]') AS episode_ids
+      FROM v3_article_paragraphs p WHERE p.guild_id = ? AND p.id = ?
+        AND p.revision = (SELECT MAX(s.revision) FROM v3_article_sources s WHERE s.guild_id = p.guild_id AND s.path = p.path)`);
+    const paragraphCandidates = paragraphRaw.flatMap((hit) => {
+      const row = read.get(guildId, hit.id);
+      if (!row) return [];
+      let sourceIds: string[] = [];
+      let episodeIds: number[] = [];
+      try { sourceIds = (JSON.parse(row.source_ids) as unknown[]).filter((id): id is string => typeof id === 'string'); } catch { /* invalid evidence is not exposed */ }
+      try { episodeIds = (JSON.parse(row.episode_ids) as unknown[]).filter((id): id is number => typeof id === 'number'); } catch { /* missing event links */ }
+      const chunk: MeaningChunk = { id: row.id, path: row.path, heading: '', text: row.text, line: row.text, episodeIds, score: hit.score, more: 0, sourceIds };
+      return !scope || scope.allowPage(row.path) && scope.allowChunk(chunk) && episodeIds.every(scope.allowEpisode) ? [{ hit, row, chunk }] : [];
+    });
+    const bestParagraph = paragraphCandidates[0]?.hit.score ?? -Infinity;
+    const perPageCount = new Map<string, number>();
+    for (const chunk of chunks) perPageCount.set(chunk.path, (perPageCount.get(chunk.path) ?? 0) + 1);
+    for (const { hit, chunk } of paragraphCandidates) {
+      if (chunks.length >= chunkLimit || hit.score < base || hit.score < bestParagraph - chunkGap) continue;
+      if ((perPageCount.get(chunk.path) ?? 0) >= CHUNKS_PER_PAGE) continue;
+      chunks.push(chunk);
+      perPageCount.set(chunk.path, (perPageCount.get(chunk.path) ?? 0) + 1);
+    }
   }
   const selectedSources = new Set(chunks.flatMap((chunk) => chunk.episodeIds));
-  const availableEpisodes = episodeRaw.filter((hit) => !selectedSources.has(hit.id));
+  const availableEpisodes = episodeRaw.filter((hit) => !selectedSources.has(hit.id) && (!scope || scope.allowEpisode(hit.id)));
   const bestEpisode = availableEpisodes[0]?.score ?? -Infinity;
   const episodeFloor = minScore ?? floor;
   const episodes: MeaningEpisode[] = [];
   const hasEpisodeAnchor = evidence.quoted.length > 0 || evidence.latin.length > 0;
   const possibleEpisodes = availableEpisodes.filter((hit) =>
     (hit.score >= episodeFloor && hit.score >= bestEpisode - gap) || (hasEpisodeAnchor && hit.score >= episodeFloor - 0.02));
-  const readEpisode = db.prepare<[string, number], { id: number; kind: string; title: string; summary: string; at_ms: number }>(
-    'SELECT id, kind, title, summary, at_ms FROM episodes WHERE guild_id = ? AND id = ?');
+  const readEpisode = db.prepare<[string, number], { id: number; kind: string; title: string; summary: string; at_ms: number; highlights: string }>(
+    'SELECT id, kind, title, summary, at_ms, highlights FROM episodes WHERE guild_id = ? AND id = ?');
   const rankedEpisodes = possibleEpisodes.flatMap((hit) => {
     const row = readEpisode.get(guildId, hit.id);
     if (!row) return [];
@@ -447,9 +555,194 @@ function autoMeaning(guildId: string, query: Float32Array, anchor: AutoRecallAnc
     return semantic || anchored ? [{ row, score: hit.score, rank: hit.score + bonus }] : [];
   }).sort((a, b) => b.rank - a.rank || b.score - a.score);
   for (const { row, score } of rankedEpisodes.slice(0, episodeLimit)) {
-    episodes.push({ id: row.id, kind: row.kind, title: row.title, atMs: row.at_ms, score });
+    episodes.push({ ...enrichV3Episode(guildId, row, score, scope), directMatch: true });
   }
-  return { nodes: [], episodes, chunks };
+  addHighlightedSeeds(guildId, episodes, chunks, episodeLimit, scope);
+  expandV3Relations(guildId, episodes, [...chunks.flatMap((chunk) => chunk.episodeIds)], episodeLimit, scope);
+  const selectedEpisodes = episodes.slice(0, episodeLimit + 2);
+  const sourceIds = [...new Set([...chunks.flatMap((chunk) => chunk.sourceIds ?? []), ...selectedEpisodes.flatMap((episode) => episode.sourceIds ?? [])])];
+  return { nodes: [], episodes: selectedEpisodes, chunks, sourceIds };
+}
+
+function enrichV3Episode(guildId: string, row: { id: number; kind: string; title: string; summary: string; at_ms: number; highlights: string }, score: number,
+  scope?: MeaningScope): MeaningEpisode {
+  let sourceIds: string[] = [];
+  let highlights: MeaningEpisode['highlights'] = [];
+  if (hasTable('v3_event_sources')) {
+    const sources = memoryDb().prepare<[string, number], { message_id: string; content: string }>(
+      'SELECT message_id, content FROM v3_event_sources WHERE guild_id = ? AND episode_id = ?').all(guildId, row.id);
+    sourceIds = sources.map((source) => source.message_id);
+    let selected: string[] = [];
+    try { selected = (JSON.parse(row.highlights) as unknown[]).filter((id): id is string => typeof id === 'string'); } catch { /* no highlights */ }
+    const sourceById = new Map(sources.map((source) => [source.message_id, source.content]));
+    highlights = selected.flatMap((id) => {
+      const text = sourceById.get(id)?.trim();
+      return text ? [{ text, sourceIds: [id] }] : [];
+    });
+  }
+  const episode: MeaningEpisode = { id: row.id, kind: row.kind, title: row.title, atMs: row.at_ms, score, sourceIds };
+  if (highlights?.length) episode.highlights = highlights;
+  if (scope && !scope.allowEpisode(row.id)) return episode;
+  return episode;
+}
+
+function addHighlightedSeeds(guildId: string, episodes: MeaningEpisode[], chunks: readonly MeaningChunk[], episodeLimit: number, scope?: MeaningScope): void {
+  if (!hasTable('v3_event_sources') || episodes.length >= episodeLimit + 2) return;
+  const already = new Set(episodes.map((episode) => episode.id));
+  const read = memoryDb().prepare<[string, number], { id: number; kind: string; title: string; summary: string; at_ms: number; highlights: string }>(
+    'SELECT id, kind, title, summary, at_ms, highlights FROM episodes WHERE guild_id = ? AND id = ?');
+  for (const chunk of chunks) {
+    for (const id of chunk.episodeIds) {
+      if (already.has(id) || episodes.length >= episodeLimit + 2 || (scope && !scope.allowEpisode(id))) continue;
+      const row = read.get(guildId, id);
+      if (!row) continue;
+      const candidate = enrichV3Episode(guildId, row, chunk.score, scope);
+      if (!candidate.highlights?.length) continue;
+      candidate.directMatch = true;
+      episodes.push(candidate);
+      already.add(id);
+    }
+  }
+}
+
+/** Include only direct, source-backed V3 corrections/continuations. One hop and at most four additions. */
+function expandV3Relations(guildId: string, episodes: MeaningEpisode[], extraSeedIds: readonly number[], episodeLimit: number, scope?: MeaningScope): void {
+  if (!hasTable('v3_event_relations') || episodeLimit <= 0) return;
+  const db = memoryDb();
+  const get = db.prepare<[string, number], { id: number; kind: string; title: string; summary: string; at_ms: number; highlights: string }>(
+    'SELECT id, kind, title, summary, at_ms, highlights FROM episodes WHERE guild_id = ? AND id = ?');
+  const links = db.prepare<[string, number, number], { from_id: number; to_id: number; relation: string }>(
+    'SELECT from_id, to_id, relation FROM v3_event_relations WHERE guild_id = ? AND (from_id = ? OR to_id = ?) LIMIT 8');
+  const eventSources = db.prepare<[string, number], { message_id: string }>(
+    'SELECT message_id FROM v3_event_sources WHERE guild_id = ? AND episode_id = ? LIMIT 1');
+  const already = new Set(episodes.map((episode) => episode.id));
+  const seeds = [...episodes];
+  for (const id of extraSeedIds) {
+    if (already.has(id)) continue;
+    const row = get.get(guildId, id);
+    if (!row || (scope && !scope.allowEpisode(id))) continue;
+    seeds.push(enrichV3Episode(guildId, row, 1, scope));
+    already.add(id);
+  }
+  for (const seed of seeds) {
+    for (const edge of links.all(guildId, seed.id, seed.id)) {
+      if (edge.relation !== 'corrects' && edge.relation !== 'continues') continue;
+      const relatedId = edge.from_id === seed.id ? edge.to_id : edge.from_id;
+      const direction = edge.from_id === seed.id ? 'older' : 'newer';
+      if (!eventSources.get(guildId, relatedId) || (scope && !scope.allowEpisode(relatedId))) continue;
+      seed.relations ??= [];
+      seed.relations.push({ kind: edge.relation, episodeId: relatedId, direction });
+      if (already.has(relatedId)) {
+        const existing = episodes.find((episode) => episode.id === relatedId);
+        if (existing) {
+          existing.relations ??= [];
+          existing.relations.push({ kind: edge.relation, episodeId: seed.id, direction: direction === 'newer' ? 'older' : 'newer' });
+        }
+        continue;
+      }
+      if (episodes.length >= episodeLimit + 2) continue;
+      const row = get.get(guildId, relatedId);
+      if (!row) continue;
+      const related = enrichV3Episode(guildId, row, seed.score, scope);
+      related.relations = [{ kind: edge.relation, episodeId: seed.id, direction: direction === 'newer' ? 'older' : 'newer' }];
+      episodes.push(related);
+      already.add(relatedId);
+    }
+  }
+}
+
+function lexicalFeatures(text: string): Set<string> {
+  const normalizedText = normalized(text).replace(/https?:\/\/\S+/g, ' ');
+  const terms = new Set(normalizedText.match(/[\p{L}\p{N}]{2,}/gu) ?? []);
+  const japanese = [...normalizedText].filter((char) => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(char));
+  for (let i = 0; i + 1 < japanese.length; i += 1) terms.add(`${japanese[i]}${japanese[i + 1]}`);
+  return terms;
+}
+
+function lexicalScore(query: ReadonlySet<string>, text: string): number {
+  if (!query.size) return 0;
+  const body = lexicalFeatures(text);
+  let matches = 0;
+  for (const term of query) if (body.has(term)) matches += 1;
+  return matches / Math.sqrt(query.size * Math.max(1, body.size));
+}
+
+/** Small, local V3 fallback for cold/disabled embeddings. All scans have hard row limits. */
+function v3LexicalMeaning(guildId: string, text: string, {
+  chunkLimit, episodeLimit, minScore, scope
+}: { chunkLimit: number; episodeLimit: number; minScore?: number; scope?: MeaningScope }): Meaning | null {
+  if (!isV3Guild(guildId) || chunkLimit <= 0) return null;
+  const lexicalAnchor = /[\p{Script=Han}]/u.test(text)
+    || (text.match(/[\p{Script=Katakana}]{3,}/gu) ?? []).length > 0
+    || (text.match(/[A-Za-z0-9][A-Za-z0-9._-]{2,}/g) ?? []).length > 0
+    || (text.match(/[\p{Script=Hiragana}]{6,}/gu) ?? []).length > 0
+    || /[「『"`'][^」』"`']{3,}[」』"`']/u.test(text);
+  if (!lexicalAnchor) return null;
+  const query = lexicalFeatures(text.slice(0, 1200));
+  if (!query.size) return null;
+  const db = memoryDb();
+  const minimum = Math.max(0.04, (minScore ?? chunkFloor) * 0.12);
+  const candidates: Array<{ hit: number; chunk: MeaningChunk }> = [];
+  const claimIds = db.prepare<[string], { id: number }>('SELECT id FROM v3_claims WHERE guild_id = ? ORDER BY as_of DESC, id DESC LIMIT 256').all(guildId);
+  for (const claim of loadClaims(guildId, claimIds.map((row) => row.id)).values()) {
+    const score = lexicalScore(query, `${claim.path} ${claim.text}`);
+    if (score < minimum || (scope && (!scope.allowClaim(claim.id) || !scope.allowPage(claim.path)))) continue;
+    const chunk: MeaningChunk = { id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text,
+      episodeIds: claim.episodeId === null ? [] : [claim.episodeId], score, more: 0, claim, sourceIds: claim.sourceIds };
+    if (!scope || scope.allowChunk(chunk)) candidates.push({ hit: score, chunk });
+  }
+  if (hasTable('v3_article_paragraphs')) {
+    const rows = db.prepare<[string], { id: number; path: string; text: string; source_ids: string; episode_ids: string }>(`
+      SELECT p.id, p.path, p.text, p.source_ids, COALESCE(s.episode_ids, '[]') AS episode_ids
+      FROM v3_article_paragraphs p LEFT JOIN v3_article_sources s ON s.guild_id = p.guild_id AND s.path = p.path
+        AND s.revision = p.revision AND s.paragraph_ord = p.paragraph_ord
+      WHERE p.guild_id = ? AND p.revision = (SELECT MAX(current.revision) FROM v3_article_sources current
+        WHERE current.guild_id = p.guild_id AND current.path = p.path)
+      ORDER BY p.id DESC LIMIT 512`).all(guildId);
+    for (const row of rows) {
+      const score = lexicalScore(query, `${row.path} ${row.text}`);
+      if (score < minimum || (scope && !scope.allowPage(row.path))) continue;
+      let sourceIds: string[] = [];
+      let episodeIds: number[] = [];
+      try { sourceIds = (JSON.parse(row.source_ids) as unknown[]).filter((id): id is string => typeof id === 'string'); } catch { /* invalid evidence */ }
+      try { episodeIds = (JSON.parse(row.episode_ids) as unknown[]).filter((id): id is number => typeof id === 'number'); } catch { /* no links */ }
+      const chunk: MeaningChunk = { id: row.id, path: row.path, heading: '', text: row.text, line: row.text, episodeIds, score, more: 0, sourceIds };
+      if (!scope || scope.allowChunk(chunk) && episodeIds.every(scope.allowEpisode)) candidates.push({ hit: score, chunk });
+    }
+  }
+  candidates.sort((a, b) => b.hit - a.hit);
+  const chunks: MeaningChunk[] = [];
+  const pages = new Map<string, number>();
+  const sources = new Map<number, number>();
+  for (const { chunk } of candidates) {
+    if (chunks.length >= chunkLimit || (pages.get(chunk.path) ?? 0) >= CHUNKS_PER_PAGE) continue;
+    const source = chunk.episodeIds[0];
+    if (source !== undefined && (sources.get(source) ?? 0) >= 1) continue;
+    chunks.push(chunk);
+    pages.set(chunk.path, (pages.get(chunk.path) ?? 0) + 1);
+    if (source !== undefined) sources.set(source, (sources.get(source) ?? 0) + 1);
+  }
+  if (!chunks.length) return null;
+  // Apply the same historical/correction guard as vector retrieval.
+  const relationRows = hasTable('v3_event_relations') ? db.prepare<[string, number, number], { from_id: number; to_id: number; relation: string }>(
+    'SELECT from_id, to_id, relation FROM v3_event_relations WHERE guild_id = ? AND (from_id = ? OR to_id = ?) LIMIT 8') : null;
+  const hasEventSource = hasTable('v3_event_sources') ? db.prepare<[string, number], { found: number }>(
+    'SELECT 1 AS found FROM v3_event_sources WHERE guild_id = ? AND episode_id = ? LIMIT 1') : null;
+  for (const chunk of chunks) {
+    const claim = chunk.claim;
+    if (!claim?.sourceIds || claim.episodeId === null || !relationRows) continue;
+    claim.relations = relationRows.all(guildId, claim.episodeId, claim.episodeId).flatMap((edge) => {
+      if (edge.relation !== 'corrects' && edge.relation !== 'continues') return [];
+      const relatedId = edge.from_id === claim.episodeId ? edge.to_id : edge.from_id;
+      if (!hasEventSource?.get(guildId, relatedId) || (scope && !scope.allowEpisode(relatedId))) return [];
+      return [{ kind: edge.relation, episodeId: relatedId, direction: edge.from_id === claim.episodeId ? 'older' as const : 'newer' as const }];
+    });
+  }
+  const episodes: MeaningEpisode[] = [];
+  addHighlightedSeeds(guildId, episodes, chunks, episodeLimit, scope);
+  expandV3Relations(guildId, episodes, [...chunks.flatMap((chunk) => chunk.episodeIds)], episodeLimit, scope);
+  const sourceIds = [...new Set([...chunks.flatMap((chunk) => chunk.sourceIds ?? []), ...episodes.flatMap((episode) => episode.sourceIds ?? [])])];
+  return { nodes: [], chunks, episodes: episodes.slice(0, episodeLimit + 2), sourceIds };
 }
 
 /**
@@ -457,9 +750,9 @@ function autoMeaning(guildId: string, query: Float32Array, anchor: AutoRecallAnc
  * 自動想起では minScore に関係の下限を渡し、明示的な検索では既定の下限を使う。
  */
 export async function meaningOf(guildId: string, text: string,
-  { nodeLimit = 2, episodeLimit = 3, chunkLimit = 3, excludePaths, excludeEpisodes, excludeChunks, timeoutMs = 3000, minScore, autoRecall, onTrace }: {
+  { nodeLimit = 2, episodeLimit = 3, chunkLimit = 3, excludePaths, excludeEpisodes, excludeChunks, timeoutMs = 3000, minScore, autoRecall, onTrace, scope }: {
     nodeLimit?: number; episodeLimit?: number; chunkLimit?: number; excludePaths?: ReadonlySet<string>; excludeEpisodes?: ReadonlySet<number>;
-    excludeChunks?: ReadonlySet<number>; timeoutMs?: number;
+    excludeChunks?: ReadonlySet<number>; timeoutMs?: number; scope?: MeaningScope;
     minScore?: number; autoRecall?: AutoRecallAnchor; onTrace?: (trace: MeaningTrace) => void;
   } = {}): Promise<Meaning | null> {
   const candidateCounts = emptyCounts();
@@ -469,16 +762,32 @@ export async function meaningOf(guildId: string, text: string,
   const emit = (status: MeaningTrace['status']): void => {
     try { onTrace?.({ status, embedMs, searchMs, candidateCounts, selectedCounts }); } catch { /* diagnostics cannot fail recall */ }
   };
+  const activeScope = scope ? memoizeMeaningScope(scope) : undefined;
   if (!text.trim()) { emit('no_candidates'); return null; }
-  if (!hasVectors(guildId)) { emit('no_vectors'); return null; }
+  const lexicalFallback = (status: MeaningTrace['status']): Meaning | null => {
+    if (!isV3Guild(guildId)) { emit(status); return null; }
+    const searchStart = performance.now();
+    const result = v3LexicalMeaning(guildId, text, { chunkLimit, episodeLimit, minScore, scope: activeScope });
+    searchMs = performance.now() - searchStart;
+    if (result) {
+      candidateCounts.claim = result.chunks.length;
+      selectedCounts.claim = result.chunks.length;
+      selectedCounts.episode = result.episodes.length;
+      emit('matched');
+      return result;
+    }
+    emit(status);
+    return null;
+  };
+  if (!hasVectors(guildId)) return lexicalFallback('no_vectors');
   const embedStart = performance.now();
   const embedded = await queryEmbedding(text, timeoutMs);
   embedMs = performance.now() - embedStart;
-  if (!embedded.vector) { emit(embedded.status === 'cold_or_timeout' ? 'cold_or_timeout' : 'embed_failure'); return null; }
+  if (!embedded.vector) return lexicalFallback(embedded.status === 'cold_or_timeout' ? 'cold_or_timeout' : 'embed_failure');
   const query = embedded.vector;
   const searchStart = performance.now();
-  if (autoRecall && hasKind(guildId, 'claim')) {
-    const result = autoMeaning(guildId, query, autoRecall, { episodeLimit, chunkLimit, excludeEpisodes, excludeChunks, minScore }, candidateCounts);
+  if (autoRecall && (hasKind(guildId, 'claim') || hasKind(guildId, 'v3paragraph') || isV3Guild(guildId))) {
+    const result = autoMeaning(guildId, query, autoRecall, { episodeLimit, chunkLimit, excludeEpisodes, excludeChunks, minScore, scope: activeScope }, candidateCounts);
     searchMs = performance.now() - searchStart;
     selectedCounts.episode = result.episodes.length;
     selectedCounts.claim = result.chunks.length;
@@ -494,17 +803,23 @@ export async function meaningOf(guildId: string, text: string,
       if (row) skipNodes.add(row.id);
     }
   }
-  const pick = (hits: VectorHit[]): VectorHit[] => {
-    const best = hits[0]?.score ?? 0;
-    return hits.filter((hit) => hit.score >= (minScore ?? floor) && hit.score >= best - gap);
+  const pick = (hits: VectorHit[], allowed: (hit: VectorHit) => boolean = () => true): VectorHit[] => {
+    const eligible = hits.filter(allowed);
+    const best = eligible[0]?.score ?? 0;
+    return eligible.filter((hit) => hit.score >= (minScore ?? floor) && hit.score >= best - gap);
   };
   // 根 (全体の概要) は常に何かに近いので出さない
-  const rawNodes = nodeLimit > 0 ? nearest(guildId, 'node', query, { limit: nodeLimit + 1, exclude: skipNodes }) : [];
-  const rawEpisodes = episodeLimit > 0 ? nearest(guildId, 'episode', query, { limit: episodeLimit, ...(excludeEpisodes ? { exclude: excludeEpisodes } : {}) }) : [];
+  const expanded = !!activeScope || isV3Guild(guildId);
+  const rawNodes = nodeLimit > 0 ? nearest(guildId, 'node', query, { limit: expanded ? 128 : nodeLimit + 1, exclude: skipNodes }) : [];
+  const rawEpisodes = episodeLimit > 0 ? nearest(guildId, 'episode', query, { limit: expanded ? 128 : episodeLimit, ...(excludeEpisodes ? { exclude: excludeEpisodes } : {}) }) : [];
   candidateCounts.node = rawNodes.length;
   candidateCounts.episode = rawEpisodes.length;
-  const nodeHits = pick(rawNodes).slice(0, nodeLimit);
-  const episodeHits = pick(rawEpisodes);
+  const nodeHits = pick(rawNodes, (hit) => {
+    if (!activeScope) return true;
+    const row = db.prepare<[string, number], { path: string }>('SELECT path FROM nodes WHERE guild_id = ? AND id = ?').get(guildId, hit.id);
+    return !!row?.path && activeScope.allowPage(row.path);
+  }).slice(0, nodeLimit);
+  const episodeHits = pick(rawEpisodes, (hit) => !activeScope || activeScope.allowEpisode(hit.id)).slice(0, episodeLimit);
 
   const nodes: MeaningNode[] = [];
   for (const hit of nodeHits) {
@@ -522,12 +837,19 @@ export async function meaningOf(guildId: string, text: string,
   const chunks: MeaningChunk[] = [];
   if (chunkLimit > 0 && hasKind(guildId, 'claim')) {
     // v2 の記憶: 1 つの知識 = 主張。ページ (entity) ごとに CHUNKS_PER_PAGE 件まで。節は無い (heading は空)
-    const raw = nearest(guildId, 'claim', query, { limit: chunkLimit * 8, ...(excludeChunks ? { exclude: excludeChunks } : {}) });
+    const raw = nearest(guildId, 'claim', query, { limit: expanded ? 128 : chunkLimit * 8, ...(excludeChunks ? { exclude: excludeChunks } : {}) });
     candidateCounts.claim = raw.length;
-    const best = raw[0]?.score ?? 0;
+    const claims = loadClaims(guildId, raw.map((hit) => hit.id));
+    const eligible = raw.filter((hit) => {
+      const claim = claims.get(hit.id);
+      return !!claim && (!activeScope || activeScope.allowClaim(hit.id) && activeScope.allowChunk({
+        id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text,
+        episodeIds: claim.episodeId === null ? [] : [claim.episodeId], score: hit.score, more: 0, claim, sourceIds: claim.sourceIds
+      }));
+    });
+    const best = eligible[0]?.score ?? 0;
     const perPage = new Map<string, number>();
-    const hits = raw.filter((hit) => hit.score >= (minScore ?? chunkFloor) && hit.score >= best - chunkGap);
-    const claims = loadClaims(guildId, hits.map((hit) => hit.id));
+    const hits = eligible.filter((hit) => hit.score >= (minScore ?? chunkFloor) && hit.score >= best - chunkGap);
     const unique = new Map<string | number, { claim: ClaimView; score: number }>();
     for (const hit of hits) {
       const claim = claims.get(hit.id);
@@ -546,17 +868,28 @@ export async function meaningOf(guildId: string, text: string,
       if (source !== null && (perEpisode.get(source) ?? 0) >= CHUNKS_PER_PAGE) continue;
       if (source !== null) perEpisode.set(source, (perEpisode.get(source) ?? 0) + 1);
       if (claim.path) perPage.set(claim.path, (perPage.get(claim.path) ?? 0) + 1);
-      chunks.push({ id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text, episodeIds: source === null ? [] : [source], score, more: 0, claim });
+      chunks.push({ id: claim.id, path: claim.path, heading: '', text: claim.text, line: claim.text, episodeIds: source === null ? [] : [source], score, more: 0, claim, sourceIds: claim.sourceIds });
     }
   } else if (chunkLimit > 0) {
-    const raw = nearest(guildId, 'chunk', query, { limit: chunkLimit * 8, ...(excludeChunks ? { exclude: excludeChunks } : {}) });
+    const raw = nearest(guildId, 'chunk', query, { limit: expanded ? 128 : chunkLimit * 8, ...(excludeChunks ? { exclude: excludeChunks } : {}) });
     candidateCounts.chunk = raw.length;
-    const best = raw[0]?.score ?? 0;
+    const rows = new Map<number, { id: number; path: string; heading: string; text: string; cites: string }>();
+    const eligible = raw.filter((hit) => {
+      if (!activeScope) return true;
+      const row = db.prepare<[number], { id: number; path: string; heading: string; text: string; cites: string }>('SELECT id, path, heading, text, cites FROM memory_chunks WHERE id = ?').get(hit.id);
+      if (!row || !row.path || !activeScope.allowPage(row.path)) return false;
+      rows.set(hit.id, row);
+      let episodeIds: number[] = [];
+      try { episodeIds = (JSON.parse(row.cites) as unknown[]).filter((id): id is number => typeof id === 'number'); } catch { /* no citations */ }
+      return activeScope.allowChunk({ id: row.id, path: row.path, heading: row.heading, text: row.text, line: bestLine(row.text, text), episodeIds, score: hit.score, more: 0 })
+        && episodeIds.every(activeScope.allowEpisode);
+    });
+    const best = eligible[0]?.score ?? 0;
     const perPage = new Map<string, number>();
     const sections = new Map<string, MeaningChunk>();
-    for (const hit of raw) {
+    for (const hit of eligible) {
       if (!(hit.score >= (minScore ?? chunkFloor) && hit.score >= best - chunkGap)) continue;
-      const row = db.prepare<[number], { id: number; path: string; heading: string; text: string; cites: string }>('SELECT id, path, heading, text, cites FROM memory_chunks WHERE id = ?').get(hit.id);
+      const row = rows.get(hit.id) ?? db.prepare<[number], { id: number; path: string; heading: string; text: string; cites: string }>('SELECT id, path, heading, text, cites FROM memory_chunks WHERE id = ?').get(hit.id);
       if (!row || !row.path) continue;
       const section = sections.get(`${row.path}\u0000${row.heading}`);
       if (section) { section.more += 1; continue; }
@@ -565,6 +898,7 @@ export async function meaningOf(guildId: string, text: string,
       let episodeIds: number[] = [];
       try { episodeIds = (JSON.parse(row.cites) as unknown[]).filter((id): id is number => typeof id === 'number'); } catch { /* 出典なし */ }
       const chunk: MeaningChunk = { id: row.id, path: row.path, heading: row.heading, text: row.text, line: bestLine(row.text, text), episodeIds, score: hit.score, more: 0 };
+      if (activeScope && (!activeScope.allowPage(row.path) || !activeScope.allowChunk(chunk))) continue;
       chunks.push(chunk);
       sections.set(`${row.path}\u0000${row.heading}`, chunk);
     }
@@ -575,5 +909,5 @@ export async function meaningOf(guildId: string, text: string,
   selectedCounts[hasKind(guildId, 'claim') ? 'claim' : 'chunk'] = chunks.length;
   const matched = nodes.length || episodes.length || chunks.length;
   emit(matched ? 'matched' : Object.values(candidateCounts).some(Boolean) ? 'below_cutoff' : 'no_candidates');
-  return matched ? { nodes, episodes, chunks } : null;
+  return matched ? { nodes, episodes, chunks, sourceIds: [...new Set([...chunks.flatMap((chunk) => chunk.sourceIds ?? []), ...episodes.flatMap((episode) => episode.sourceIds ?? [])])] } : null;
 }

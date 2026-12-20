@@ -12,8 +12,7 @@ import { agentCommands } from './agent/commands.js';
 import { mimicCommands } from './mimic/command.js';
 import { memoryCommands } from './memory/command.js';
 import { vexCommands } from './vex/command.js';
-import { governanceConfig } from './governance/config.js';
-import { governanceCommands } from './governance/commands.js';
+import { v3Config, v3GovernanceCommands } from './governance-v3/index.js';
 
 /**
  * スラッシュコマンド1つ。index.ts は名前で引いて execute / autocomplete を呼ぶ。
@@ -31,7 +30,7 @@ export const commands: Command[] = [
   ...mimicCommands,
   ...memoryCommands,
   ...vexCommands,
-  ...(governanceConfig.enabled ? governanceCommands : []),
+  ...(v3Config.enabled ? v3GovernanceCommands : []),
   {
     data: new SlashCommandBuilder()
       .setName('top')

@@ -11,7 +11,7 @@ import {
 } from '../render.js';
 import { captureBrowserShot } from './browser.js';
 import { agentConfig } from './config.js';
-import { AGENT_ENGINES, agentProviderPrefs } from './engines.js';
+import { AGENT_ENGINES, agentProviderPrefs, officialOpenAI } from './engines.js';
 import { truncate } from './format.js';
 import {
   MAX_ATTACHED_IMAGES,
@@ -225,8 +225,9 @@ const VISION_SYSTEM = [
 const DEFAULT_QUESTION = 'この画像に何が写っているか、書かれている文字も含めて説明してください。';
 
 /** 読む側のモデル。既定は画像に対応した最安級。 */
-function visionModel(): string {
-  return process.env.AGENT_VISION_MODEL?.trim() || AGENT_ENGINES.glm;
+export function visionModel(): string {
+  if (officialOpenAI) return 'gpt-6-luna';
+  return process.env.AGENT_VISION_MODEL?.trim() || AGENT_ENGINES.glm!;
 }
 
 /** 読む側のモデルに渡すメッセージ。画像は 1 枚だけ。 */
@@ -242,7 +243,7 @@ async function defaultAskVision({ dataUrl, question, guildId }: { dataUrl: strin
   const response = await requestModel({
     model,
     // 混んだとき (429) は、画像に対応した別のモデルへ
-    fallbackModels: [AGENT_ENGINES.qwen, AGENT_ENGINES.mimo].filter((name) => name !== model),
+    fallbackModels: officialOpenAI ? [] : [AGENT_ENGINES.qwen!, AGENT_ENGINES.mimo!].filter((name) => name !== model),
     fallbackStatuses: [429],
     providerPrefs: agentProviderPrefs(model),
     messages: visionMessages(question, dataUrl),

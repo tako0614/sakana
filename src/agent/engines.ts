@@ -10,7 +10,14 @@
 // 同じ日に、偽の検索ツールで10モデルに同じ3問を出して比べた (道具を先に使うか・日本語・いじりの面白さ・捏造):
 // qwen は 3.7 が別人の話をして作り話もしたので 3.8 に、deepseek・mimo を足した。
 // luna (openai/gpt-6-luna) は足したが、思考が暗号化されて読めず、いじりも控えめなので同じ日に廃止した。
-export const AGENT_ENGINES = {
+/** Provider selection is explicit; this switch never affects the legacy OpenRouter mode. */
+export const officialOpenAI = process.env.SAKANA_AI_PROVIDER === 'openai';
+
+export type AgentEngine = 'ling' | 'glm' | 'qwen' | 'deepseek' | 'mimo' | 'luna';
+
+export const AGENT_ENGINES = officialOpenAI ? {
+  luna: 'gpt-6-luna'
+} : {
   ling: process.env.AGENT_MODEL_LING || 'inclusionai/ling-3.0-flash',
   glm: process.env.AGENT_MODEL_GLM || 'z-ai/glm-5.3-flash',
   qwen: process.env.AGENT_MODEL_QWEN || 'qwen/qwen3.8-flash',
@@ -18,16 +25,14 @@ export const AGENT_ENGINES = {
   mimo: process.env.AGENT_MODEL_MIMO || 'xiaomi/mimo-v2.6-flash'
 };
 
-export type AgentEngine = keyof typeof AGENT_ENGINES;
-
-export const DEFAULT_AGENT_ENGINE: AgentEngine = 'deepseek';
+export const DEFAULT_AGENT_ENGINE: AgentEngine = officialOpenAI ? 'luna' : 'deepseek';
 
 export const isAgentEngine = (engine: unknown): engine is AgentEngine => (
   typeof engine === 'string' && Object.hasOwn(AGENT_ENGINES, engine)
 );
 
 export const agentModelFor = (engine: unknown): string => (
-  isAgentEngine(engine) ? AGENT_ENGINES[engine] : AGENT_ENGINES[DEFAULT_AGENT_ENGINE]
+  (isAgentEngine(engine) ? AGENT_ENGINES[engine] : undefined) ?? AGENT_ENGINES[DEFAULT_AGENT_ENGINE]!
 );
 
 /**
@@ -38,6 +43,7 @@ export const agentModelFor = (engine: unknown): string => (
  * 選んだモデル本体の回し先だけに掛け、混んだときの回し先 (別のモデル) には掛けない。
  */
 export function agentProviderPrefs(model: string): { quantizations?: string[]; order?: string[] } {
+  if (officialOpenAI) return {};
   if (model !== AGENT_ENGINES.deepseek) return {};
   const list = (name: string, fallback: string): string[] =>
     (process.env[name] ?? fallback).split(',').map((value) => value.trim()).filter(Boolean);
@@ -54,5 +60,5 @@ const FALLBACK_ORDER: readonly AgentEngine[] = ['glm', 'mimo', 'qwen', 'ling'];
  * ling は provider が Novita と DeepInfra の2つだけで、同時に断られると会話が止まる。
  * 429 だけに使う (llm.ts)。障害のたびに回すと、1回 180 秒の待ちが何倍にもなる。
  */
-export const agentFallbackModels = (model: string): string[] =>
-  [...new Set(FALLBACK_ORDER.map((engine) => AGENT_ENGINES[engine]))].filter((candidate) => candidate !== model).slice(0, 2);
+export const agentFallbackModels = (model: string): string[] => officialOpenAI ? [] :
+  [...new Set(FALLBACK_ORDER.map((engine) => AGENT_ENGINES[engine]))].filter((candidate): candidate is string => !!candidate && candidate !== model).slice(0, 2);

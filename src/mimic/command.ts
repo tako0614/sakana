@@ -21,6 +21,7 @@ import { clearPersona, forgetPersona, personaCounts, personaFor, setPersona } fr
 import { DEFAULT_ENGINE, ENGINES, engineCounts, engineFor, engineInfo, setEngine } from './prefs.js';
 import { labelledSpeakers } from './plain.js';
 import { hasOptedOut, learnedSpeakers, optIn, optOut } from './speakers.js';
+import { episodeSpeakers } from './episode.js';
 
 /** 候補に出す人。labels.json (ft 系) と speakers.json (evex-1) のどちらからでも来る。 */
 interface SpeakerChoice {
@@ -30,7 +31,9 @@ interface SpeakerChoice {
 }
 
 // 候補は載っているモデルに合わせる (labels.json があればそちら)
-const speakerPool = (): SpeakerChoice[] => (labelledSpeakers().length ? labelledSpeakers() : learnedSpeakers());
+export const speakerPool = (engine = 'evex-3.5'): SpeakerChoice[] => engine === 'evex-6-luna'
+  ? episodeSpeakers()
+  : (labelledSpeakers().length ? labelledSpeakers() : learnedSpeakers());
 
 // /health の申告は形を保証しないので、表示に使う前に確かめる
 const epochText = (value: unknown): string => (value === null || value === undefined ? '?' : String(value));
@@ -182,7 +185,8 @@ export const mimicCommands: Command[] = [
 
       // 候補は載っているモデルに合わせる。evex-1 は 48 人、evex-ft-1 は 147 人。
       // 学習していない人を候補に出すと、選んだ人だけ浅い返答になって理由が分からない
-      const pool = speakerPool();
+      const selected = engineFor(interaction.user.id, interaction.guildId);
+      const pool = speakerPool(isSelfHosted(selected) ? selected : 'evex-3.5');
       const found = pool
         .filter((row) => !hasOptedOut(row.userId))
         .filter((row) => !typed || (row.name ?? '').toLowerCase().includes(typed))
@@ -252,7 +256,7 @@ export const mimicCommands: Command[] = [
             return;
           }
 
-          const pool = speakerPool();
+          const pool = speakerPool(engine);
           const name = pool.find((row) => row.userId === targetId)?.name;
           // どちらの手で作ったかを出す。深さが違うので、読む側の期待を合わせておく
           const source = (how === 'token' || how === 'label')
@@ -294,7 +298,8 @@ export const mimicCommands: Command[] = [
 
     async autocomplete(interaction) {
       const typed = (interaction.options.getFocused() ?? '').toLowerCase();
-      const pool = speakerPool();
+      const selected = engineFor(interaction.user.id, interaction.guildId);
+      const pool = speakerPool(isSelfHosted(selected) ? selected : 'evex-3.5');
       const found = pool
         .filter((row) => !hasOptedOut(row.userId))
         .filter((row) => !typed || (row.name ?? '').toLowerCase().includes(typed))
@@ -309,7 +314,8 @@ export const mimicCommands: Command[] = [
     async execute(interaction) {
       const who = interaction.options.getString('who');
       const off = interaction.options.getBoolean('off');
-      const pool = speakerPool;
+      const selected = engineFor(interaction.user.id, interaction.guildId);
+      const pool = (): SpeakerChoice[] => speakerPool(isSelfHosted(selected) ? selected : 'evex-3.5');
       const nameOf = (id: string): string => pool().find((row) => row.userId === id)?.name ?? id;
 
       if (off) {

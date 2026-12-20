@@ -1,21 +1,23 @@
-import { agentModelFor, isAgentEngine } from '../src/agent/engines.js';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 // 自作モデル (evex) 側の検証。
 //
 // 見ているのは1点だけ: 学習データと推論のプロンプトが同じ形かどうか。
 // ずれても例外は出ず、モデルが「学習中に一度も見ていない形」を受け取って
 // 静かに崩れた出力を返すだけなので、門を置く。persona検証は一時DBだけを使う。
 
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 
-const checkDatabasePath = `${tmpdir()}/sakana-mimic-check-${process.pid}.sqlite`;
+const checkRoot = mkdtempSync(join(tmpdir(), 'sakana-mimic-check-'));
+const checkDatabasePath = join(checkRoot, 'database.sqlite');
 process.env.DATABASE_PATH = checkDatabasePath;
+process.env.ARCHIVE_DB_PATH = join(checkRoot, 'archive.sqlite');
 const TEST_GUILD = 'check-mimic-guild';
-for (const suffix of ['', '-wal', '-shm']) rmSync(`${checkDatabasePath}${suffix}`, { force: true });
 process.on('exit', () => {
-  for (const suffix of ['', '-wal', '-shm']) rmSync(`${checkDatabasePath}${suffix}`, { force: true });
+  rmSync(checkRoot, { recursive: true, force: true });
 });
 
+const { agentModelFor, isAgentEngine } = await import('../src/agent/engines.js');
 const {
   CONTROL_TOKENS, ROLE_TOKENS, ROLE_OVERFLOW, assignRoles, buildPrompt,
   humanize, messageText, nextRole, normalize, ownTurns
@@ -23,6 +25,10 @@ const {
 const { DEFAULT_ENGINE, ENGINES, engineFor, setEngine } = await import('../src/mimic/prefs.js');
 const { isSelfHosted } = await import('../src/mimic/client.js');
 const { db } = await import('../src/db.js');
+const { db: archiveDb } = await import('../src/archive/db.js');
+if (db.name !== process.env.DATABASE_PATH || archiveDb.name !== process.env.ARCHIVE_DB_PATH) {
+  throw new Error('mimic check opened a database outside its isolated directory');
+}
 
 function fail(message) {
   throw new Error(message);
@@ -249,6 +255,21 @@ console.log(
   + ' / 本人の連投は残し他人で切る / 二重適用でも壊れない)'
 );
 
+// --- evex-6-luna: exported episode view, private registries, one-body decode ---
+{
+  const { episodeBody, episodePrompt } = await import('../src/mimic/episode.js');
+  const request = { channel: '<|c0|>', target: '<|s0|>', reply_to: 'second', turns: [
+    { id: 'first', speaker: '<|a|>', text: '今日ひま？', reply_to: null },
+    { id: 'second', speaker: '<|s0|>', text: 'ひま', reply_to: 'first' }
+  ] };
+  const want = '<|c0|><|conv|>m0 <|a|><|body|>今日ひま？m1 <|s0|><|re|>m0<|body|>ひま<|s0|><|re|>m1<|body|>';
+  if (episodePrompt(request) !== want) fail(`episode の mN / 返信参照 / 本文が違う: ${episodePrompt(request)}`);
+  const unknown = episodePrompt({ ...request, reply_to: 'outside' });
+  if (!unknown.endsWith('<|s0|><|re|>unknown<|body|>')) fail('窓外の返信先は unknown');
+  if (episodeBody('次も話そう<|end|>m2 <|a|><|body|>捏造') !== '次も話そう') fail('episode の1本文で切れていない');
+  console.log('episode ok (mN 参照 / 窓外 unknown / 1本文)');
+}
+
 // --- エンジンの選択 ---
 
 const USER = 'check-model-user';
@@ -294,8 +315,13 @@ try {
     if (ENGINES[retired]) fail(`${retired} は選択肢に無い`);
   }
   db.prepare('INSERT OR REPLACE INTO agent_engine (guild_id, user_id, engine, updated_at) VALUES (?, ?, ?, ?)').run(TEST_GUILD, USER, 'evex-3.5', Date.now());
-  if (Object.keys(ENGINES).filter((key) => key.startsWith('evex')).join() !== 'evex-3.5') fail('自作モデルは evex-3.5 だけ残る');
-  if (!isSelfHosted('evex-3.5') || isSelfHosted('evex-5.3') || isSelfHosted('evex')) fail('推論サーバーの名簿は evex-3.5 だけ');
+  if (Object.keys(ENGINES).filter((key) => key.startsWith('evex') || key === 'evex-6-luna').join() !== 'evex-3.5,evex-6-luna') fail('自作モデルは evex-3.5 と evex-6-luna');
+  if (ENGINES['6-luna-preview']) fail('旧6-luna-previewは選択肢に出さない');
+  if (!isSelfHosted('evex-3.5') || !isSelfHosted('evex-6-luna') || isSelfHosted('6-luna-preview') || isSelfHosted('evex-5.3') || isSelfHosted('evex')) fail('推論サーバーの名簿が違う');
+  if (!setEngine(USER, 'evex-6-luna', TEST_GUILD) || engineFor(USER, TEST_GUILD) !== 'evex-6-luna') fail('evex-6-luna を独立して選べない');
+  db.prepare('INSERT OR REPLACE INTO agent_engine (guild_id, user_id, engine, updated_at) VALUES (?, ?, ?, ?)').run(TEST_GUILD, USER, '6-luna-preview', Date.now());
+  if (engineFor(USER, TEST_GUILD) !== 'evex-6-luna') fail('旧6-luna-preview保存設定をevex-6-lunaへ読み替えられない');
+  if (!setEngine(USER, 'evex-3.5', TEST_GUILD)) fail('3.5 に戻せない');
 
   // 他人には影響しない (自分のぶんだけ)
   if (engineFor('check-model-other', TEST_GUILD) !== DEFAULT_ENGINE) fail('選択が他人に漏れている');
@@ -407,6 +433,12 @@ try {
   // モデルから見れば「A に聞かれたのに B が喋る番」なので答えないのが正しい。
   {
     const { buildMimicPrompt } = await import('../src/mimic/respond.js');
+    const { mimicConfig } = await import('../src/mimic/client.js');
+    // evex-ft は廃止済みで endpointFor は 3.5 に落ちる。稼働中サーバーの
+    // /health でこの旧平文テストの形式が変わらないよう、この区間だけ固定する。
+    const previousFormat = mimicConfig.format;
+    mimicConfig.format = 'plain';
+    try {
     const SELF = 'check-self-bot';
     const turns = [
       { authorId: 'check-user-1', content: 'これ動かんのやけど', isReply: false },
@@ -471,6 +503,9 @@ try {
     if (mineNow === top.label) fail('本人が居るのに bot をそのラベルに寄せている');
 
     console.log(`as-role ok (/as ${top.label} なら bot 自身の発言もそのラベル / 本人が居れば寄せない)`);
+    } finally {
+      mimicConfig.format = previousFormat;
+    }
   }
 
   console.log(

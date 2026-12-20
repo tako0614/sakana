@@ -108,6 +108,17 @@ async function main() {
   const { attachMemoryDelivery, runAgent } = await import('../src/ai/runtime.js');
   const originalFetch = globalThis.fetch;
   const close = (left, right) => Math.abs(Number(left)-Number(right)) < 1e-12;
+  cost.ensureModelBudget({ id: 'memory-v3:42:1.5', guildId: '42', limitUsd: 1.5 });
+  cost.ensureModelBudget({ id: 'memory-v3:42:other/model', guildId: '42', limitUsd: 3 });
+  db.prepare('UPDATE ai_model_budgets SET reported_usd=?, reserved_usd=? WHERE id=?').run(0.75, 0.15, 'memory-v3:42:1.5');
+  db.prepare('UPDATE ai_model_budgets SET estimated_usd=? WHERE id=?').run(0.2, 'memory-v3:42:other/model');
+  const v3Budget = cost.ensureV3CampaignBudget('42', 2);
+  assert.ok(close(v3Budget.spentUsd, 0.95));
+  assert.ok(close(v3Budget.committedUsd, 1.1));
+  const increased = cost.ensureV3CampaignBudget('42', 3);
+  assert.equal(v3Budget.id, increased.id);
+  assert.ok(close(increased.remainingUsd, 1.9));
+  assert.equal(cost.ensureV3CampaignBudget('42', 1).remainingUsd, 0);
   const assertBudgetAudit = (id) => {
     const cached = db.prepare(`SELECT calls,reported_usd,estimated_usd,reserved_usd,unknown_calls
       FROM ai_model_budgets WHERE id=?`).get(id);

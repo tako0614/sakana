@@ -240,7 +240,7 @@ export async function applyGovernanceSurfaceMigration(guild: Guild): Promise<Sur
   if (inspected.blockers.length) throw new Error(inspected.blockers.join(' / '));
   if (inspected.migration.status === 'running' && inspected.migration.detail?.phase === 'deleting') {
     for (const channel of [inspected.guide, inspected.gazette].filter((entry) => entry !== null)) {
-      if (channel.id === inspected.governance.procedure_channel_id) throw new Error('手続channelを旧channelとして削除しようとしました。');
+      if (channel.id === inspected.governance.procedure_channel_id || channel.id === inspected.governance.records_channel_id) throw new Error('手続channelを旧channelとして削除しようとしました。');
       await channel.delete(`${guild.name} governance: resume 4 surface migration`);
     }
     for (const channelId of [
@@ -301,7 +301,7 @@ export async function applyGovernanceSurfaceMigration(guild: Guild): Promise<Sur
     detail: { phase: 'deleting', classifications: inspected.counts, archivedMessages: allLegacyMessages.length }
   });
   for (const channel of [inspected.guide, inspected.gazette].filter((entry) => entry !== null)) {
-    if (channel.id === governance.procedure_channel_id) throw new Error('手続channelを旧channelとして削除しようとしました。');
+    if (channel.id === governance.procedure_channel_id || channel.id === governance.records_channel_id) throw new Error('手続channelを旧channelとして削除しようとしました。');
     await channel.delete(`${guild.name} governance: 4 surface migration`);
   }
   for (const message of allLegacyMessages) {

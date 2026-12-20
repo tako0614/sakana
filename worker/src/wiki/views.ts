@@ -187,7 +187,7 @@ const articleHref = (links: Links, path: string, params: Record<string, string |
 function tabs(data: ArticleData): SafeHtml {
   const { node, tab, links } = data;
   const item = (key: ArticleData['tab'], label: string, count: number | null) => html`<a href="${articleHref(links, node.path, key === 'article' ? {} : { tab: key })}"${tab === key ? raw(' aria-current="page"') : ''}>${label}${count !== null ? html`<span class="n">${number(count)}</span>` : ''}</a>`;
-  return html`<nav class="tabs" aria-label="表示">${item('article', '記事', null)}${item('timeline', '年表', node.episode_count)}${item('links', 'つながり', data.neighbors.length)}</nav>`;
+  return html`<nav class="tabs" aria-label="表示">${item('article', '記事', null)}${item('timeline', '年表', node.episode_count)}${data.neighbors.length ? item('links', 'つながり', data.neighbors.length) : ''}</nav>`;
 }
 
 function pager(base: (page: number) => string, page: number, total: number, perPage: number): SafeHtml {
@@ -219,6 +219,11 @@ function linksPanel(data: ArticleData): SafeHtml {
 
 export function articleView(data: ArticleData): Page {
   const { node, links } = data;
+  let sourceLinks: Array<{ paragraphOrd: number; sources: Array<{ messageId: string; channelId: string }> }> = [];
+  try {
+    const parsed: unknown = JSON.parse(node.source_links ?? '[]');
+    if (Array.isArray(parsed)) sourceLinks = parsed as typeof sourceLinks;
+  } catch { /* old rows have no paragraph links */ }
   const aliases = safeJsonArray(node.aliases);
   const numbering = numberCitations([node.body, node.pending], data.cited);
   const context = {
@@ -247,6 +252,10 @@ export function articleView(data: ArticleData): Page {
     const parts: SafeHtml[] = [];
     if (body) {
       parts.push(html`<div class="prose">${body.html}</div>`);
+      if (sourceLinks.length) {
+        parts.push(html`<details class="memo"><summary>段落の原文</summary><ol class="refs">${sourceLinks.map((part, index) => html`<li>¶${index + 1} ${part.sources.map((source) =>
+          html`<a href="https://discord.com/channels/${data.links.guild}/${source.channelId}/${source.messageId}">↗ 原文</a>`)}</li>`)}</ol></details>`);
+      }
       if (pending && node.pending_count > 0) {
         parts.push(html`<details class="memo"><summary>まだ本文に入っていない知識のメモ (${number(node.pending_count)} 件)</summary><div class="prose">${pending.html}</div></details>`);
       }
@@ -333,8 +342,8 @@ export function episodeView(data: EpisodeData): Page {
   <p class="meta"><time datetime="${fmtDate(ep.at_ms)}">${fmtDate(ep.at_ms)} ${fmtTime(ep.at_ms)}</time>${ep.kind ? html` · <span class="kind">${ep.kind}</span>` : ''}${ep.channel_name ? html` · #${ep.channel_name}` : ''} · <span title="重要度">${stars(ep.importance)}</span></p>
   <p>${ep.summary}</p>
   ${data.nodes.length ? html`<div class="chips"><span class="lbl">関わったページ</span>${data.nodes.map((node) => html`<a href="${links.wiki(node.path)}">${node.name}</a>`)}</div>` : ''}
-  ${highlights.length ? html`<section class="sec"><h2>決め台詞・印象的な発言</h2>${highlights.map((quote) => html`<blockquote class="quote"><p>${quote.content}</p><footer><span>${quote.author_name}</span><time>${fmtDate(quote.created_at)} ${fmtTime(quote.created_at)}</time><a href="${messageUrl(data.guildId, quote)}" rel="noopener noreferrer" target="_blank">Discord で開く ↗</a></footer></blockquote>`)}</section>` : ''}
-  ${evidence.length ? html`<section class="sec"><h2>根拠の発言</h2><ul class="evidence">${evidence.map((quote) => html`<li><a href="${messageUrl(data.guildId, quote)}" rel="noopener noreferrer" target="_blank">${fmtTime(quote.created_at)} ↗</a><span class="who">${quote.author_name}</span><span class="text">${quote.content}</span></li>`)}</ul></section>` : ''}
+  ${highlights.length ? html`<section class="sec"><h2>決め台詞・印象的な発言</h2>${highlights.map((quote) => html`<blockquote class="quote"><p>${quote.content}</p><footer><span title="${quote.author_id ? `Discord ID ${quote.author_id}` : ''}">${quote.author_name}</span>${quote.channel_name ? html`<span>#${quote.channel_name}</span>` : ''}<time>${fmtDate(quote.created_at)} ${fmtTime(quote.created_at)}</time><a href="${messageUrl(data.guildId, quote)}" rel="noopener noreferrer" target="_blank">Discord で開く ↗</a></footer></blockquote>`)}</section>` : ''}
+  ${evidence.length ? html`<section class="sec"><h2>根拠の発言</h2><ul class="evidence">${evidence.map((quote) => html`<li><a href="${messageUrl(data.guildId, quote)}" rel="noopener noreferrer" target="_blank">${fmtTime(quote.created_at)} ↗</a><span class="who" title="${quote.author_id ? `Discord ID ${quote.author_id}` : ''}">${quote.author_name}</span>${quote.channel_name ? html`<span>#${quote.channel_name}</span>` : ''}<span class="text">${quote.content}</span></li>`)}</ul></section>` : ''}
   ${ep.hidden_quotes > 0 ? html`<p class="empty" style="font-size:.85rem">見られるチャンネルが限られている発言 ${number(ep.hidden_quotes)} 件は、ここには載せていません。</p>` : ''}
   ${data.before.length || data.after.length ? html`<section class="sec"><h2>この出来事の前後</h2><div class="flow">
     ${data.before.length ? html`<div><h3>前の出来事 (きっかけ・前振り)</h3><ul class="eps">${data.before.map((row) => episodeItem(row, links, { channel: false }))}</ul></div>` : ''}

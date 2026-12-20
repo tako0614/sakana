@@ -1,0 +1,778 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Sakana 自律統治 v1.1｜全体図と操作例</title>
+<style>
+*{box-sizing:border-box}
+:root{font:16px/1.65 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;color:#163735;background:#f4f6f1;--ink:#103f39;--green:#006959;--rule:#d4dfd9;--soft:#e8f4ee;--muted:#4b6661;--rust:#9c401e}
+body{margin:0}
+main{max-width:850px;margin:auto;padding:26px 22px 38px}
+header{border-top:4px solid var(--green);padding-top:13px;margin-bottom:20px}
+header>div,.row,.spread{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header>div,.spread{justify-content:space-between}
+small,footer,.muted,.tip{font-size:.86rem;color:var(--muted)}
+header b{font-size:.79rem;letter-spacing:.12em;color:var(--green)}
+h1,h2,h3,p{margin:0}
+h1{line-height:1.4;letter-spacing:-.035em;font-size:clamp(1.55rem,5vw,2.15rem);margin:9px 0}
+h2{font-size:1.17rem;line-height:1.45;margin:5px 0 9px}
+h3,legend{font-size:1rem;font-weight:680;margin:0;padding:0}
+section{background:#fff;border:1px solid var(--rule);border-radius:18px;margin-bottom:15px;padding:21px 24px}
+button,input,select,textarea{font:inherit;color:inherit;font-variant-numeric:tabular-nums}
+button,select{background:#fff;cursor:pointer;border:1px solid #92ada2;border-radius:10px;min-height:43px;padding:7px 14px}
+button:hover:not(:disabled),select:hover{background:var(--soft)}
+button:disabled,input:disabled{opacity:.55;cursor:default}
+textarea{display:block;resize:vertical;width:100%;min-height:78px;border:1px solid #92ada2;border-radius:8px;padding:9px;margin-top:5px}
+:focus-visible{outline:3px solid #087ab0;outline-offset:3px}
+[hidden]{display:none!important}
+.kicker{font-weight:650;letter-spacing:.035em;font-size:.82rem;color:var(--green)}
+.pill{display:inline-flex;align-items:center;background:var(--soft);color:var(--green);font-size:.82rem;border-radius:20px;padding:3px 10px;font-weight:650}
+.box{padding:15px 17px;background:#eef6f0;border-radius:11px;margin:16px 0}
+.box[data-state=veto]{background:#fff2e9}
+.box[data-state=hold]{background:#f1f3f3}
+#headline{font-size:1.26rem;line-height:1.45;color:var(--green);font-weight:750}
+[data-state=veto] #headline{color:var(--rust)}
+[data-state=hold] #headline{color:var(--muted)}
+#note{margin-top:5px;font-size:.9rem}
+.tally{display:flex;flex-wrap:wrap;gap:8px 23px;margin-top:11px;font-size:.93rem}
+.tally b{font-size:1.12rem;margin-left:5px;font-variant-numeric:tabular-nums}
+.tally span:before{display:inline-block;content:"";width:9px;height:9px;background:#778a87;border-radius:3px;margin-right:5px}
+.tally .yes:before,#barYes{background:#007864}
+.tally .no:before,#barNo{background:#c96934}
+#bar{margin-top:6px;display:flex;background:#d9e3de;overflow:hidden;border-radius:4px;height:10px;position:relative}
+#bar.active:after{position:absolute;content:"";left:50%;height:100%;border-left:2px solid white;box-shadow:-1px 0 #27413d}
+fieldset{border:0;padding:0;margin:0;min-width:0}
+.switch{display:inline-flex;border-radius:10px;border:1px solid var(--rule);padding:3px;gap:3px;background:#f4f7f4;max-width:100%}
+.switch button{border:0;background:transparent;font-size:.9rem;min-height:38px;padding:6px 12px;border-radius:7px;font-weight:650}
+.switch button[aria-pressed=true],.choices button[aria-pressed=true]{background:var(--ink);color:white}
+.switch button[aria-pressed=true]:hover,.choices button[aria-pressed=true]:hover{background:var(--ink)}
+#against[aria-pressed=true]{background:var(--rust)}
+.choices{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:13px 0 8px}
+.choices button{font-weight:680}
+#personalNote{font-size:.88rem;color:var(--muted)}
+#generalPanel{margin-top:12px;padding:12px;background:#f5f7f5;border-radius:10px;font-size:.91rem}
+details{border-top:1px solid var(--rule);margin-top:15px;padding-top:13px}
+summary{cursor:pointer;font-weight:650;font-size:.94rem}
+details p{margin:7px 0;font-size:.89rem}
+select{max-width:100%;font-size:.91rem}
+.presets{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 8px}
+.presets button{padding:6px 11px;font-size:.87rem;min-height:39px}
+.counts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:12px 0 15px}
+.counts label{min-width:0;font-size:.9rem;font-weight:650}
+input[type=number]{min-width:0;padding:7px 9px;width:100%;font-size:1rem;background:#fbfcfa;border:1px solid #9aafa8;border-radius:8px;margin-top:4px}
+footer{padding:0 4px}
+@media(max-width:550px){main{padding:16px 12px}section{padding:16px 14px}header>div{gap:5px}h2{font-size:1.05rem}.box{padding:13px}.switch{width:100%}.switch button{flex:1;padding:6px 5px}.tally{gap:6px 13px}.choices button{padding:7px 3px}.counts{gap:7px}.spread{gap:6px}.spread select{width:100%}.presets button{padding:6px 9px}.tip{font-size:.82rem}}
+
+.views,.steps{display:flex;flex-wrap:wrap;gap:7px}
+.views{margin-bottom:15px}
+.views button{flex:1 0 auto;font-size:.94rem}
+.views button[aria-pressed=true],button.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+button.primary{margin:12px 0 5px;font-weight:650}
+button.primary:hover:not(:disabled){background:var(--green)}
+.field{display:block;margin:15px 0 5px;font-weight:650}
+#scenario,#target,#draftOrigin,#historyRecord{width:100%}
+#historyTitle,#draftTitle{scroll-margin-top:16px}
+.history p+p{margin-top:10px}
+.case p strong{color:var(--green);margin-right:.6rem}
+#historyRecord{margin:6px 0 8px}
+#recordTitle{margin:3px 0 7px}
+#recordResult{min-height:10rem}
+#recordResult p{font-size:.93rem;margin:6px 0}
+#recordResult .tip{font-size:.86rem}
+#recordNext{border-color:var(--green);color:var(--green)}
+#draftHeading{font-size:1.15rem;color:var(--green)}
+[data-state=veto] #draftHeading{color:var(--rust)}
+[data-state=hold] #draftHeading{color:var(--muted)}
+#draftNote{font-size:.93rem;margin-top:4px}
+#elapsed,#ideaAge{width:100%;margin:14px 0;accent-color:var(--green)}
+#elapsedLabel{font-weight:680;font-variant-numeric:tabular-nums}
+.steps{justify-content:space-between}
+.steps button{flex-grow:1;font-size:.86rem;padding:6px 8px}
+.tip,.standalone{margin-top:9px}
+.standalone{font-size:.91rem;color:var(--muted);margin-bottom:12px}
+.case{padding:13px 15px;background:#f5f7f5;border-radius:10px;margin:12px 0}
+.case p{margin-top:5px;font-size:.92rem}
+.history{border-left:3px solid #b9cec4;padding-left:13px;margin:10px 0}
+
+.quota{font-variant-numeric:tabular-nums;font-weight:700;color:var(--green)}
+@media(max-width:525px){.views button{flex:1 1 44%;font-size:.9rem;padding:6px 4px}.steps button{padding:4px 6px;font-size:.79rem}select{padding:7px 8px;font-size:.86rem}}
+.views{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+.views button{padding:7px 4px;font-size:.88rem}
+.views button:first-child{grid-column:span 2}
+.overview{padding:22px 24px}
+.overview h2{font-size:1.33rem;letter-spacing:-.02em}
+.overview h3{margin:0 0 4px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin:16px 0 0;border-top:1px solid var(--rule);padding-top:14px;gap:8px}
+.metrics span{display:block;color:var(--muted);font-size:.83rem}
+.metrics strong{display:block;color:var(--ink);font-size:1.04rem}
+.routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:stretch;margin:15px 0}
+.route{display:flex;flex-direction:column;border:1px solid var(--rule);border-radius:15px;padding:18px;background:#fff}
+.route ol{list-style:none;padding:0;margin:14px 0;counter-reset:route}
+.route li{position:relative;padding:0 0 18px 36px;counter-increment:route;font-size:.88rem}
+.route li:last-child{padding-bottom:0}
+.route li>strong{display:block;font-size:.96rem}
+.route li:before{content:counter(route);position:absolute;top:0;left:0;border-radius:50%;width:25px;height:25px;display:grid;place-items:center;background:#dff3e9;color:#005b46;font-size:.79rem;font-weight:720}
+.route li:not(:last-child):after{content:"";position:absolute;left:12px;top:29px;bottom:4px;border-left:1px solid #a2c8b8}
+.route.right li:before{background:#faeddf;color:#8c411d}
+.route.right li:not(:last-child):after{border-left-color:#d3b189}
+.route button{margin-top:auto;font-size:.92rem}
+.ruleline{padding:11px 14px;background:#f4f6f1;border-radius:10px;line-height:1.65;font-size:.91rem}
+.legal{color:var(--rust)}
+#caseExample{width:100%}
+#caseDecision{font-size:1.09rem;margin:2px 0 6px}
+#caseDetail p{font-size:.94rem;margin:8px 0}
+#caseDetail .tip{font-size:.86rem}
+#caseDetail[data-state=veto] h3{color:var(--rust)}
+@media(max-width:650px){.routes{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.views{grid-template-columns:repeat(2,minmax(0,1fr))}.overview{padding:16px 14px}.route{padding:14px}.views button{font-size:.87rem}}
+@media print{body{background:white;font-size:11pt}main{padding:0;max-width:none}.views,button,footer{display:none}.route,section{break-inside:avoid}.routes{grid-template-columns:repeat(2,1fr)}.route li{padding-bottom:9px}.metrics{grid-template-columns:repeat(4,1fr)}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><b>SAKANA ／ 自律統治 v1.1</b><small>2026.12.13　設計モック・ローカル統合中・未配備</small></div>
+<h1>ルールができるまでと、判断を争う方法</h1>
+<p>毎日の立法はAI議会が進めます。人の意見や会話は任意で、参加しなくても審議は進みます。判断には異議を申し立てられます。</p>
+</header>
+<nav class="views" aria-label="試す場面">
+<button id="showOverview" aria-pressed="true" aria-controls="overviewPane">全体の流れ</button>
+<button id="showDraft" aria-pressed="false" aria-controls="draftPane">検討中の事案</button>
+<button id="showIdea" aria-pressed="false" aria-controls="ideaPane">困りごとを伝える</button>
+<button id="showHistory" aria-pressed="false" aria-controls="historyPane">過去の記録</button>
+<button id="showReview" aria-pressed="false" aria-controls="reviewPane">違憲審査</button>
+<button id="showVote" aria-pressed="false" aria-controls="votePane">投票の試算</button>
+<button id="showCourt" aria-pressed="false" aria-controls="courtPane">通報と裁判</button>
+</nav>
+<div id="overviewPane">
+<section class="overview" aria-labelledby="overviewTitle">
+<div class="spread"><span class="kicker">憲法が定める範囲で運営</span><span class="pill">人の参加は任意</span></div>
+<h2 id="overviewTitle">普通に話しているだけで大丈夫です</h2>
+<p>AI議会は意見がなくても毎日点検します。課題がなければ、法律を作らずに終わります。批判や冗談、少数意見だけで処分することはできません。</p>
+<div class="metrics">
+<div><span>国会の開会</span><strong>毎朝 9時</strong></div>
+<div><span>意見の受付</span><strong>公開後 24時間</strong></div>
+<div><span>通常審議</span><strong>最長 48時間</strong></div>
+<div><span>対象者の採決</span><strong>別に 12時間</strong></div>
+</div>
+<p class="tip">時刻は日本時間。意見と審議の期限は各事案の公示から数えます。投票対象者の名簿が不成立の場合や受付に障害がある場合は採決を保留します。</p>
+</section>
+<div class="routes">
+<article class="route" aria-labelledby="routeLaw">
+<span class="kicker">01　議会フォーラム → 投票・案内</span>
+<h2 id="routeLaw">ルールが変わるまで</h2>
+<ol>
+<li><strong>事案を見つける</strong>最近7日の出来事、現行法、過去の判断をAI議会が点検。人の新しい相談スレッドは直近24時間に3件まで。</li>
+<li><strong>フォーラムで話す</strong>同じスレッドで何度でも返信できます。締切後も会話は続き、期限までの意見だけが審議の参考になります。</li>
+<li><strong>対応を比べる</strong>現状維持・案内・改正・新設を検討し、事案がなければ何もしない理由を記録します。</li>
+<li><strong>必要なら一案ずつ採決</strong>サーバーが対象範囲を選択。observer限定は反対多数で拒否し、全体投票は既存の成立条件とtrusted特別有権者の拒否条件を使います。</li>
+<li><strong>成立・公布・施行</strong>新法が適用できる時点を記録。改正前の出来事は当時の法律で判断します。</li>
+</ol>
+<button type="button" id="walkLaw">意見締切後の例を見る</button>
+</article>
+<article class="route right" aria-labelledby="routeCase">
+<span class="kicker legal">02　通報 → 裁判所フォーラム</span>
+<h2 id="routeCase">事件を調べ、誤りを正すまで</h2>
+<ol>
+<li><strong>@通報で受付</strong>自動検知は法律に明記した場合だけ。通報件数で違反を決めません。</li>
+<li><strong>当時の法と事実を検証する</strong>各席が原文と反証を独立に確認。必要な事実を認定できなければ処罰しません。</li>
+<li><strong>答弁と審理を保障する</strong>根拠・証拠と理由を示し、本人が反論できます。即時の限定的な処分にも法定の審査が必要です。</li>
+<li><strong>登録済みのロールだけを扱う</strong>逮捕は審理を守る保全。期限付きの刑務所、明示の法律と裁判を要する終身刑とは区別します。</li>
+<li><strong>異議・控訴・取消と復旧</strong>制限中でも争えます。取消や期限切れの後に、該当ロールを解除できたか確認します。</li>
+</ol>
+<button type="button" id="walkCourt">事件の分岐を試す</button>
+</article>
+</div>
+<section aria-labelledby="rightsTitle">
+<h2 id="rightsTitle">二つの流れをつなぐ違憲審査</h2>
+<p>法律・判決・処分・行政行為を対象に、誰でも議会フォーラムから申し立てられます。独立した裁判所が同じスレッドで扱い、違憲なら該当部分の執行を止めて救済します。</p>
+<div class="steps" style="margin-top:12px"><button type="button" id="walkReview">違憲審査の窓口</button><button type="button" id="walkHistory">旧法・控訴・改正を追う</button></div>
+<details><summary>改憲や制度修復には人間の賛成が必要です</summary>
+<p>改憲には3席以上の独立したAI採決席の3分の2以上と、人間の公開投票の有効な賛否票の3分の2以上の賛成が必要です。制度修復も人間の賛成を必要とし、復旧まで新たな処罰と執行を止めます。</p>
+<p>今ある制度を変更する法案は、その時点で有効な手続で決めます。変更後のルールを先に使って自分自身を可決することはできません。</p></details>
+<details><summary>AIとプログラムはどう分担する？</summary>
+<p>AIは読取り専用の資料を調べ、根拠を示して判断します。Discordは受付と表示を担当します。プログラムはSQLiteに残した法令の版、判断、票、期限、権限を再検査します。</p>
+<p>処分は登録済みロールの付与・解除と、成立法で指定した機能の制限に限ります。ほかのロールや機能は維持し、解除の監視はAIの応答を待ちません。</p>
+<p>実装済みの履歴検索はローカル検査まで。ここにある議会・裁判・執行はv1.1の設計と操作例です。</p>
+</details>
+</section>
+</div>
+<div id="courtPane" hidden>
+<section aria-labelledby="courtTitle">
+<div class="spread"><span class="kicker">裁判所フォーラム　／　架空の事件</span><span class="pill">証拠と手続の確認</span></div>
+<h2 id="courtTitle" tabindex="-1">同じ通報でも、何が違えば結論が変わる？</h2>
+<p>連続投稿の通報を受けた場面を例に、適用時点、証拠、保全、控訴を確認します。</p>
+<label class="field" for="caseExample">記録から分かったこと</label>
+<select id="caseExample">
+<option value="report">通報が何件も届いた</option>
+<option value="before">新しい法律の施行前の投稿だった</option>
+<option value="proof">引用しかなく、発言者を確認できない</option>
+<option value="custody">証拠を開示し、答弁を受け付けている</option>
+<option value="judgment">控訴審まで終わり、有期の刑務所が選ばれた</option>
+<option value="life">永久の終身刑について恩赦が提案された</option>
+<option value="appeal">控訴で元の判決が取り消された</option>
+<option value="outage">期限が来てもロールを解除できない</option>
+</select>
+<div class="box" id="caseDetail" role="status" aria-live="polite" aria-atomic="true">
+<h3 id="caseDecision"></h3><p id="caseBasis"></p><p class="tip" id="caseNext"></p>
+</div>
+<p class="ruleline">本人に法令閲覧・反論・証拠提出・不服申立ての手段を残します。憲法違反の疑いがあれば、議会フォーラムから裁判所に審査を求められます。</p>
+<details><summary>日常の処分例を見る</summary>
+<p>戒告は記録による注意で、権限を変えません。機能制限は、成立法に登録された対象チャンネル・機能・期間だけに適用します。既存のロール、閲覧、ほかの場所での会話、裁判や議会への参加は保ちます。</p>
+<ul>
+<li>添付ファイルの送信だけを、法定期間止める。</li>
+<li>スレッドやフォーラム投稿の新規作成だけを止める。</li>
+<li>画面共有・配信だけを止める。</li>
+<li>サウンドボードだけを止める。</li>
+<li>ボイスメッセージの送信だけを止める。</li>
+<li>招待の作成だけを止める。</li>
+</ul>
+<p>執行猶予は、同じ機能・同じ期間の制限を猶予中は適用しません。猶予中に同じ要件の新たな行為があり、別件の判決で同じ制限が選ばれたときだけ取消しを検討し、期間満了で失効します。</p>
+</details>
+<details><summary>保全と重大処分の例を見る</summary>
+<p>保全（逮捕）は有罪の処分ではありません。初回の証拠開示と答弁通知の後、事件への具体的な妨害を3席すべてが確認し、より軽い手段では足りない場合だけ、対象チャンネルの投稿を一時保全します。最長24時間かつ答弁期限までです。本人の異議、答弁の完了、または期限の到来で終了し、確認した実時間は同じ事件の有期刑から差し引きます。</p>
+<p>承認数0の有期刑・終身刑では、一審・控訴審・上告審の全席が同じ処分に一致した場合だけ、人の承認なしで執行します。本人の申立てがなくても期限後に次の審級へ進みます。</p>
+<p>以下は承認数2を定めた法律の例です。刑務所は、警察の送致後、一審・控訴審それぞれの全席が同じ重大処分を認め、上訴手続が終わってから検討します。当事者以外のtrusted人間2名の承認が必要で、人間1名でも拒否するか期限が切れれば執行しません。通常法のobserver投票はこの承認の代わりになりません。</p>
+<p>新しい終身刑には組織法A3と処罰法の明文、三審の全席一致が必要です。指定チャンネルの投稿制限は永久で、定期審査を行いません。旧法で審査期間を定めた場合は、各期末に全席が必要性を確認できなければ解除します。</p>
+<p>執行中の永久の終身刑には、observer、DiscordのAdministrator権限を持つ人またはサーバー所有者が <code>/pardon</code> で個別の恩赦を提案できます。提案時のobserverのうち2人が同意すれば即成立します。提案者がobserverなら1人目に数えます。24時間で2人に届かなければ失効します。裁判所による無効判断は別に扱います。</p>
+</details>
+<div class="steps" style="margin-top:14px"><button type="button" id="caseToReview">判決への違憲審査を見る</button><button type="button" id="caseToHistory">控訴審の例を見る</button></div>
+</section>
+</div>
+<div id="draftPane" hidden>
+<section aria-labelledby="draftTitle">
+<div class="spread"><span class="kicker">議会フォーラム　／　事案 08</span><span class="pill" id="phase">調査中</span></div>
+<h2 id="draftTitle" tabindex="-1">ルールの変更日が見つけにくい</h2>
+<div class="case">
+<p><strong>直近7日の出来事</strong>新しい参加者が、先週のルール変更日を見つけられず旧ルールを参照しました。</p>
+<p><strong>既存法・過去の判断</strong>告知法は原文公開を定めています。過去の審議では掲載場所が分かりにくい問題が確認されています。</p>
+<p><strong>対応の比較</strong>新しい規制が必要かを選んでください。ここで選ぶのは検討例で、法案や票は作られません。</p>
+<label class="field" for="dailyOption">AI議会が比較する対応</label>
+<select id="dailyOption"><option value="maintain">現状維持</option><option value="guide">既存法の案内を改善</option><option value="amend" selected>既存法を改正</option><option value="new">新しい法を設ける</option><option value="none">対象となる事案なし</option></select>
+<p class="tip" id="dailyResult" role="status"></p>
+</div>
+<button id="relatedHistory">関連する審議と法律を見る</button>
+<div class="box" id="draftResult" role="status" aria-live="polite" aria-atomic="true">
+<h3 id="draftHeading">AI議会が調査中です</h3>
+<p id="draftNote"></p>
+</div>
+<div id="replyBox">
+<label for="reply"><strong>スレッドに返信</strong>　任意・何度でも</label>
+<textarea id="reply" rows="2" maxlength="500" placeholder="例　案内があれば助かる。前の判断も参照してほしい"></textarea>
+<button class="primary" id="tryReply">返信する</button>
+<p class="tip">普通の話し合いとして返信できます。24時間後も会話は続きますが、締切後の返信は今回の判断の参考資料に加わりません。</p>
+</div>
+<div class="case" aria-live="polite"><strong>スレッドの会話</strong><p id="threadLog">運営や法案への賛否を集計する場所ではありません。</p></div>
+<p id="replyStatus" class="tip" role="status"></p>
+<p class="tip" id="archiveNote" hidden>この事案の検討は終了しました。判断理由を後から読めます。</p>
+</section>
+<section aria-labelledby="timeTitle">
+<div class="spread"><h2 id="timeTitle">時間を進めてみる</h2><span class="muted">v1の通常審議</span></div>
+<label class="field" for="draftOrigin">この事案を最初に見つけたのは</label>
+<select id="draftOrigin"><option value="ai">AI議会が公開記録から発見</option><option value="human">メンバーが議会に投稿</option></select>
+<p class="tip" id="originNote" role="status"></p>
+<div class="spread"><label for="elapsed">初回公開からの時間</label><output id="elapsedLabel" for="elapsed">12時間</output></div>
+<input id="elapsed" type="range" value="12" min="0" max="60" step="1">
+<div class="steps">
+<button id="hour0">公開</button>
+<button id="hour24">24時間で締切</button>
+<button id="hour48">48時間の上限</button>
+</div>
+<label class="field" for="scenario">AIの調査・判断の例</label>
+<select id="scenario">
+<option value="approved">36時間後にAI採択・独立審査を通過</option>
+<option value="invalid">8時間後に前提の誤りを確認</option>
+<option value="repairable">修正できる問題を確認し、AIが改稿</option>
+<option value="unresolved">48時間までに審議がまとまらない</option>
+<option value="interrupted">意見締切後に審査が停止</option>
+</select>
+<p class="tip">意見がなくても調査を続けます。通常は48時間以内に結論を出し、未決なら今回は見送ります。受付や審査が止まったときは復旧を待ちます。</p>
+</section>
+</div>
+<div id="historyPane" hidden>
+<section aria-labelledby="historyTitle">
+<div class="spread"><span class="kicker">公開記録　／　告知法</span><span class="pill">架空の例</span></div>
+<h2 id="historyTitle" tabindex="-1">以前の審議と判例をたどる</h2>
+<p class="muted">この例では2026年6月1日に法律が変わりました。5月の事件に適用した法律と、今のルールを比べられます。</p>
+<label class="field" for="historyRecord">参照する記録</label>
+<select id="historyRecord">
+<option value="old">4月1日　当時の法律</option>
+<option value="trial">5月10日　第一審</option>
+<option value="appeal">5月15日　控訴審</option>
+<option value="debate">5月22日　改正の審議</option>
+<option value="current">6月1日　現行の法律</option>
+</select>
+<div class="box" id="recordResult" role="status" aria-live="polite" aria-atomic="true">
+<h3 id="recordTitle"></h3>
+<p id="recordText"></p>
+<p class="tip" id="recordSource"></p>
+</div>
+<div class="steps"><button id="recordPrev">前の記録</button><button id="recordNext">次の記録</button></div>
+<div class="history"><p><strong>5月の行為に6月の新しい義務は適用しません。</strong></p>
+<p>第一審の結論は控訴で取り消されています。現行法では原文の公開先を統一し、さらに施行日の案内もまとめるかを事案08で検討しています。</p></div>
+<button type="button" id="historyToDraft">検討中の事案 08 に戻る</button>
+<p class="tip">この画面は架空の記録を使います。実際の法令・裁判記録への接続はありません。</p>
+</section>
+</div>
+<div id="ideaPane" hidden>
+<section aria-labelledby="ideaTitle">
+<span class="kicker">議会フォーラム　／　全員が利用可能</span>
+<h2 id="ideaTitle">新しい相談スレッドを立てる</h2>
+<p>普段の言葉で、一つ困っていることを書いてください。条文を書く必要はありません。</p>
+<label class="field" for="idea">議会への意見</label>
+<textarea id="idea" rows="3" maxlength="500" placeholder="例　いつルールが変わったか分かりやすくしてほしい"></textarea>
+<button class="primary" id="tryIdea">受付を試す</button>
+<div class="box" id="ideaResult" role="status">AI議会が同じ問題をまとめ、日々の点検と同じ基準で検討します。</div>
+<div class="spread"><label class="field" for="ideaAge">想定する経過時間</label><output id="ideaAgeLabel" for="ideaAge">0時間後</output></div>
+<input id="ideaAge" type="range" min="0" max="48" value="0" step="1">
+<p class="tip">直近24時間に <span class="quota" id="ideaQuota">0 / 3件</span>　<span id="ideaHint"></span></p>
+<div class="steps"><button id="quotaExample">すでに3件送った例</button><button id="quotaReset">最初から試す</button></div>
+<p class="tip">このサーバーでは新しい相談スレッドを本人ごとに直近24時間3件まで作れます。AI議会は全ての相談を共通の審査基準で整理します。既存スレッドへの返信、通報、答弁、控訴、違憲審査、投票には使いません。</p>
+<p class="tip">賛同数を集める必要はありません。起案や改正の判断はAI議会が行い、会話や反応を票に数えません。</p>
+</section>
+</div>
+<div id="reviewPane" hidden>
+<section aria-labelledby="reviewTitle">
+<span class="kicker">議会フォーラム　／　全員が利用可能</span>
+<h2 id="reviewTitle">憲法に反しているか確かめたい</h2>
+<p>議会フォーラムの同じスレッドで手続の経過と結果を確認できます。</p>
+<label class="field" for="target">対象の例</label>
+<select id="target">
+<option value="law">成立済みの法律</option>
+<option value="judgment">判決</option>
+<option value="sanction">処分</option>
+<option value="act">行政行為</option>
+<option value="draft">成立前の案</option>
+</select>
+<label class="field" for="reason">気になっている点</label>
+<textarea id="reason" rows="3" maxlength="500" placeholder="例　特定の人にだけ不利な扱いになっていると思う"></textarea>
+<button class="primary" id="tryReview">申立ての受付を試す</button>
+<div class="box" id="reviewResult" role="status"></div>
+<p class="tip">ここでは架空の対象で試します。実際の申立てでは対象のリンクや番号で特定します。個人情報や証拠の原文は入力しないでください。</p>
+</section>
+</div>
+<div id="votePane" hidden>
+<p class="standalone">AI採択と独立審査を経た通常法の投票例です。observer方式では専用observerロールの反対多数だけが拒否条件です。全体投票では既存の賛成率・定足数に加え、別の制度であるtrusted法定特別有権者の拒否条件を使います。</p>
+<section aria-labelledby="bill">
+<div class="spread"><span class="kicker">設計モック　／　議事録の公開方法</span><span class="pill">AI採択・独立審査の例</span></div>
+<p class="tip">この画面は操作例です。現在公開されているカードや実サーバーの投票画面とは連動していません。</p>
+<h2 id="bill">法令の変更日を分かりやすく案内する</h2>
+<p class="muted">このサーバーの設定で投票対象を切り替える例です。投票開始後は設定を変更できません。</p>
+<label class="field" for="voterScope">このサーバーの通常法の投票対象</label>
+<select id="voterScope"><option value="observer">専用observerロール</option><option value="all">サーバーの全メンバー</option></select>
+<p id="scopeNote" class="tip" role="status"></p>
+<div id="observerRules" class="ruleline" hidden>専用observer方式：登録済みobserverロールを持つ人間だけが投票できます。受付開始から最低12時間投票できます。全員が投票しても早期終了しません。公示反映の猶予は最大5分です。猶予を超える遅延や不完全・空の名簿があれば保留します。反対多数だけが拒否です。無投票・同数・棄権のみは拒否なしで、人間の賛成とは記録しません。</div>
+<div id="allRules" class="ruleline" hidden>全体投票の既存条件：対象は人間の有権者で、botは含みません。賛成率は賛否票の50%を超えること、投票数（棄権を含む）は有権者の25%以上かつ2票以上。さらに別制度のtrusted法定特別有権者の反対票が、その有効賛否票の3分の2以上なら拒否します。12時間の投票期間。全員の投票が終われば既存法に従って早期開票できます。無投票・同数・定足数不足では成立しません。</div>
+<button type="button" id="startVoting">この設定で投票を開始</button>
+<div class="box" id="result" role="status" aria-live="polite" aria-atomic="true">
+<div id="headline">締切時の見込み</div>
+<p id="note"></p>
+<div id="numbers">
+<div class="tally"><span class="yes">賛成<b id="yesCount">0</b></span><span class="no">反対<b id="noCount">0</b></span><span>棄権<b id="abstainCount">0</b></span></div>
+<div id="bar" aria-hidden="true"><div id="barYes"></div><div id="barNo"></div></div>
+</div>
+</div>
+<div class="spread">
+<h3>操作する人を切り替える</h3>
+<div class="switch" role="group" aria-label="操作する人">
+<button id="observerView" aria-pressed="true">observer有資格者</button>
+<button id="generalView" aria-pressed="false">一般メンバー</button>
+</div>
+</div>
+<div id="observerPanel">
+<p id="specialElectorNote" class="tip"></p>
+<div class="choices" role="group" aria-label="選択中の特別有権者の投票">
+<button id="support" aria-pressed="false">賛成</button>
+<button id="against" aria-pressed="false">反対</button>
+<button id="abstain" aria-pressed="false">棄権</button>
+</div>
+<p id="personalNote" aria-live="polite"></p>
+</div>
+<div id="generalPanel" hidden>このサーバーの設定では、全メンバーが投票対象です。議会フォーラムの返信や賛同数は票に加わりません。</div>
+</section>
+<section aria-labelledby="cases">
+<h2 id="cases">別の条件を試す</h2>
+<div class="presets" role="group" aria-label="試算例">
+<button data-example="0">無投票</button>
+<button data-example="1">棄権のみ</button>
+<button data-example="2">同数</button>
+<button data-example="3">賛成3・反対2</button>
+<button data-example="4">賛成2・反対3</button>
+<button data-example="5">反対1票だけ</button>
+</div>
+<p class="tip">例を選ぶと、選択した対象範囲の締切時集計を表示します。全体投票のtrusted特別有権者は、専用observerロールとは別の既存資格です。名簿が足りないときは無投票にせず保留します。対象設定は投票開始後に変更できません。</p>
+<fieldset>
+<legend>ほかの投票対象者の票</legend>
+<div class="counts">
+<label>賛成<input type="number" id="oy" value="0" min="0" step="1" required></label>
+<label>反対<input type="number" id="on" value="0" min="0" step="1" required></label>
+<label>棄権<input type="number" id="oa" value="0" min="0" step="1" required></label>
+</div>
+<div id="allCounts" class="counts" hidden>
+<label>全体の有権者数<input type="number" id="electorateSize" value="8" min="0" step="1" required></label>
+<label>trusted特別有権者の有効賛否票<input type="number" id="trustedSize" value="0" min="0" step="1" required></label>
+<label>trusted特別有権者の反対票<input type="number" id="trustedAgainst" value="0" min="0" step="1" required></label>
+</div>
+</fieldset>
+<div class="spread">
+<label for="availability">受付状態</label>
+<select id="availability">
+<option value="ready">投票機会を確保</option>
+<option value="interrupted">投票の受付に障害</option>
+<option value="missing">投票対象または必要な特別有権者の名簿が未確定</option>
+<option value="empty">専用observerロールの有権者が0人</option>
+<option value="publication-delayed">observerカードの公示反映が5分を超えて遅延</option>
+</select>
+</div>
+</section>
+</div>
+<noscript>試算にはJavaScriptを有効にしてください。</noscript>
+<footer>自律統治 v1.1 の動作を示す架空の設計例です。入力は外部へ送信されず、実際の投票・申立て・AI処理は行われません。</footer>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const panes = ['overview','draft','idea','history','review','vote','court'];
+function openPane(next) {
+  for (const id of panes) {
+    el(id+'Pane').hidden = id!==next;
+    el('show'+id[0].toUpperCase()+id.slice(1)).setAttribute('aria-pressed',String(id===next));
+  }
+}
+for (const id of panes) el('show'+id[0].toUpperCase()+id.slice(1)).addEventListener('click',()=>openPane(id));
+
+// These examples replay hypothetical events. Only the design's statutory
+// procedure could authorize a real decision. No text is sent or stored.
+function draftPhase(hour,scenario) {
+  if (!Number.isFinite(hour) || hour<0 ||
+      !['invalid','interrupted','approved','repairable','unresolved'].includes(scenario))
+    return ['hold','手続未完了','状態の確認が必要です','公開や審査の記録を確認します。'];
+  if (scenario==='invalid' && hour>=8)
+    return ['stopped','打切り・記録のみ','8時間後に打切り','現行法に同じ義務があり、案内が既に届いていることも確認しました。AI議会は新法が不要と判断し、必要票を満たして審議を終了しました。'];
+  if (hour<24)
+    return ['open','調査中','AI議会が調査中です',
+       '公開と同時に現行法と過去の審議を調べ、必要なら起案します。意見はあと'+(24-hour)+'時間、任意で添えられます。'];
+  if (scenario==='interrupted')
+    return ['hold','手続未完了','審査の復旧待ち','締切後に審査を続けられなくなりました。採択・否決・打切りは確定せず、記録から再試行します。'];
+  if (hour>=36 && (scenario==='approved' || scenario==='repairable'))
+    return ['ready','採択・独立審査済み','36時間後に採決の準備へ',
+      (scenario==='repairable'?'見落とされやすい施行日の表示をAIが修正しました。':'意見の有無にかかわらずAIが必要性を確認しました。')+
+      '最終版はAI採択と独立審査を通過しました。observerの投票期間は別に設けます。'];
+  if (hour>=48)
+    return ['expired','審議未了・記録のみ','48時間で今回は見送り','審議がまとまらなかったため、この回を終了します。未決のまま採決へ送ることはありません。'];
+  return ['considering','判断中','最終判断まであと'+(48-hour)+'時間',
+    scenario==='repairable'?'施行日の見落としを防ぐため、AIが表示方法を見直しています。修正できるため打ち切りません。':
+    'AIが期限内の意見と根拠を検討しています。意見が0件でも調査と判断は進みます。'];
+}
+
+function dailyComparison() {
+  const option=el('dailyOption').value;
+  const copy={
+    maintain:'現状維持を比較中。既存法と過去判断で問題が解消しているなら、変更しない理由を記録します。',
+    guide:'既存法の案内を比較中。法改正をせず、施行日や原文への案内を改善できるか調べます。',
+    amend:'既存法の改正を比較中。必要性を確かめ、より軽い案と現状維持も並べます。',
+    new:'新しい法を設ける案を比較中。既存法の改正・案内・現状維持で足りないかを先に調べます。',
+    none:'対象となる事案が見つからない日もあります。新しい法案を作らず、点検結果だけを記録します.'
+  };
+  el('dailyResult').textContent=copy[option];
+}
+el('dailyOption').addEventListener('change',dailyComparison);
+dailyComparison();
+
+function renderDraft() {
+  const hour=Number(el('elapsed').value);
+  const [state,phase,title,text]=draftPhase(hour,el('scenario').value);
+  el('draftResult').dataset.phase=state;
+  el('draftResult').dataset.state=state==='hold'?'hold':['stopped','expired'].includes(state)?'veto':'advance';
+  el('phase').textContent=phase;
+  el('draftHeading').textContent=title;
+  el('draftNote').textContent=text;
+  el('elapsedLabel').textContent=hour+'時間';
+  el('replyBox').hidden=false;
+  el('tryReply').disabled=false;
+  el('archiveNote').hidden=state==='open';
+  el('archiveNote').textContent=state==='considering' || state==='hold'
+    ? '意見の受付は終了しました。判断の経過をこのスレッドで確認できます。'
+    : '検討を終了しました。事案と判断理由は記録として残ります。';
+  el('replyStatus').textContent=state==='open'
+    ? '締切までの返信は判断の参考資料になります。何度でも書き込めます。'
+    : '話し合いは続けられます。今の返信は今回の判断の参考資料には加わりません。';
+}
+el('elapsed').addEventListener('input',renderDraft);
+el('scenario').addEventListener('change',renderDraft);
+for (const hour of [0,24,48]) el('hour'+hour).addEventListener('click',()=>{
+  el('elapsed').value=hour;
+  renderDraft();
+});
+el('tryReply').addEventListener('click',()=>{
+  if (!el('reply').value.trim()) {el('replyStatus').textContent='気づいた点を入力してください。';return;}
+  const text=el('reply').value.trim();
+  const log=el('threadLog');
+  const reference=draftPhase(Number(el('elapsed').value),el('scenario').value)[0]==='open';
+  const entry=(reference?'［締切前・参考意見］':'［締切後・会話のみ］')+text;
+  log.textContent=(log.textContent==='運営や法案への賛否を集計する場所ではありません。'?'':log.textContent+'　／　')+entry;
+  el('reply').value='';
+  renderDraft();
+});
+
+// The slider replays a mock ledger. Moving back branches the example at that hour.
+let ideaPosts=[];
+function activePosts(hour) {
+  return ideaPosts.filter(t=>t<=hour && t>hour-24);
+}
+function renderIdeaQuota() {
+  const hour=Number(el('ideaAge').value);
+  const active=activePosts(hour);
+  el('ideaAgeLabel').textContent=hour+'時間後';
+  el('ideaQuota').textContent=active.length+' / 3件使用中';
+  el('ideaHint').textContent=active.length<3?'あと'+(3-active.length)+'件送れます。':
+    '次の枠は'+(24+active[0]-hour)+'時間後に戻ります。';
+}
+el('tryIdea').addEventListener('click',()=>{
+  if (!el('idea').value.trim()) {el('ideaResult').textContent='困っていることや、希望することを入力してください。';return;}
+  const now=Number(el('ideaAge').value);
+  const active=activePosts(now);
+  if (active.length>=3) {
+    el('ideaResult').textContent='直近24時間の上限3件に達しています。あと'+(24+active[0]-now)+'時間で次の枠が戻ります。';
+    return;
+  }
+  ideaPosts=ideaPosts.filter(t=>t<=now);
+  ideaPosts.push(now);
+  el('ideaResult').textContent='受付例　AIが発見した問題と同じ基準で検討します。まだ法案も票も作られていません。';
+  el('idea').value='';
+  renderIdeaQuota();
+});
+el('ideaAge').addEventListener('input',()=>{
+  renderIdeaQuota();
+  el('ideaResult').textContent='この時点での利用枠を表示しています。過去に戻って送ると、その後の操作をやり直せます。';
+});
+function resetQuota(example) {
+  ideaPosts=example?[-20,-8,-1]:[];
+  el('ideaAge').value='0';
+  el('ideaResult').textContent=example?'20時間前、8時間前、1時間前に受理しました。4時間後に最初の枠が戻ります。':
+    'この例の受付履歴をリセットしました。';
+  renderIdeaQuota();
+}
+el('quotaExample').addEventListener('click',()=>resetQuota(true));
+el('quotaReset').addEventListener('click',()=>resetQuota(false));
+
+const records=[
+  ['old','告知法 第1版　4月1日施行','変更した規則の原文を全員に公開する。掲載先は一つに限定されていませんでした。','5月の事件にはこの版を適用。6月1日に第2版が施行されました。'],
+  ['trial','事件 04　第一審の結論は取消済み','5月2日の変更を一部の人が読めなかったと判断しました。控訴審で、この判断の前提が覆りました。','適用法は告知法 第1版。5月15日の控訴審の結論を確認してください。'],
+  ['appeal','事件 04　控訴審で取消・違反なし','当時の公開記録から、別の掲載先で全員が原文を読めたことを確認しました。第1版では掲載先の統一を求めていません。','同じ事件の第一審を取り消して確定。別の事件の事実認定には使えません。'],
+  ['debate','審議 03　告知法の改正','当時の掲載は適法でも、原文が複数の場所に分散して探しにくい問題が残りました。AI議会は、今後の原文の掲載先を統一する案を採択しました。','意見は0件。独立審査とobserverの採決期間を経て成立。事件 04 には遡って適用しません。'],
+  ['current','告知法 第2版　6月1日施行','原文を全員が見られる法令集にまとめます。施行日と変更点の案内先は引き続き自由です。','第1版から変わったのは原文の掲載先です。施行日の案内は事案 08 で検討中です。']
+];
+function renderRecord() {
+  const index=records.findIndex(record=>record[0]===el('historyRecord').value);
+  if(index<0)return;
+  const [key,title,body,note]=records[index];
+  el('recordTitle').textContent=title;
+  el('recordText').textContent=body;
+  el('recordSource').textContent=note;
+  el('recordResult').dataset.state=key==='trial'?'veto':'advance';
+  el('recordPrev').disabled=index===0;
+  el('recordNext').disabled=index===records.length-1;
+}
+function moveRecord(delta) {
+  const index=records.findIndex(record=>record[0]===el('historyRecord').value);
+  const target=records[index+delta];
+  if(!target)return;
+  el('historyRecord').value=target[0];
+  renderRecord();
+}
+el('historyRecord').addEventListener('change',renderRecord);
+el('recordPrev').addEventListener('click',()=>moveRecord(-1));
+el('recordNext').addEventListener('click',()=>moveRecord(1));
+el('relatedHistory').addEventListener('click',()=>{
+  el('historyRecord').value='debate';renderRecord();openPane('history');el('historyTitle').focus();
+});
+el('historyToDraft').addEventListener('click',()=>{openPane('draft');el('draftTitle').focus();});
+function renderOrigin() {
+  el('originNote').textContent=(el('draftOrigin').value==='ai'?'公開記録の点検':'メンバーの投稿')+
+    'から事案08に登録。発見元を変えても、調査・起案の基準や期限は変わりません。';
+}
+el('draftOrigin').addEventListener('change',renderOrigin);
+function renderReview() {
+  const draft=el('target').value==='draft';
+  el('tryReview').textContent=draft?'疑義の受付を試す':'申立ての受付を試す';
+  el('reviewResult').textContent=draft?
+    '成立前の案については、独立した合憲性審査へ指摘を届けます。':'成立後の対象は、議会の会期や投票を待たず、裁判所が独立して審査します。';
+}
+el('target').addEventListener('change',renderReview);
+el('tryReview').addEventListener('click',()=>{
+  const draft=el('target').value==='draft';
+  el('reviewResult').textContent=!el('reason').value.trim()?'気になっている点を入力してください。':
+    draft?'受付例　成立前の案への指摘として記録しました。この操作だけで審議や投票は止まりません。':
+    '受付例　裁判所が違憲審査を受け付けました。補足、進捗、判断理由、救済の結果を同じ議会スレッドで確認できます。';
+});
+renderDraft();
+renderReview();
+renderIdeaQuota();
+renderOrigin();
+renderRecord();
+const courtCases = {
+  report:['hold','同じ出来事の通報をまとめて調査','件数は違反の証拠になりません。行為と本人を特定し、各席が原文を確かめます。','通報の受理だけでロールは付きません。'],
+  before:['hold','この新法では追及できない','成立・公布・施行がすべて済んだ時点より前の投稿です。新法の件数集計にも含めません。','当時の別の法が適用できたかは、その版で個別に確認します。'],
+  proof:['hold','違反を認定できない','引用の本文だけでは、誰がどの行為をしたか確認できません。調査しても必要な事実が欠ける場合は違反なしと扱います。','本人の沈黙や多数の賛同で証拠を補うことはできません。'],
+  custody:['hold','保全の必要性を全席で審査','初回の証拠開示と答弁通知の後だけ申請できます。具体的な審理妨害、より軽い手段では足りないこと、答弁の機会を裁判所3席すべてが確認しなければ保全しません。','対象は登録された1チャンネル、最長24時間かつ答弁の期限まで。本人の異議、答弁完了、期限到来で終了し、実際の保全時間を同じ事件の有期刑から差し引きます。'],
+  judgment:['advance','控訴終了後の独立承認を確認','警察の送致後、一審・控訴審それぞれの全席が同じ重大処分を認め、本人の上訴機会が終わったか確認します。','当事者以外のtrusted人間2名の承認を得て初めて執行できます。人間1名の拒否、期限切れ、確認不能なら実行しません。通常法のobserver採決は代用できません。'],
+  life:['advance','2人目の同意で恩赦が成立','永久の終身刑について、observerが /pardon で提案し、別のobserverが同意しました。','この事件の残刑を免除します。判決の取消しは行いません。24時間以内に2人の同意がなければ失効します。'],
+  appeal:['advance','取り消された判断の効果を止める','元の判断に依存する執行を停止し、未実行の操作を取り消します。別の有効な事件で同じロールが必要かも確認します。','解除と権利回復の結果を確認します。取り消された第一審を有効な先例として引用しません。'],
+  outage:['veto','刑期は満了。解除の遅れを通知','法的な期間は延びません。同じ制限の新規付与・延長を止め、独立した監視処理が解除を再試行します。','Discord上で解除を確認できるまで復旧済みと表示しません。別の制裁には切り替えません。']
+};
+function renderCourt(){
+  const [state,title,basis,next]=courtCases[el('caseExample').value] ?? courtCases.report;
+  el('caseDetail').dataset.state=state;
+  el('caseDecision').textContent=title;
+  el('caseBasis').textContent=basis;
+  el('caseNext').textContent=next;
+}
+el('caseExample').addEventListener('change',renderCourt);
+renderCourt();
+el('walkLaw').addEventListener('click',()=>{
+  el('scenario').value='approved';el('elapsed').value='24';
+  openPane('draft');renderDraft();el('draftTitle').focus();
+});
+el('walkCourt').addEventListener('click',()=>{openPane('court');el('courtTitle').focus();});
+el('walkHistory').addEventListener('click',()=>{
+  el('historyRecord').value='old';renderRecord();openPane('history');el('historyTitle').focus();
+});
+el('walkReview').addEventListener('click',()=>{openPane('review');el('target').focus();});
+el('caseToReview').addEventListener('click',()=>{
+  el('target').value='judgment';renderReview();openPane('review');el('target').focus();
+});
+el('caseToHistory').addEventListener('click',()=>{
+  el('historyRecord').value='appeal';renderRecord();openPane('history');el('historyTitle').focus();
+});
+openPane('overview');
+
+const examples = [[0,0,0],[0,0,3],[1,1,0],[3,2,1],[2,3,0],[0,1,0]];
+const inputs = ['oy','on','oa'].map(el);
+const choices = ['support','against','abstain'];
+const observerMinimumWindowMs = 12 * 60 * 60 * 1000;
+const observerPublicationGraceMs = 5 * 60 * 1000;
+function hasObserverMinimumWindow(deadlineMs, activatedAtMs, publicAtMs) {
+  const postingDelayMs=activatedAtMs-publicAtMs;
+  return Number.isSafeInteger(deadlineMs) && Number.isSafeInteger(activatedAtMs)
+    && Number.isSafeInteger(publicAtMs) && postingDelayMs>=0
+    && postingDelayMs<=observerPublicationGraceMs
+    && deadlineMs-activatedAtMs>=observerMinimumWindowMs;
+}
+function observerPostingSchedule(publicAtMs, postingDelayMs) {
+  const activatedAtMs=publicAtMs+postingDelayMs;
+  const deadlineMs=publicAtMs+observerMinimumWindowMs+observerPublicationGraceMs;
+  return {activatedAtMs,deadlineMs,canStart:hasObserverMinimumWindow(deadlineMs,activatedAtMs,publicAtMs)};
+}
+const names = {support:'賛成',against:'反対',abstain:'棄権'};
+let view = 'observer';
+let ballot = null;
+let voteStarted = false;
+
+function decide(yes,no,abstain,availability,scope,electorate,trustedNo,trustedTotal) {
+  if (availability==='empty' && scope==='observer') return ['hold','採決開始を保留','専用observerロールの有資格者が0人です。補充して名簿を確定するまで始めません。'];
+  if (availability==='publication-delayed' && scope==='observer'
+    && !observerPostingSchedule(0,observerPublicationGraceMs+1).canStart)
+    return ['hold','公示遅延・手続保留','公示反映が5分を超え、受付開始後の12時間を確保できません。新しい公示時刻を確認してから再開します。'];
+  if (availability==='missing') return ['hold','名簿未確定・手続保留',scope==='observer'
+    ? '専用observerロールの有資格者名簿が不完全です。無投票として扱わず、名簿を確定してから始めます。'
+    : '全メンバーの有権者名簿またはtrusted特別有権者の名簿が不完全です。無投票として扱わず、名簿を確定してから始めます。'];
+  if (availability!=='ready') return ['hold','手続未完了','投票の機会を回復するまで、成立条件を判定しません。'];
+  if (![yes,no,abstain,yes+no+abstain].every(n=>Number.isSafeInteger(n) && n>=0))
+    return ['hold','入力を確認してください','票数には0以上の整数を入力してください。'];
+  if (scope==='observer') {
+    if (no>yes) return ['veto','拒否　observerの反対多数','observerの反対が賛成を上回ったため、この案は拒否されます。'];
+    if (yes>no) return ['advance','拒否条件なし　反対多数なし','賛成多数として記録します。反対多数による拒否がないので、次の手続に進みます。'];
+    if (yes) return ['advance','拒否条件なし　同数','賛成と反対は同数です。賛成多数ではありませんが、拒否も成立しません。'];
+    return ['advance',abstain?'拒否条件なし　棄権のみ':'拒否条件なし　無投票','無投票・棄権のみでは拒否にならず、人間の賛成とも記録しません。'];
+  }
+  if (![electorate,trustedNo,trustedTotal].every(n=>Number.isSafeInteger(n) && n>=0)
+    || trustedNo>no || trustedTotal>yes+no) return ['hold','名簿・票数を確認してください','全体の有権者数とtrusted特別有権者票の内訳を確認してください。'];
+  const quorumNeeded=Math.max(2,Math.ceil(electorate*0.25));
+  const ballots=yes+no+abstain;
+  const decisive=yes+no;
+  const trustedVeto=trustedTotal>0 && trustedNo>=Math.ceil(trustedTotal*2/3);
+  if (trustedVeto) return ['veto','拒否　trusted特別有権者の反対が基準以上','全体投票にだけある別制度です。trusted特別有権者の反対が有効賛否票の3分の2以上です。'];
+  if (ballots<quorumNeeded) return ['veto','不成立　定足数不足',`投票は${ballots}票。必要な${quorumNeeded}票（有権者の25%以上かつ2票以上）に届きません。`];
+  if (decisive===0 || yes/decisive<=0.5) return ['veto','不成立　賛成率不足','既存条件では、賛成が賛否票の50%を超える必要があります。'];
+  return ['advance','成立へ　全体投票の条件を充足','賛成率と定足数を満たし、trusted特別有権者による拒否は成立していません。'];
+}
+
+function render() {
+  const chosenStatus=el('availability').value;
+  const scope=el('voterScope').value;
+  const status=((chosenStatus==='empty' || chosenStatus==='publication-delayed') && scope==='all')?'ready':chosenStatus;
+  const eligible=view==='observer' || scope==='all';
+  const canVote=eligible && status==='ready';
+  el('voterScope').disabled=voteStarted;
+  el('startVoting').disabled=voteStarted || status!=='ready';
+  el('startVoting').textContent=voteStarted?'投票中・対象設定を固定しました':'この設定で投票を開始';
+  el('scopeNote').textContent=voteStarted?'投票中です。対象者の設定は締切まで変更できません。':el('voterScope').value==='observer'
+    ? 'このサーバーでは、法律で登録された専用observerロールの人だけが投票できます。'
+    : 'このサーバーでは全メンバーが投票できます。';
+  el('allRules').hidden=scope!=='all';
+  el('observerRules').hidden=scope!=='observer';
+  el('specialElectorNote').textContent=scope==='observer'
+    ? 'この人は登録済みの専用observerロールを持つ人間の在籍者です。ロールがない人は投票できません。'
+    : 'この人は従来法上のtrusted特別有権者です。専用observerロールとは別の資格です。';
+  el('observerView').textContent=scope==='observer'?'observer有資格者':'trusted特別有権者';
+  el('allCounts').hidden=scope!=='all';
+  el('generalPanel').textContent=el('voterScope').value==='all'
+    ? 'このサーバーの設定では、人間の全有権者が投票対象です。bot、議会フォーラムの返信、賛同数は票に加わりません。'
+    : 'このサーバーの設定では専用observerロールだけが投票対象です。一般メンバーは意見を投稿できますが票には加わりません。';
+  const [yes,no,abstain]=inputs.map((input,i)=>
+    input.validity.valid ? input.valueAsNumber+Number(ballot===choices[i]) : NaN);
+  const [state,title,note]=decide(yes,no,abstain,status,scope,Number(el('electorateSize').value),Number(el('trustedAgainst').value),Number(el('trustedSize').value));
+  el('result').dataset.state=state;
+  el('headline').textContent=title;
+  el('note').textContent=note;
+  el('numbers').hidden=state==='hold';
+  if (state!=='hold') {
+    el('yesCount').textContent=yes;
+    el('noCount').textContent=no;
+    el('abstainCount').textContent=abstain;
+    const total=yes+no;
+    el('bar').classList.toggle('active',total>0);
+    el('barYes').style.width=(total ? 100*yes/total : 0)+'%';
+    el('barNo').style.width=(total ? 100*no/total : 0)+'%';
+  }
+  for (const who of ['observer','general']) {
+    el(who+'View').setAttribute('aria-pressed',String(who===view));
+    el(who+'Panel').hidden=who!==view;
+  }
+  for (const id of choices) {
+    el(id).setAttribute('aria-pressed',String(ballot===id));
+    el(id).disabled=!canVote;
+  }
+  el('personalNote').textContent=!canVote ? (status==='ready'?'この設定ではあなたは投票対象ではありません。':'現在は投票を受け付けていません。') :
+    !ballot ? 'あなたは未投票です。上の試算には他の投票対象者の票が入っています。' :
+    'あなたの選択は「'+names[ballot]+'」です。締切までは何度でも変更できます。';
+  inputs.forEach(input=>{input.disabled=status!=='ready'});
+}
+
+for (const who of ['observer','general']) el(who+'View').addEventListener('click',()=>{
+  view=who;
+  render();
+});
+for (const id of choices) el(id).addEventListener('click',()=>{
+  if ((view!=='observer' && el('voterScope').value!=='all') || el('availability').value!=='ready') return;
+  ballot=id;
+  render();
+});
+document.querySelectorAll('[data-example]').forEach(button=>button.addEventListener('click',()=>{
+  inputs.forEach((input,i)=>{input.value=examples[button.dataset.example][i]});
+  el('availability').value='ready';
+  if (el('voterScope').value==='all') { el('trustedSize').value='0'; el('trustedAgainst').value='0'; }
+  ballot=null;
+  render();
+}));
+inputs.forEach(input=>input.addEventListener('input',render));
+el('availability').addEventListener('change',render);
+el('voterScope').addEventListener('change',()=>{ballot=null;render();});
+for (const id of ['electorateSize','trustedSize','trustedAgainst']) el(id).addEventListener('input',render);
+el('startVoting').addEventListener('click',()=>{if(el('availability').value==='ready' || (['empty','publication-delayed'].includes(el('availability').value) && el('voterScope').value==='all'))voteStarted=true;render();});
+render();
+</script>
+</body>
+</html>

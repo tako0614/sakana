@@ -2,7 +2,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  MessageFlags,
+  ChannelType, MessageFlags,
   PermissionFlagsBits,
   type ButtonInteraction,
   type Client,
@@ -36,9 +36,13 @@ import {
   updateGovernanceIntake,
   updateMentionInvestigation
 } from './db.js';
-import { interpretJudicialRequest, screenJudicialMention } from './llm.js';
+import { screenJudicialMention } from './llm.js';
+import { isAutonomousLoop } from './civic-policy.js';
+import { recordScreeningGapSignal } from './autonomous-loop.js';
+import { promoteRetrievedCivicSource } from './civic-sources.js';
+import { readDecline, screeningDeclineReason } from './screening-reasons.js';
 import { actingMember, postCourtRecord, publicMemberLabel } from './discord.js';
-import { evidenceLink, investigationContextSettings, investigationTargets } from './context.js';
+import { evidenceLink, investigationContextSettings } from './context.js';
 import { investigationSummary } from './tools.js';
 import { normalizeActivityContent, sha256 } from './policy.js';
 import { governanceActionAllowed } from './restrictions.js';
@@ -65,7 +69,6 @@ import {
   type EvidenceToRevalidate,
   type GovernanceReservation,
   type IntakeResult,
-  type InvestigationContext,
   type InvestigationOutcome,
   type MentionMessage,
   type PanelRecord,
@@ -74,13 +77,13 @@ import {
   type ScreeningRecordCandidate,
   type SourceEvidence,
   type StoredCandidate,
+  type ToolRow,
   type ValidatedEvidence
 } from './types-service.js';
 
 const INTAKE_TTL_MS = 30 * 60_000;
 const NO_MENTIONS: MessageMentionOptions = { parse: [], repliedUser: true };
-const PROCEDURAL_JUDICIARY = /(違憲|上訴|控訴|証拠.{0,8}(?:追加|提出)|事件.{0,8}(?:状況|状態|どうな))/u;
-
+const PROCEDURAL_JUDICIARY = /(違憲|憲法.{0,12}(?:審査|違反|反する)|裁判|上訴|控訴|上告|再審|不服申立|異議申立|異議を申し|答弁|弁明|appeal|constitutional|trial|取り下げ|取下げ|証拠.{0,8}(?:追加|提出)|事件.{0,8}(?:状況|状態|どうな))/iu;
 // 保存した JSON の項目 (payload / result) から引く id は、識別子の形でなければ「無い」として探さない。
 const caseById = (caseId: unknown): CaseRecord | null => getCase(idOrNull(caseId));
 const lawById = (lawId: unknown) => getLaw(idOrNull(lawId));
@@ -94,11 +97,33 @@ function roleMentioned(message: MentionMessage, roleId: string): boolean {
   return Boolean(roleId && message.mentions?.roles?.has?.(roleId));
 }
 
+export function selectNearbyReportCandidate<T extends {
+  author: { id: string };
+  createdTimestamp: number;
+}>(candidates: readonly T[], reporterId: string, mentionedTargetIds: readonly string[] = []): T | null {
+  if (mentionedTargetIds.length > 1) return null;
+  const eligible = candidates.filter((entry) => entry.author.id !== reporterId);
+  const mentionedTarget = mentionedTargetIds.length === 1 ? mentionedTargetIds[0] : undefined;
+  if (mentionedTarget) {
+    const matches = eligible.filter((entry) => entry.author.id === mentionedTarget);
+    return matches.sort((a, b) => b.createdTimestamp - a.createdTimestamp)[0] ?? null;
+  }
+  const authors = new Set(eligible.map((entry) => entry.author.id));
+  if (authors.size !== 1) return null;
+  return eligible.sort((a, b) => b.createdTimestamp - a.createdTimestamp)[0] ?? null;
+}
+
 export function governanceMentionBranch(message: MentionMessage, governance = governanceOf(message?.guildId)): 'judiciary' | null {
   // 他のAI botはコミュニティ参加者として発議できるが、統治bot自身の出力では再帰発火させない。
   if (!governance || (message?.author?.bot && message.author.id === message.client?.user?.id)) return null;
-  // 立法の入口は議会Forumへの投稿。mentionで受けるのは通報と司法手続だけ。
-  return roleMentioned(message, governance.judiciary_role_id) ? 'judiciary' : null;
+  // @通報 は違反の通報だけを受け付ける。手続は裁判所の入口へ分離する。
+  if (!roleMentioned(message, governance.judiciary_role_id)) return null;
+  // A mention embedded in an explanation or quotation is not a request.
+  const content = message.content?.trim() ?? '';
+  const tag = '<@&' + governance.judiciary_role_id + '>';
+  if (content.includes(tag) && !content.startsWith(tag) && !content.endsWith(tag)) return null;
+  if (content.startsWith(tag) && /^(?:で(?:可能|きる|きます)|の使い方|とは|って何|を使って|を送って)/u.test(content.slice(tag.length).trim())) return null;
+  return 'judiciary';
 }
 
 function stripAddressMentions(content: unknown, governance: GovernanceGuild, clientId: string | undefined): string {
@@ -143,36 +168,140 @@ function sourceContent(source: Message): string {
   ].filter(Boolean).join('\n').slice(0, 8000);
 }
 
-async function fetchSourceMessage(message: MentionMessage, governance: GovernanceGuild): Promise<SourceEvidence | null> {
+/** Short replies do not count toward voting activity. Keep them only in this public inquiry. */
+export function nearbyReportRows(source: Message, messages: Iterable<Message>): ToolRow[] {
+  const rows: ToolRow[] = [];
+  for (const entry of messages) {
+    if (entry.guildId !== source.guildId || entry.channelId !== source.channelId || entry.id === source.id ||
+        entry.author.bot || entry.author.system || entry.webhookId || !entry.content?.trim() ||
+        !Number.isSafeInteger(entry.createdTimestamp) || Math.abs(entry.createdTimestamp - source.createdTimestamp) > 600_000 ||
+        entry.content.includes('<@&')) continue;
+    rows.push({message_id:entry.id, channel_id:source.channelId, user_id:entry.author.id, parent_id:null,
+      created_at:entry.createdTimestamp, content:entry.content, content_hash:sha256(normalizeActivityContent(entry.content)),
+      source:'report'});
+  }
+  return rows.slice(0, 10);
+}
+
+export async function fetchSourceMessage(
+  message: MentionMessage,
+  governance: GovernanceGuild,
+  expected?: { messageId: string; channelId: string; authorId: string; contentHash: string } | null
+): Promise<SourceEvidence | null> {
   let channelId: string = message.reference?.channelId ?? message.channelId;
-  let messageId: string | null = message.reference?.messageId ?? null;
-  if (!messageId) {
+  let messageId: string | null = expected?.messageId ?? message.reference?.messageId ?? null;
+  if (expected) channelId = expected.channelId;
+  if (!messageId && !expected) {
     const cleaned = stripAddressMentions(message.content, governance, message.client.user?.id);
     if (/https?:\/\/(?:\w+\.)?discord(?:app)?\.com\/channels\//i.test(cleaned)) {
       const parsed = parseDiscordRef(cleaned);
-      if (parsed?.guildId && parsed.guildId !== message.guildId) throw new Error('別サーバーのメッセージは証拠にできません。');
+      if (!parsed?.messageId || !parsed.channelId || parsed.guildId !== message.guildId) throw new Error('別サーバーのメッセージは証拠にできません。');
       channelId = parsed?.channelId ?? channelId;
       messageId = parsed?.messageId ?? null;
     }
   }
-  if (!messageId) return null;
   const guild = requireValue(message.guild, 'サーバー内でのみ使えます。');
+  if (!messageId) {
+    if (!roleMentioned(message, governance.judiciary_role_id)) return null;
+    // Unanchored reports may use only a single, very recent human post in this same public channel.
+    const channel = message.channel;
+    const everyone = message.guild?.roles?.everyone;
+    const requester = message.member ?? await guild.members.fetch(message.author.id).catch(() => null);
+    if (!channel?.isTextBased?.() || channel.isDMBased() || channel.type === ChannelType.PrivateThread || !everyone
+      || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ViewChannel)
+      || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ReadMessageHistory)
+      || !requester
+      || !channel.permissionsFor(requester)?.has(PermissionFlagsBits.ViewChannel)
+      || !channel.permissionsFor(requester)?.has(PermissionFlagsBits.ReadMessageHistory)) {
+      throw new Error('報告対象が特定できません。公開投稿へ返信して、もう一度 @通報 を呼んでください。');
+    }
+    const recent = await channel.messages.fetch({ before: message.id, limit: 8 }).catch(() => null);
+    const now = Number(message.createdTimestamp ?? Date.now());
+    const candidates = (recent ? [...recent.values()] : []).filter((entry) =>
+      !entry.author?.bot && entry.author?.id !== message.author.id
+      && entry.guildId === message.guildId && entry.channelId === message.channelId
+      && entry.id !== message.id && now - Number(entry.createdTimestamp) >= 0
+      && now - Number(entry.createdTimestamp) <= 2 * 60_000
+      && Boolean(sourceContent(entry).trim()));
+    const mentionedTargets = [...(message.mentions?.users?.keys?.() ?? [])]
+      .filter((id) => id !== message.author.id && id !== message.client.user?.id);
+    const candidate = selectNearbyReportCandidate(candidates, message.author.id, mentionedTargets);
+    if (!candidate) {
+      if (!candidates.length || mentionedTargets.length === 1) throw new Error('報告対象が特定できません。対象の公開投稿へ返信して、もう一度 @通報 を呼んでください。');
+      throw new Error('報告対象を一意に特定できません。対象の公開投稿へ返信して、もう一度 @通報 を呼んでください。');
+    }
+    messageId = candidate.id;
+    channelId = candidate.channelId;
+  }
   const channel = await guild.channels.fetch(channelId).catch(() => null);
-  if (!channel?.isTextBased?.()) throw new Error('証拠メッセージのチャンネルを読めません。');
+  if (!channel?.isTextBased?.() || channel.isDMBased() || channel.type === ChannelType.PrivateThread) throw new Error('証拠メッセージのチャンネルを読めません。');
   const requester = message.member ?? await guild.members.fetch(message.author.id);
-  if (!channel.permissionsFor(requester)?.has(PermissionFlagsBits.ViewChannel)) {
+  const everyone = guild.roles?.everyone;
+  if (!everyone || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ViewChannel)
+    || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ReadMessageHistory)
+    || !channel.permissionsFor(requester)?.has(PermissionFlagsBits.ViewChannel)
+    || !channel.permissionsFor(requester)?.has(PermissionFlagsBits.ReadMessageHistory)) {
     throw new Error('自分が閲覧できないメッセージは証拠にできません。');
   }
-  const source = await channel.messages.fetch(messageId).catch(() => null);
-  if (!source) throw new Error('証拠メッセージが見つかりません。');
+  const source = await channel.messages.fetch({message:messageId,force:true,cache:false}).catch(() => null);
+  if (!source || source.guildId !== guild.id || source.channelId !== channelId || source.id !== messageId) throw new Error('証拠メッセージが見つかりません。');
+  if (source.author.bot || source.author.system || source.webhookId) throw new Error('botの投稿は通報対象にできません。');
+  if (expected && String(source.author.id) !== expected.authorId) throw new Error('通報対象の投稿者が変わりました。');
   const content = sourceContent(source);
   if (!content) throw new Error('証拠として保存できる本文または添付がありません。');
+  if (expected && sha256(normalizeActivityContent(content)) !== expected.contentHash) {
+    throw new Error('通報対象の投稿が変更されたため、公開投稿へ返信して再確認してください。');
+  }
+  const nearby = await channel.messages.fetch({around: source.id, limit: 11, cache:false}).catch(() => null);
   return {
+    ...(nearby && typeof nearby.values === 'function' ? {nearby:nearbyReportRows(source, nearby.values())} : {}),
     messageId: source.id,
     channelId: source.channelId,
     authorId: source.author.id,
     authorIsBot: source.author.bot,
     content: content.slice(0, 8000),
+    conversation: messageEnvelope(fromDiscordMessage(source)),
+    occurredAt: source.createdTimestamp
+  };
+}
+
+/** Court forms can use the same public-message and participant-visibility checks as @通報. */
+export async function fetchPublicEvidenceMessage(
+  guild: Guild,
+  requester: GuildMember,
+  reference: string,
+  partyIds: readonly (string | null)[] = []
+): Promise<SourceEvidence> {
+  const parsed = parseDiscordRef(reference);
+  if (!parsed?.channelId || !parsed.messageId || parsed.guildId !== guild.id) {
+    throw new Error('同じサーバー内の公開メッセージリンクが必要です。');
+  }
+  const channel = await guild.channels.fetch(parsed.channelId).catch(() => null);
+  const everyone = guild.roles?.everyone;
+  if (!channel?.isTextBased?.() || channel.isDMBased() || channel.type === ChannelType.PrivateThread || !everyone
+    || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ViewChannel)
+    || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ReadMessageHistory)
+    || !channel.permissionsFor(requester)?.has(PermissionFlagsBits.ViewChannel)
+    || !channel.permissionsFor(requester)?.has(PermissionFlagsBits.ReadMessageHistory)) {
+    throw new Error('非公開または閲覧できない投稿は証拠にできません。');
+  }
+  for (const userId of new Set(partyIds.filter((id): id is string => Boolean(id)))) {
+    const member = await guild.members.fetch(userId).catch(() => null);
+    if (!member || !channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel)
+      || !channel.permissionsFor(member)?.has(PermissionFlagsBits.ReadMessageHistory)) {
+      throw new Error('当事者が閲覧できない投稿は証拠にできません。');
+    }
+  }
+  const source = await channel.messages.fetch({message:parsed.messageId,force:true,cache:false}).catch(() => null);
+  if (!source || source.guildId !== guild.id || source.channelId !== parsed.channelId || source.id !== parsed.messageId || source.author.bot || !sourceContent(source).trim()) {
+    throw new Error('公開された利用者の投稿を証拠として確認できません。');
+  }
+  return {
+    messageId: source.id,
+    channelId: source.channelId,
+    authorId: source.author.id,
+    authorIsBot: source.author.bot,
+    content: sourceContent(source).slice(0, 8000),
     conversation: messageEnvelope(fromDiscordMessage(source)),
     occurredAt: source.createdTimestamp
   };
@@ -193,20 +322,22 @@ export async function revalidateInvestigationEvidence(
   };
   for (const row of rows) {
     const channel = await fetchOrAbsent(() => message.guild.channels.fetch(row.channelId));
-    if (!channel?.isTextBased?.()) continue;
+    if (!channel?.isTextBased?.() || channel.type === ChannelType.PrivateThread) continue;
     const everyone = message.guild.roles.everyone;
-    if (!everyone || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ViewChannel)) continue;
+    if (!everyone || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ViewChannel)
+      || !channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ReadMessageHistory)) continue;
     let visible = true;
     for (const userId of new Set(partyIds.filter((id): id is string => Boolean(id)))) {
       const member = await fetchOrAbsent(() => message.guild.members.fetch(userId));
-      if (!member || !channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel)) {
+      if (!member || !channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel)
+        || !channel.permissionsFor(member)?.has(PermissionFlagsBits.ReadMessageHistory)) {
         visible = false;
         break;
       }
     }
     if (!visible) continue;
-    const source = await fetchOrAbsent(() => channel.messages.fetch(row.messageId));
-    if (!source || (!allowBots && source.author.bot) || String(source.author.id) !== String(row.authorId)) continue;
+    const source = await fetchOrAbsent(() => channel.messages.fetch({message:row.messageId,force:true,cache:false}));
+    if (!source || source.id !== row.messageId || source.channelId !== row.channelId || (!allowBots && (source.author.bot || source.author.system || source.webhookId)) || String(source.author.id) !== String(row.authorId)) continue;
     const content = sourceContent(source);
     const currentHash = sha256(normalizeActivityContent(content));
     const plainHash = sha256(normalizeActivityContent(source.content));
@@ -343,18 +474,54 @@ function caseIdList(value: unknown, fallback: unknown[]): unknown[] {
   return Array.isArray(value) ? value : fallback;
 }
 
+// A police non-referral ends before a court thread exists.
+function notReferred(record: CaseRecord | null): boolean {
+  return !!record && !record.public_thread_id && record.status === 'acquitted' &&
+    record.finalized_at != null && isRecord(record.verdict) && record.verdict['phase'] === 'police';
+}
+
+// Initial delivery and recovery use the same case records and the same public text.
+export function reportCaseResult(guildId: string, cases: readonly CaseRecord[], omitted = 0): InvestigationOutcome {
+  if (!cases.length || cases.some(c=>c.guild_id !== guildId)) throw Error('通報に対応する事件を確認できません。');
+  const closed = cases.filter(notReferred).length;
+  const pending = cases.some(c=>!notReferred(c) && !c.finalized_at &&
+    (c.retry_after || ['filing','police_review'].includes(c.status)));
+  const links = cases.flatMap(c=>c.public_thread_id ? [linkToThread(guildId,c.public_thread_id)] : []);
+  const outcome = pending ? 'accepted_pending' : closed === cases.length ? 'not_referred' : 'filed';
+  const heading = pending ? '確認中です。結果はこの返信に表示します。'
+    : closed === cases.length ? '終了しました。裁判には進みませんでした。'
+    : links.length ? '裁判所の記録を確認できます。' : '確認が終了しました。';
+  return {outcome, text: [
+    heading, ...links,
+    closed && closed !== cases.length ? closed+'件は違反認定に必要な票が集まらず終了しました。' : null,
+    omitted ? '今回の審査対象から外れた候補が'+omitted+'件あります。' : null
+  ].filter(Boolean).join('\n')};
+}
+
+async function showReportResult(progress: Message | null, result: InvestigationOutcome) {
+  if (!progress) return;
+  const notice = reportRejectionNotice(result.outcome, result.result);
+  if (notice) return publishReportRejection(progress, notice, result.text);
+  await progress.edit({content:result.text.slice(0,2000),allowedMentions:NO_MENTIONS})
+    .catch(()=>console.warn('通報の結果通知に失敗しました。',progress.id));
+}
+
 export async function updateRetriedMentionInvestigationMessage(guild: Guild, resultType: string, result: RetriedResult): Promise<boolean> {
   const investigation = findMentionInvestigationByResult(guild.id, resultType, result.id)
     ?? (resultType === 'case' ? findAcceptedMentionInvestigationForCase(guild.id, result.id) : null);
   if (!investigation || investigation.status !== 'accepted') return false;
+  let decision: InvestigationOutcome = {outcome:'filed',text:'確認が終了しました。'};
   if (resultType === 'case') {
     const rawScreening = investigation.result['screening'];
     const screening = isStoredScreening(rawScreening) ? rawScreening : undefined;
     const caseIds = caseIdList(investigation.result['caseIds'], [result.id]);
+    const cases = caseIds.map(caseById).filter((c): c is CaseRecord=>c?.guild_id === guild.id);
+    if (!cases.length || cases.length !== caseIds.length) return false;
+    decision = reportCaseResult(guild.id,cases,Number(investigation.result['omittedCandidates'] ?? 0));
     const published = new Set(caseIdList(investigation.result['publishedCaseIds'], []).map(String));
     const evidenceRows = listInvestigationEvidence(investigation.id, 'judicial_charge');
-    for (const caseId of caseIds) {
-      const currentCase = caseById(caseId);
+    for (const currentCase of cases) {
+      const caseId = currentCase.id;
       if (!currentCase?.public_thread_id || published.has(String(caseId))) continue;
       const candidate = screening?.candidates?.find((entry) => (
         String(entry.accusedId) === String(currentCase.accused_id)
@@ -375,11 +542,7 @@ export async function updateRetriedMentionInvestigationMessage(guild: Guild, res
       });
       published.add(String(caseId));
     }
-    const ready = caseIds.every((caseId) => {
-      const currentCase = caseById(caseId);
-      return currentCase?.public_thread_id && !currentCase.retry_after
-        && !['filing', 'police_review'].includes(currentCase.status);
-    });
+    const ready = decision.outcome !== 'accepted_pending';
     updateMentionInvestigation(investigation.id, {
       result: { ...investigation.result, publishedCaseIds: [...published] },
       record_published_at: ready ? Date.now() : null
@@ -391,20 +554,10 @@ export async function updateRetriedMentionInvestigationMessage(guild: Guild, res
     const response = channel?.isTextBased?.()
       ? await channel.messages.fetch(investigation.response_message_id).catch(() => null)
       : null;
-    if (response) {
-      const caseLinks = resultType === 'case'
-        ? caseIdList(investigation.result['caseIds'], [result.id])
-          .flatMap((caseId) => {
-            const caseRecord = caseById(caseId);
-            return caseRecord?.public_thread_id ? [linkToThread(guild.id, caseRecord.public_thread_id)] : [];
-          })
-        : [];
-      const text = `裁判所の公開準備が完了しました。\n${caseLinks.join('\n')}`;
-      await response.edit({ content: text, allowedMentions: NO_MENTIONS });
-    }
+    await showReportResult(response,decision);
   }
   updateMentionInvestigation(investigation.id, {
-    status: 'completed', outcome: 'filed', last_error: null, completed_at: Date.now()
+    status: 'completed', outcome: decision.outcome, last_error: null, completed_at: Date.now()
   });
   return true;
 }
@@ -418,7 +571,7 @@ export async function syncPendingIntakeMessages(guild: Guild): Promise<number> {
     if (!intake.response_message_id) continue;
     const current = intake;
     const channel = await guild.channels.fetch(current.channel_id).catch(() => null);
-    if (!channel?.isTextBased?.()) continue;
+    if (!channel?.isTextBased?.() || channel.type === ChannelType.PrivateThread) continue;
     const message = current.response_message_id ? await channel.messages.fetch(current.response_message_id).catch(() => null) : null;
     if (!message) continue;
     await message.edit({
@@ -519,6 +672,68 @@ function investigationLines(panel: PanelRecord, policy: unknown): string[] {
     });
 }
 
+const REPORT_REJECTION_REASONS: Record<string, string> = {
+  not_referred: '警察の審査で違反認定に必要な票が集まりませんでした。処分はありません。',
+  no_case: '事件化に必要な違反要件と公開記録の組合せを必要な票数で確認できませんでした。事件化・処分はありません。審査結果の詳細を確認し、公開記録を補える場合は対象投稿への返信で @通報 を再度実行してください。',
+  invalid_evidence: '候補の証拠について、公開性・改変の有無・当事者の閲覧権限を確認できず、事件化していません。対象投稿が公開され、変更されていないことを確認してから再度通報してください。',
+  needs_anchor: '通報対象の公開投稿を一つに特定できませんでした。対象にしたい投稿そのものへ返信して @通報 を実行してください。',
+  failed_closed: '審査を完了できる席が必要数そろわなかったため、事件化していません。審査席の不足は違反認定ではなく、処分もありません。時間をおいて対象投稿への返信で @通報 を再度実行してください。',
+  limited: '申立てが現在の制限により受け付けられませんでした。制限の表示を確認し、解除後に対象投稿への返信で @通報 を再度実行してください。'
+};
+
+function safeScreeningReason(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const reason = value.trim();
+  const approvedStarts = [
+    '確認した現行法に、', '前後の公開投稿を確認しても、', '審査席が対象投稿を公開記録から',
+    '対象投稿が法律の施行後に', '適用候補の「', '法律 #', '審査席の支持が一致せず、',
+    '審査席の見解が分かれ、', '審査席から必要数の一致した理由を得られず、'
+  ];
+  if (reason.length > 1000 || !approvedStarts.some(start => reason.startsWith(start)) ||
+      /[\r\n<>\x60*~|_\[\]\\]|@(?!通報)|https?:|discord\.(?:com|gg)|\d{17,20}/iu.test(reason)) return null;
+  return reason;
+}
+
+export function reportRejectionNotice(outcome: string, result: Record<string, unknown> = {}): string | null {
+  const reason = REPORT_REJECTION_REASONS[outcome];
+  if (!reason) return null;
+  const declineReason = safeScreeningReason(result['declineReason']);
+  const lines = [outcome === 'no_case' && declineReason
+    ? `通報の確認結果: 今回は事件化せず、処分も行いません。\n${declineReason.replace("事件化はしていません。", "\n")}`
+    : `通報の確認結果: ${reason}`];
+  const failedSeats = Number(result['failedSeats']);
+  const required = Number(result['required']);
+  const totalSeats = Number(result['totalSeats']);
+  if (outcome === 'failed_closed' && Number.isFinite(failedSeats) && Number.isFinite(required) && Number.isFinite(totalSeats)) {
+    lines.push(`確認できた席: ${Math.max(0, totalSeats - failedSeats)}/${totalSeats}（必要数 ${required}）`);
+  }
+  return lines.join('\n');
+}
+
+/** Add a public reason notice without exposing model output or tagging users. */
+export async function publishReportRejection(progress: Message | null, notice: string, baseContent = ''): Promise<void> {
+  if (!progress) return;
+  const channel = progress.channel;
+  try {
+    if (channel.isThread?.()) {
+      await progress.edit({ content: `${baseContent}\n\n${notice}`.slice(0, 2000), allowedMentions: NO_MENTIONS });
+      return;
+    }
+    if (channel.isTextBased?.() && !channel.isDMBased?.()
+      && channel.type === ChannelType.GuildText
+      && channel.guild?.roles?.everyone
+      && channel.permissionsFor(channel.guild.roles.everyone)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
+      const thread = await progress.startThread({ name: '通報の確認理由', autoArchiveDuration: 1440, reason: '公開通報の確認理由を記録' });
+      await thread.send({ content: notice, allowedMentions: NO_MENTIONS });
+      await progress.edit({ content: baseContent.slice(0, 2000), allowedMentions: NO_MENTIONS });
+      return;
+    }
+  } catch {
+    // Use the original progress reply below when thread creation or posting is unavailable.
+  }
+  await progress.edit({ content: `${baseContent}\n\n${notice}`.slice(0, 2000), allowedMentions: NO_MENTIONS }).catch(() => {});
+}
+
 async function publishJudicialScreeningRecord(
   guild: Guild,
   investigation: MentionInvestigation,
@@ -550,104 +765,17 @@ async function publishJudicialScreeningRecord(
 
 const PETITION_BLOCKED = '事件申立てが制裁により停止されています。';
 
-async function runProceduralJudiciary(
-  message: MentionMessage,
-  request: string,
-  anchor: SourceEvidence | null,
-  investigation: MentionInvestigation,
-  reservation: GovernanceReservation,
-  member: GuildMember
-): Promise<InvestigationOutcome> {
-  const guild = requireValue(message.guild, 'サーバー内でのみ使えます。');
-  const constitution = requireValue(getActiveConstitution(guild.id), '有効な憲法がありません。');
-  const output = await interpretJudicialRequest({
-    guildId: guild.id,
-    request: {
-      text: request,
-      authorId: message.author.id,
-      repliedEvidence: anchor ? {
-        messageId: anchor.messageId,
-        channelId: anchor.channelId,
-        authorId: anchor.authorId,
-        content: anchor.content,
-        occurredAt: anchor.occurredAt
-      } : null
-    },
-    constitution,
-    activeLaws: listLaws(guild.id),
-    recentCases: listCases(guild.id, { limit: 25 })
-  });
-  if (reservation.scope === 'constitutional_challenge' && output.intent !== 'constitutional_challenge') {
-    const general = reserveGovernanceIntakeAttempt(member, `${message.id}:general`);
-    if (!general.ok) return { outcome: 'limited', text: reservationMessage(general) };
-  }
-  // 依頼文の言い回しでは違憲審査に見えなくても、席が違憲審査と読んだなら違憲審査の回数枠を使う。
-  // (文面で回数枠を選ばせると、言い換えだけで1日の申立て上限を越えられる)
-  if (output.intent === 'constitutional_challenge' && reservation.scope !== 'constitutional_challenge') {
-    const constitutional = reserveGovernanceIntakeAttempt(member, `${message.id}:constitutional`, { constitutional: true });
-    if (!constitutional.ok) return { outcome: 'limited', text: reservationMessage(constitutional) };
-  }
-  updateMentionInvestigation(investigation.id, { outcome: 'procedural', result: { procedural: output } });
-  if (output.intent === 'case_status') {
-    const caseRecord = caseById(output.caseId);
-    if (!caseRecord || caseRecord.guild_id !== message.guildId) throw new Error('事件が見つかりません。');
-    return { outcome: 'information', text: caseStatusText(caseRecord, guild.id) };
-  }
-  if (output.intent === 'information' || output.intent === 'unclear') {
-    return { outcome: output.intent, text: output.question ?? '' };
-  }
-  if (output.intent === 'constitutional_challenge') {
-    try {
-      const caseRecord = await fileConstitutionalChallenge(guild, { id: message.client.user.id }, {
-        targetType: output.targetType,
-        targetId: output.targetId,
-        reason: output.summary,
-        eventId: message.id,
-        attemptReserved: true,
-        official: true
-      });
-      return {
-        outcome: 'filed', resultType: 'case', resultId: caseRecord.id,
-        text: `違憲審査を正式受理しました。\n${linkToThread(guild.id, caseRecord.public_thread_id)}`
-      };
-    } catch (error) {
-      const accepted = acceptedCaseResult(error);
-      if (!accepted) throw error;
-      return {
-        outcome: 'accepted_pending', resultType: 'case', resultId: accepted.id,
-        text: '違憲審査を正式受理しました。公開記録の準備は自動で再試行します。'
-      };
-    }
-  }
-  if (output.intent === 'evidence') {
-    if (!anchor) return { outcome: 'unclear', text: '追加する投稿へ返信して、もう一度 @通報 を呼んでください。' };
-    const caseRecord = caseById(output.caseId);
-    if (!caseRecord || caseRecord.guild_id !== message.guildId) throw new Error('事件が見つかりません。');
-    await assertEvidenceVisibleTo(guild, anchor, [caseRecord.reporter_id, caseRecord.accused_id]);
-    const evidenceId = await addEvidenceToCase(guild, member, requireValue(output.caseId, '事件が見つかりません。'), anchor);
-    return { outcome: 'evidence_added', resultType: 'evidence', resultId: evidenceId, text: '証拠を裁判記録へ追加しました。' };
-  }
-  if (output.intent === 'appeal') {
-    const caseRecord = await appealCase(guild, member, requireValue(output.caseId, '事件が見つかりません。'), output.summary ?? '');
-    return {
-      outcome: 'appealed', resultType: 'case', resultId: caseRecord.id,
-      text: `上訴を正式受理しました。\n${linkToThread(guild.id, caseRecord.public_thread_id)}`
-    };
-  }
-  return { outcome: 'unclear', text: output.question ?? '審査対象を特定できませんでした。' };
-}
-
 async function runAutomaticJudiciary(
   message: MentionMessage,
   request: string,
-  anchor: SourceEvidence | null,
-  context: InvestigationContext,
-  investigation: MentionInvestigation,
-  reservation: GovernanceReservation,
-  member: GuildMember
+  anchor: SourceEvidence,
+  investigation: MentionInvestigation
 ): Promise<InvestigationOutcome> {
-  if (PROCEDURAL_JUDICIARY.test(request)) {
-    return runProceduralJudiciary(message, request, anchor, investigation, reservation, member);
+  if (investigation.branch === 'judiciary' && PROCEDURAL_JUDICIARY.test(request)) {
+    return {
+      outcome: 'procedural_redirect',
+      text: `@通報 は法律違反の通報だけを受け付けます。裁判手続はこちらから利用してください。\n${linkToThread(String(message.guildId), governanceOf(message.guildId)?.court_forum_id)}`
+    };
   }
   const guild = requireValue(message.guild, 'サーバー内でのみ使えます。');
   // 通報は bot 名義の公式申立てになる。申立権を止められた本人の通報から事件を作らない。
@@ -655,15 +783,13 @@ async function runAutomaticJudiciary(
   const constitution = requireValue(getActiveConstitution(guild.id), '有効な憲法がありません。');
   const laws = listLaws(guild.id).filter((law) => law.status === 'active');
   const panel = await screenJudicialMention({
-    guildId: guild.id,
+    guildId: guild.id, anchor,
     request: {
       messageId: message.id,
       text: request,
       authorId: message.author.id,
-      targetUserIds: context.targetUserIds,
-      repliedTo: anchor
-        ? { messageId: anchor.messageId, channelId: anchor.channelId, authorId: anchor.authorId }
-        : null
+      targetUserIds: [anchor.authorId],
+      repliedTo: { messageId: anchor.messageId, channelId: anchor.channelId, authorId: anchor.authorId }
     },
     constitution,
     activeLaws: laws,
@@ -672,11 +798,40 @@ async function runAutomaticJudiciary(
     investigation: constitution.policy.investigation
   });
   if (panel.outputs.length < panel.required) {
-    return { outcome: 'failed_closed', text: '警察の席が必要数そろわなかったため、事件化も処分も行いませんでした。' };
+    return { outcome: 'failed_closed', text: '確認を完了できませんでした。処分はありません。', result: {
+      failedSeats: panel.failedSeats, required: panel.required, totalSeats: panel.outputs.length + panel.failedSeats
+    } };
   }
-  const candidates = panel.candidates.slice(0, context.settings.caseLimit);
+  const candidates = panel.candidates.filter(c => c.accusedId === anchor.authorId &&
+    c.evidenceMessageIds.includes(anchor.messageId) &&
+    c.elementEvidence.some(e => e.messageIds.includes(anchor.messageId))).slice(0, investigationContextSettings(guild.id).caseLimit);
   if (!candidates.length) {
-    return { outcome: 'no_case', text: '公開記録と成立法を照合しましたが、全構成要件を証拠で確認できる違反は見つかりませんでした。' };
+    const declineReason = screeningDeclineReason(panel, laws);
+    if (declineReason && isAutonomousLoop(constitution)) {
+      const agreed = panel.outputs
+        .map((o) => !o.candidates.length && readDecline(o.decline, laws))
+        .find((r) => r && (r.kind === 'no_rule' || r.kind === 'missing_element'));
+      if (agreed) {
+        const anchorVerified = await revalidateInvestigationEvidence({ guild }, [anchor], [anchor.authorId]);
+        const promoted = anchorVerified[0]
+          ? promoteRetrievedCivicSource(guild.id, {
+              messageId: anchorVerified[0].messageId,
+              channelId: anchorVerified[0].channelId,
+              content: anchorVerified[0].content,
+              occurredAt: anchorVerified[0].occurredAt,
+            })
+          : null;
+        recordScreeningGapSignal({
+          guildId: guild.id,
+          declineCode: agreed.kind,
+          reason: declineReason,
+          evidenceSourceId: promoted?.id ?? null,
+          eventKey: `${anchor.channelId}:${anchor.messageId}:${agreed.kind}`,
+        });
+      }
+    }
+    return { outcome: 'no_case', text: '確認が終了しました。今回は事件化を見送りました。',
+      result: declineReason ? { declineReason } : {} };
   }
   const results: ScreenedCase[] = [];
   const storedCandidates: StoredCandidate[] = [];
@@ -689,6 +844,8 @@ async function runAutomaticJudiciary(
         return row ? [row] : [];
       });
     const evidence = await revalidateInvestigationEvidence({ guild }, selected, [candidate.accusedId]);
+    if (!evidence.some(row => row.messageId === anchor.messageId && row.authorId === anchor.authorId &&
+        row.channelId === anchor.channelId && row.content === anchor.content && row.occurredAt === anchor.occurredAt)) continue;
     const validIds = new Set(evidence.map((row) => row.messageId));
     if (candidate.elementEvidence.some((entry) => entry.messageIds.every((id) => !validIds.has(String(id))))) continue;
     const accused = await guild.members.fetch(candidate.accusedId).catch(() => null);
@@ -717,7 +874,7 @@ async function runAutomaticJudiciary(
     });
     updateMentionInvestigation(investigation.id, {
       outcome: 'filing',
-      result: { screening: {
+      result: { ...investigation.result, screening: {
         failedSeats: panel.failedSeats,
         required: panel.required,
         totalSeats: panel.outputs.length + panel.failedSeats,
@@ -745,20 +902,19 @@ async function runAutomaticJudiciary(
   }
   const representative = results.find((entry) => entry.pending) ?? results[0];
   if (!representative) {
-    return { outcome: 'no_case', text: '候補はありましたが、公開性・改変有無・当事者の閲覧権限を再確認できず、事件化も処分も行いませんでした。' };
+    return { outcome: 'invalid_evidence', text: '確認が終了しました。今回は事件化を見送りました。' };
   }
   for (const result of results) {
-    if (!result.duplicate && !result.pending) {
+    if (!result.duplicate && !result.pending && result.caseRecord.public_thread_id) {
       await publishJudicialScreeningRecord(
         guild, investigation, result.caseRecord, result.candidate, result.evidence, panel
       );
       publishedCaseIds.push(String(result.caseRecord.id));
     }
   }
-  const links = results
-    .flatMap((result) => (result.caseRecord.public_thread_id ? [linkToThread(guild.id, result.caseRecord.public_thread_id)] : []));
+  const omittedCandidates = Math.max(0, panel.candidates.length - candidates.length);
   return {
-    outcome: results.some((result) => result.pending) ? 'accepted_pending' : 'filed',
+    ...reportCaseResult(guild.id,results.map(r=>r.caseRecord),omittedCandidates),
     resultType: 'case',
     resultId: representative.caseRecord.id,
     result: {
@@ -770,44 +926,72 @@ async function runAutomaticJudiciary(
       },
       caseIds: results.map((entry) => entry.caseRecord.id),
       publishedCaseIds,
-      omittedCandidates: Math.max(0, panel.candidates.length - candidates.length)
-    },
-    text: [
-      `${results.length}件を成立法に基づいて警察が受理しました。`,
-      ...links,
-      panel.candidates.length > candidates.length
-        ? `安全上限により、残り${panel.candidates.length - candidates.length}件は今回事件化していません。`
-        : null
-    ].filter(Boolean).join('\n')
+      omittedCandidates
+    }
   };
-}
-
-function investigationSettings(guildId: string): InvestigationContext['settings'] {
-  return { caseLimit: investigationContextSettings(guildId).caseLimit };
 }
 
 function isRetryHinted(error: unknown): boolean {
   return isRecord(error) && Boolean(error['governanceRetryHint']);
 }
 
-async function executeAutomaticInvestigation(
+const SAFE_REPORT_REJECTION_ERRORS: readonly [RegExp, string][] = [
+  [/botの投稿は通報対象にできません/u, '対象は bot の投稿だったため、通報対象として受理できませんでした。'],
+  [/証拠メッセージが見つかりません/u, '対象の投稿を公開記録から確認できませんでした。'],
+  [/証拠として保存できる本文または添付がありません/u, '対象の投稿に確認できる本文や添付がありませんでした。'],
+  [/自分が閲覧できないメッセージは証拠にできません|非公開または閲覧できない投稿は証拠にできません/u, '対象の投稿を公開記録として確認できませんでした。'],
+  [/通報対象の投稿者が変わりました/u, '確認中に対象の投稿者が変わったため、事件化していません。'],
+  [/通報対象の投稿が変更された/u, '確認中に対象の投稿が変更されたため、事件化していません。'],
+  [/別サーバーのメッセージは証拠にできません/u, '対象がこのサーバーの公開投稿ではありませんでした。'],
+];
+
+export function safeReportEvidenceRejection(error: unknown): string | null {
+  const message = errorMessage(error);
+  return SAFE_REPORT_REJECTION_ERRORS.find(([pattern]) => pattern.test(message))?.[1] ?? null;
+}
+
+// A long investigation still owned by this process is not a crashed job.
+const activeInvestigations = new Set<number>();
+async function executeAutomaticInvestigation(...args: Parameters<typeof investigateReport>): Promise<boolean> {
+  const id = args[3].id;
+  if (activeInvestigations.has(id)) return true;
+  activeInvestigations.add(id);
+  try { return await investigateReport(...args); }
+  finally { activeInvestigations.delete(id); }
+}
+
+async function investigateReport(
   message: MentionMessage,
   governance: GovernanceGuild,
   request: string,
   investigation: MentionInvestigation,
-  reservation: GovernanceReservation,
-  member: GuildMember,
   progress: Message | null
 ): Promise<boolean> {
   try {
-    const anchor = await fetchSourceMessage(message, governance);
-    const context: InvestigationContext = {
-      settings: investigationSettings(String(message.guildId)),
-      targetUserIds: investigationTargets(message, anchor)
-    };
-    const result = await runAutomaticJudiciary(
-      message, request, anchor, context, investigation, reservation, member
-    );
+    const saved = isRecord(investigation.result['sourceAnchor']) ? investigation.result['sourceAnchor'] : null;
+    const expected = saved && isString(saved['messageId']) && isString(saved['channelId'])
+      && isString(saved['authorId']) && isString(saved['contentHash'])
+      ? { messageId: saved['messageId'], channelId: saved['channelId'], authorId: saved['authorId'], contentHash: saved['contentHash'] }
+      : null;
+    const anchor = await fetchSourceMessage(message, governance, expected);
+    if (!anchor) {
+      throw new Error('REPORT_ANCHOR_REQUIRED');
+    }
+    if (!expected) {
+      updateMentionInvestigation(investigation.id, {
+        result: {
+          ...investigation.result,
+          sourceAnchor: {
+            messageId: anchor.messageId,
+            channelId: anchor.channelId,
+            authorId: anchor.authorId,
+            contentHash: sha256(normalizeActivityContent(anchor.content))
+          }
+        }
+      });
+    }
+    const pinned = requireRow(getMentionInvestigationBySource(message.id), '通報記録');
+    const result = await runAutomaticJudiciary(message, request, anchor, pinned);
     const current = getMentionInvestigationBySource(message.id);
     const status = result.outcome === 'accepted_pending' ? 'accepted' : 'completed';
     updateMentionInvestigation(investigation.id, {
@@ -815,15 +999,33 @@ async function executeAutomaticInvestigation(
       outcome: result.outcome,
       result_type: result.resultType ?? current?.result_type ?? null,
       result_id: result.resultId === undefined ? (current?.result_id ?? null) : String(result.resultId),
-      result: result.result ?? current?.result ?? {},
+      result: { ...current?.result, ...result.result },
       last_error: null,
       completed_at: status === 'completed' ? Date.now() : null
     });
-    if (typeof progress?.edit === 'function') {
-      await progress.edit({ content: result.text.slice(0, 2000), allowedMentions: NO_MENTIONS });
-    }
+    await showReportResult(progress,result);
     return true;
   } catch (error) {
+    if (errorMessage(error) === 'REPORT_ANCHOR_REQUIRED'
+      || /報告対象が特定できません|報告対象を一意に特定できません/.test(errorMessage(error))) {
+      updateMentionInvestigation(investigation.id, {
+        status: 'failed', outcome: 'needs_anchor', last_error: errorMessage(error), completed_at: Date.now()
+      });
+      const ambiguous = /一意に特定できません/.test(errorMessage(error));
+      await publishReportRejection(progress, ambiguous
+        ? '通報の確認結果: 複数の投稿が候補になり、対象を一意に決められませんでした。'
+        : '通報の確認結果: 直近2分の公開投稿から対象を特定できませんでした。',
+      '対象の投稿に返信して @通報 を送ってください。');
+      return true;
+    }
+    const evidenceRejection = safeReportEvidenceRejection(error);
+    if (evidenceRejection) {
+      updateMentionInvestigation(investigation.id, {
+        status: 'completed', outcome: 'invalid_evidence', last_error: errorMessage(error).slice(0, 500), completed_at: Date.now()
+      });
+      await publishReportRejection(progress, `通報の確認結果: ${evidenceRejection}`, '通報を事件化できませんでした。');
+      return true;
+    }
     console.error(`Governance ${investigation.branch} investigation failed:`, error);
     const current = getMentionInvestigationBySource(message.id) ?? investigation;
     const retryCount = Number(current.result['retryCount'] ?? 0) + 1;
@@ -837,13 +1039,16 @@ async function executeAutomaticInvestigation(
       last_error: errorMessage(error).slice(0, 500),
       completed_at: willRetry ? null : Date.now()
     });
-    if (typeof progress?.edit === 'function') {
-      await progress.edit({
-        content: willRetry
-          ? 'AI・Discord・DBの一時エラーです。調査記録を保持し、自動で再試行します。'
-          : `調査を完了できません: ${safeError(error)}`,
-        allowedMentions: NO_MENTIONS
-      });
+    const unread = errorMessage(error) === '対象の投稿を確認できた審査席が不足しています。';
+    if (willRetry) {
+      await progress?.edit({content: unread ? '対象の投稿を十分に確認できませんでした。自動で再試行します。' :
+        '調査中に一時的なエラーが発生しました。自動で再試行します。',
+        allowedMentions:NO_MENTIONS}).catch(()=>{});
+    } else {
+      await publishReportRejection(progress, unread ? '再確認しても、対象投稿と関連する記録を検証できた審査担当が必要数に届きませんでした。違反の有無は判断できず、処分もありません。\n対象投稿が今も公開されている場合は、その投稿に返信して @通報 を送ってください。' : retryable
+        ? '自動再試行後も調査に必要な応答を取得できませんでした。'
+        : '調査処理が中断しました。違反の有無についての判断ではありません。',
+        '調査を完了できませんでした。');
     }
     return true;
   }
@@ -854,6 +1059,7 @@ export async function resumePendingMentionInvestigations(guild: Guild, now = Dat
   if (!governance || governance.status !== 'active') return 0;
   let resumed = 0;
   for (const stale of listStaleMentionInvestigations(guild.id, now - 15 * 60_000, 5)) {
+    if (activeInvestigations.has(stale.id)) continue;
     updateMentionInvestigation(stale.id, { outcome: 'resuming', last_error: null });
     const fetched = await guild.channels.fetch(stale.channel_id).catch(() => null);
     const channel = fetched?.isTextBased?.() ? fetched : null;
@@ -868,6 +1074,14 @@ export async function resumePendingMentionInvestigations(guild: Guild, now = Dat
       });
       continue;
     }
+    if (stale.branch !== 'judiciary' || source.author.id !== stale.requester_id ||
+        !roleMentioned(source, governance.judiciary_role_id) || !isRecord(stale.result['sourceAnchor'])) {
+      updateMentionInvestigation(stale.id, {
+        status: 'failed', outcome: 'source_unavailable',
+        last_error: '中断前と同じ通報対象を確認できません。', completed_at: Date.now()
+      });
+      continue;
+    }
     let progress = stale.response_message_id
       ? await channel.messages.fetch(stale.response_message_id).catch(() => null)
       : null;
@@ -878,15 +1092,11 @@ export async function resumePendingMentionInvestigations(guild: Guild, now = Dat
       }).catch(() => null);
       if (progress) updateMentionInvestigation(stale.id, { response_message_id: progress.id });
     }
-    const constitutional = stale.branch === 'judiciary'
-      && /(違憲|憲法.{0,12}(?:違反|反する)|constitutional)/i.test(stale.request_text);
     await executeAutomaticInvestigation(
       source,
       governance,
       stale.request_text,
       { ...stale, outcome: 'resuming' },
-      { ok: true, scope: constitutional ? 'constitutional_challenge' : 'attempt' },
-      member,
       progress
     );
     resumed += 1;
@@ -903,21 +1113,25 @@ export async function handleGovernanceMention(message: MentionMessage): Promise<
     return true;
   }
   const request = stripAddressMentions(message.content, governance, message.client.user?.id);
-  if (!request) {
+  if (branch === 'judiciary' && request && PROCEDURAL_JUDICIARY.test(request)) {
     await message.reply({
-      content: '通報したい内容を書いてください。違反の通報なら対象発言へ返信してください。上訴・取り下げ・違憲審査もここです。',
+      content: `@通報 は法律違反の通報だけを受け付けます。裁判所で該当する手続を利用してください。\n${linkToThread(String(message.guildId), governance.court_forum_id)}`,
       allowedMentions: NO_MENTIONS
     });
     return true;
   }
+  const effectiveRequest = request || 'この公開投稿について、成立法に違反するか審査してください。';
   if (getMentionInvestigationBySource(message.id)) return true;
-  const constitutional = branch === 'judiciary' && /(違憲|憲法.{0,12}(?:違反|反する)|constitutional)/i.test(request);
   const member = message.member ?? await message.guild?.members.fetch(message.author.id).catch(() => null) ?? null;
   if (!member) {
     await message.reply({ content: 'サーバーメンバー情報を取得できません。', allowedMentions: NO_MENTIONS });
     return true;
   }
-  const reservation = reserveGovernanceIntakeAttempt(member, message.id, { constitutional });
+  if (!governanceActionAllowed(governance.guild_id, message.author.id, 'petition')) {
+    await message.reply({content:PETITION_BLOCKED,allowedMentions:NO_MENTIONS});
+    return true;
+  }
+  const reservation = reserveGovernanceIntakeAttempt(member, message.id);
   if (!reservation.ok) {
     await message.reply({ content: reservationMessage(reservation), allowedMentions: NO_MENTIONS });
     return true;
@@ -928,15 +1142,15 @@ export async function handleGovernanceMention(message: MentionMessage): Promise<
     requesterId: message.author.id,
     channelId: message.channelId,
     sourceMessageId: message.id,
-    requestText: request
+    requestText: effectiveRequest
   }), 'mention investigation');
   if ('sendTyping' in message.channel) await message.channel.sendTyping().catch(() => {});
   const progress = await message.reply({
-    content: '警察が公開記録と成立法を照合しています。根拠がそろった場合だけ処分または送検に移します。',
+    content: '対象の投稿と法令を確認しています。',
     allowedMentions: NO_MENTIONS
   });
   updateMentionInvestigation(investigation.id, { response_message_id: progress.id });
-  return executeAutomaticInvestigation(message, governance, request, investigation, reservation, member, progress);
+  return executeAutomaticInvestigation(message, governance, effectiveRequest, investigation, progress);
 }
 
 async function executeIntake(interaction: ButtonInteraction, intake: Intake): Promise<IntakeResult> {
@@ -1066,7 +1280,7 @@ export async function updateExpiredIntakeMessages(client: Client, intakes: reado
   for (const intake of intakes) {
     if (!intake.response_message_id) continue;
     const channel = await client.channels.fetch(intake.channel_id).catch(() => null);
-    if (!channel?.isTextBased?.()) continue;
+    if (!channel?.isTextBased?.() || channel.type === ChannelType.PrivateThread) continue;
     const message = await channel.messages.fetch(intake.response_message_id).catch(() => null);
     if (!message) continue;
     const expired = { ...intake, status: 'expired' };

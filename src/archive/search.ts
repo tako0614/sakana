@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import type Database from 'better-sqlite3';
 import { db } from './db.js';
 import { errorMessage, isRecord } from './guards.js';
 import {
@@ -578,6 +579,39 @@ export function search(options: SearchOptions, { limit = 10, offset = 0 }: { lim
 
     return { rows, built };
   }, options.guildId);
+}
+
+/** The offline editor uses the same query language on an explicit, bounded archive connection. */
+export function searchArchiveSnapshot(options: SearchOptions, database: Database.Database,
+  { untilMs, limit = 10 }: { untilMs: number; limit?: number }): SearchPage {
+  if (!database.readonly || !Number.isSafeInteger(untilMs) || untilMs < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('Snapshot search requires a read-only archive and a valid time and result limit');
+  }
+  // An empty include scope is an empty selection here, never an unrestricted archive search.
+  const scope = options.channelScope;
+  if (!scope || (scope.mode !== 'include' && scope.mode !== 'none')) throw new Error('Snapshot search requires an explicit channel allowlist');
+  const built = buildSearch({ ...options, allowDeleted: false, channelScope: scope.ids.length ? scope : { mode: 'none', ids: [] } });
+  if (built.usesRegex) throw new QueryError('記憶の取材では正規表現検索を使えません。');
+  const rows = database.prepare<SqlParam[], MessageRow>(`
+    SELECT m.* FROM messages m WHERE ${built.where} AND m.is_bot = 0 AND m.created_at <= ?
+    ORDER BY ${built.orderBy} LIMIT ?
+  `).all(...built.params, untilMs, limit);
+  return { rows, built };
+}
+
+/** Find leads for a remembered phrase after an exact search misses. Explicit query syntax and filters stay strict. */
+export function relatedArchiveMessages(options: SearchOptions, database: Database.Database, untilMs: number, limit: number): MessageRow[] {
+  const plain = options.query?.trim() ?? '';
+  if (!plain || plain.length > 500 || /[^\p{L}\p{N}_\s]/u.test(plain) || /\b(?:and|or|not)\b/iu.test(plain)
+      || !Number.isSafeInteger(untilMs) || !Number.isSafeInteger(limit) || limit < 1) return [];
+  const parts = [...new Set([...plain.split(/\s+/u), ...[...new Intl.Segmenter('ja', { granularity: 'word' }).segment(plain)]
+    .filter(term => term.isWordLike).map(term => term.segment)].filter(term => term.length >= 3))].slice(0, 12);
+  if (!parts.length || (parts.length === 1 && parts[0] === plain)) return [];
+  const scope = buildSearch({ ...options, query: '', allowDeleted: false });
+  if (scope.usesRegex) return [];
+  return database.prepare<unknown[], MessageRow>(`SELECT m.* FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid
+    WHERE messages_fts MATCH ? AND ${scope.where} AND m.created_at<=? AND m.is_bot=0
+    ORDER BY rank,m.created_at DESC LIMIT ?`).all(parts.map(ftsPhrase).join(' OR '), ...scope.params, untilMs, Math.min(25, limit));
 }
 
 export function countSearch(options: SearchOptions): number {

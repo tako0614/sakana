@@ -4,8 +4,29 @@ import {
   renderLaw,
   renderList,
   renderMessage,
-  matchesQuery
+  matchesQuery, displayText
 } from './render.js';
+import {
+  renderBillDetail,
+  renderBillList,
+  renderCaseDetail,
+  renderCaseList,
+  renderDossierList,
+  renderPrecedentList,
+  renderWhitepaperPage,
+  validateBillPayload,
+  validateCasePayload,
+  validateCharterPayload,
+  validateDossierPayload,
+  validatePrecedentPayload
+} from './portal.js';
+export {
+  validateBillPayload,
+  validateCasePayload,
+  validateCharterPayload,
+  validateDossierPayload,
+  validatePrecedentPayload
+};
 
 function json(value, init = {}) {
   return new Response(JSON.stringify(value), {
@@ -150,11 +171,163 @@ async function findInstrument(env, guildId, type, instrumentId) {
   ).bind(guildId, type, instrumentId).first();
 }
 
+async function upsertBill(env, b) {
+  await env.LAWS.prepare(`
+    INSERT INTO governance_bills (
+      guild_id, bill_id, kind, target_statute_id, title, summary, rationale, status, revision,
+      spec_json, rendered_text, reviews_json, thread_id, ballot_message_id,
+      deliberation_ends_at, ballot_ends_at, roster_count, approvals, vetoes,
+      enacted_statute_id, content_hash, created_at, updated_at
+    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+    ON CONFLICT (guild_id, bill_id) DO UPDATE SET
+      kind=excluded.kind, target_statute_id=excluded.target_statute_id, title=excluded.title,
+      summary=excluded.summary, rationale=excluded.rationale, status=excluded.status,
+      revision=excluded.revision, spec_json=excluded.spec_json, rendered_text=excluded.rendered_text,
+      reviews_json=excluded.reviews_json, thread_id=excluded.thread_id,
+      ballot_message_id=excluded.ballot_message_id, deliberation_ends_at=excluded.deliberation_ends_at,
+      ballot_ends_at=excluded.ballot_ends_at, roster_count=excluded.roster_count,
+      approvals=excluded.approvals, vetoes=excluded.vetoes, enacted_statute_id=excluded.enacted_statute_id,
+      content_hash=excluded.content_hash, updated_at=excluded.updated_at
+  `).bind(
+    b.guildId, b.billId, b.kind, b.targetStatuteId, b.title, b.summary, b.rationale, b.status, b.revision,
+    b.specJson, b.renderedText, b.reviewsJson, b.threadId, b.ballotMessageId,
+    b.deliberationEndsAt, b.ballotEndsAt, b.rosterCount, b.approvals, b.vetoes,
+    b.enactedStatuteId, b.contentHash, b.createdAt, b.updatedAt
+  ).run();
+}
+
+async function upsertCase(env, c) {
+  await env.LAWS.prepare(`
+    INSERT INTO governance_cases (
+      guild_id, case_id, kind, status, statute_id, statute_title, summary,
+      chosen_sanction_json, verdicts_json, thread_id, stage_ends_at, finalized_at,
+      content_hash, created_at, updated_at
+    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+    ON CONFLICT (guild_id, case_id) DO UPDATE SET
+      kind=excluded.kind, status=excluded.status, statute_id=excluded.statute_id,
+      statute_title=excluded.statute_title, summary=excluded.summary,
+      chosen_sanction_json=excluded.chosen_sanction_json, verdicts_json=excluded.verdicts_json,
+      thread_id=excluded.thread_id, stage_ends_at=excluded.stage_ends_at,
+      finalized_at=excluded.finalized_at, content_hash=excluded.content_hash, updated_at=excluded.updated_at
+  `).bind(
+    c.guildId, c.caseId, c.kind, c.status, c.statuteId, c.statuteTitle, c.summary,
+    c.chosenSanctionJson, c.verdictsJson, c.threadId, c.stageEndsAt, c.finalizedAt,
+    c.contentHash, c.createdAt, c.updatedAt
+  ).run();
+}
+
+async function listBills(env, guildId) {
+  const { results } = await env.LAWS.prepare(
+    'SELECT * FROM governance_bills WHERE guild_id = ?1 ORDER BY bill_id DESC LIMIT 100'
+  ).bind(guildId).all();
+  return results ?? [];
+}
+
+async function findBill(env, guildId, billId) {
+  return env.LAWS.prepare(
+    'SELECT * FROM governance_bills WHERE guild_id = ?1 AND bill_id = ?2'
+  ).bind(guildId, billId).first();
+}
+
+async function listCases(env, guildId) {
+  const { results } = await env.LAWS.prepare(
+    'SELECT * FROM governance_cases WHERE guild_id = ?1 ORDER BY case_id DESC LIMIT 100'
+  ).bind(guildId).all();
+  return results ?? [];
+}
+
+async function findCase(env, guildId, caseId) {
+  return env.LAWS.prepare(
+    'SELECT * FROM governance_cases WHERE guild_id = ?1 AND case_id = ?2'
+  ).bind(guildId, caseId).first();
+}
+
+async function upsertCharter(env, ch) {
+  await env.LAWS.prepare(`
+    INSERT INTO governance_charters (guild_id, version, title, body, content_hash, updated_at)
+    VALUES (?1,?2,?3,?4,?5,?6)
+    ON CONFLICT (guild_id) DO UPDATE SET
+      version=excluded.version, title=excluded.title, body=excluded.body,
+      content_hash=excluded.content_hash, updated_at=excluded.updated_at
+  `).bind(ch.guildId, ch.version, ch.title, ch.body, ch.contentHash, ch.updatedAt).run();
+}
+
+async function getCharter(env, guildId) {
+  return env.LAWS.prepare('SELECT * FROM governance_charters WHERE guild_id = ?1').bind(guildId).first();
+}
+
+async function upsertDossier(env, d) {
+  await env.LAWS.prepare(`
+    INSERT INTO governance_dossiers (
+      guild_id, topic_key, title, status, background, pro_points_json, con_points_json,
+      history_json, assessment, observation_count, content_hash, created_at, updated_at
+    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+    ON CONFLICT (guild_id, topic_key) DO UPDATE SET
+      title=excluded.title, status=excluded.status, background=excluded.background,
+      pro_points_json=excluded.pro_points_json, con_points_json=excluded.con_points_json,
+      history_json=excluded.history_json, assessment=excluded.assessment,
+      observation_count=excluded.observation_count, content_hash=excluded.content_hash, updated_at=excluded.updated_at
+  `).bind(
+    d.guildId, d.topicKey, d.title, d.status, d.background, d.proPointsJson, d.conPointsJson,
+    d.historyJson, d.assessment, d.observationCount, d.contentHash, d.createdAt, d.updatedAt
+  ).run();
+}
+
+async function listDossiers(env, guildId) {
+  const { results } = await env.LAWS.prepare(
+    "SELECT * FROM governance_dossiers WHERE guild_id = ?1 ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'deferred' THEN 1 ELSE 2 END, updated_at DESC LIMIT 100"
+  ).bind(guildId).all();
+  return results ?? [];
+}
+
+async function upsertPrecedent(env, p) {
+  await env.LAWS.prepare(`
+    INSERT INTO governance_precedents (
+      guild_id, precedent_id, statute_id, case_id, title, outcome,
+      violation_pattern, protected_boundary, takeaway, content_hash, created_at
+    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+    ON CONFLICT (guild_id, precedent_id) DO UPDATE SET
+      statute_id=excluded.statute_id, case_id=excluded.case_id, title=excluded.title,
+      outcome=excluded.outcome, violation_pattern=excluded.violation_pattern,
+      protected_boundary=excluded.protected_boundary, takeaway=excluded.takeaway,
+      content_hash=excluded.content_hash
+  `).bind(
+    p.guildId, p.precedentId, p.statuteId, p.caseId, p.title, p.outcome,
+    p.violationPattern, p.protectedBoundary, p.takeaway, p.contentHash, p.createdAt
+  ).run();
+}
+
+async function listPrecedents(env, guildId) {
+  const { results } = await env.LAWS.prepare(
+    'SELECT * FROM governance_precedents WHERE guild_id = ?1 ORDER BY created_at DESC LIMIT 100'
+  ).bind(guildId).all();
+  return results ?? [];
+}
+
 function html(body, status = 200) {
   return new Response(body, {
     status,
     headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }
   });
+}
+
+export function validatedNames(body) {
+  if (!/^\d{17,20}$/.test(body?.guildId) || typeof body.guildId !== 'string' ||
+      !body.names || typeof body.names !== 'object' || Array.isArray(body.names)) return null;
+  const names = {};
+  for (const [id, entry] of Object.entries(body.names)) {
+    if (!/^\d{17,20}$/.test(id) || !['role','channel'].includes(entry?.kind) ||
+        typeof entry.name !== 'string' || !entry.name.length || entry.name.length > 256) return null;
+    names[id] = {kind: entry.kind, name: entry.name};
+  }
+  return names;
+}
+
+async function readNames(env, guildId) {
+  const row = await env.LAWS.prepare(
+    'SELECT names_json FROM law_discord_names WHERE guild_id=?1 AND synced_at>?2'
+  ).bind(guildId, Date.now() - 3600000).first();
+  return row ? JSON.parse(row.names_json) : {};
 }
 
 export default {
@@ -164,6 +337,17 @@ export default {
     if (wiki) return wiki;
     const url = new URL(request.url);
     const guildId = url.searchParams.get('guild') ?? env.DEFAULT_GUILD_ID ?? '';
+
+    if (request.method === 'POST' && url.pathname === '/v1/law-names') {
+      if (!authorized(request, env)) return json({error:'unauthorized'}, {status:401});
+      const data = await request.json().catch(() => null);
+      const names = validatedNames(data);
+      if (!names) return json({error:'invalid names'}, {status:400});
+      await env.LAWS.prepare(
+        'INSERT OR REPLACE INTO law_discord_names(guild_id,names_json,synced_at) VALUES(?1,?2,?3)'
+      ).bind(data.guildId, JSON.stringify(names), Date.now()).run();
+      return json({ok:true});
+    }
 
     if (request.method === 'POST' && url.pathname === '/v1/instruments') {
       if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
@@ -175,6 +359,113 @@ export default {
       }
       await upsertInstrument(env, value);
       return json({ ok: true, guildId: value.guildId, type: value.type, instrumentId: value.instrumentId });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/bills') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      let value;
+      try {
+        value = validateBillPayload(await request.json());
+      } catch (error) {
+        return json({ error: String(error?.message ?? error) }, { status: 400 });
+      }
+      await upsertBill(env, value);
+      return json({ ok: true, guildId: value.guildId, billId: value.billId });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/cases') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      let value;
+      try {
+        value = validateCasePayload(await request.json());
+      } catch (error) {
+        return json({ error: String(error?.message ?? error) }, { status: 400 });
+      }
+      await upsertCase(env, value);
+      return json({ ok: true, guildId: value.guildId, caseId: value.caseId });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/charter') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      let value;
+      try {
+        value = validateCharterPayload(await request.json());
+      } catch (error) {
+        return json({ error: String(error?.message ?? error) }, { status: 400 });
+      }
+      await upsertCharter(env, value);
+      return json({ ok: true, guildId: value.guildId, version: value.version });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/dossiers') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      let value;
+      try {
+        value = validateDossierPayload(await request.json());
+      } catch (error) {
+        return json({ error: String(error?.message ?? error) }, { status: 400 });
+      }
+      await upsertDossier(env, value);
+      return json({ ok: true, guildId: value.guildId, topicKey: value.topicKey });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/precedents') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      let value;
+      try {
+        value = validatePrecedentPayload(await request.json());
+      } catch (error) {
+        return json({ error: String(error?.message ?? error) }, { status: 400 });
+      }
+      await upsertPrecedent(env, value);
+      return json({ ok: true, guildId: value.guildId, precedentId: value.precedentId });
+    }
+
+    const delDossierMatch = url.pathname.match(/^\/v1\/dossiers\/([^/]+)$/);
+    if (request.method === 'DELETE' && delDossierMatch) {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      if (!guildId) return json({ error: 'guild is required' }, { status: 400 });
+      await env.LAWS.prepare('DELETE FROM governance_dossiers WHERE guild_id = ?1 AND topic_key = ?2')
+        .bind(guildId, decodeURIComponent(delDossierMatch[1])).run();
+      return json({ ok: true });
+    }
+
+    const delPrecedentMatch = url.pathname.match(/^\/v1\/precedents\/(\d+)$/);
+    if (request.method === 'DELETE' && delPrecedentMatch) {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      if (!guildId) return json({ error: 'guild is required' }, { status: 400 });
+      await env.LAWS.prepare('DELETE FROM governance_precedents WHERE guild_id = ?1 AND precedent_id = ?2')
+        .bind(guildId, Number(delPrecedentMatch[1])).run();
+      return json({ ok: true });
+    }
+
+    const delCaseMatch = url.pathname.match(/^\/v1\/cases\/(\d+)$/);
+    if (request.method === 'DELETE' && delCaseMatch) {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, { status: 401 });
+      if (!guildId) return json({ error: 'guild is required' }, { status: 400 });
+      await env.LAWS.prepare('DELETE FROM governance_cases WHERE guild_id = ?1 AND case_id = ?2')
+        .bind(guildId, Number(delCaseMatch[1])).run();
+      return json({ ok: true });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/v1/whitepaper') {
+      if (!guildId) return json({ error: 'guild is required' }, { status: 400 });
+      const [charter, dossiers, precedents] = await Promise.all([
+        getCharter(env, guildId),
+        listDossiers(env, guildId),
+        listPrecedents(env, guildId),
+      ]);
+      return json({ guildId, charter, dossiers, precedents });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/v1/bills') {
+      if (!guildId) return json({ error: 'guild is required' }, { status: 400 });
+      return json({ guildId, bills: await listBills(env, guildId) });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/v1/cases') {
+      if (!guildId) return json({ error: 'guild is required' }, { status: 400 });
+      return json({ guildId, cases: await listCases(env, guildId) });
     }
 
     if (request.method === 'GET' && url.pathname === '/v1/laws') {
@@ -207,9 +498,10 @@ export default {
         : '';
       const history = url.searchParams.get('history') === '1';
       const rows = await listInstruments(env, guildId, { type: type || null, includeHistory: history });
+      const names = query ? await readNames(env, guildId) : {};
       return html(renderList({
         guildId,
-        rows: rows.filter((row) => matchesQuery(row, query)),
+        rows: rows.filter((row) => matchesQuery(row, query) || matchesQuery({ ...row, text: displayText(row.text, names), provisions_json: displayText(row.provisions_json, names) }, query)),
         query,
         type,
         history
@@ -226,10 +518,62 @@ export default {
           guildId, title: '見つかりません - 法令集', message: 'その法令は公開されていません。'
         }), 404);
       }
-      const versions = await versionsOf(env, guildId, row);
+      const [versions, names] = await Promise.all([versionsOf(env, guildId, row), readNames(env, guildId)]);
       return html(type === 'constitution'
-        ? renderConstitution({ guildId, row, versions })
-        : renderLaw({ guildId, row, versions }));
+        ? renderConstitution({ guildId, row, versions, names })
+        : renderLaw({ guildId, row, versions, names }));
+    }
+
+    if (request.method === 'GET' && url.pathname === '/bills') {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      return html(renderBillList({ guildId, bills: await listBills(env, guildId) }));
+    }
+
+    const billMatch = url.pathname.match(/^\/bill\/(\d+)$/);
+    if (request.method === 'GET' && billMatch) {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      const bill = await findBill(env, guildId, Number(billMatch[1]));
+      if (!bill) {
+        return html(renderMessage({ guildId, title: '見つかりません - 統治ポータル', message: 'その議案は公開されていません。' }), 404);
+      }
+      const names = await readNames(env, guildId);
+      return html(renderBillDetail({ guildId, bill, names }));
+    }
+
+    if (request.method === 'GET' && url.pathname === '/cases') {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      return html(renderCaseList({ guildId, cases: await listCases(env, guildId) }));
+    }
+
+    if (request.method === 'GET' && url.pathname === '/whitepaper') {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      const [charter, dossiers, precedents] = await Promise.all([
+        getCharter(env, guildId),
+        listDossiers(env, guildId),
+        listPrecedents(env, guildId),
+      ]);
+      return html(renderWhitepaperPage({ guildId, charter, dossiers, precedents }));
+    }
+
+    if (request.method === 'GET' && url.pathname === '/dossiers') {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      return html(renderDossierList({ guildId, dossiers: await listDossiers(env, guildId) }));
+    }
+
+    if (request.method === 'GET' && url.pathname === '/precedents') {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      return html(renderPrecedentList({ guildId, precedents: await listPrecedents(env, guildId) }));
+    }
+
+    const caseMatch = url.pathname.match(/^\/case\/(\d+)$/);
+    if (request.method === 'GET' && caseMatch) {
+      if (!guildId) return new Response('guild を指定してください。', { status: 400 });
+      const entry = await findCase(env, guildId, Number(caseMatch[1]));
+      if (!entry) {
+        return html(renderMessage({ guildId, title: '見つかりません - 統治ポータル', message: 'その審査記録は公開されていません。' }), 404);
+      }
+      const names = await readNames(env, guildId);
+      return html(renderCaseDetail({ guildId, entry, names }));
     }
 
     return json({ error: 'not found' }, { status: 404 });

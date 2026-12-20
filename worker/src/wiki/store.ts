@@ -106,7 +106,7 @@ export const getEpisode = (db: D1Database, guild: string, id: number) =>
 
 export const quotesOf = (db: D1Database, guild: string, id: number) =>
   all<QuoteRow>(db,
-    `SELECT message_id, channel_id, author_name, content, created_at, highlight FROM memory_quotes
+    `SELECT message_id, channel_id, author_id, channel_name, author_name, content, created_at, highlight FROM memory_quotes
      WHERE guild_id = ?1 AND episode_id = ?2 ORDER BY highlight DESC, created_at`, guild, id);
 
 export const episodeNodes = (db: D1Database, guild: string, id: number) =>
@@ -321,6 +321,18 @@ export async function siteStats(db: D1Database, guild: string): Promise<SiteStat
     lastAt: counts?.last_at ?? null,
     syncedAt: meta ? Number(meta.value) || null : null
   };
+}
+
+/** V3 site projections expire if the bot cannot revalidate sources and channel policy. */
+export async function v3PublicationState(db: D1Database, guild: string, now: number): Promise<{ v3: boolean; publishing: boolean; fresh: boolean }> {
+  const rows = await all<{ key: string; value: string }>(db,
+    "SELECT key, value FROM memory_meta WHERE guild_id = ?1 AND key IN ('v3_mode', 'synced_at', 'v3_publishing')", guild);
+  const values = new Map(rows.map((row) => [row.key, row.value]));
+  const v3 = values.get('v3_mode') === '1';
+  const publishing = values.get('v3_publishing') === '1';
+  const syncedAt = Number(values.get('synced_at'));
+  return { v3, publishing, fresh: !v3 || (!publishing &&
+    Number.isFinite(syncedAt) && syncedAt > 0 && syncedAt <= now + 60_000 && now - syncedAt <= 45 * 60_000) };
 }
 
 // ---- 公開状態 (サーバーごと) ----------------------------------------------------------

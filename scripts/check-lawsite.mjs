@@ -171,3 +171,123 @@ hostileDefinitions.governance[0].value.name = '<script>alert(1)</script>';
 const escapedGovernance = renderLaw({ guildId:'123', row:{...lawV2,provisions_json:JSON.stringify(hostileDefinitions)} });
 assert.doesNotMatch(escapedGovernance, /<script>alert/);
 assert.match(escapedGovernance, /&lt;script&gt;/);
+
+const { validatedNames, default: worker } = await import('../worker/src/index.js');
+const { displayText } = await import('../worker/src/render.js');
+const roleId = '1255803402898898964', channelId = '1437420093259907175', server = '1255359848644608035';
+const names = { [roleId]: {kind:'role',name:'Observer'}, [channelId]: {kind:'channel',name:'雑談<&>'} };
+assert.deepEqual(validatedNames({guildId:server,names}),names);
+assert.equal(validatedNames({guildId:server,names:{bad:{kind:'role',name:'x'}}}),null);
+assert.equal(displayText('<@&'+roleId+'> / '+roleId+' / <#'+channelId+'>',names),'@Observer / @Observer / #雑談<&>');
+assert.equal(displayText('<@&'+channelId+'>',names),'［参照できないロール］');
+assert.equal(displayText('<#'+channelId+'>',{}),'［参照できないチャンネル］');
+const sample = {...lawV2,text:'対象 <#'+channelId+'>',provisions_json:JSON.stringify({articles:[{code:'A1',text:'ロール '+roleId}]})};
+const readable=renderLaw({guildId:server,row:sample,names});
+assert.match(readable,/対象 #雑談&lt;&amp;&gt;/);
+assert.match(readable,/ロール @Observer/);
+assert.ok(sample.text.includes(channelId));
+assert.match(renderConstitution({guildId:server,row:{...constitution,text:'対象 <@&'+roleId+'>'},names}),/対象 @Observer/);
+const unauthorized = await worker.fetch(new Request('https://example.com/v1/law-names',{method:'POST'}),{});
+assert.equal(unauthorized.status,401);
+console.log('law name rendering, escaping, unknown references and authorization passed');
+const {createD1}=await import('../worker/test/d1-shim.ts');
+const env={LAWS:createD1(),GOVERNANCE_LAW_API_TOKEN:'fixture'};
+const post=(path,body)=>worker.fetch(new Request('https://example.com/v1/'+path,{method:'POST',headers:{authorization:'Bearer fixture'},body:JSON.stringify(body)}),env);
+const get=path=>worker.fetch(new Request('https://example.com/'+path),env);
+try {
+  assert.equal((await post('instruments',{...payload,guildId:server,text:sample.text})).status,200);
+  assert.equal((await post('law-names',{guildId:server,names})).status,200);
+  assert.match(await (await get('law/12?guild='+server)).text(),/対象 #雑談&lt;&amp;&gt;/);
+  assert.match(await (await get('?q=雑談&guild='+server)).text(),/連続投稿規制法/);
+  assert.equal((await (await get('v1/laws/LAW-2-R1?guild='+server)).json()).text,sample.text);
+  assert.equal((await post('law-names',{guildId:server,names:{}})).status,200);
+  assert.doesNotMatch(await (await get('law/12?guild='+server)).text(),/雑談/);
+
+  // Test unified Web governance portal endpoints (/v1/bills, /bills, /bill/:id, /v1/cases, /cases, /case/:id)
+  const billPost = await post('bills', {
+    guildId: server, billId: 7, kind: 'enact', targetStatuteId: null,
+    title: 'テスト<script>法案', summary: '要約テキスト', rationale: '理由テキスト',
+    status: 'ballot', revision: 1,
+    spec: { version: 3, code: 'TEST-LAW', title: 'テスト法案', summary: '要約', articles: [], offense: { code: 'T1', title: '行為', elements: ['要件1'], exceptions: ['例外1'], guidance: '案内', deleteOnViolation: true, emergencyDelete: true, sanctions: [{ kind: 'timeout', durationSeconds: 3600, deleteMessage: true }] } },
+    renderedText: '第一条　テスト条文',
+    reviews: [{ seat: 1, lens: 'textual: 文言', verdict: 'approve', reasons: ['合憲です'], boundaryCheck: { positiveCases: ['違反例'], innocentCases: ['無害例'] } }],
+    threadId: '111111111111111111', ballotMessageId: '222222222222222222',
+    deliberationEndsAt: null, ballotEndsAt: 1_800_000_000_000,
+    rosterCount: 30, approvals: 2, vetoes: 0, enactedStatuteId: null,
+    contentHash: 'bill-hash-7', createdAt: 1_799_900_000_000, updatedAt: 1_799_950_000_000
+  });
+  assert.equal(billPost.status, 200);
+  const billsHtml = await (await get('bills?guild=' + server)).text();
+  assert.match(billsHtml, /テスト&lt;script&gt;法案/);
+  assert.match(billsHtml, /賛成 2 \/ 拒否 0/);
+  const billDetailHtml = await (await get('bill/7?guild=' + server)).text();
+  assert.match(billDetailHtml, /対象となる行為/);
+  assert.match(billDetailHtml, /タイムアウト（発言・リアクション停止）（上限 1時間）＋該当投稿の削除/);
+  assert.match(billDetailHtml, /違反確定時は該当投稿を自動削除/);
+  assert.match(billDetailHtml, /過半数合意確信度 87\.5%/);
+  assert.match(billDetailHtml, /独立3席 適合性・境界審査の記録/);
+  assert.match(billDetailHtml, /合憲です/);
+  assert.match(billDetailHtml, /法的助言・公的判断ではありません/);
+
+  const casePost = await post('cases', {
+    guildId: server, caseId: 3, kind: 'criminal', status: 'finalized',
+    statuteId: 12, statuteTitle: '連続投稿規制法', summary: '連投事案の審査',
+    chosenSanction: { kind: 'reprimand', durationSeconds: null },
+    verdicts: [{ seat: 1, stage: 'trial', verdict: 'responsible', sanction: { kind: 'reprimand', durationSeconds: null }, reasons: ['客観記録を確認'] }],
+    threadId: '333333333333333333', stageEndsAt: null, finalizedAt: 1_799_960_000_000,
+    contentHash: 'case-hash-3', createdAt: 1_799_900_000_000, updatedAt: 1_799_960_000_000
+  });
+  assert.equal(casePost.status, 200);
+  const casesHtml = await (await get('cases?guild=' + server)).text();
+  assert.match(casesHtml, /審査案件 #3/);
+  const caseDetailHtml = await (await get('case/3?guild=' + server)).text();
+  assert.match(caseDetailHtml, /客観記録を確認/);
+  assert.match(caseDetailHtml, /規約違反あり（注意（記録のみ））/);
+  assert.doesNotMatch(caseDetailHtml, /333333333333333333/, 'Private violation review must NEVER expose thread links on public Web');
+
+  // Test living governance documents (/v1/charter, /v1/dossiers, /v1/precedents, /whitepaper, /dossiers, /precedents, DELETE redaction)
+  assert.equal((await post('charter', {
+    guildId: server, version: 1, title: 'コミュニティ運用方針・白書',
+    body: '## 1. 原則\n現実の日本法が最優先です。<script>x</script>',
+    contentHash: 'charter-hash-1', updatedAt: 1_799_970_000_000
+  })).status, 200);
+  assert.equal((await post('dossiers', {
+    guildId: server, topicKey: 'legal-vs-speech', title: '現実法と表現の自由<img src=x>', status: 'open',
+    background: '運営責任と自由のバランス', proPoints: ['違法行為の即時対処'], conPoints: ['過度な萎縮の回避'],
+    history: [{ at: 1_799_970_000_000, note: '論点整理を開始' }], assessment: '継続検討中', observationCount: 3,
+    contentHash: 'dos-hash-1', createdAt: 1_799_900_000_000, updatedAt: 1_799_970_000_000
+  })).status, 200);
+  assert.equal((await post('precedents', {
+    guildId: server, precedentId: 1, statuteId: 12, caseId: 3,
+    title: '連続投稿規制法 — 規約違反あり', outcome: '規約違反あり（措置確定）',
+    violationPattern: '短時間の機械的連投', protectedBoundary: '通常の分割投稿は対象外',
+    takeaway: '客観記録と例外を照合する', contentHash: 'prec-hash-1', createdAt: 1_799_970_000_000
+  })).status, 200);
+
+  const wpHtml = await (await get('whitepaper?guild=' + server)).text();
+  assert.match(wpHtml, /コミュニティ運用方針・白書/);
+  assert.match(wpHtml, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.match(wpHtml, /現実の日本法・Discord利用規約/);
+  const dosHtml = await (await get('dossiers?guild=' + server)).text();
+  assert.match(dosHtml, /現実法と表現の自由&lt;img src=x&gt;/);
+  assert.match(dosHtml, /違法行為の即時対処/);
+  const precHtml = await (await get('precedents?guild=' + server)).text();
+  assert.match(precHtml, /通常の分割投稿は対象外/);
+
+  const delRes = await worker.fetch(new Request('https://example.com/v1/dossiers/legal-vs-speech?guild=' + server, {
+    method: 'DELETE', headers: { authorization: 'Bearer fixture' }
+  }), env);
+  assert.equal(delRes.status, 200);
+  assert.doesNotMatch(await (await get('dossiers?guild=' + server)).text(), /運営責任と自由のバランス/);
+} finally {env.LAWS.raw.close();}
+
+const articleText='第一条（広告）　テスト本文。';
+const versioned={...lawV2,content_hash:'f2584c2febce90cc2990c727d24d95185c7988e7290a9c64b8a1569565e02769',code:'AK-PROMOTION',text:articleText,
+  provisions_json:JSON.stringify({articles:[{code:'A1',text:articleText}],offenses:[{civic:{},sanctions:[]}]})};
+const page=renderLaw({guildId:server,row:versioned});
+assert.match(page,/この法律の要点/);
+assert.match(page,/広告を出す場所/);
+assert.doesNotMatch(page,/class="lede"|id="offenses"/);
+assert.match(page,/原文と照合用データ/);
+for(const patch of [{status:'superseded'},{content_hash:'amended'},{text:'別の規定'}])
+  assert.doesNotMatch(renderLaw({guildId:server,row:{...versioned,...patch}}),/この法律の要点/);

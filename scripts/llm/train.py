@@ -21,8 +21,12 @@ epoch ごとにチェックポイントと生成サンプルを残すので、�
 """
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,10 +45,17 @@ parser.add_argument("--out", default="scripts/llm/out")
 # val はどちらの段でも evex のものを使う ({corpus}/val.txt) —
 # 「外部を混ぜている最中に evex の val がどう動くか」が見たい値そのもの。
 parser.add_argument("--train-name", default="train", help="{corpus}/<name>.txt を学習に使う")
+parser.add_argument("--stage-id", default=None, help="runner の段階識別子。再開時は同一値が必須")
 # 段1 のチェックポイントから続ける。形が違うものは弾く
 parser.add_argument("--init", default=None, help="重みの初期値にする ckpt (段2 用)")
+parser.add_argument("--resume", default=None,
+                    help="同じ学習を完全再開する full-state ckpt。--epochs は元の総epoch数")
 parser.add_argument("--epochs", type=int, default=8)
 parser.add_argument("--batch", type=int, default=24)
+parser.add_argument("--eval-batch", type=int, default=0,
+                    help="fp32評価のmicrobatch。0 は学習batchと同じ (従来挙動)")
+parser.add_argument("--eval-iters", type=int, default=20,
+                    help="epoch末の各評価で引くbatch数。既定20")
 parser.add_argument("--lr", type=float, default=3e-4)
 parser.add_argument("--warmup", type=float, default=0.02)
 parser.add_argument("--bench", action="store_true", help="200 step だけ回して速度を出す")
@@ -55,6 +66,8 @@ parser.add_argument("--threads", type=int, default=12)
 # GPU が使えるなら使う。auto は「あれば cuda」。
 # CPU 決め打ちにしていたので、GPU のある機械に移しても回せなかった。
 parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+parser.add_argument("--data-device", default="auto", choices=["auto", "cpu"],
+                    help="cpu はトークン列をRAMに置き、窓だけ計算deviceへ転送する")
 # 半精度で回す。**cuda に載せるだけでは速くならない。**
 #
 # 15.7M は 1 トークン 6×15.7M = 94 MFLOP。T4 の fp32 は 8.1 TFLOPS しかないので、
@@ -107,13 +120,18 @@ parser.add_argument("--max-tokens", type=int, default=0)
 # 形が毎回変わって再コンパイルの嵐になるし、state_dict のキーに
 # `_orig_mod.` が付いて推論側が読めなくなる。
 parser.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False)
-# 何 step ごとに途中保存するか。0 で切る (既定)。
-#
-# **段1 は 179M トークンを 1 epoch で回すので、33 分のあいだ 1 度も書かない。**
-# 実際にその 33 分を保存時の例外でまるごと落とした。途中で書いておけば、
-# 何が起きてもそこから段2 に進める。書き先は epoch 終わりと同じ名前なので、
-# 完走すれば上書きされて何も残らない
+# 途中保存は latest.pt に原子的に書く。ckpt-eN.pt は epoch 完了時のみ。
 parser.add_argument("--save-steps", type=int, default=0)
+parser.add_argument("--save-every-minutes", type=float, default=15.0,
+                    help="途中の latest.pt 保存間隔。0 で無効 (既定15分)")
+parser.add_argument("--max-hours", type=float, default=0.0,
+                    help="今回の実行の時間上限。step 境界で保存して正常終了。0 で無制限")
+parser.add_argument("--target-tokens", type=int, default=0,
+                    help="mask後の正解token提示数で終了/LRを管理。0は従来のepoch管理")
+parser.add_argument("--evaluate-every-tokens", type=int, default=0)
+parser.add_argument("--pause-at-tokens", type=int, default=0,
+                    help="絶対token進捗で評価保存して一時停止。resumeの学習契約は変えない")
+parser.add_argument("--pause-after-epoch", type=int, default=0)
 
 # --- evex-5 で足したもの。**既定は全部これまでどおり** ---
 #
@@ -148,13 +166,43 @@ parser.add_argument("--doc-mask", action=argparse.BooleanOptionalAction, default
 # Rho-1: 参照モデルで採点したトークンだけ学習する (uint8 の 0/1 配列)。
 # **入力としては全部見せたまま、損失からだけ外す**ので、文脈は壊れない
 parser.add_argument("--keep-mask", default=None)
+parser.add_argument("--val-keep-mask", default=None,
+                    help="val の損失対象トークンを示す、val と同じ長さの 0/1 配列")
+parser.add_argument("--train-windows", default=None,
+                    help="全viewの[start,length]を持つ .npy。persona headerから丸ごと学習")
+parser.add_argument("--val-windows", default=None,
+                    help="val全viewの[start,length]を持つ .npy")
+parser.add_argument("--length-buckets", action="store_true",
+                    help="whole-viewを128/256/512/1024長にまとめてpadを減らす")
 args = parser.parse_args()
+if min(args.target_tokens, args.evaluate_every_tokens, args.pause_at_tokens, args.pause_after_epoch) < 0:
+    parser.error("token/epoch pause values must be nonnegative")
+if args.evaluate_every_tokens and not args.target_tokens:
+    parser.error("token evaluation requires --target-tokens")
+if args.pause_at_tokens and not args.target_tokens:
+    parser.error("token pause requires --target-tokens")
+if args.init and args.resume:
+    parser.error("--init と --resume は併用できない")
+if args.resume and args.bench:
+    parser.error("--resume と --bench は併用できない")
+if (args.epochs < 1 or args.batch < 1 or args.eval_batch < 0 or args.eval_iters < 1 or
+        args.save_steps < 0 or
+        args.save_every_minutes < 0 or args.max_hours < 0):
+    parser.error("epochs/batch は正、保存間隔と max-hours は非負にする")
+if bool(args.train_windows) != bool(args.val_windows):
+    parser.error("--train-windows と --val-windows は両方指定する")
+if args.train_windows and (not args.keep_mask or not args.val_keep_mask or args.max_tokens):
+    parser.error("whole-view 学習は両方のkeep-maskが必須で、--max-tokens と併用できない")
+if args.length_buckets and not args.train_windows:
+    parser.error("--length-buckets は --train-windows/--val-windows が必要")
 
 corpus = Path(args.corpus)
 out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
 
 torch.manual_seed(0)
+random.seed(0)
+np.random.seed(0)
 torch.set_num_threads(args.threads)
 
 sp = spm.SentencePieceProcessor(model_file=str(corpus / "tok.model"))
@@ -193,6 +241,52 @@ if args.keep_mask:
     print(f"Rho-1: {kept:,} / {len(keep_mask):,} トークン "
           f"({kept / len(keep_mask) * 100:.1f}%) だけ損失に入れる")
 
+val_keep_mask = None
+if args.val_keep_mask:
+    val_keep_mask = np.load(args.val_keep_mask)
+    if len(val_keep_mask) != len(val_ids):
+        raise SystemExit(
+            f"val-keep-mask の長さが合わない ({len(val_keep_mask):,} 対 {len(val_ids):,})")
+    kept = int(val_keep_mask.sum())
+    if kept == 0:
+        raise SystemExit("val-keep-mask に評価対象トークンが無い")
+    print(f"val keep-mask: {kept:,} / {len(val_keep_mask):,} トークンを評価")
+
+
+def load_windows(path, ids, keep, name):
+    if path is None:
+        return None
+    windows = np.load(path, mmap_mode="r")
+    if (windows.ndim != 2 or windows.shape[1] != 2 or windows.shape[0] == 0 or
+            windows.dtype != np.int64):
+        raise SystemExit(f"{name} windows は空でない int64 配列 (N,2) が必要")
+    start, length = windows[:, 0], windows[:, 1]
+    if (np.any(start < 0) or np.any(length < 2) or
+            np.any(length > cfg.context + 1) or np.any(start > len(ids) - length)):
+        raise SystemExit(f"{name} windows が token 範囲または context を超える")
+    # exporter の契約を検証。対象が無いviewを引くと全ignoreで学習stepを失う。
+    if keep is not None:
+        for first, size in windows:
+            if not np.any(keep[int(first) + 1:int(first) + int(size)]):
+                raise SystemExit(f"{name} windows に target の無いviewがある: start={first}")
+    return windows
+
+
+train_windows = load_windows(args.train_windows, train_ids, keep_mask, "train")
+val_windows = load_windows(args.val_windows, val_ids, val_keep_mask, "val")
+BUCKET_CONTEXTS = tuple(size for size in (128, 256, 512, 1024) if size < cfg.context) + (cfg.context,)
+
+
+def make_bucket_rows(windows):
+    if not args.length_buckets or windows is None:
+        return None
+    labels = np.searchsorted(np.asarray(BUCKET_CONTEXTS) + 1, windows[:, 1])
+    return tuple(np.flatnonzero(labels == bucket) for bucket in range(len(BUCKET_CONTEXTS)))
+
+
+train_bucket_rows = make_bucket_rows(train_windows)
+val_bucket_rows = make_bucket_rows(val_windows)
+
 if args.max_tokens and len(train_ids) > args.max_tokens:
     # **先頭から切る。**コーパスは build-corpus.mjs が時系列に並べているので、
     # 先頭を取ると古い会話だけになる…が、pretrain.txt は外部が先で evex が後ろ
@@ -202,11 +296,123 @@ if args.max_tokens and len(train_ids) > args.max_tokens:
         # 連続した並びを保ちたいので、間引くのではなく**塊で拾う**。
         # 1 塊 = context の 64 倍にしておけば、窓の中で文脈が切れない
         block = 64 * cfg.context
-        kept = [train_ids[i:i + block] for i in range(0, len(train_ids), block * step)]
-        train_ids = np.concatenate(kept)[: args.max_tokens]
+        spans = [slice(i, i + block) for i in range(0, len(train_ids), block * step)]
+        train_ids = np.concatenate([train_ids[s] for s in spans])[: args.max_tokens]
+        if keep_mask is not None:
+            keep_mask = np.concatenate([keep_mask[s] for s in spans])[: args.max_tokens]
     else:
         train_ids = train_ids[: args.max_tokens]
+        if keep_mask is not None:
+            keep_mask = keep_mask[: args.max_tokens]
     print(f"上限 {args.max_tokens:,} トークンに絞った ({step} 塊に 1 塊)")
+
+if ((not args.train_windows and len(train_ids) <= cfg.context + 1) or
+        len(val_ids) <= cfg.context + 1):
+    raise SystemExit("train/val のトークン数が context+1 以下で窓を切れない")
+
+
+def digest_array(value):
+    """実際に使うトークン/マスク列を hash する。パスや mtime では判定しない。"""
+    contiguous = np.ascontiguousarray(value)
+    digest = hashlib.sha256()
+    digest.update(str(contiguous.shape).encode("ascii"))
+    digest.update(str(contiguous.dtype).encode("ascii"))
+    digest.update(memoryview(contiguous).cast("B"))
+    return digest.hexdigest()
+
+
+def digest_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+DATA_ID = {
+    "tokenizer": digest_file(corpus / "tok.model"),
+    "train": digest_array(train_ids),
+    "val": digest_array(val_ids),
+    "keep_mask": digest_array(keep_mask) if keep_mask is not None else None,
+    "val_keep_mask": digest_array(val_keep_mask) if val_keep_mask is not None else None,
+    "train_windows": digest_file(args.train_windows) if train_windows is not None else None,
+    "val_windows": digest_file(args.val_windows) if val_windows is not None else None,
+}
+if args.speaker_lr_cap > 1.0:
+    speaker_file = next((corpus / name for name in ("speaker-counts.json", "speakers.json")
+                         if (corpus / name).exists()), None)
+    DATA_ID["speaker_counts"] = digest_file(speaker_file) if speaker_file else None
+
+RESUME_ARGS = (
+    "train_name", "stage_id", "epochs", "batch", "eval_batch", "eval_iters", "lr", "warmup", "threads", "device", "amp",
+    "data_device", "wd_mode", "mask_tokens", "speaker_lr_cap", "max_tokens", "compile",
+    "length_buckets",
+    "target_tokens", "evaluate_every_tokens",
+    "optimizer", "schedule", "decay_frac", "z_loss", "loss_chunks", "doc_mask",
+)
+RUN_ID = {
+    "config": vars(cfg).copy(),
+    "args": {name: getattr(args, name) for name in RESUME_ARGS},
+    "data": DATA_ID,
+    "torch_version": torch.__version__,
+    "code": {"train": digest_file(Path(__file__)),
+             "model": digest_file(Path(__file__).with_name("model.py"))},
+}
+
+# v8 wrote healthy full-state checkpoints with this exact source pair. The only
+# accepted code transition fixes CPU RNG placement while loading that state.
+RNG_RESTORE_PREDECESSOR_CODE = {
+    "train": "57a8595d9e5dcf65b4284f5947120cb4edd05a629145477b5e4f570dc5c42684",
+    "model": "d1006bc1652b85e4170a16db3fb5b54bd4779ecb6673d871d80b40e3d36cc79f",
+}
+
+
+def compatible_resume_run_id(saved_run_id):
+    if saved_run_id == RUN_ID:
+        return True
+    return (isinstance(saved_run_id, dict) and
+            saved_run_id.keys() == RUN_ID.keys() and
+            saved_run_id.get("code") == RNG_RESTORE_PREDECESSOR_CODE and
+            RUN_ID["code"]["model"] == RNG_RESTORE_PREDECESSOR_CODE["model"] and
+            all(saved_run_id[key] == RUN_ID[key] for key in RUN_ID if key != "code"))
+
+
+def numeric_failure(step, phase, detail):
+    """Do not advance or publish a run after arithmetic becomes invalid."""
+    print(f"TRAIN_NUMERIC_FAILURE step={step} phase={phase} detail={detail}", flush=True)
+    raise SystemExit(1)
+
+
+def first_nonfinite(value, name):
+    """Find a bad tensor/scalar in a checkpoint without copying it to the host."""
+    if isinstance(value, torch.Tensor):
+        return name if not bool(torch.isfinite(value).all().item()) else None
+    if isinstance(value, (int, float)):
+        return name if not math.isfinite(value) else None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            bad = first_nonfinite(item, f"{name}.{key}")
+            if bad:
+                return bad
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            bad = first_nonfinite(item, f"{name}[{index}]")
+            if bad:
+                return bad
+    return None
+
+
+def require_finite(value, step, phase, name):
+    bad = first_nonfinite(value, name)
+    if bad:
+        numeric_failure(step, phase, bad)
+
+
+def require_usable_scaler(state, step, phase):
+    require_finite(state, step, phase, "scaler")
+    scale = state.get("scale")
+    if scale is not None and (not isinstance(scale, (int, float)) or scale <= 0):
+        numeric_failure(step, phase, f"scaler.scale={scale}")
 
 print(f"train {len(train_ids):,} トークン ({args.train_name}.txt) / val {len(val_ids):,} トークン")
 print(f"vocab {cfg.vocab_size} / layers {cfg.n_layers} / d_model {cfg.d_model} "
@@ -224,15 +430,32 @@ print(f"パラメータ {params:,} ({params / 1e6:.2f}M)")
 # 例外は出ないので「なぜか収束しない run」として時間だけ溶ける。
 if args.init:
     blob = torch.load(args.init, map_location="cpu", weights_only=False)
+    require_finite(blob.get("model", {}), blob.get("global_step", 0), "init", "model")
     saved = blob.get("config", {})
-    mismatch = {k: (saved.get(k), getattr(cfg, k))
-                for k in ("vocab_size", "n_layers", "d_model", "n_heads", "context")
-                if k in saved and saved[k] != getattr(cfg, k)}
+    required = ("vocab_size", "n_layers", "d_model", "n_heads", "context")
+    missing = [key for key in required if key not in saved]
+    if missing:
+        raise SystemExit(f"--init のconfigが足りない: {missing}")
+    mismatch = {k: (saved[k], getattr(cfg, k)) for k in required
+                if saved[k] != getattr(cfg, k)}
+    # 旧checkpointで新フィールドが無い場合は、当時のMHA/既定FFN幅を明示的に再現。
+    old_ffn = saved.get("ffn_dim", 0) or (int(saved["d_model"] * 4 * 2 / 3) + 63) // 64 * 64
+    semantic = {
+        "n_kv_heads": (saved.get("n_kv_heads", 0) or saved["n_heads"], cfg.kv_heads),
+        "d_ff": (old_ffn, cfg.d_ff),
+        "qk_norm": (saved.get("qk_norm", False), cfg.qk_norm),
+        "ple": (saved.get("ple", False), cfg.ple),
+    }
+    if saved.get("ple", False) or cfg.ple:
+        semantic["d_ple"] = (saved.get("d_ple", 64), cfg.d_ple)
+    mismatch.update({k: pair for k, pair in semantic.items() if pair[0] != pair[1]})
     if mismatch:
         raise SystemExit(f"--init の形が違う: {mismatch}")
 
     model.load_state_dict(blob["model"])
-    print(f"初期値 {args.init} (epoch {blob.get('epoch')} / val {blob.get('val_loss', float('nan')):.4f})")
+    saved_val = blob.get("val_loss")
+    val_text = f"{saved_val:.4f}" if isinstance(saved_val, (int, float)) else "未評価"
+    print(f"初期値 {args.init} (epoch {blob.get('epoch')} / val {val_text})")
 
 def cuda_usable():
     """torch.cuda.is_available() だけでは足りない。
@@ -268,6 +491,8 @@ if picked == "auto":
 
 device = torch.device(picked)
 model.to(device)
+RUN_ID["runtime"] = {"device": picked,
+                     "cuda_capability": torch.cuda.get_device_capability(0) if picked == "cuda" else None}
 
 if picked == "cuda":
     print(f"device cuda: {torch.cuda.get_device_name(0)} "
@@ -292,6 +517,7 @@ if amp_on:
           f"{' + GradScaler' if amp_dtype is torch.float16 else ''} (sm_{major}x)")
 
 scaler = torch.amp.GradScaler("cuda", enabled=(amp_on and amp_dtype is torch.float16))
+RUN_ID["runtime"]["amp_dtype"] = str(amp_dtype) if amp_on else None
 
 
 # 正規化が作った記号。**文脈には残すが、書き方は教えない。**
@@ -321,15 +547,15 @@ masked_ids = [sp.piece_to_id(p) for p in MASKED_PIECES if sp.piece_to_id(p) != s
 IGNORE = -1
 
 
-# **トークン列は最初に一度だけ device に載せる。**
-#
-# 元は毎 step numpy で窓を stack して .to(device) していた。CPU では気にならないが、
-# GPU だと 1 step が数十 ms しかないので、そこが支配的になって GPU が待つ。
-# 24M トークン × int64 = 192MB なので、丸ごと置いておける。
-OFFSETS = torch.arange(cfg.context + 1, device=device)
+# 既定は従来どおり全列を計算deviceへ。大コーパスは --data-device cpu で
+# uint16列をRAMに保ち、無作為窓だけlongへ変換して転送する。
+storage_device = torch.device("cpu") if args.data_device == "cpu" else device
+OFFSETS = torch.arange(cfg.context + 1, device=storage_device)
 
 
 def on_device(ids):
+    if args.data_device == "cpu":
+        return torch.from_numpy(np.ascontiguousarray(ids))
     return torch.as_tensor(ids.astype(np.int64)).to(device)
 
 
@@ -352,23 +578,62 @@ def document_mask(x):
     return (same & causal).unsqueeze(1)
 
 
-def batches(ids, batch_size, generator, mask=None, keep=None):
-    """context+1 の窓を無作為に切る。端は捨てる。"""
+def batches(ids, batch_size, generator, mask=None, keep=None, windows=None,
+            bucket_rows=None, forced_buckets=()):
+    """旧コーパスはoffset、新コーパスはheaderから始まるwhole-viewを引く。"""
     high = len(ids) - cfg.context - 1
     use = args.mask_tokens if mask is None else mask
-    ban = torch.tensor(masked_ids, dtype=torch.long, device=device) if use else None
+    ban = torch.tensor(masked_ids, dtype=torch.long, device=storage_device) if use else None
     stream = on_device(ids)
     keep_stream = None
     if keep is not None:
-        keep_stream = torch.from_numpy(keep.astype("bool")).to(device)
+        keep_stream = torch.from_numpy(keep.astype("bool")).to(storage_device)
 
+    empty_attempts = 0
+    forced = iter(forced_buckets)
     while True:
         # 開始位置は CPU の generator で引く。**乱数の出方を変えないため** —
         # device 側で引くと過去の run と同じ系列にならず、比べられなくなる
-        starts = torch.randint(0, high, (batch_size,), generator=generator).to(device)
-        index = starts[:, None] + OFFSETS[None, :]
-        chunk = stream[index]
+        if windows is None:
+            starts = torch.randint(0, high, (batch_size,), generator=generator).to(storage_device)
+            index = starts[:, None] + OFFSETS[None, :]
+            valid = None
+        else:
+            offsets = OFFSETS
+            if bucket_rows is None:
+                rows = torch.randint(0, len(windows), (batch_size,), generator=generator).numpy()
+            else:
+                forced_bucket = next(forced, None)
+                if forced_bucket is None:
+                    # pivot は全viewから一様。そのbucketから残りを引くので、
+                    # batch内の各位置も全viewに対して周辺確率 1/N のまま。
+                    pivot = int(torch.randint(0, len(windows), (1,), generator=generator).item())
+                    bucket = int(np.searchsorted(BUCKET_CONTEXTS,
+                                                 int(windows[pivot, 1]) - 1))
+                    choices = bucket_rows[bucket]
+                    extra = torch.randint(0, len(choices), (batch_size - 1,),
+                                          generator=generator).numpy()
+                    rows = np.concatenate(([pivot], choices[extra]))
+                else:
+                    bucket = forced_bucket
+                    choices = bucket_rows[bucket]
+                    if not len(choices):
+                        raise SystemExit(f"空のlength bucketを指定: {BUCKET_CONTEXTS[bucket]}")
+                    drawn = torch.randint(0, len(choices), (batch_size,),
+                                          generator=generator).numpy()
+                    rows = choices[drawn]
+                offsets = OFFSETS[:BUCKET_CONTEXTS[bucket] + 1]
+            selected = windows[rows]
+            starts = torch.as_tensor(selected[:, 0].copy(), device=storage_device)
+            lengths = torch.as_tensor(selected[:, 1].copy(), device=storage_device)
+            valid = offsets[None, :] < lengths[:, None]
+            index = (starts[:, None] + offsets[None, :]).clamp(max=len(ids) - 1)
+        chunk = stream[index].long()
+        if valid is not None:
+            chunk = chunk.masked_fill(~valid, sp.unk_id())
         x, y = chunk[:, :-1], chunk[:, 1:]
+        if valid is not None:
+            y = y.masked_fill(~valid[:, 1:], IGNORE)
 
         if ban is not None:
             # 入力 (x) はそのまま。目標 (y) だけ外すので、文脈としては見えたまま
@@ -376,35 +641,60 @@ def batches(ids, batch_size, generator, mask=None, keep=None):
 
         # Rho-1。**y と同じ位置で引く** (y は 1 つずらしているので index も揃える)
         if keep_stream is not None:
-            y = y.masked_fill(~keep_stream[index[:, 1:]], IGNORE)
+            selected_keep = keep_stream[index[:, 1:]]
+            y = y.masked_fill(~selected_keep, IGNORE)
 
+        if windows is not None and not bool((y != IGNORE).any().item()):
+            empty_attempts += 1
+            if empty_attempts >= 32:
+                raise SystemExit("whole-view の32 batchがすべて損失対象なし。windows/keep-maskを確認")
+            continue
+        empty_attempts = 0
+        if args.data_device == "cpu":
+            x, y = x.to(device), y.to(device)
         yield x, y, (document_mask(x) if args.doc_mask else None)
 
 
 gen = torch.Generator().manual_seed(0)
-train_batches = batches(train_ids, args.batch, gen, keep=keep_mask)
+probe_buckets = (tuple(i for i, rows in enumerate(train_bucket_rows) if len(rows))
+                 if args.bench and train_bucket_rows is not None else ())
+train_batches = batches(train_ids, args.batch, gen, keep=keep_mask, windows=train_windows,
+                        bucket_rows=train_bucket_rows, forced_buckets=probe_buckets)
 
 tokens_per_step = args.batch * cfg.context
-steps_per_epoch = max(1, len(train_ids) // tokens_per_step)
-total_steps = 200 if args.bench else steps_per_epoch * args.epochs
+steps_per_epoch = (max(1, math.ceil(len(train_windows) / args.batch)) if train_windows is not None
+                   else max(1, len(train_ids) // tokens_per_step))
+total_steps = 200 + len(probe_buckets) if args.bench else steps_per_epoch * args.epochs
 warmup_steps = max(1, int(total_steps * args.warmup))
 
 print(f"1 step {tokens_per_step:,} トークン / 1 epoch {steps_per_epoch:,} step "
       f"/ 合計 {total_steps:,} step")
+if train_windows is not None:
+    print(f"whole-view {len(train_windows):,} train / {len(val_windows):,} val。"
+          "tok/s はpad込み計算量で、実際の損失対象トークン数ではない")
+if train_bucket_rows is not None:
+    counts = np.asarray([len(rows) for rows in train_bucket_rows], dtype=np.int64)
+    mean_pad = float(np.dot(counts, np.asarray(BUCKET_CONTEXTS)) / counts.sum())
+    print(f"length buckets {BUCKET_CONTEXTS} / 件数 {counts.tolist()} / "
+          f"平均pad長 {mean_pad:.1f} (固定 {cfg.context})。"
+          " 速度の実測値は固定context換算と実pad量を分けて表示")
 
 def param_groups():
     if args.wd_mode == "all":
         return model.parameters()
 
     # 行列 (2次元以上) だけに weight decay を掛ける。RMSNorm のゲインは 1 次元、
-    # 埋め込みは 2 次元だが名前で外す (tying しているので head も同じテンソル)。
+    # 埋め込みは2次元でも対象外。名前ではなくmoduleの型でPLE表も識別する。
+    # tyingしているheadも同じテンソルなので重複して更新しない。
     decay, plain = [], []
+    embeddings = {id(module.weight) for module in model.modules()
+                  if isinstance(module, torch.nn.Embedding)}
     seen = set()
     for name, param in model.named_parameters():
         if id(param) in seen:
             continue
         seen.add(id(param))
-        (plain if param.dim() < 2 or "embed" in name else decay).append(param)
+        (plain if param.dim() < 2 or id(param) in embeddings else decay).append(param)
 
     print(f"weight decay: 掛ける {sum(p.numel() for p in decay):,} / "
           f"外す {sum(p.numel() for p in plain):,}")
@@ -507,10 +797,16 @@ speaker_scale = speaker_grad_scale()
 
 
 def lr_at(step):
-    if step < warmup_steps:
-        return args.lr * (step + 1) / warmup_steps
+    if args.target_tokens:
+        step = supervised_tokens
+        duration = args.target_tokens
+        warmup = max(1, int(duration * args.warmup))
+    else:
+        duration, warmup = total_steps, warmup_steps
+    if step < warmup:
+        return args.lr * (step + 1) / warmup
 
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    progress = (step - warmup) / max(1, duration - warmup)
 
     if args.schedule == "wsd":
         # **一定 → 最後だけ減衰。**総ステップを先に決めなくてよいので、
@@ -526,28 +822,37 @@ def lr_at(step):
 
 
 @torch.no_grad()
-def evaluate(ids, iters=40, mask=None):
+def evaluate(ids, iters=40, mask=None, keep=None, windows=None, force_bucket=None):
     """val を測る。
 
-    mask=True は学習と同じ尺度 (記号を外した loss)。mask=False は記号も含めた素の
-    loss で、**過去の run と比べられるのはこちら**。記号を外すと平均が変わるので、
-    そこを混ぜると「良くなった/悪くなった」を誤読する。両方出す。
+    mask/keep は損失対象だけ変える。素のvalは mask=False, keep=None で別に残す。
+    keep が疎なときは batch 平均を単純平均せず、対象token数で重み付けする。
 
     **ここは半精度にしない。** 20 iter しか回さないので速度に効かないし、
     fp16 で測ると evex-1 / evex-2 の val (4.2404 / 4.0384) と桁の揃わない数字になる。
     """
     model.eval()
     local = torch.Generator().manual_seed(1234)
-    stream = batches(ids, args.batch, local, mask=mask)
+    bucket_rows = (train_bucket_rows if windows is train_windows else val_bucket_rows
+                   if windows is val_windows else None)
+    stream = batches(ids, args.eval_batch or args.batch, local,
+                     mask=mask, keep=keep, windows=windows,
+                     bucket_rows=bucket_rows,
+                     forced_buckets=(() if force_bucket is None else (force_bucket,)))
     total = 0.0
+    counted = 0
     for _ in range(iters):
-        # **val に Rho-1 は掛けない** (keep なし)。掛けると測っているものが
-        # 変わって、過去の run と比べられなくなる。文書内マスクは学習と揃える
         x, y, doc = next(stream)
-        _, loss = model(x, y, attn_mask=doc)
-        total += loss.item()
+        n = int((y != IGNORE).sum().item())
+        if not n:
+            continue
+        _, loss = model(x, y, attn_mask=doc, chunks=args.loss_chunks)
+        total += loss.item() * n
+        counted += n
     model.train()
-    return total / iters
+    if not counted:
+        raise SystemExit("評価窓に keep 対象が無い。val-keep-mask とコーパスを確認")
+    return total / counted
 
 
 # 話者トークンだけを渡すと文脈が無く、モデルは <url> や <file> のような
@@ -572,29 +877,39 @@ ME, YOU, ANON = piece("<|s0|>"), piece("<|s3|>", "<|s0|>"), piece("<|a|>", "<|ot
 CH = piece("<|c0|>", "")
 CH2 = piece("<|c2|>", "<|c0|>", "")
 
-SAMPLE_PROMPTS = [
-    f"{CH2}<|conv|>{YOU}Cloudflare Containers ってどうなん{ME}",
-    f"{CH2}<|conv|>{ME}rebase 疲れた{YOU}",
-    f"{CH}<|conv|>{ANON}これバグってる？{ANON}",
-    # 返信先まで置く形 (evex-3 以降)。学習と同じ並びを見せる
-    f"{CH}<|conv|>{ANON}日本の首都どこ{ME}<|re|>{ANON}",
-    f"{CH}<|conv|>",
-]
+BODY = "<|body|>" if sp.piece_to_id("<|body|>") != sp.unk_id() else ""
+if BODY:
+    SAMPLE_PROMPTS = [
+        f"{CH2}<|conv|>m0 {YOU}{BODY}Cloudflare Containers ってどうなん{ME}<|re|>m0{BODY}",
+        f"{CH2}<|conv|>m0 {ME}{BODY}rebase 疲れた{YOU}<|re|>m0{BODY}",
+        f"{CH}<|conv|>m0 {ANON}{BODY}これバグってる？{ANON}<|re|>m0{BODY}",
+        f"{CH}<|conv|>m0 {ANON}{BODY}日本の首都どこ{ME}<|re|>m0{BODY}",
+        f"{CH}<|conv|>{ME}{BODY}",
+    ]
+else:
+    SAMPLE_PROMPTS = [
+        f"{CH2}<|conv|>{YOU}Cloudflare Containers ってどうなん{ME}",
+        f"{CH2}<|conv|>{ME}rebase 疲れた{YOU}",
+        f"{CH}<|conv|>{ANON}これバグってる？{ANON}",
+        f"{CH}<|conv|>{ANON}日本の首都どこ{ME}<|re|>{ANON}",
+        f"{CH}<|conv|>",
+    ]
 
 
 def samples(tag):
     end_id = sp.piece_to_id("<|end|>")
     lines = []
-    for prompt in SAMPLE_PROMPTS:
-        # **モデルと同じ device に置く。**CPU 決め打ちにしていたので、cuda で回すと
-        # epoch の終わりにここで落ちた (「index is on cpu」)。学習は CPU でしか
-        # 回していなかったので気付けなかった。**チェックポイントの保存はこの前**なので
-        # 重みは残るが、そのあとの push まで進まずに全部無駄になる
-        ids = torch.tensor([sp.encode(prompt, out_type=int)], dtype=torch.long, device=device)
-        got = uncompiled.generate(ids, max_new_tokens=120, temperature=0.9, top_k=40,
-                                  stop_id=end_id)
-        lines.append(f"[{prompt}] {sp.decode(got[0].tolist())}")
-    model.train()
+    try:
+        for prompt in SAMPLE_PROMPTS:
+            # **モデルと同じ device に置く。**CPU 決め打ちにしていたので、cuda で回すと
+            # epoch の終わりにここで落ちた (「index is on cpu」)。
+            ids = torch.tensor([sp.encode(prompt, out_type=int)], dtype=torch.long, device=device)
+            got = uncompiled.generate(ids, max_new_tokens=120, temperature=0.9, top_k=40,
+                                      stop_id=end_id)
+            lines.append(f"[{prompt}] {sp.decode(got[0].tolist())}")
+    finally:
+        # generate() は eval にする。例外時も次の epoch の dropout を戻す。
+        model.train()
     (out / f"samples-{tag}.txt").write_text("\n\n".join(lines), encoding="utf8")
     return lines
 
@@ -612,96 +927,404 @@ if args.compile:
     else:
         print("cpu なので torch.compile は掛けない")
 
+
+def rng_state():
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if picked == "cuda" else None,
+        "sampling": gen.get_state(),
+    }
+
+
+def restore_rng(state):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch_cpu"])
+    if picked == "cuda":
+        if state["torch_cuda"] is None or len(state["torch_cuda"]) != torch.cuda.device_count():
+            raise SystemExit("--resume: CUDA device 数が保存時と違う")
+        torch.cuda.set_rng_state_all(state["torch_cuda"])
+    gen.set_state(state["sampling"])
+
+
+def atomic_save(blob, path):
+    """同じ filesystem 上で書き切ってから公開する。中断時は旧ファイルを残す。"""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            torch.save(blob, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    print(f"CHECKPOINT_READY {path.resolve()}", flush=True)
+
+
+def publish_latest_from_epoch(epoch_path):
+    """完成済み epoch と同じ inode を latest として原子的に公開する。"""
+    latest = out / "latest.pt"
+    tmp = out / f".latest.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        os.link(epoch_path, tmp)
+        os.replace(tmp, latest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    print(f"CHECKPOINT_READY {latest.resolve()}", flush=True)
+
+
+def checkpoint(next_step, train_loss, val_loss=None, val_raw=None):
+    previous = history[-1] if history else None
+    blob = {
+        # 推論・--init の従来キーを維持する。
+        "model": uncompiled.state_dict(), "config": vars(cfg),
+        "epoch": next_step // steps_per_epoch,
+        "train_loss": train_loss,
+        "val_loss": val_loss if val_loss is not None else (previous["val"] if previous else None),
+        "val_raw": val_raw if val_raw is not None else (previous["val_raw"] if previous else None),
+        "val_view_raw": previous["val_view_raw"] if previous else None,
+        "val_scope": previous["val_scope"] if previous else None,
+        "global_step": next_step,
+        "supervised_tokens": supervised_tokens,
+        "resume": {
+            "version": 1, "run_id": RUN_ID, "global_step": next_step,
+            "steps_per_epoch": steps_per_epoch, "total_steps": total_steps,
+            "optimizers": [optimizer.state_dict() for optimizer in opts],
+            "scaler": scaler.state_dict(), "rng": rng_state(),
+            "history": list(history),
+            "supervised_tokens": supervised_tokens,
+            "token_history": list(token_history),
+            "best_val": min((row["val"] for row in history), default=None),
+        },
+    }
+    # A finite last-batch loss is insufficient: an optimizer update or a past
+    # evaluation can corrupt state before the next timed save.
+    for key in ("train_loss", "val_loss", "val_raw", "val_view_raw", "model"):
+        require_finite(blob[key], next_step, "checkpoint", key)
+    for key in ("optimizers", "history", "best_val", "token_history"):
+        require_finite(blob["resume"][key], next_step, "checkpoint", key)
+    require_usable_scaler(blob["resume"]["scaler"], next_step, "checkpoint")
+    return blob
+
+
+def restore_checkpoint(path):
+    global supervised_tokens, token_history
+    # CPU and sampling Generator RNG state must remain CPU ByteTensors. Loading
+    # the whole blob to CUDA moved them there and made torch.set_rng_state fail.
+    # load_state_dict moves model and optimizer tensors to their CUDA parameters.
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    saved = blob.get("resume")
+    if not isinstance(saved, dict) or saved.get("version") != 1:
+        raise SystemExit("--resume: 完全状態のない旧checkpoint。重みだけ使う場合は --init を指定")
+    if not compatible_resume_run_id(saved.get("run_id")):
+        old = saved.get("run_id", {})
+        changed = [name for name in RUN_ID if old.get(name) != RUN_ID[name]]
+        raise SystemExit(f"--resume: 学習設定/データが違う: {', '.join(changed)}。同じ tokenizer、データ、設定を指定")
+    if saved.get("steps_per_epoch") != steps_per_epoch or saved.get("total_steps") != total_steps:
+        raise SystemExit("--resume: step 数または総epochsが違う。--epochs は元の予定総数")
+    step = saved.get("global_step")
+    if not isinstance(step, int) or not 0 <= step <= total_steps:
+        raise SystemExit("--resume: global_step が不正")
+    if blob.get("epoch") != step // steps_per_epoch or blob.get("global_step") != step:
+        raise SystemExit("--resume: epoch/global_step が矛盾")
+    if len(saved.get("optimizers", [])) != len(opts):
+        raise SystemExit("--resume: optimizer の数が違う")
+    rows = saved.get("history")
+    if not isinstance(rows, list) or len(rows) != step // steps_per_epoch:
+        raise SystemExit("--resume: history と完了epoch数が合わない")
+    token_count = saved.get("supervised_tokens", 0)
+    token_rows = saved.get("token_history", [])
+    if (type(token_count) is not int or token_count < 0 or
+            not isinstance(token_rows, list) or
+            (RUN_ID['args'].get('target_tokens', 0) and
+             (blob.get('supervised_tokens') != token_count or
+              (step > 0 and token_count == 0)))):
+        raise SystemExit("--resume: invalid supervised token progress")
+    previous_tokens = -1
+    for row in token_rows:
+        count = row.get('supervised_tokens', -1)
+        if not previous_tokens < count <= token_count or row.get('step', -1) > step:
+            raise SystemExit("--resume: invalid token evaluation history")
+        previous_tokens = count
+    require_finite(token_rows, step, 'resume', 'token_history')
+    for key in ("model", "train_loss", "val_loss", "val_raw", "val_view_raw"):
+        require_finite(blob.get(key), step, "resume", key)
+    for key in ("optimizers", "history", "best_val"):
+        require_finite(saved.get(key), step, "resume", key)
+    require_usable_scaler(saved.get("scaler", {}), step, "resume")
+    try:
+        uncompiled.load_state_dict(blob["model"], strict=True)
+        for optimizer, state in zip(opts, saved["optimizers"]):
+            optimizer.load_state_dict(state)
+        scaler.load_state_dict(saved["scaler"])
+        restore_rng(saved["rng"])
+    except (KeyError, ValueError, RuntimeError, TypeError) as error:
+        raise SystemExit(f"--resume: 状態を復元できない: {error}") from error
+    if saved["run_id"]["code"] == RNG_RESTORE_PREDECESSOR_CODE:
+        print("RESUME_RNG_RESTORE_PREDECESSOR_CHECKED", flush=True)
+    supervised_tokens, token_history = token_count, token_rows
+    return step, rows
+
+
 model.train()
 history = []
+token_history = []
+supervised_tokens = 0
+start_step = 0
+if args.resume:
+    start_step, history = restore_checkpoint(args.resume)
+    print(f"完全再開 {args.resume}: step {start_step}/{total_steps} / 完了epoch {len(history)}")
+    latest = out / "latest.pt"
+    if latest.exists() and Path(args.resume).resolve() != latest.resolve():
+        saved_latest = torch.load(latest, map_location="cpu", weights_only=False)
+        if (saved_latest.get("resume", {}).get("run_id") != RUN_ID or
+                saved_latest.get("global_step", -1) > start_step):
+            raise SystemExit("--resume: 出力先に別runまたは新しい latest.pt がある")
+elif not args.bench and (list(out.glob("ckpt-e*.pt")) or (out / "latest.pt").exists()):
+    raise SystemExit("出力先にcheckpointがある。継続には --resume、新しい学習には別 --out を指定")
+
+# 過去の完成済み epoch を巻き戻して上書きしない。
+if not args.bench and any((out / f"ckpt-e{epoch}.pt").exists()
+                          for epoch in range(start_step // steps_per_epoch + 1, args.epochs + 1)):
+    raise SystemExit("出力先に再開地点より先の epoch checkpoint がある")
+if args.resume:
+    (out / "history.json").write_text(json.dumps(history, indent=2))
+
 started = time.time()
+started_mono = time.monotonic()
+last_save_mono = started_mono
 window = time.time()
 seen = 0
+pad_seen = 0
+bench_pad_total = 0
+supervised_seen = 0
+bench_supervised_total = 0
+stopped_early = False
 
-for step in range(total_steps):
-    for optimizer in opts:
-        for group in optimizer.param_groups:
-            group["lr"] = lr_at(step)
+def train_batch(step, x, y, doc):
+    # GradScaler starts at 65536. fp16 scaled gradients can overflow even when
+    # the unscaled gradient is healthy. Retry this same batch at a lower scale;
+    # never advance the optimizer, data stream, or global step on a bad gradient.
+    for overflow_retry in range(21):
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_on):
+            _, loss = model(x, y, attn_mask=doc,
+                            chunks=args.loss_chunks, z_loss=args.z_loss)
+        require_finite(loss, step + 1, "loss", "loss")
 
-    x, y, doc = next(train_batches)
-    with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_on):
-        _, loss = model(x, y, attn_mask=doc,
-                        chunks=args.loss_chunks, z_loss=args.z_loss)
-
-    for optimizer in opts:
-        optimizer.zero_grad(set_to_none=True)
-    scaler.scale(loss).backward()
-    # clip する前に必ず戻す。スケールしたままの勾配を切ると閾値が意味を失う
-    for optimizer in opts:
-        scaler.unscale_(optimizer)
-    torch.nn.utils.clip_grad_norm_(uncompiled.parameters(), 1.0)
+        for optimizer in opts:
+            optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        # clip する前に必ず戻す。スケールしたままの勾配を切ると閾値が意味を失う
+        for optimizer in opts:
+            scaler.unscale_(optimizer)
+        grad_norm = torch.nn.utils.clip_grad_norm_(uncompiled.parameters(), 1.0)
+        if bool(torch.isfinite(grad_norm).item()):
+            break
+        # A finite set of gradients can still overflow the total fp32 norm.
+        # GradScaler did not detect that case, so retrying the scale cannot fix it.
+        has_bad_grad = any(not bool(torch.isfinite(param.grad).all().item())
+                           for param in uncompiled.parameters() if param.grad is not None)
+        if not scaler.is_enabled() or not has_bad_grad or overflow_retry == 20:
+            numeric_failure(step + 1, "gradient", f"global_norm retries={overflow_retry}")
+        old_scale = scaler.get_scale()
+        scaler.update()  # consumes the inf detected by unscale_; no optimizer step
+        new_scale = scaler.get_scale()
+        if not math.isfinite(new_scale) or not 0 < new_scale < old_scale:
+            numeric_failure(step + 1, "gradient", f"scaler_scale={new_scale}")
+        print(f"TRAIN_AMP_OVERFLOW_RETRY step={step + 1} attempt={overflow_retry + 1} "
+              f"scale={old_scale:g}->{new_scale:g}", flush=True)
     for optimizer in opts:
         scaler.step(optimizer)
     scaler.update()
+    if scaler.is_enabled():
+        scale = scaler.get_scale()
+        if not math.isfinite(scale) or scale <= 0:
+            numeric_failure(step + 1, "gradient", f"scaler_scale={scale}")
+    return loss
+
+
+for step in range(start_step, total_steps):
+    if args.target_tokens and supervised_tokens >= args.target_tokens and not args.bench:
+        break
+    if not args.bench and ((args.pause_at_tokens and supervised_tokens >= args.pause_at_tokens) or
+                          (args.pause_after_epoch and len(history) >= args.pause_after_epoch)):
+        stopped_early = True
+        break
+    applied_lr = lr_at(step)
+    for optimizer in opts:
+        for group in optimizer.param_groups:
+            group["lr"] = applied_lr
+
+    x, y, doc = next(train_batches)
+    loss = train_batch(step, x, y, doc)
+    actual = int((y != IGNORE).sum().item())
+    supervised_tokens += actual
+    supervised_seen += actual
 
     seen += tokens_per_step
+    pad_seen += x.numel()
+    if not args.bench or step >= len(probe_buckets):
+        bench_pad_total += x.numel()
+        bench_supervised_total += actual
 
-    # 途中保存。**epoch 終わりと同じ名前に書く** — 完走すれば上書きされるので、
-    # 呼ぶ側 (runner の last_ckpt) は今までどおり ckpt-e*.pt を見るだけで済む
-    if args.save_steps and (step + 1) % args.save_steps == 0:
-        partial = step // steps_per_epoch + 1
-        torch.save(
-            {"model": uncompiled.state_dict(), "config": vars(cfg), "epoch": partial,
-             "train_loss": loss.item(), "val_loss": None, "partial_step": step + 1},
-            out / f"ckpt-e{partial}.pt"
-        )
-        print(f"  途中保存 step {step + 1} → ckpt-e{partial}.pt", flush=True)
+    if args.bench and probe_buckets and step + 1 == len(probe_buckets):
+        # 短いbatchだけのbench成功をOOM安全性と取り違えない。
+        # 最大train/val bucketをfp32評価でも通し、compileの各形状を先に温める。
+        evaluate(train_ids, iters=1, keep=keep_mask, windows=train_windows,
+                 force_bucket=probe_buckets[-1])
+        val_largest = max(i for i, rows in enumerate(val_bucket_rows) if len(rows))
+        evaluate(val_ids, iters=1, keep=val_keep_mask, windows=val_windows,
+                 force_bucket=val_largest)
+        print(f"bucket OOM probe 通過: AMP学習 {len(probe_buckets)} 形状、"
+              f"fp32評価 最大train={BUCKET_CONTEXTS[probe_buckets[-1]]} / "
+              f"val={BUCKET_CONTEXTS[val_largest]}", flush=True)
+        if picked == "cuda":
+            torch.cuda.synchronize()
+        started = window = time.time()
+        seen = pad_seen = supervised_seen = 0
 
     if (step + 1) % 20 == 0:
-        rate = seen / (time.time() - window)
+        elapsed = time.time() - window
+        rate = seen / elapsed
+        speed = (f"{rate:,.0f} virtual tok/s / {pad_seen / elapsed:,.0f} pad tok/s"
+                 if train_bucket_rows is not None else f"{rate:,.0f} tok/s")
         print(f"step {step + 1:>6}/{total_steps}  loss {loss.item():.4f}  "
-              f"lr {lr_at(step):.2e}  {rate:,.0f} tok/s", flush=True)
-        window, seen = time.time(), 0
+              f"lr {applied_lr:.2e}  {speed} / {supervised_seen / elapsed:,.0f} target tok/s "
+              f"target_tokens={supervised_tokens}", flush=True)
+        window, seen, pad_seen, supervised_seen = time.time(), 0, 0, 0
 
-    if args.bench and step + 1 == 200:
+    if args.bench and step + 1 == total_steps:
         # **測る前に必ず同期する。** cuda はカーネルの起動が非同期なので、
         # 待たずに time.time() を読むと実際より速い数字が出る
         if picked == "cuda":
             torch.cuda.synchronize()
-        rate = 200 * tokens_per_step / (time.time() - started)
+        elapsed = time.time() - started
+        rate = 200 * tokens_per_step / elapsed
+        # 本番ではepoch終端でfp32評価する。ここも試して初回OOMをbenchで検知する。
+        bench_val = evaluate(val_ids, iters=1, keep=val_keep_mask, windows=val_windows)
+        require_finite(bench_val, step + 1, "evaluation", "bench_val")
+        checkpoint(step + 1, loss.item())  # state integrity probe; bench writes no checkpoint
+        print("BENCH_FINITE_STATE_READY", flush=True)
+        print(f"BENCH_TARGET_RATE {bench_supervised_total / elapsed:.2f} target tok/s", flush=True)
         need = steps_per_epoch * args.epochs * tokens_per_step / rate
         print()
-        print(f"実測 {rate:,.0f} tok/s")
+        if train_bucket_rows is not None:
+            print(f"実測 {rate:,.0f} tok/s (固定context換算のvirtual; "
+                  f"{200 / elapsed:.2f} step/s / "
+                  f"{bench_pad_total / elapsed:,.0f} 実pad tok/s、fp32評価1回も通過)")
+        else:
+            unit = "pad込み tok/s" if train_windows is not None else "tok/s"
+            print(f"実測 {rate:,.0f} {unit} (fp32評価1回も通過)")
         print(f"{args.epochs} epoch = {steps_per_epoch * args.epochs:,} step "
               f"= {need / 3600:.1f} 時間")
         raise SystemExit(0)
 
     # epoch の終わりごとに評価とサンプル
-    if (step + 1) % steps_per_epoch == 0:
+    if not args.bench and (step + 1) % steps_per_epoch == 0:
         epoch = (step + 1) // steps_per_epoch
-        tr = evaluate(train_ids, iters=20)
-        va = evaluate(val_ids, iters=20)
-        # 記号を含めた素の loss。過去の run と比べられるのはこちらだけ
-        raw = evaluate(val_ids, iters=20, mask=False) if args.mask_tokens else va
+        tr = evaluate(train_ids, iters=args.eval_iters, keep=keep_mask, windows=train_windows)
+        require_finite(tr, step + 1, "evaluation", "train")
+        va = evaluate(val_ids, iters=args.eval_iters, keep=val_keep_mask, windows=val_windows)
+        require_finite(va, step + 1, "evaluation", "val")
+        # 素のvalは旧random-offsetの尺度を維持し、view内rawとは別記録にする。
+        raw = (evaluate(val_ids, iters=args.eval_iters, mask=False)
+               if args.mask_tokens or val_keep_mask is not None or val_windows is not None else va)
+        require_finite(raw, step + 1, "evaluation", "val_raw")
+        view_raw = (evaluate(val_ids, iters=args.eval_iters, mask=False, windows=val_windows)
+                    if val_windows is not None else raw)
+        require_finite(view_raw, step + 1, "evaluation", "val_view_raw")
+        scope = "keep+symbols" if val_keep_mask is not None and args.mask_tokens else (
+            "keep" if val_keep_mask is not None else (
+                "symbols" if args.mask_tokens else "raw"))
+        if val_windows is not None:
+            scope += "+views"
         history.append({"epoch": epoch, "step": step + 1, "train": tr, "val": va,
-                        "val_raw": raw})
+                        "supervised_tokens": supervised_tokens,
+                        "val_raw": raw, "val_view_raw": view_raw, "val_scope": scope})
 
-        print(f"--- epoch {epoch}  train {tr:.4f}  val {va:.4f}  素の val {raw:.4f}  "
+        print(f"--- epoch {epoch}  train {tr:.4f}  val({scope}) {va:.4f}  "
+              f"素の val(offset) {raw:.4f}  view raw {view_raw:.4f}  "
               f"({(time.time() - started) / 60:.0f} 分経過)", flush=True)
 
-        torch.save(
-            {"model": uncompiled.state_dict(), "config": vars(cfg), "epoch": epoch,
-             "train_loss": tr, "val_loss": va, "val_raw": raw},
-            out / f"ckpt-e{epoch}.pt"
-        )
-        # **サンプルで落ちても学習は止めない。**読むためのおまけなので、ここで
-        # 例外を上げると残りの epoch と push が丸ごと消える (実際に消した)。
-        try:
-            for line in samples(f"e{epoch}"):
-                print(f"    {line[:160]}", flush=True)
-        except Exception as error:                                    # noqa: BLE001
-            print(f"    (サンプル生成は飛ばした: {error})", flush=True)
-
+        epoch_path = out / f"ckpt-e{epoch}.pt"
+        if epoch_path.exists():
+            raise SystemExit(f"完成済み checkpoint を上書きしない: {epoch_path}")
+        atomic_save(checkpoint(step + 1, tr, va, raw), epoch_path)
+        publish_latest_from_epoch(epoch_path)
+        last_save_mono = time.monotonic()
         (out / "history.json").write_text(json.dumps(history, indent=2))
 
+        # Sampling is diagnostic only. Publish a checked checkpoint first: a
+        # multinomial CUDA assert poisons the context and prevents later saves.
+        # Keep sampling RNG out of the training stream so an epoch checkpoint
+        # resumes identically even though sampling now happens after the save.
+        try:
+            with torch.random.fork_rng(devices=[torch.cuda.current_device()]
+                                       if picked == "cuda" else []):
+                for line in samples(f"e{epoch}"):
+                    print(f"    {line[:160]}", flush=True)
+        except Exception as error:                                    # noqa: BLE001
+            print(f"    (サンプル生成は飛ばした: {error})", flush=True)
+            if picked == "cuda":
+                try:
+                    torch.cuda.synchronize()
+                except RuntimeError:
+                    # A device-side assertion leaves CUDA unusable for further
+                    # training. The checked epoch checkpoint is already safe.
+                    numeric_failure(step + 1, "sampling", "cuda_context_poisoned")
+
+    token_complete = bool(args.target_tokens and supervised_tokens >= args.target_tokens)
+    token_pause = bool(args.pause_at_tokens and supervised_tokens >= args.pause_at_tokens)
+    epoch_pause = bool(args.pause_after_epoch and len(history) >= args.pause_after_epoch)
+    last_token_eval = token_history[-1]['supervised_tokens'] if token_history else 0
+    token_due = bool(args.evaluate_every_tokens and
+                     supervised_tokens // args.evaluate_every_tokens >
+                     last_token_eval // args.evaluate_every_tokens)
+    if not args.bench and (token_due or token_complete or token_pause):
+        tr = evaluate(train_ids, iters=args.eval_iters, keep=keep_mask, windows=train_windows)
+        va = evaluate(val_ids, iters=args.eval_iters, keep=val_keep_mask, windows=val_windows)
+        require_finite(tr, step + 1, 'evaluation', 'token_train')
+        require_finite(va, step + 1, 'evaluation', 'token_val')
+        token_history.append(dict(step=step + 1, supervised_tokens=supervised_tokens, train=tr, val=va))
+        token_path = out / f'ckpt-t{supervised_tokens}.pt'
+        if token_path.exists():
+            raise SystemExit('refusing to overwrite token checkpoint')
+        atomic_save(checkpoint(step + 1, tr, va), token_path)
+        publish_latest_from_epoch(token_path)
+        last_save_mono = time.monotonic()
+        (out / 'token-history.json').write_text(json.dumps(token_history, indent=2))
+        print(f'TOKEN_EVALUATION target_tokens={supervised_tokens} train={tr:.6f} val={va:.6f}', flush=True)
+    if not args.bench and (token_complete or token_pause or epoch_pause):
+        stopped_early = not token_complete and step + 1 < total_steps
+        print(f'TRAIN_PROGRESS_BOUNDARY tokens={supervised_tokens} epochs={len(history)} complete={not stopped_early}', flush=True)
+        break
+
+    now_mono = time.monotonic()
+    hours_reached = bool(not args.bench and args.max_hours and
+                         now_mono - started_mono >= args.max_hours * 3600)
+    minutes_reached = bool(not args.bench and args.save_every_minutes and
+                           now_mono - last_save_mono >= args.save_every_minutes * 60)
+    steps_reached = bool(not args.bench and args.save_steps and
+                         (step + 1) % args.save_steps == 0)
+    if (step + 1) % steps_per_epoch != 0 and (hours_reached or minutes_reached or steps_reached):
+        atomic_save(checkpoint(step + 1, loss.item()), out / "latest.pt")
+        last_save_mono = time.monotonic()
+    if hours_reached and step + 1 < total_steps:
+        print(f"時間上限に達したため step {step + 1}/{total_steps} で保存して終了", flush=True)
+        stopped_early = True
+        break
+
 print()
-print(f"完了 {(time.time() - started) / 60:.0f} 分")
+print(f"{'中断保存' if stopped_early else '完了'} {(time.time() - started) / 60:.0f} 分")
 best = min(history, key=lambda h: h["val"]) if history else None
 if best:
     print(f"val 最小は epoch {best['epoch']} ({best['val']:.4f})")
     print("文体は val 最小より後の方が「らしい」ことがあるので、samples-*.txt を読んで選ぶ")
+if not stopped_early:
+    if args.target_tokens and supervised_tokens < args.target_tokens:
+        raise SystemExit('epoch safety bound exhausted before target token budget')
+    print("TRAIN_COMPLETE", flush=True)

@@ -1,3 +1,5 @@
+import { enforceCivicCleanup } from './civic-cleanup.js';
+import { enforceAkagumiIntegrity } from './akagumi-integrity.js';
 import type {
   AnyThreadChannel,
   Message,
@@ -11,7 +13,10 @@ import type {
 import {
   activeDetentions,
   activeRestrictions,
+  getCase,
+  getActiveConstitution,
   getCaseByPublicThread,
+  getSanction,
   recordRestrictionUsage,
   restrictionRules,
   restrictionUsageCount,
@@ -19,16 +24,40 @@ import {
   writeAudit
 } from './db.js';
 import type { ActiveRestriction } from './types.js';
+import { isCivicCase } from './execution-authority.js';
+import { getCivicPolicy } from './civic-policy.js';
 
 const LINK_RE = /https?:\/\/|www\.|discord(?:app)?\.com\/invite\/|discord\.gg\//i;
 
+// Legacy restrictions continue while the old system is active. Civic adoption stops
+// further deletion, reaction removal, voice disconnection and soft restrictions.
+function legacyDetentions(guildId: string, userId: string, now: number) {
+  const rows = activeDetentions(guildId, userId, now);
+  if (!rows.length || getCivicPolicy(getActiveConstitution(guildId))) return [];
+  return rows.filter((entry) => {
+    const record = getCase(entry.case_id);
+    return Boolean(record && !isCivicCase(record));
+  });
+}
+
+function legacyRestrictions(guildId: string, userId: string, now: number): ActiveRestriction[] {
+  const rows = activeRestrictions(guildId, userId, now);
+  if (!rows.length || getCivicPolicy(getActiveConstitution(guildId))) return [];
+  return rows.filter((entry) => {
+    const sanction = getSanction(entry.sanction_id);
+    const record = sanction ? getCase(sanction.case_id) : null;
+    // Existing installations also have direct, pre-case restrictions. Preserve these only under the old system.
+    return !record || !isCivicCase(record);
+  });
+}
+
 
 export function hasRestriction(guildId: string, userId: string, primitive: string, now = Date.now()): boolean {
-  return activeRestrictions(guildId, userId, now).some((restriction) => restrictionRules(restriction, primitive).length > 0);
+  return legacyRestrictions(guildId, userId, now).some((restriction) => restrictionRules(restriction, primitive).length > 0);
 }
 
 export function isDetained(guildId: string, userId: string, now = Date.now()): boolean {
-  return activeDetentions(guildId, userId, now).length > 0;
+  return legacyDetentions(guildId, userId, now).length > 0;
 }
 
 export function governanceActionAllowed(guildId: string, userId: string, action: string, now = Date.now()): boolean {
@@ -46,7 +75,7 @@ export interface RestrictedCallReservation {
 }
 
 export function reserveRestrictedAgentCall(guildId: string, userId: string, eventId: string, now = Date.now()): RestrictedCallReservation {
-  const detentions = activeDetentions(guildId, userId, now);
+  const detentions = legacyDetentions(guildId, userId, now);
   if (detentions.length > 0) {
     return {
       ok: false,
@@ -56,7 +85,7 @@ export function reserveRestrictedAgentCall(guildId: string, userId: string, even
       reason: 'detention'
     };
   }
-  const restrictions = activeRestrictions(guildId, userId, now);
+  const restrictions = legacyRestrictions(guildId, userId, now);
   for (const restriction of restrictions) {
     for (const rule of restrictionRules(restriction, 'agent_calls_per_window')) {
       const windowMs = Number(rule.windowSeconds) * 1000;
@@ -102,8 +131,10 @@ function blockedMessageReason(message: Message, restriction: ActiveRestriction, 
 export async function enforceMessageRestrictions(message: Message | null | undefined): Promise<boolean> {
   if (!message?.guildId || message.author?.bot) return false;
   const now = Date.now();
+  if (message.guildId === '1255359848644608035' && await enforceAkagumiIntegrity(message, now)) return true;
+  if (await enforceCivicCleanup(message)) return true;
   const courtCase = message.channel?.isThread?.() ? getCaseByPublicThread(message.channelId) : null;
-  const detentions = activeDetentions(message.guildId, message.author.id, now);
+  const detentions = legacyDetentions(message.guildId, message.author.id, now);
   const [protection] = detentions;
   if (protection) {
     // 拘留中でも、自分の事件の記録では必ず反論できる。第十条3。
@@ -135,7 +166,7 @@ export async function enforceMessageRestrictions(message: Message | null | undef
     && [courtCase.reporter_id, courtCase.accused_id].filter(Boolean).includes(message.author.id)) {
     return false;
   }
-  const restrictions = activeRestrictions(message.guildId, message.author.id, now);
+  const restrictions = legacyRestrictions(message.guildId, message.author.id, now);
   for (const restriction of restrictions) {
     const reason = blockedMessageReason(message, restriction, now);
     if (!reason) continue;

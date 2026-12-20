@@ -182,17 +182,21 @@ try {
     const before = message('200000000000000020', 'guild-a', 'public-a', 'NEIGHBOR_BEFORE', { createdTimestamp: 1 });
     const anchor = message(anchorId, 'guild-a', 'public-a', 'TARGET_TETRIS', { createdTimestamp: 2 });
     const after = message('200000000000000022', 'guild-a', 'public-a', 'NEIGHBOR_AFTER', { createdTimestamp: 3 });
-    let returned = [before, anchor, after];
+    const indicator = message('200000000000000023', 'guild-a', 'public-a', '-# thinking <t:1:R>', {
+      createdTimestamp: 4, author: { id: 'bot', username: 'Vex', bot: true }
+    });
+    let returned = [before, anchor, after, indicator];
     const readChannel = fakeChannel('public-a', true, ChannelType.GuildText, {
       messages: { fetch: async () => new Map(returned.map((entry) => [entry.id, entry])) }
     });
-    const ctx = toolCtx([readChannel], { channel: readChannel });
+    const ctx = toolCtx([readChannel], { channel: readChannel, client: { user: { id: 'bot' } } });
     ctx.refs.add({ messageId: anchorId, channelId: 'public-a', guildId: 'guild-a' });
     const targets = [];
     const output = await runRead(ctx, { at: '1' }, (entry) => targets.push(entry.content));
     assert.match(output, /NEIGHBOR_BEFORE.*TARGET_TETRIS.*NEIGHBOR_AFTER/s);
+    assert.doesNotMatch(output, /thinking <t:1:R>/u);
     assert.deepEqual(targets, ['TARGET_TETRIS']);
-    returned = [before, after];
+    returned = [before, after, indicator];
     await runRead(ctx, { at: '1' }, (entry) => targets.push(entry.content));
     assert.deepEqual(targets, ['TARGET_TETRIS'], 'a missing anchor does not substitute either neighbor');
     await runRead(ctx, {}, (entry) => targets.push(entry.content));

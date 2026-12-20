@@ -24,6 +24,8 @@ import { exactActiveProposalMatch } from './relation.js';
 import { compileConstitution } from './rules.js';
 import { retryPatch } from './service.js';
 import { advanceLegislation } from './legislation.js';
+import { getCivicPolicy } from './civic-policy.js';
+import { runCivicSession } from './civic-parliament.js';
 import { dispatchInstitutionEvent } from './institutions.js';
 import { governanceActionAllowed } from './restrictions.js';
 import { AUTHORITY_SCHEMA } from './legal-system.js';
@@ -94,7 +96,7 @@ function agendaProposals(guildId: string, rules: GovernanceRules): Proposal[] {
     .sort((left, right) => Number(left.updated_at) - Number(right.updated_at) || Number(left.id) - Number(right.id));
 }
 
-async function ensureAgendaPost(guild: Guild, governance: GovernanceGuild, proposal: Proposal): Promise<Proposal> {
+export async function ensureAgendaPost(guild: Guild, governance: GovernanceGuild, proposal: Proposal): Promise<Proposal> {
   if (proposal.forum_thread_id) return proposal;
   const post: { threadId: string; messageId: string } = await createAgendaPost(guild, governance, proposal);
   return requireProposal(updateProposal(proposal.id, {
@@ -167,7 +169,7 @@ async function discoverAgenda(guild: Guild, governance: GovernanceGuild, constit
     .filter((channel) => channel.isTextBased?.() && !channel.isThread?.())
     .filter((channel) => ![
       governance.parliament_forum_id, governance.court_forum_id,
-      governance.procedure_channel_id, governance.category_id
+      governance.records_channel_id, governance.procedure_channel_id, governance.category_id
     ].includes(channel.id) && channel.parentId !== governance.category_id)
     .map((channel) => channel.id);
   if (publicChannelIds.length === 0) return [];
@@ -295,20 +297,41 @@ function constitutionForProposal(proposal: Proposal): Constitution {
 
 export interface ParliamentSessionOptions {
   manual?: boolean;
+  extraSessionRequestId?: string;
+  extraSessionAttempt?: number;
+  extraSessionObserverRoleId?: string;
 }
 
 const runningSessions = new Map<string, Promise<ParliamentSessionResult | null>>();
 export function runParliamentSession(guild: Guild, governance: GovernanceGuild, now = Date.now(), options: ParliamentSessionOptions = {}): Promise<ParliamentSessionResult | null> {
   const running = runningSessions.get(guild.id);
-  if (running) return running;
+  if (running) return options.extraSessionRequestId ? Promise.resolve(null) : running;
   const task = runSession(guild, governance, now, options).finally(() => runningSessions.delete(guild.id));
   runningSessions.set(guild.id, task);
   return task;
 }
 
-async function runSession(guild: Guild, governance: GovernanceGuild, now: number, { manual = false }: ParliamentSessionOptions = {}): Promise<ParliamentSessionResult | null> {
+async function runSession(
+  guild: Guild,
+  governance: GovernanceGuild,
+  now: number,
+  { manual = false, extraSessionRequestId, extraSessionAttempt, extraSessionObserverRoleId }: ParliamentSessionOptions = {},
+): Promise<ParliamentSessionResult | null> {
   const constitution = getActiveConstitution(guild.id);
   if (!constitution) return null;
+  const civic = getCivicPolicy(constitution);
+  if (civic && !constitution.rules?.recovery) {
+    if (extraSessionRequestId) {
+      if (!extraSessionObserverRoleId || civic.observerRoleId !== extraSessionObserverRoleId) return null;
+      return runCivicSession(guild, governance, constitution, civic, now,
+        (proposal) => advanceLegislation(guild, proposal, now), {
+          extraSessionRequestId,
+          extraSessionAttempt,
+        });
+    }
+    return runCivicSession(guild, governance, constitution, civic, now, (proposal) => advanceLegislation(guild, proposal, now));
+  }
+  if (extraSessionRequestId) return null;
   if (!manual) {
     if (governance.session_retry_after && governance.session_retry_after > now) return null;
     if (governance.last_session_at && now - governance.last_session_at < sessionIntervalMilliseconds(constitution)) {

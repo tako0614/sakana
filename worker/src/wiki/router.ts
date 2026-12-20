@@ -139,6 +139,11 @@ export async function handleWiki(request: Request, env: Env, deps: Deps = defaul
   const isWiki = rest === '/wiki' || rest.startsWith('/wiki/') || rest.startsWith('/e/') || rest === '/t' || rest.startsWith('/t/') || rest === '/s' || rest === '/random';
   if (!isWiki) return null;
   if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+  // A stale V3 copy must not continue serving after source deletion or channel revocation.
+  let publication: { v3: boolean; publishing: boolean; fresh: boolean };
+  try { publication = await store.v3PublicationState(env.LAWS, guild, deps.now()); }
+  catch (error) { console.error('memory publication state lookup failed:', error); return notFound(); }
+  if (!publication.fresh) return notFound();
 
   // gate: 誰でも読める設定 (MEMORY_ACCESS=public) でなければ、このサーバーのメンバーとしてログインした人だけ
   let user: Session | null = null;
@@ -152,7 +157,7 @@ export async function handleWiki(request: Request, env: Env, deps: Deps = defaul
     user = await currentSession(request, env, guild, deps.now());
     if (!user) return respond(loginView(`${url.pathname}${url.search}`, links), { links });
   }
-  const ctx: Context = { user, links, cache: open ? PUBLIC : PRIVATE };
+  const ctx: Context = { user, links, cache: open && !publication.v3 ? PUBLIC : PRIVATE };
   const db = env.LAWS;
 
   const nav = async (current: string): Promise<SafeHtml> => {
@@ -245,7 +250,11 @@ export async function handleWiki(request: Request, env: Env, deps: Deps = defaul
 
 async function articlePage(database: D1Database, guildId: string, node: NodeRow, requestUrl: URL, nav: (current: string) => Promise<SafeHtml>, links: Links): Promise<Page> {
   const tabParam = requestUrl.searchParams.get('tab');
-  const tab: ArticleData['tab'] = tabParam === 'timeline' || tabParam === 'links' ? tabParam : 'article';
+  const requestedTab: ArticleData['tab'] = tabParam === 'timeline' || tabParam === 'links' ? tabParam : 'article';
+  // Old URLs may still ask for the retired co-occurrence view. Keep the URL
+  // readable when that legacy table has no rows, and show the article instead.
+  const neighbors = await store.neighborsOf(database, guildId, node.path, requestedTab === 'links' ? 40 : 12);
+  const tab: ArticleData['tab'] = requestedTab === 'links' && neighbors.length === 0 ? 'article' : requestedTab;
   const childPerPage = 48;
   const childPage = positive(requestUrl.searchParams.get('cp'));
   const refs = referencesOf(node);
@@ -254,10 +263,9 @@ async function articlePage(database: D1Database, guildId: string, node: NodeRow,
   const perPage = 30;
   const timelinePage = positive(requestUrl.searchParams.get('page'));
 
-  const [ancestors, children, neighbors, recent, cited, known, navigation, timeline] = await Promise.all([
+  const [ancestors, children, recent, cited, known, navigation, timeline] = await Promise.all([
     store.ancestorsOf(database, guildId, node.path),
     tab === 'article' && node.child_count ? store.childrenOf(database, guildId, node.path, childPerPage, (childPage - 1) * childPerPage) : Promise.resolve([]),
-    store.neighborsOf(database, guildId, node.path, tab === 'links' ? 40 : 12),
     tab === 'article' ? store.episodesFor(database, guildId, node.path, { limit: 6 }).then((result) => result.rows) : Promise.resolve([]),
     tab === 'article' ? store.episodesByIds(database, guildId, refs.episodes) : Promise.resolve([]),
     tab === 'article' ? store.nodesByPaths(database, guildId, refs.paths) : Promise.resolve([]),

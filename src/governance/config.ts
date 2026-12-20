@@ -32,7 +32,7 @@ function models(value: string | undefined, fallback: string): string[] {
   return parsed;
 }
 
-const defaultModel = firstNonEmpty(
+const defaultModel = providerConfig.directOpenAI ? providerConfig.model : firstNonEmpty(
   process.env.GOVERNANCE_MODEL,
   providerConfig.model
 );
@@ -41,11 +41,11 @@ export const governanceConfig = {
   enabled: flag(process.env.GOVERNANCE_ENABLED, true),
   operators: list(process.env.GOVERNANCE_OPERATOR_USERS),
   apiKey: providerConfig.apiKey,
-  drafterModel: firstNonEmpty(process.env.GOVERNANCE_DRAFTER_MODEL, defaultModel),
-  judgeModels: models(process.env.GOVERNANCE_JUDGE_MODELS, defaultModel),
-  appealModels: models(process.env.GOVERNANCE_APPEAL_MODELS, defaultModel),
+  drafterModel: firstNonEmpty(providerConfig.directOpenAI ? undefined : process.env.GOVERNANCE_DRAFTER_MODEL, defaultModel),
+  judgeModels: models(providerConfig.directOpenAI ? undefined : process.env.GOVERNANCE_JUDGE_MODELS, defaultModel),
+  appealModels: models(providerConfig.directOpenAI ? undefined : process.env.GOVERNANCE_APPEAL_MODELS, defaultModel),
   maxOutputTokens: number(process.env.GOVERNANCE_MAX_OUTPUT_TOKENS, 8000),
-  httpTimeoutMs: number(process.env.GOVERNANCE_HTTP_TIMEOUT_MS, 120_000),
+  httpTimeoutMs: number(process.env.GOVERNANCE_HTTP_TIMEOUT_MS, 240_000),
   maxConcurrent: Math.max(1, Math.floor(number(process.env.GOVERNANCE_MAX_CONCURRENT, 3))),
   lawSiteUrl: firstNonEmpty(process.env.GOVERNANCE_LAW_API_URL).replace(/\/+$/, ''),
   lawSiteToken: firstNonEmpty(process.env.GOVERNANCE_LAW_API_TOKEN),
@@ -57,7 +57,14 @@ export const governanceConfig = {
   notificationTrustedDailyLimit: boundedInteger(process.env.GOVERNANCE_NOTIFICATION_TRUSTED_DAILY_LIMIT, 10, 50),
   notificationUserDailyLimit: boundedInteger(process.env.GOVERNANCE_NOTIFICATION_USER_DAILY_LIMIT, 5, 20),
   investigationLookbackDays: boundedInteger(process.env.GOVERNANCE_INVESTIGATION_LOOKBACK_DAYS, 30, 90),
-  investigationCaseLimit: boundedInteger(process.env.GOVERNANCE_INVESTIGATION_CASE_LIMIT, 5, 10)
+  investigationCaseLimit: boundedInteger(process.env.GOVERNANCE_INVESTIGATION_CASE_LIMIT, 5, 10),
+  dailyBudgetUsd: Math.max(
+    0,
+    number(
+      process.env.GOVERNANCE_DAILY_BUDGET_USD,
+      process.env.NODE_ENV === 'test' ? 0 : 0.5,
+    ),
+  )
 };
 
 export function communityDisplayName(value: unknown): string {

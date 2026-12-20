@@ -1,0 +1,9 @@
+[Unit]
+Description=Check channel coverage for the replacement ArticleTree (%i)
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

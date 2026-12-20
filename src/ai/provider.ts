@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { requestOpenAIResponses, OpenAIResponsesError } from './openai-responses.js';
 import { modelRates, saveModelRates, reserveModelCall, finishModelCall, type ModelReservation, type StoredModelRates } from './cost.js';
 import {
   arrayOf, detailsOf, isModelChoice, isRecord,
@@ -6,11 +9,17 @@ import {
 
 export type { ChatMessage, ModelChoice, ModelMessage, ModelResponse, ModelUsage, ReasoningOptions, ToolDefinition } from './types.js';
 
+const directOpenAI = process.env.SAKANA_AI_PROVIDER === 'openai';
+function openAIKey(): string {
+  const dir = process.env.CREDENTIALS_DIRECTORY;
+  return (dir ? readFileSync(join(dir, 'openai-api-key'), 'utf8') : process.env.OPENAI_API_KEY ?? '').trim();
+}
+
 export const providerConfig = {
-  apiKey: process.env.OPENROUTER_API_KEY || '',
-  baseUrl: 'https://openrouter.ai/api/v1',
-  // 統治 (国会・裁判・警察) と、モデルを指定しない呼び出しの既定。会話 agent は agent/engines.js
-  model: process.env.AI_MODEL || 'z-ai/glm-5.3-flash',
+  directOpenAI,
+  apiKey: directOpenAI ? openAIKey() : process.env.OPENROUTER_API_KEY || '',
+  baseUrl: directOpenAI ? 'https://api.openai.com/v1' : 'https://openrouter.ai/api/v1',
+  model: directOpenAI ? 'gpt-6-luna' : process.env.AI_MODEL || 'z-ai/glm-5.3-flash',
 };
 
 export class ProviderError extends Error {
@@ -136,6 +145,7 @@ function requestSignal(timeoutMs: number, deadlineAt: number): AbortSignal {
 
 /** Fetch and cache a verified upper price bound for one exact model route. */
 export async function refreshModelRates(model: string, signal?: AbortSignal): Promise<StoredModelRates | null> {
+  if (directOpenAI) throw new Error('OpenRouter rate lookup disabled in OpenAI mode');
   const free = isExactFree(model);
   const old = modelRates(model);
   const verified = free ? old?.verifiedRoute === 'free' : old?.verifiedRoute === 'paid';
@@ -263,6 +273,7 @@ export interface KeyUsage {
 
 /** OpenRouter が数えたこのキーの請求額 (USD)。累計・今日・今週・今月 (いずれも UTC)。 */
 export async function fetchKeyUsage({ timeoutMs = 15000 }: { timeoutMs?: number } = {}): Promise<KeyUsage> {
+  if (directOpenAI) return { total:null, daily:null, weekly:null, monthly:null };
   if (!providerConfig.apiKey) throw new Error('OPENROUTER_API_KEY is not configured');
   const response = await fetch(`${providerConfig.baseUrl}/key`, {
     signal:AbortSignal.timeout(timeoutMs),headers:{authorization:`Bearer ${providerConfig.apiKey}`}
@@ -275,6 +286,7 @@ export async function fetchKeyUsage({ timeoutMs = 15000 }: { timeoutMs?: number 
 }
 
 export interface RequestModelOptions {
+  signal?: AbortSignal;
   model?: string;
   fallbackModels?: readonly string[];
   /** 指定すると、この status で失敗したときだけ fallbackModels へ回る (無指定は再試行できる失敗すべて)。 */
@@ -312,12 +324,31 @@ function modelResponse(data: JsonRecord & { usage: ModelUsage }): ModelResponse 
   return response;
 }
 
-export async function requestModel({ model = providerConfig.model,fallbackModels = [],fallbackStatuses,messages,tools,jsonOnly = false,
+export async function requestModel({ signal: externalSignal, model = providerConfig.model,fallbackModels = [],fallbackStatuses,messages,tools,jsonOnly = false,
   maxOutputTokens = 8000,timeoutMs = 120000,deadlineAt = Infinity,reasoning,temperature,
   guildId = null,role = 'chat',runId = null,retries = 0,budgetId = null,consumeRequest,beforeSend,ignoreProviders = [],
   maxPrice = null,providerPrefs = {} }: RequestModelOptions): Promise<ModelResponse> {
-  if (!providerConfig.apiKey) throw new Error('OPENROUTER_API_KEY is not configured');
   if (!Number.isInteger(retries) || retries < 0) throw new Error('retries must be a nonnegative integer');
+  if (directOpenAI) {
+    // Pinned route, even for old jobs with model and fallback names persisted in SQLite.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await requestOpenAIResponses({
+          apiKey: providerConfig.apiKey, signal: externalSignal, messages, tools: tools ?? null, jsonOnly,
+          maxOutputTokens, timeoutMs, deadlineAt, guildId, role, runId, budgetId,
+          ...(maxPrice ? { maxPrice, serviceTier: 'flex' as const } : {}),
+          ...(reasoning ? { reasoning } : {}), ...(beforeSend ? { beforeSend } : {}),
+          ...(consumeRequest ? { consumeRequest } : {}),
+        });
+      } catch (error) {
+        if (!(error instanceof OpenAIResponsesError) || !error.retryable || attempt >= retries) throw error;
+        const wait = Math.max(error.retryAfterMs, 500 * 2 ** attempt);
+        if (wait > timeoutMs || Date.now() + wait >= deadlineAt) throw error;
+        await new Promise(resolve => setTimeout(resolve, wait));
+      }
+    }
+  }
+  if (!providerConfig.apiKey) throw new Error('OPENROUTER_API_KEY is not configured');
   const routes = validateRoutes(model,fallbackModels);
   let lastError: unknown;
   for (const [routeIndex, route] of routes.entries()) {

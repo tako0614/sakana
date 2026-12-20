@@ -28,7 +28,7 @@ export const PROCEDURAL_ACTIONS: readonly string[] = Object.freeze([
 ]);
 export const LEGAL_TOOLS: readonly string[] = Object.freeze([
   'read_case_record', 'read_cases', 'read_channel', 'read_constitution', 'read_context',
-  'read_law', 'read_precedent', 'read_user_messages', 'search_messages'
+  'read_governance_history', 'read_law', 'read_precedent', 'read_user_messages', 'search_messages'
 ]);
 export const WAITING_ACTIONS: readonly string[] = Object.freeze(['wait', 'defense_window', 'appeal_window', 'contest_window', 'public_vote', 'human_approval']);
 const ID = /^[a-z][a-zA-Z0-9_-]{0,79}$/;

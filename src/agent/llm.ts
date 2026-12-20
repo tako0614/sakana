@@ -1,4 +1,4 @@
-import { requestModel } from '../ai/provider.js';
+import { providerConfig, requestModel } from '../ai/provider.js';
 import { runAgent as runRuntime, type AgentRequest, type AgentResult, type RunAgentOptions } from '../ai/runtime.js';
 import { agentConfig } from './config.js';
 import { agentFallbackModels, agentProviderPrefs } from './engines.js';
@@ -23,5 +23,5 @@ export function runAgent({ model = agentConfig.model, onModelElapsed, ...options
       onModelElapsed?.(performance.now() - start);
     }
   };
-  return runRuntime({ ...options, modelIdentity: `openrouter:${model}`, request });
+  return runRuntime({ ...options, modelIdentity: providerConfig.directOpenAI ? 'openai-api:gpt-6-luna' : `openrouter:${model}`, request });
 }

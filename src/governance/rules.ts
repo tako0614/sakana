@@ -1,6 +1,7 @@
-import { AUTHORITY_SCHEMA, composeLegalSystem, validateAuthority } from './legal-system.js';
+import { AUTHORITY_SCHEMA, LEGAL_TOOLS, composeLegalSystem, validateAuthority } from './legal-system.js';
 import { canonicalJson, sha256, validateConstitutionPolicy } from './policy.js';
 import { validateHumanAuthority } from './human-authority.js';
+import { validateCivicPolicy } from './civic-policy.js';
 import {
   errorMessage,
   isArray,
@@ -32,19 +33,8 @@ import {
 export const GOVERNANCE_RULES_SCHEMA = 'sakana.governance-rules/v1';
 export const GOVERNANCE_RULES_COMPILER_VERSION = 1;
 
-// 席が使える調査手段の実装一覧。tools.js が import 時に自分の登録内容と突き合わせる
-// （rules.js → tools.js → db.js → rules.js の循環を避けるため、正本をここに置く）。
-export const IMPLEMENTED_TOOLS: readonly string[] = Object.freeze([
-  'read_case_record',
-  'read_cases',
-  'read_channel',
-  'read_constitution',
-  'read_context',
-  'read_law',
-  'read_precedent',
-  'read_user_messages',
-  'search_messages'
-]);
+// v1・v2 共通の実装一覧。各席への許可は有効な法令が別に定める。
+export const IMPLEMENTED_TOOLS = LEGAL_TOOLS;
 
 const HANDLERS = new Set([
   'parliament_agenda',
@@ -173,13 +163,26 @@ function validatePanels(panels: unknown): asserts panels is Panels {
 
 // 開会の間隔や議題数は法令の規定。v2以降の改稿回数は手続のmaximumVisitsが定める。
 function validateParliament(parliament: unknown, { lawDefined = false }: { lawDefined?: boolean } = {}): asserts parliament is ParliamentRules {
-  exactKeys(parliament, ['sessionInterval', 'agendaLimit', 'logScan', ...(!lawDefined ? ['maximumDeferrals'] : [])], 'parliament');
+  exactKeys(parliament, ['sessionInterval', 'agendaLimit', 'logScan', ...(!lawDefined ? ['maximumDeferrals'] : [])], 'parliament', lawDefined ? ['civic','openDiscussion','standingReview','autonomousLoop'] : []);
   const interval = durationMilliseconds(parliament.sessionInterval, 'parliament.sessionInterval');
   if (interval < 3_600_000) throw new Error('parliament.sessionInterval は1時間以上である必要があります。');
   if (interval > 30 * 86_400_000) throw new Error('parliament.sessionInterval の技術上限は30日です。');
   integer(parliament.agendaLimit, 'parliament.agendaLimit', { min: 1, max: 20 });
   if (!lawDefined) integer(parliament.maximumDeferrals, 'parliament.maximumDeferrals', { min: 1, max: 20 });
   if (typeof parliament.logScan !== 'boolean') throw new Error('parliament.logScan は真偽値である必要があります。');
+  if (Object.hasOwn(parliament,'openDiscussion') &&
+      (parliament.openDiscussion !== true || !lawDefined || !parliament.civic))
+    throw new Error('openDiscussion は市民議会でのみ有効です。');
+  if (Object.hasOwn(parliament, 'standingReview') &&
+      (parliament.standingReview !== true || !lawDefined || !parliament.civic || parliament.openDiscussion !== true))
+    throw new Error('standingReview は自由討議を定めた市民議会でのみ有効です。');
+  if (Object.hasOwn(parliament, 'autonomousLoop') &&
+      (parliament.autonomousLoop !== true || !lawDefined || !parliament.civic || parliament.standingReview !== true))
+    throw new Error('autonomousLoop は常設調査を定めた市民議会でのみ有効です。');
+  if (lawDefined && parliament.civic !== undefined) {
+    validateCivicPolicy(parliament.civic);
+    if (parliament.sessionInterval !== '24h') throw new Error('parliament.civic には24hの日次会期が必要です。');
+  }
 }
 
 function validateVotes(votes: unknown, { lawDefined = false }: { lawDefined?: boolean } = {}): asserts votes is VoteRules {
@@ -223,7 +226,7 @@ function validateSanctions(sanctions: unknown): asserts sanctions is SanctionRul
   exactKeys(sanctions, [
     'allowed', 'restrictionPrimitives', 'maximumRestriction', 'timeout',
     'approvals', 'appeals', 'detention', 'police'
-  ], 'sanctions');
+  ], 'sanctions', ['maximumLifeReview']);
   const types = SANCTION_TYPES;
   const allowed = sanctions.allowed;
   if (!isArray(allowed) || new Set(allowed).size !== allowed.length
@@ -238,7 +241,13 @@ function validateSanctions(sanctions: unknown): asserts sanctions is SanctionRul
     || restrictionPrimitives.some((value) => typeof value !== 'string' || !primitives.has(value))) {
     throw new Error('未対応のrestriction capabilityがあります。');
   }
-  durationMilliseconds(sanctions.maximumRestriction, 'sanctions.maximumRestriction');
+  const maximum = durationMilliseconds(sanctions.maximumRestriction, 'sanctions.maximumRestriction');
+  if (sanctions.maximumLifeReview !== undefined) {
+    const review = durationMilliseconds(sanctions.maximumLifeReview, 'sanctions.maximumLifeReview');
+    if (review < 86400000 || review > maximum || !allowed.includes('restriction')) {
+      throw new Error('継続審査の期間には1日以上かつ機能制限の上限内の法定期間が必要です。');
+    }
+  }
   const timeout = sanctions.timeout;
   exactKeys(timeout, ['discordMaximum', 'maximum', 'immediateMaximum'], 'sanctions.timeout');
   for (const [key, value] of Object.entries(timeout)) durationMilliseconds(value, `sanctions.timeout.${key}`);
@@ -577,6 +586,40 @@ export function policyFromGovernanceRules(input: unknown): ConstitutionPolicy {
   return validateConstitutionPolicy(policy, { technicalOnly: true });
 }
 
+/** Verify the outcomes the civic runner actually emits, including every failure edge.
+ * State names are selected by the law. No approval, review or vote may be skipped. */
+function validateCivicProcedure(procedure: LegalProcedure): void {
+  const routes: Record<string,Record<string,string>> = {
+    parliament_agenda: { adopted:'legislation_draft', rejected:'terminal' },
+    legislation_draft: { drafted:'ai_ratification', exhausted:'terminal' },
+    ai_ratification: { approved:'constitutional_panel', revision:'legislation_draft', rejected:'terminal' },
+    constitutional_panel: { constitutional:'public_vote', revision:'legislation_draft' },
+    public_vote: { passed:'law_enactment', rejected:'terminal' },
+    law_enactment: { enacted:'terminal', stale:'terminal' }
+  };
+  if (procedure.states[procedure.initial]?.handler !== 'parliament_agenda') {
+    throw new Error('parliament.civic の通常法は日次の議題点検から開始する必要があります。');
+  }
+  for (const [handler, outcomes] of Object.entries(routes)) {
+    const states = Object.values(procedure.states).filter((state) => state.handler === handler);
+    if (states.length !== 1) throw new Error(`parliament.civic の通常法手続に ${handler} が1つ必要です。`);
+    const state = states[0]!;
+    for (const [event, next] of Object.entries(outcomes)) {
+      const target = state.on[event];
+      if (!target || procedure.states[target]?.handler !== next) {
+        throw new Error(`parliament.civic の ${handler}.${event} には ${next} が必要です。`);
+      }
+    }
+    if (state.config.maximumVisits != null && (!state.on.exhausted
+      || procedure.states[state.on.exhausted]?.handler !== 'terminal')) {
+      throw new Error('parliament.civic の試行回数超過で審査を省略できません。');
+    }
+    if (handler === 'legislation_draft' && !state.config.maximumVisits) {
+      throw new Error('parliament.civic の改稿回数には上限が必要です。');
+    }
+  }
+}
+
 export function compileLegalSystem({ authority, laws }: { authority: unknown; laws: readonly LawInput[] }): CompiledLegalSystem {
   const composed = composeLegalSystem(authority, laws);
   const { panels, sanctions } = composed;
@@ -591,6 +634,12 @@ export function compileLegalSystem({ authority, laws }: { authority: unknown; la
   validateSanctions(sanctions);
   const votes = composed.votes;
   validateVotes(votes, { lawDefined: true });
+  if (parliament.civic) {
+    validateCivicProcedure(composed.workflows.law);
+    if (parliament.civic.voteMode === 'all' && !votes.allowedScopes.includes('all')) {
+      throw new Error('parliament.civic の全体投票には votes.allowedScopes に all が必要です。');
+    }
+  }
   const workflows = composed.workflows;
   for (const role of ['law', 'constitutionalAmendment'] as const) {
     if (votes[role].humanVeto && !Object.values(workflows[role].states).some((state) => state.handler === 'public_vote')) throw new Error('人間の拒否権には公開の投票・拒否期間が必要です。');
@@ -648,6 +697,8 @@ export function compileLegalSystem({ authority, laws }: { authority: unknown; la
       maximumRestrictionSeconds: durationMilliseconds(sanctions.maximumRestriction) / 1000,
       allowedSanctions: sanctions.allowed,
       restrictionPrimitives: sanctions.restrictionPrimitives,
+      ...(sanctions.maximumLifeReview === undefined ? {} :
+        {maximumLifeReviewSeconds: durationMilliseconds(sanctions.maximumLifeReview) / 1000}),
       policeProcedure: {
         panelSeats: panels.police.seats, votesRequired: asNumber(panels.police.required.responsible),
         contestMilliseconds: durationMilliseconds(sanctions.police.contestDuration),
@@ -733,7 +784,7 @@ export function closeGovernanceVote({ kind, yes, no, abstain, electorate, truste
 
 export function governanceRulesSummary(rules: GovernanceRules): string {
   const lines = [];
-  lines.push(`国会 ${rules.parliament.sessionInterval}ごと / 1回 ${rules.parliament.agendaLimit}議題`);
+  lines.push(`国会 ${rules.parliament.sessionInterval}ごと / ${rules.parliament.openDiscussion ? '議題数の上限なし' : '1回 '+rules.parliament.agendaLimit+'議題'}`);
   lines.push(`継続審議 ${String(rules.parliament.maximumDeferrals)}回まで`);
   lines.push(`公開記録からの議題発見 ${rules.parliament.logScan ? 'あり' : 'なし'}`);
   lines.push(`法律投票 ${rules.votes.law.duration}`);

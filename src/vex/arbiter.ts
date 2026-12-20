@@ -9,6 +9,7 @@
 //   continuation  直前に自分が答えた相手の、名前の無い続きの発言が、自分に向いているか
 import { AGENT_ENGINES, DEFAULT_AGENT_ENGINE, agentFallbackModels, agentProviderPrefs } from '../agent/engines.js';
 import { requestModel } from '../ai/provider.js';
+import { articleRecallConfigured, legacyMemoryEnabled } from '../memory/article-tree/config.js';
 import { getNode } from '../memory/store.js';
 
 export type ArbiterKind = 'ambient' | 'continuation';
@@ -60,6 +61,7 @@ const overviews = new Map<string, { at: number; text: string }>();
 
 /** 記憶の概要 (根のページの本文の頭)。毎回同じ文面なのでキャッシュする。記憶が無ければ空。 */
 export function memoryOverview(guildId: string, now = Date.now()): string {
+  if (!legacyMemoryEnabled() || articleRecallConfigured(guildId)) return '';
   const hit = overviews.get(guildId);
   if (hit && now - hit.at < OVERVIEW_TTL_MS) return hit.text;
   let text = '';
@@ -87,7 +89,7 @@ type Request = typeof requestModel;
 /** 審判に聞く。失敗したら null (呼び出し側は入らない)。 */
 export async function arbitrate(input: ArbiterInput, { request = requestModel, now = Date.now }: { request?: Request; now?: () => number } = {}): Promise<Verdict | null> {
   const started = now();
-  const model = AGENT_ENGINES[DEFAULT_AGENT_ENGINE];
+  const model = AGENT_ENGINES[DEFAULT_AGENT_ENGINE]!;
   const overview = memoryOverview(input.guildId, started);
   const user = [
     overview ? `## vex の記憶の概要 (vex が知っていること)\n${overview}\n` : '',

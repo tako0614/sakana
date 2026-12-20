@@ -1,21 +1,23 @@
 import { execFile } from 'node:child_process';
 import {
-  EmbedBuilder, MessageFlags, SlashCommandBuilder,
+  ChannelType, EmbedBuilder, MessageFlags, SlashCommandBuilder,
   type ChatInputCommandInteraction, type InteractionEditReplyOptions
 } from 'discord.js';
-import { canManageIndex } from '../archive/permissions.js';
+import { canManageIndex, MESSAGE_CHANNEL_TYPES, THREAD_CONTAINER_TYPES } from '../archive/permissions.js';
 import { pausedBy, setPaused, treeConfig } from './build.js';
-import { fitShared, rootView, viewFor, viewerQuoteFilter } from './explore.js';
+import { articleTreeView, articleViewerFilter, fitShared, rootView, viewFor, viewerQuoteFilter, v3ViewerScope } from './explore.js';
 import { snapshotPublicChannels } from './snapshot.js';
-import { memoryStatus, type MemoryStatus } from './status.js';
+import { memoryStatus, v3BuildStatus, type MemoryStatus, type V3BuildStatus } from './status.js';
 import {
   OTHERS, addTopLevel, includeChannel, includedChannels, listChildren, memoryDb, moveSubtree, normalizePath, removeIncluded,
   removeTopLevel, topLevels, getSiteAccess, SITE_ACCESS_VALUES, type SiteAccess
 } from './store.js';
 import { parseEpisodeId, replyWithSiteLink, siteConfigFor, type SiteTarget } from './site.js';
-import { changeSiteAccess, siteApi } from './site-access.js';
+import { changeSiteAccess, pushSiteAccess, siteApi } from './site-access.js';
 import { hasMemory, runMemoryTool, type MemoryRefTable } from './tool.js';
 import { errorMessage } from './types.js';
+import { articleBuilderPath, articleRecallConfigured, legacyMemoryEnabled } from './article-tree/config.js';
+import { articleBuildControl, changeArticleBuildControl, setArticleSiteAccess } from './article-tree/control.js';
 
 // /memory: 記憶の進み具合を見る・止める (管理者)、ページや出来事を開く (誰でも)。
 // 記憶 (要約とページ) は公開チャンネルと管理者が入れたチャンネルから作っていて、開くのは誰に見せてもよい。
@@ -45,8 +47,28 @@ function categoryList(guildId: string): string {
 const number = (value: number | null | undefined): string => Number(value ?? 0).toLocaleString('en-US');
 const percent = (part: number, whole: number): string => (whole > 0 ? `${Math.min(100, (part / whole) * 100).toFixed(1)}%` : '-');
 const ago = (ms: number | null | undefined): string => (ms ? `<t:${Math.floor(ms / 1000)}:R>` : '-');
+const V3_STALE_MS = 2 * 60_000;
+const V3_PHASE: Record<V3BuildStatus['phase'], string> = {
+  rebuilding: '再構築中', validating: '検証中', indexing: '索引作成中',
+  complete: '完了', failed: '失敗', budget: '予算上限で停止', paused: '一時停止中'
+};
 
-function statusEmbed(status: MemoryStatus & { included: string[] }): EmbedBuilder {
+function v3BuildField(status: V3BuildStatus, now = Date.now(), articlesOnly = false): string {
+  const progress = status.expectedMessages === undefined
+    ? `${number(status.messages)} 件`
+    : `${number(status.messages)} / ${number(status.expectedMessages)} 件 (${percent(status.messages, status.expectedMessages)})`;
+  const stale = !['complete', 'paused'].includes(status.phase) && now - status.updatedAt > V3_STALE_MS ? ' ⚠ 更新が2分以上前' : '';
+  const error = status.phase !== 'complete' && status.error
+    ? `\nエラー: ${status.error.replace(/[\r\n\t]/g, ' ').slice(0, 160)}` : '';
+  const reason = status.phase === 'paused' && status.reason
+    ? `\n理由: ${status.reason.replace(/[\r\n\t]/g, ' ').slice(0, 160)}` : '';
+  return `${V3_PHASE[status.phase]} · 発言 ${progress} · 区間 ${number(status.windows)}\n`
+    + (articlesOnly ? '' : `出来事 ${number(status.episodes)} / 主張 ${number(status.claims)} / `)
+    + `記事 ${number(status.articles)} · $${status.spentUsd.toFixed(3)} / $${status.budgetUsd.toFixed(3)}\n`
+    + `更新 ${ago(status.updatedAt)}${stale}${reason}${error}`;
+}
+
+function statusEmbed(status: MemoryStatus & { included: string[] }, v3: V3BuildStatus | null): EmbedBuilder {
   const progress = status.totals
     ? `${number(status.read)} / ${number(status.totals.messages)} 件 (${percent(status.read, status.totals.messages)})`
     : `${number(status.read)} 件 (総数は builder の初回で数える)`;
@@ -72,7 +94,8 @@ function statusEmbed(status: MemoryStatus & { included: string[] }): EmbedBuilde
       { name: 'モデル', value: treeConfig.models.join(' → ').slice(0, 1000), inline: true },
       { name: '追加したチャンネル (@everyone 以外)', value: status.included.length
         ? status.included.map((id) => `<#${id}>`).join(' ').slice(0, 1000) : 'なし (公開チャンネルだけ)' }
-    );
+    )
+    .addFields({ name: 'V3 再構築 (別DB)', value: v3 ? v3BuildField(v3) : '進捗情報なし' });
 }
 
 /** builder をすぐ起こす。失敗しても timer が1時間以内に起こすので黙って諦める。 */
@@ -94,6 +117,7 @@ function sourceLinks(guildId: string, refs: { entries: { channelId: string; mess
 /** /memory url: サイトのリンクを、押した人にだけ返す。存在しないページ・出来事も本人にだけ断る。 */
 async function replyWithSiteUrl(interaction: ChatInputCommandInteraction, guildId: string): Promise<void> {
   const refuse = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: NO_PINGS });
+  const scope = v3ViewerScope(guildId, viewerQuoteFilter(interaction));
   const config = siteConfigFor(guildId);
   if (!config) {
     await refuse(getSiteAccess(guildId) === 'off' ? 'このサーバーの記憶のサイトは、いま公開を止めています。' : 'このサーバーの記憶のサイトはまだありません。');
@@ -111,7 +135,7 @@ async function replyWithSiteUrl(interaction: ChatInputCommandInteraction, guildI
   if (idText) {
     const id = parseEpisodeId(idText);
     const episode = id === null ? null : getEpisode(guildId, id);
-    if (id === null || !episode) {
+    if (id === null || !episode || (scope && !scope.allowEpisode(id))) {
       await refuse(`出来事 ${idText.slice(0, 20)} は記憶にありません。`);
       return;
     }
@@ -119,7 +143,7 @@ async function replyWithSiteUrl(interaction: ChatInputCommandInteraction, guildI
     label = `出来事 e${id}: ${episode.title}`;
   } else if (pathText) {
     const node = getNode(guildId, pathText);
-    if (!node) {
+    if (!node || (scope && !scope.allowPage(node.path))) {
       await refuse(`ページ「${pathText.slice(0, 60)}」は記憶にありません。`);
       return;
     }
@@ -129,8 +153,7 @@ async function replyWithSiteUrl(interaction: ChatInputCommandInteraction, guildI
   await replyWithSiteLink(interaction, config, target, label);
 }
 
-export const memoryCommand = {
-  data: new SlashCommandBuilder()
+const memoryDefinition = new SlashCommandBuilder()
     .setName('memory')
     .setDescription('記憶 (過去ログを整理したもの) を見る')
     .addSubcommand((sub) => sub.setName('explore').setDescription('記憶をメニューでたどって読む')
@@ -161,7 +184,24 @@ export const memoryCommand = {
         .addStringOption((option) => option.setName('description').setDescription('何を入れる分類か (書き手が振り分けに使う)'))
         .addStringOption((option) => option.setName('from').setDescription('昇格させるページ (例: others/レスバ集)')))
       .addSubcommand((sub) => sub.setName('remove').setDescription('最上位を消す。中身は others の下へ移す')
-        .addStringOption((option) => option.setName('name').setDescription('消す最上位').setRequired(true)))),
+        .addStringOption((option) => option.setName('name').setDescription('消す最上位').setRequired(true))));
+
+export const memoryCommand = {
+  data: {
+    name: memoryDefinition.name,
+    toJSON() {
+      const command = memoryDefinition.toJSON();
+      if (legacyMemoryEnabled()) return command;
+      const options = command.options?.flatMap(option => {
+        if (option.name === 'episode' || option.name === 'category') return [];
+        if (option.name === 'show') return [{ ...option, description: '記事を開く (本文・関連する記事・根拠)' }];
+        if (option.name === 'search') return [{ ...option, description: '記事を探す' }];
+        if (option.name === 'url') return [{ ...option, options: [] }];
+        return [option];
+      });
+      return { ...command, options };
+    }
+  },
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
     if (!interaction.guildId) {
@@ -170,6 +210,8 @@ export const memoryCommand = {
     }
     const sub = interaction.options.getSubcommand();
     const guildId = interaction.guildId;
+    const useArticleTree = articleRecallConfigured(guildId);
+    const v3Only = !legacyMemoryEnabled();
     if (ADMIN_ONLY.has(sub)) {
       const member = interaction.member ?? await interaction.guild?.members.fetch(interaction.user.id) ?? null;
       if (!canManageIndex(member)) {
@@ -177,17 +219,31 @@ export const memoryCommand = {
         return;
       }
     }
+    if (v3Only && !useArticleTree && sub !== 'status') {
+      await interaction.reply({ content: 'このサーバーの記憶はまだできていません。',
+        flags: MessageFlags.Ephemeral, allowedMentions: NO_PINGS });
+      return;
+    }
     // 記憶のサイトの公開状態。管理者だけ (上で確かめ済み)。本人にだけ返す
     if (sub === 'site') {
       const mode = interaction.options.getString('mode');
       const reply = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: NO_PINGS });
+      const candidate = useArticleTree ? articleBuilderPath() : undefined;
       if (!mode) {
-        const current = getSiteAccess(guildId);
+        const current = candidate ? articleBuildControl(candidate).siteAccess : getSiteAccess(guildId);
         await reply(`記憶のサイト: **${current ?? '(未設定。サイトの既定に従う)'}**${current ? ` — ${SITE_MODE_LABEL[current]}` : ''}\n`
           + '変えるときは `/memory site mode:off|members|public`。');
         return;
       }
       if (!SITE_ACCESS_VALUES.some((value) => value === mode)) { await reply(`その値は使えません: ${mode}`); return; }
+      if (candidate) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        setArticleSiteAccess(candidate, mode as SiteAccess);
+        const result = await pushSiteAccess(guildId, mode as SiteAccess, interaction.user.id);
+        await interaction.editReply({ content: `記憶のサイトを **${mode}** に設定しました。\n${result.ok
+          ? 'サイトにも反映しました。' : 'サイトへの反映に失敗しました。もう一度指定してください。'}`, allowedMentions: NO_PINGS });
+        return;
+      }
       const result = await changeSiteAccess(guildId, mode as SiteAccess, interaction.user.id);
       const pushedLine = result.ok
         ? 'サイトにも反映しました。'
@@ -197,7 +253,11 @@ export const memoryCommand = {
     }
     // リンクはその人専用 (開くとその人としてログインする)。本人にだけ返す
     if (sub === 'url') {
-      await replyWithSiteUrl(interaction, guildId);
+      if (useArticleTree) {
+        const config = siteConfigFor(guildId);
+        if (config) await replyWithSiteLink(interaction, config, { kind: 'home' }, '記憶');
+        else await interaction.reply({ content: 'このサーバーの記憶のサイトは現在開けません。', flags: MessageFlags.Ephemeral });
+      } else await replyWithSiteUrl(interaction, guildId);
       return;
     }
     // 本人だけの返事でも利用者の入力を含むので、誰にも通知しない
@@ -208,8 +268,69 @@ export const memoryCommand = {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
       if (sub === 'status') {
+        if (useArticleTree || v3Only) {
+          const configured = articleRecallConfigured(guildId);
+          if (!configured) {
+            await edit({ embeds: [new EmbedBuilder().setColor('#2b2d31').setTitle('🧠 記憶')
+              .setDescription('このサーバーには V3 記事ツリーが設定されていません。')] });
+            return;
+          }
+          const v3 = v3BuildStatus(guildId);
+          const desired = articleBuildControl(articleBuilderPath());
+          const waiting = v3?.phase === 'rebuilding' && desired.pauseRequested ? '停止待ち（現在の区間を保存後）\n' : '';
+          const restarting = v3?.phase === 'paused' && !desired.pauseRequested ? '再開待ち\n' : '';
+          const scope = v3?.activeChannels === undefined ? '' : `\n今回の対象 ${number(v3.activeChannels)} チャンネル${v3.cutoff ? ` · <t:${Math.floor(Date.parse(v3.cutoff) / 1000)}:f>まで` : ''}`;
+          const pending = `\n次回の変更予定 · 追加 ${v3?.pendingInclude ?? desired.include.length} / 除外 ${v3?.pendingExclude ?? desired.exclude.length}`;
+          await edit({ embeds: [new EmbedBuilder().setColor('#2b2d31').setTitle('🧠 記憶 V3')
+            .setDescription(waiting + restarting + (v3 ? v3BuildField(v3, Date.now(), true) : 'V3 の進捗情報がありません。') + scope + pending)] });
+          return;
+        }
         const status = { ...memoryStatus(guildId, { budgetUsd: treeConfig.budgetUsd }), included: includedChannels(guildId) };
-        await edit({ embeds: [statusEmbed(status)] });
+        await edit({ embeds: [statusEmbed(status, v3BuildStatus(guildId))] });
+        return;
+      }
+      if (useArticleTree || v3Only) {
+        const configured = articleRecallConfigured(guildId);
+        if (!configured) {
+          await edit('このサーバーには V3 記事ツリーが設定されていません。');
+          return;
+        }
+        const candidate = articleBuilderPath();
+        if (interaction.options.getSubcommandGroup?.(false) === 'category') {
+          await edit('記事は本文リンクでたどれます。`/memory explore` からWikiを開けます。');
+          return;
+        }
+        if (sub === 'pause' || sub === 'resume') {
+          const status = v3BuildStatus(guildId);
+          if (status && ['budget', 'complete', 'failed'].includes(status.phase)) {
+            await edit(`現在は${V3_PHASE[status.phase]}です。稼働中の構築ジョブが対象です。`);
+            return;
+          }
+          changeArticleBuildControl(candidate, sub);
+          await edit(sub === 'pause' ? '停止を予約しました。処理中の区間を保存してから止まります。'
+            : '再開を予約しました。保存済みの続きから構築します。');
+          return;
+        }
+        if (sub === 'include' || sub === 'exclude') {
+          const channel = interaction.options.getChannel('channel', true);
+          if (channel.type === ChannelType.PrivateThread ||
+              (!MESSAGE_CHANNEL_TYPES.has(channel.type) && !THREAD_CONTAINER_TYPES.has(channel.type))) {
+            await edit('記憶の対象にできるテキストチャンネルか公開スレッドを指定してください。');
+            return;
+          }
+          changeArticleBuildControl(candidate, sub, channel.id);
+          await edit(`<#${channel.id}> を次回の対象${sub === 'include' ? 'に追加' : 'から除外'}する設定を保存しました。進行中の対象はそのままです。`);
+          return;
+        }
+        if (sub === 'episode') {
+          await edit('記事を `/memory search` で探すと、本文から元の発言を開けます。');
+          return;
+        }
+        const result = articleTreeView(guildId, articleViewerFilter(interaction), {
+          path: interaction.options.getString('path') ?? '',
+          query: sub === 'search' ? interaction.options.getString('query') ?? '' : undefined
+        });
+        await edit(result);
         return;
       }
       if (interaction.options.getSubcommandGroup?.(false) === 'category') {
@@ -266,12 +387,13 @@ export const memoryCommand = {
       }
       // 出来事の原文は、このコマンドを使った人が見られるチャンネルのものだけ
       const canQuote = viewerQuoteFilter(interaction);
+      const v3Scope = v3ViewerScope(guildId, canQuote);
       if (sub === 'explore') {
         const path = (interaction.options.getString('path') ?? '').replace(/^\/+|\/+$/g, '').trim();
         const { getNode } = await import('./store.js');
         const node = path ? getNode(guildId, path) : null;
         // 最初の画面は新しいメッセージなので大きさの上限に収める (書き換えは上限が緩い)
-        await edit(fitShared(node ? viewFor(guildId, `n:${node.id}`, { canQuote }) : rootView(guildId)));
+        await edit(fitShared(node ? viewFor(guildId, `n:${node.id}`, { canQuote }) : rootView(guildId, { scope: v3Scope })));
         return;
       }
       const entries: { channelId: string; messageId: string }[] = [];
@@ -279,7 +401,7 @@ export const memoryCommand = {
       const args = sub === 'show' ? { path: interaction.options.getString('path') ?? '' }
         : sub === 'search' ? { query: interaction.options.getString('query') }
           : { episode: interaction.options.getString('id') };
-      const text = runMemoryTool({ guildId, refs, canQuote }, args) + sourceLinks(guildId, refs);
+      const text = runMemoryTool({ guildId, refs, canQuote, ...(v3Scope ?? {}) }, args) + sourceLinks(guildId, refs);
       await edit({ embeds: [new EmbedBuilder().setColor('#2b2d31')
         .setDescription(text.length > 4000 ? `${text.slice(0, 3990)}\n…(以下略)` : text)] });
     } catch (error) {

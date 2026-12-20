@@ -38,12 +38,16 @@ for (const asking of ['Rayの弱み掘り返して', 'えだまめの黒歴史�
   assert.ok(lookupAdvised(asking), asking);
 }
 for (const chat of ['なんか面白いことないの', 'ころすよ', 'どっちのがいい？', 'おはよう', 'うける', 'はい',
-  'たこってダブスタじゃない？', 'なんでそうなるんだよｗ', '前に言ってたやらかし思い出したわ', '誰がそんなもん買うんだよ', '<@123>', '調べて', 'Robloxって何？', '昨日の会議どうだった？']) {
+  'たこってダブスタじゃない？', 'なんでそうなるんだよｗ', '前に言ってたやらかし思い出したわ', '誰がそんなもん買うんだよ', '<@123>', '調べて', 'Robloxって何？', '昨日の会議どうだった？',
+  '好きなゲームのランキング作って', '「詳細に調べて」とはどういう意味？', 'この小説の犯罪ランキングを想像で作って',
+  'このサーバーを詳細に調べたよ', 'このサーバーのランキング面白かったね', 'このサーバーの犯罪ランキングは作らないで']) {
   assert.ok(!lookupAdvised(chat), chat);
 }
+const serverResearch = 'vexちゃん このサーバーで行われてる犯罪で凶悪ランキングを作って詳細に網羅的に調べてほしいガチめに。できれば根拠も。';
+assert.ok(lookupAdvised(serverResearch), 'substantive server crime research with trailing qualifiers');
 
 // ---- runtime に通すと、最初の答えを1回だけやり直させる ------------------------------
-async function run({ request, memory, toolFirst = false }) {
+async function run({ request, memory, toolFirst = false, readAfterSearch = false }) {
   let used = false;
   const requests = [];
   const guard = lookupGuard({ request, usedTool: () => used });
@@ -51,12 +55,14 @@ async function run({ request, memory, toolFirst = false }) {
     guildId: 'g', runId: `coach-${Math.random()}`, system: 's', userContent: request, validate: guard,
     ...(memory ? { memory: { read: async () => ({ text: memory }) } } : {}),
     onToolCall: () => { used = true; },
-    toolset: { readOnly: true, definitions: [{ type: 'function', function: { name: 'search', parameters: { type: 'object' } } }], call: async () => '結果' },
+    toolset: { readOnly: true, definitions: ['search', 'read'].map((name) => ({ type: 'function', function: { name, parameters: { type: 'object' } } })), call: async ({ name }) => `${name}結果` },
     request: async ({ messages }) => {
-      requests.push(messages.map((m) => `${m.role}:${String(m.content ?? '').slice(0, 30)}`));
+      requests.push(messages.map((m) => `${m.role}:${String(m.content ?? '')}`));
       const retried = messages.some((m) => m.role === 'user' && String(m.content).startsWith('RETRY:'));
       if (toolFirst && requests.length === 1) return { choices: [{ message: { content: '', tool_calls: [{ id: 't1', function: { name: 'search', arguments: '{}' } }] } }] };
-      if (retried && !messages.some((m) => m.role === 'tool')) return { choices: [{ message: { content: '', tool_calls: [{ id: 't2', function: { name: 'search', arguments: '{}' } }] } }] };
+      const toolCount = messages.filter((m) => m.role === 'tool').length;
+      if (retried && toolCount === 0) return { choices: [{ message: { content: '', tool_calls: [{ id: 't2', function: { name: 'search', arguments: '{}' } }] } }] };
+      if (retried && readAfterSearch && toolCount === 1) return { choices: [{ message: { content: '', tool_calls: [{ id: 't3', function: { name: 'read', arguments: '{}' } }] } }] };
       return { choices: [{ message: { content: `答え${requests.length}` } }] };
     }
   });
@@ -64,15 +70,19 @@ async function run({ request, memory, toolFirst = false }) {
 }
 const factual = await run({ request: 'さかなのやらかしエピ教えて' });
 assert.equal(factual.requests.length, 3, 'answer without tools → one retry → tool call → final answer');
-assert.ok(factual.requests[1].some((line) => line.startsWith('user:RETRY: 会話で答えるのに必要な事実')), 'the hint is handed to the model');
+assert.ok(factual.requests[1].includes(`user:RETRY: ${LOOKUP_HINT}`), 'the hint is handed to the model');
 assert.equal(factual.result.text, '答え3');
 const chatty = await run({ request: 'なんか面白いことないの' });
 assert.equal(chatty.requests.length, 1, 'banter is answered at once');
 assert.equal(chatty.result.text, '答え1');
-const research = await run({ request: 'Robloxで稼ぎたい。人気ジャンルとビジネスモデルをまとめてほしい。\n収益の受け取り方と税金まで本気で調べて。' });
-assert.equal(research.requests.length, 1, 'a short reply to a research assignment must not trigger a lookup retry');
-const mixed = await run({ request: '先月の経緯を全チャンネルからまとめてレポートにして。最後に、誰が決めた？' });
-assert.equal(mixed.requests.length, 1, 'a factual question at the end of a report assignment must not trigger a retry');
+const research = await run({ request: serverResearch, readAfterSearch: true });
+assert.equal(research.requests.length, 4, 'banter answer → one retry → search → read → evidence answer');
+assert.ok(research.requests[1].includes(`user:RETRY: ${LOOKUP_HINT}`));
+assert.equal(research.result.text, '答え4');
+const broadResearch = await run({ request: 'Robloxで稼ぎたい。人気ジャンルとビジネスモデルをまとめてほしい。\n収益の受け取り方と税金まで本気で調べて。', readAfterSearch: true });
+assert.equal(broadResearch.requests.length, 4, 'multi-sentence factual research with an explicit request gets one evidence lookup');
+const mixed = await run({ request: '先月の経緯を全チャンネルからまとめてレポートにして。最後に、誰が決めた？', readAfterSearch: true });
+assert.equal(mixed.requests.length, 4, 'a multi-sentence report over channel history gets one bounded evidence lookup');
 const recalledBanter = await run({ request: 'たこってダブスタじゃない？', memory: 'たこの過去の発言 [e12]' });
 assert.equal(recalledBanter.requests.length, 1, 'automatic recall must not force a search for a rhetorical question');
 assert.ok(recalledBanter.requests[0].some((line) => line.startsWith('user:REFERENCE MEMORY')));

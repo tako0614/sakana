@@ -11,6 +11,7 @@
 // bot 側も同じ env を持てば Authorization ヘッダで送る。ループバックだけなら要らない。
 
 const number = (value: unknown, fallback: number): number => (Number.isFinite(Number(value)) ? Number(value) : fallback);
+import type { EpisodeRequest } from './episode.js';
 
 /** 世代ごとの接続先。 */
 export interface EndpointConfig {
@@ -45,6 +46,7 @@ export interface ServerScheme {
 
 export interface GenerateOptions {
   prompt: string;
+  episode?: EpisodeRequest | null;
   maxNewTokens?: number | null;
   temperature?: number;
   topK?: number;
@@ -53,8 +55,7 @@ export interface GenerateOptions {
   maxTurns?: number | null;
 }
 
-// 残っている自作モデルは evex-3.5 だけ (2026-10-17 に他の世代を廃止した。メモリを空けるため)。
-// 18.9M / 語彙 12288 / 二段学習 (公開のなりきり掲示板で土台を作ってから、このサーバーだけで仕上げたもの)。
+// evex-3.5 は専用の旧形式サーバーで維持する。
 export const mimicConfig: EndpointConfig = {
   url: process.env.MIMIC_V35_URL ?? 'http://127.0.0.1:8771',
   timeoutMs: number(process.env.MIMIC_V35_TIMEOUT_MS, 60_000),
@@ -65,10 +66,18 @@ export const mimicConfig: EndpointConfig = {
   format: process.env.MIMIC_V35_FORMAT ?? 'auto'
 };
 
+export const lunaConfig: EndpointConfig = {
+  url: process.env.MIMIC_V6_URL ?? 'http://127.0.0.1:8780',
+  timeoutMs: number(process.env.MIMIC_V6_TIMEOUT_MS, 120_000),
+  maxNewTokens: number(process.env.MIMIC_V6_MAX_NEW_TOKENS, 160),
+  label: 'evex-6-luna',
+  format: 'episode'
+};
+
 /**
  * 世代ごとの接続先。**別プロセス・別ポートで並走させる**ので、まとめて持つ。
  *
- * いまは evex-3.5 だけ。ほかの世代 (evex-1・2・3・4・4.1・5・5.1・5.2・5.3・ft-1〜3) は 2026-10-17 に廃止して、
+ * evex-3.5 と evex-6-luna を別プロセスで提供する。ほかの世代 (evex-1・2・3・4・4.1・5・5.1・5.2・5.3・ft-1〜3) は 2026-10-17 に廃止して、
  * 推論サーバーを止めた。選んでいた人は prefs.ts の RENAMED で evex-3.5 に読み替える。
  * 世代を足すときは、ここに足せば名簿 (isSelfHosted) も /model の一覧も追随する (deploy/add-engine.sh)。
  *
@@ -76,7 +85,8 @@ export const mimicConfig: EndpointConfig = {
  * 申告から判定できないから。取り違えるとモデルが一度も見ていない入力を受け取り、例外を出さずに静かに崩れる。
  */
 export const ENDPOINTS: Record<string, EndpointConfig> = {
-  'evex-3.5': mimicConfig
+  'evex-3.5': mimicConfig,
+  'evex-6-luna': lunaConfig
 };
 
 /** そのエンジンの接続先。知らないものは既定 (evex-3.5) に落とす。 */
@@ -170,8 +180,8 @@ export function releaseSlot(): void {
   running = Math.max(0, running - 1);
 }
 
-// speakers.json は使わない。話者は会話ごとの相対トークンになったので、
-// Discord の user_id と結びつける表がそもそも要らない。
+// 推論 HTTP クライアントは話者対応表を持たない。evex-6-luna の固有話者と
+// チャンネルの対応は episode.ts が専用の非公開 registry から読む。
 
 export class MimicError extends Error {
   down: boolean;
@@ -199,7 +209,7 @@ const stringOrNull = (value: unknown): string | null => (typeof value === 'strin
  * 落ちているときは down を立てて返す (呼び出し側で文面を変えたいので)。
  */
 export async function generate({
-  prompt, maxNewTokens, temperature = 0.9, topK = 40, engine = null,
+  prompt, episode = null, maxNewTokens, temperature = 0.9, topK = 40, engine = null,
   stopLabel = null, maxTurns = null
 }: GenerateOptions): Promise<GenerateResult> {
   const config = endpointFor(engine);
@@ -213,6 +223,7 @@ export async function generate({
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({
         prompt,
+        ...(episode ? { episode } : {}),
         max_new_tokens: maxNewTokens ?? config.maxNewTokens,
         temperature,
         top_k: topK,
@@ -233,6 +244,10 @@ export async function generate({
     // 形は保証されないので text だけ確かめる。無ければ空 (続きが取れない扱いになる)
     const payload: unknown = await response.json();
     const fields = isRecord(payload) ? payload : {};
+    if (episode && (fields.protocol !== 'episode-v1' || fields.model !== 'evex-6-luna'
+        || fields.format !== 'episode' || typeof fields.completion !== 'string')) {
+      throw new MimicError('evex-6-luna の episode-v1 応答ではありません。推論先の形式を確認してください。');
+    }
     return { ...fields, text: typeof fields.text === 'string' ? fields.text : '' };
   } catch (error) {
     // 立っていない / 応答しないのは「壊れた」ではなく「まだ使えない」なので分ける
@@ -291,6 +306,8 @@ export async function status(engine: string | null = null): Promise<HealthStatus
     if (!response.ok) return { up: false };
     // 申告はそのまま持つ (epoch / val_loss / format などを表示に使う)。up はこちらで決める
     const info: unknown = await response.json();
+    if (engine === 'evex-6-luna' && (!isRecord(info) || info.protocol !== 'episode-v1'
+        || info.model !== 'evex-6-luna' || info.format !== 'episode')) return { up: false };
     return { ...(isRecord(info) ? info : {}), up: true };
   } catch {
     return { up: false };

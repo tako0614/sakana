@@ -31,7 +31,9 @@ import {
   setTunable,
   unbanAgentUser
 } from './ratelimit.js';
-import { AGENT_ENGINES } from './engines.js';
+import { officialOpenAI } from './engines.js';
+import { ENGINES } from '../mimic/prefs.js';
+import { getAgentRagState, setAgentRagEnabled } from './rag.js';
 
 const KEY_LABELS: Record<TunableKey, string> = {
   user_daily_usd: '1人あたり/日 ($)',
@@ -55,8 +57,8 @@ function usageEmbed(userId: string): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setColor('#2b2d31')
     .setTitle('🧮 エージェントの使用量')
-    .setDescription('上限も使用量も OpenRouter の実際の請求額 (USD)。モデルは /model で選ぶ: '
-      + Object.entries(AGENT_ENGINES).map(([key, model]) => `${key} = \`${model}\``).join(' / '))
+    .setDescription((officialOpenAI ? 'OpenAI の使用額はトークン数と単価に基づく概算 (USD)。' : 'OpenRouter の使用額は実費 (USD)。')
+      + 'モデルは /model で選べます。' + Object.values(ENGINES).map(info => info.label).join(' / '))
     .addFields(
       { name: `あなた (${window})`, value: line(usage.userUsd, usage.userLimitUsd), inline: true },
       { name: `全体 (${window})`, value: line(usage.globalUsd, usage.globalLimitUsd), inline: true },
@@ -93,7 +95,7 @@ function usageEmbed(userId: string): EmbedBuilder {
 
   embed.setFooter({
     text: '未初期化サーバーの管理者は金額上限を通りません。統治初期化後はManageGuildを信頼根拠にせず、設定した特別有権者ロールの回数枠を別に適用します。'
-      + '金額は OpenRouter が返した実費。実費の返らなかった古い記録だけ単価と重みで見積もっています。'
+      + (officialOpenAI ? 'OpenAI の請求額と差が出る場合があります。' : '実費の返らなかった古い記録は単価と重みで見積もっています。')
   });
 
   return embed;
@@ -300,6 +302,43 @@ export const agentCommands = [
       await say(fresh
         ? `${target} はこのサーバーで AI エージェントを使えなくしました。呼びかけには何も返しません (メッセージも出ません)。戻すときは \`/agentban remove\`。`
         : `${target} はすでに使えなくしています。理由のメモを更新しました。`);
+    }
+  },
+  {
+    data: new SlashCommandBuilder()
+      .setName('agentrag')
+      .setDescription('このサーバーの記憶検索を切り替えます')
+      .setContexts(InteractionContextType.Guild)
+      .addSubcommand((sub) => sub.setName('on').setDescription('記憶検索を有効にします'))
+      .addSubcommand((sub) => sub.setName('off').setDescription('記憶検索を無効にします'))
+      .addSubcommand((sub) => sub.setName('status').setDescription('記憶検索の状態を表示します')),
+
+    async execute(interaction: ChatInputCommandInteraction): Promise<void> {
+      const guildId = interaction.guildId;
+      if (!guildId) {
+        await interaction.reply({ content: 'サーバーの中で使ってください。', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const sub = interaction.options.getSubcommand();
+      if (sub === 'status') {
+        const state = getAgentRagState(guildId);
+        await interaction.reply({
+          content: `このサーバーのRAGは **${state.enabled ? 'ON' : 'OFF'}** です。`,
+          allowedMentions: { parse: [] },
+          flags: MessageFlags.Ephemeral
+        });
+        return;
+      }
+
+      if (!await requireAdmin(interaction, 'RAG設定を変えられる')) return;
+      const enabled = sub === 'on';
+      const state = setAgentRagEnabled(guildId, enabled, interaction.user.id);
+      await interaction.reply({
+        content: `このサーバーのRAGを **${state.enabled ? 'ON' : 'OFF'}** にしました。`,
+        allowedMentions: { parse: [] },
+        flags: MessageFlags.Ephemeral
+      });
     }
   }
 ];

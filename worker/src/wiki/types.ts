@@ -43,6 +43,7 @@ export interface NodeRow {
   child_count: number;
   episode_count: number;
   content_hash: string;
+  source_links: string;
 }
 
 export interface EpisodeRow {
@@ -64,6 +65,8 @@ export interface EpisodeRow {
 export interface QuoteRow {
   message_id: string;
   channel_id: string;
+  author_id: string;
+  channel_name: string;
   author_name: string;
   content: string;
   created_at: number;
@@ -101,6 +104,7 @@ export interface NodePayload {
   childCount: number;
   episodeCount: number;
   links: { dst: string; weight: number }[];
+  sourceLinks?: Array<{ paragraphOrd: number; sources: Array<{ messageId: string; channelId: string }> }>;
   contentHash: string;
 }
 
@@ -119,7 +123,7 @@ export interface EpisodePayload {
   hiddenQuotes: number;
   nodes: string[];
   before: number[];
-  quotes: { messageId: string; channelId: string; authorName: string; content: string; createdAt: number; highlight: boolean }[];
+  quotes: { messageId: string; channelId: string; authorId?: string; channelName?: string; authorName: string; content: string; createdAt: number; highlight: boolean }[];
   contentHash: string;
 }
 

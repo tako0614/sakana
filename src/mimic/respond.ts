@@ -1,6 +1,6 @@
 // /model evex を選んだ人への返答。素のチャットボットとして扱う。
 //
-// このモデルは 94万件から作った 5.87M で、道具も system プロンプトも使えない。
+// 自作の evex-3.5 / evex-6-luna は、道具も system プロンプトも使えない。
 // 指示に従わせようとしても学習中に一度も見ていない形になるので崩れるだけ。
 // できるのは「会話の続きを書く」ことだけなので、それだけをやる。
 // 同じ人が続けて喋るぶんは残す (学習データの話者の塊のうち 27.4% が2連続以上)。
@@ -36,6 +36,7 @@ import {
   labelFor, labelledSpeakers, plainOwnTurns, plainText, type PlainTurn
 } from './plain.js';
 import { assignRoles, buildPrompt, messageText, nextRole, ownTurns, type PromptTurn } from './serialize.js';
+import { episodeBody, episodeChannel, episodePrompt, episodeRoles, episodeSpeaker, episodeSpeakers, type EpisodeRequest } from './episode.js';
 import { hasOptedOut, learnedSpeakers, tokenFor } from './speakers.js';
 
 const NO_MENTIONS: MessageMentionOptions = { parse: [], repliedUser: false };
@@ -74,6 +75,7 @@ export interface MimicPrompt {
   cut: (text: string) => string;
   trailing: string;
   as: string | null;
+  episode?: EpisodeRequest;
 }
 
 interface RequestOptions {
@@ -213,6 +215,31 @@ async function tokenRequest(
   };
 }
 
+function episodeRequest(
+  messages: readonly MimicTurn[], { wanted, channelId, selfId }: RequestOptions
+): MimicPrompt {
+  const selected = messages.slice(-15);
+  const as = wanted ? episodeSpeaker(wanted) : null;
+  const personaPresent = wanted != null && selected.some((entry) => entry.authorId === wanted);
+  const speakAs = as && !personaPresent ? as : null;
+  const identity = (authorId: string | null): string | null =>
+    (speakAs && selfId && authorId === selfId ? speakAs : episodeSpeaker(authorId));
+  const roles = episodeRoles(selected.map((entry) => entry.authorId).filter((id) => !identity(id)), selfId, speakAs);
+  const tokenOf = (id: string | null): string => identity(id) ?? roles.get(id) ?? '<|z|>';
+  const turns = selected.map((entry, i) => ({
+    id: entry.id ?? `missing-${i}`,
+    speaker: tokenOf(entry.authorId),
+    text: entry.content,
+    reply_to: entry.replyToId ?? null
+  }));
+  const mine = selfId ? identity(selfId) ?? roles.get(selfId) : null;
+  const target = as ?? mine ?? (roles.size < 8 ? `<|${'abcdefgh'[roles.size]}|>` : '<|z|>');
+  const episode: EpisodeRequest = {
+    turns, target, channel: episodeChannel(channelId), reply_to: selected.at(-1)?.id ?? null
+  };
+  return { prompt: episodePrompt(episode), cut: episodeBody, trailing: target, as, episode };
+}
+
 /**
  * チャンネル ID をその世代のチャンネルトークンに直す。
  *
@@ -294,9 +321,11 @@ export async function buildMimicPrompt(
     wanted?: string | null; engine?: string; channelId?: string | null; selfId?: string | null;
   } = {}
 ): Promise<MimicPrompt> {
-  return await mimicFormat(engine) === 'plain'
+  const format = await mimicFormat(engine);
+  return format === 'plain'
     ? plainRequest(messages, { wanted, channelId, selfId })
-    : tokenRequest(messages, { wanted, engine, channelId, selfId });
+    : format === 'episode' ? episodeRequest(messages, { wanted, channelId, selfId })
+      : tokenRequest(messages, { wanted, engine, channelId, selfId });
 }
 
 // **`-#` の行は文脈に入れない。**あれは Discord の小文字表示 (subtext) の指定で
@@ -419,18 +448,21 @@ export async function handleMimicRequest(
       wanted, engine, channelId: message.channelId, selfId
     });
 
-    // **一番長い候補を残す。** 以前は毎回 body を上書きしていたので、1 回目が
-    // 「うーん」(短いが使える) で 3 回目が添付だけ (使えない) のとき、空になって
-    // 「何も出てきませんでした」を出していた。引き直しで悪くなるのは筋が通らない。
+    // 旧形式は既存の長さ基準。episode は「草」のような短い相槌も
+    // 最初の使用可能な本文として採用する。
     let body = '';
     for (let attempt = 0; attempt < MAX_TRIES; attempt += 1) {
       const result = await generate({
-        prompt: built.prompt, engine, stopLabel: built.trailing
+        prompt: built.prompt, episode: built.episode, engine, stopLabel: built.trailing
       });
       // プロンプトぶんを落として、生成された続きだけを見る
-      const got = built.cut(continuationOf(result.text, built.prompt));
+      const got = built.cut(built.episode
+        ? (typeof result.completion === 'string' ? result.completion : '')
+        : continuationOf(result.text, built.prompt));
       // 添付だけの返答は bot が画像を投稿できないので意味が無い。引き直す
-      if (!isUnusableReply(got) && got.length > body.length) body = got;
+      if (!got || isUnusableReply(got)) continue;
+      if (built.episode) { body = got; break; }
+      if (got.length > body.length) body = got;
       if (body.length >= MIN_CHARS) break;
     }
 
@@ -446,7 +478,8 @@ export async function handleMimicRequest(
     // 人格を差しているなら誰なのかも出す — 実在の人の口調で喋っているので、
     // 生成物だと分かる印は必ず付ける
     const asName = built.as
-      ? ([...labelledSpeakers(), ...learnedSpeakers()].find((row) => row.userId === persona)?.name ?? null)
+      ? ((engine === 'evex-6-luna' ? episodeSpeakers() : [...labelledSpeakers(), ...learnedSpeakers()])
+        .find((row) => row.userId === persona)?.name ?? null)
       : null;
     const note = `\n-# ${endpointFor(engine).label}${asName ? ` / ${asName} として` : ''}`;
 

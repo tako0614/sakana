@@ -1,5 +1,7 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
 import { getSiteAccess } from './store.js';
+import { articleBuildControl } from './article-tree/control.js';
+import { articleBuilderPath, articleRecallConfigured } from './article-tree/config.js';
 
 // 記憶のサイト (worker/ の /wiki) への入り口。/memory url と explore の「サイトで開く」が使う。
 //
@@ -44,7 +46,11 @@ export function siteConfigFor(guildId: string, env: NodeJS.ProcessEnv = process.
   const origin = siteOrigin(env);
   if (!origin || !siteGuilds(env).includes(guildId)) return null;
   // /memory site で公開を止めているサーバーは、リンクもボタンも出さない (出しても 404 になる。回答の [e12] の出典リンクも付けない)
-  try { if (getSiteAccess(guildId) === 'off') return null; } catch { /* 読めなければ、止めていないものとして扱う */ }
+  try {
+    const access = env === process.env && articleRecallConfigured(guildId)
+      ? articleBuildControl(articleBuilderPath()).siteAccess : getSiteAccess(guildId);
+    if (access === 'off') return null;
+  } catch { /* サイト側でも公開状態を判定する */ }
   return { origin, guildId };
 }
 

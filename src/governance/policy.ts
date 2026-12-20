@@ -149,6 +149,11 @@ function assertConstitutionPolicy(policy: unknown, { technicalOnly = false }: { 
   }
   // 上の検査で、judiciary の数値項目はすべて有限の整数。
   const judge = (key: string): number => Number(judiciary[key]);
+  if (judiciary['maximumLifeReviewSeconds'] !== undefined && (schemaVersion !== 3 ||
+    !Number.isSafeInteger(judiciary['maximumLifeReviewSeconds']) ||
+    judge('maximumLifeReviewSeconds') < 86400 || judge('maximumLifeReviewSeconds') > judge('maximumRestrictionSeconds'))) {
+    throw new Error('終身刑の独立した継続審査権限を確認できません。');
+  }
   const panelSeats = judge('panelSeats');
   if (panelSeats < 1 || panelSeats > 5 || panelSeats % 2 === 0) {
     throw new Error('panelSeatsは1, 3, 5のいずれかです。');

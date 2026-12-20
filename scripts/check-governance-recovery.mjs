@@ -361,7 +361,12 @@ console.log('R4: AI drafts and reviews a replacement law; full-period human voti
     const majority = await review(`${prefix}-majority`, docs, ['unconstitutional', 'unconstitutional', 'constitutional']);
     assert.equal(majority.error, null);
     assert.equal(majority.law.status, 'unconstitutional', `${prefix}: 過半数の違憲で法を失わせる`);
-    assert.equal(majority.sanction.status, 'reversing', `${prefix}: 違憲の法による処分を取り消す`);
+    // The post-judgment outbox now runs before advanceCase returns. No Discord
+    // permissions need to change for a warning, so relief must already be complete.
+    assert.equal(majority.sanction.status, 'reversed', `${prefix}: 違憲の法による処分を直ちに取り消す`);
+    const reversal=db.governanceDatabase.prepare("SELECT status FROM governance_outbox WHERE action_type='sanction_reverse' AND target_id=?")
+      .get(String(majority.sanction.id));
+    assert.equal(reversal.status,'completed',`${prefix}: 取消の完了を記録する`);
     assert.equal(majority.reversals, 1);
   }
 }

@@ -350,7 +350,7 @@ failTools = false;
 
 // --- @通報 は申立ての制限と違憲審査の回数枠を迂回させない ---------------------
 // 通報は bot 名義の公式申立てになるので、申立権を止められた本人の依頼から事件を作らない。
-// 文面に「違憲」が無くても席が違憲審査と読んだら、違憲審査の回数枠を使う。
+// 上訴や違憲審査は裁判所へ案内し、通報から事件を開始しない。
 {
   const { handleGovernanceMention } = await import('../src/governance/intake.js');
   const replies = [];
@@ -388,9 +388,9 @@ failTools = false;
     offenseCode: null, targetType: 'law', targetId: law.id, caseId: null, question: null });
   requestCount = 0;
   assert.equal(await handleGovernanceMention(mention('quota-mention', 'quota-user', '連投制限法の上訴をしたい')), true);
-  assert.equal(requestCount, 1, '依頼の読み取りだけを行う');
-  assert.ok(replies.some((text) => /24時間回数枠に達しました \(3\/3\)/.test(String(text))),
-    '言い回しが違っても、違憲審査として受けるなら違憲審査の回数枠で止める');
+  assert.equal(requestCount, 0, '上訴を通報経由でAIに審査させない');
+  assert.match(replies.at(-1), /裁判所/, '裁判所へ直接案内する');
+  assert.equal(db.reserveAgentAttempt(GUILD_ID,'quota-user',false,3,86_400_000,'constitutional_challenge').ok,false);
   assert.equal(db.findOpenConstitutionalCase(GUILD_ID, 'law', law.id), null, '回数枠を越えた違憲審査を開始しない');
 }
 

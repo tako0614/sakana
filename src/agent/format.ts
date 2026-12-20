@@ -17,6 +17,12 @@ import {
 
 const TZ_OFFSET_MS = TZ_OFFSET_HOURS * 3_600_000;
 
+export const INDICATOR_PREFIX = '-# thinking ';
+
+export function isIndicatorMessage(message: { authorId?: string; content?: string } | null | undefined, selfId: string | null | undefined): boolean {
+  return Boolean(selfId && message?.authorId === selfId && message.content?.startsWith(INDICATOR_PREFIX));
+}
+
 // Discord のリンク。`https://discord.com/channels/<guild>/<channel>/<message>`
 // で、末尾のメッセージは無いこと (チャンネルへのリンク) もある。DM は guild が `@me`。
 const DISCORD_LINK = /discord(?:app)?\.com\/channels\/(\d{16,21}|@me)\/(\d{16,21})(?:\/(\d{16,21}))?/;
@@ -192,6 +198,7 @@ export interface CitationLabels {
   episode?: ((id: number) => string | null) | undefined;
   /** 記憶の記事 ([p:people/たこ]) の id とラベル。実在しない記事なら null (記号は消すだけ) */
   page?: ((path: string) => { id: number; label: string } | null) | undefined;
+  article?: ((path: string) => { path: string; label: string } | null) | undefined;
   /**
    * true なら、本文には出典の目印を一切残さず (番号・ラベルとも消す)、出典は返り値の sources / messages にだけ入れる。
    * 呼び出し側が回答の下に「根拠」として並べる (発言はリンクボタン、出来事・記事はメニュー)。
@@ -207,7 +214,8 @@ export function citationLabel(text: unknown, max = 18): string {
 }
 
 /** 本文にラベルで出した記憶。呼び出し側が「開く」メニューにする (出てきた順) */
-export interface CitedSource { kind: 'episode' | 'page'; id: number; label: string }
+export type CitedSource = { kind: 'episode' | 'page'; id: number; label: string }
+  | { kind: 'article'; path: string; label: string };
 /** 本文の下に並べる発言 (リンクボタンになる)。url は発言へのジャンプリンク */
 export interface CitedMessage { url: string; label: string }
 
@@ -272,8 +280,10 @@ export function expandCitationsDetailed(
   // 直前の空白ごと食う。番号を抜いた跡に空白が残ると句点の前が空く。全角スペースも食う (日本語で書かせているので混ざる)。
   // 空白の連なりは先頭からしか試さない (否定の後読み)。これが無いと、番号の続かない長い空白の列で
   // 開始位置ごとに列の端まで読み直し、文字数の2乗で時間がかかる (回答はモデルが書くので、長さを抑えられない)。
-  // 記事は `[p:people/たこ]` (カテゴリ/名前。`/` が無ければ `x[p:q]` のような添字・範囲と区別がつかないので引用にしない)
-  const body = raw.replace(/(?<![ \t　])[ \t　]*\[(\d{1,4}|e\d{1,9}(?:[ \t]*[,、][ \t]*e\d{1,9})*|p:[^\[\]\n/]{1,40}\/[^\[\]\n]{1,150})\]/gi,
+  // ArticleTree has real top-level articles too. Keep the narrower marker for legacy pages.
+  const articlePattern = labels?.article ? /p:[^\[\]\n]{1,240}/u : /p:[^\[\]\n/]{1,40}\/[^\[\]\n]{1,150}/u;
+  const markers = new RegExp(String.raw`(?<![ \t　])[ \t　]*\[(\d{1,4}|e\d{1,9}(?:[ \t]*[,、][ \t]*e\d{1,9})*|${articlePattern.source})\]`, 'gi');
+  const body = raw.replace(markers,
     (match: string, group: string, offset: number) => {
       const spaced = /^[ \t　]/.test(match);
       if (/^\d+$/.test(group)) {
@@ -311,6 +321,17 @@ export function expandCitationsDetailed(
         // 記事。ラベルの形でなければ (メニューが無い) 記号だけ消す。実在しない記事も消す
         if (!labels) return '';
         const path = group.slice(2).trim().replace(/^\/+|\/+$/g, '');
+        if (labels.article) {
+          let article: ReturnType<NonNullable<CitationLabels['article']>> = null;
+          try { if (path.length <= 240) article = labels.article(path); } catch { /* unavailable */ }
+          if (!article) return '';
+          const name = citationLabel(article.label, 60);
+          if (!name) return '';
+          const alreadyCited = cited.some(entry => entry.kind === 'article' && entry.path === article.path);
+          if (!alreadyCited && cited.length >= MAX_EPISODE_MARKS) return '';
+          if (!alreadyCited) cited.push({ kind: 'article', path: article.path, label: name });
+          return match.slice(0, match.indexOf('[')) + name;
+        }
         let page: { id: number; label: string } | null = null;
         try { page = labels.page?.(path) ?? null; } catch { page = null; }
         if (!page) return '';
@@ -537,7 +558,9 @@ export function createConversationFormatter(
     ? message.authorId : `unknown:${message.messageId}`;
   const speakers = new Map<string, { alias: string; id: string; names: string[]; bot: boolean }>();
   const speakersById = new Map<string, { alias: string; names: string[] }>();
+  const isSource = (message: AgentMessage): boolean => !isIndicatorMessage(message, selfId);
   for (const message of messages) {
+    if (!isSource(message)) continue;
     refs.add(message);
     const key = speakerKey(message);
     let speaker = speakers.get(key);
@@ -566,7 +589,7 @@ export function createConversationFormatter(
 
   const render = (section: readonly AgentMessage[], options: ConversationRenderOptions = {}): string => {
     const { showChannel = false, bodyChars = 300, tailOf = null } = options;
-    return section.map((message) => {
+    return section.filter(isSource).map((message) => {
       const ref = refs.byMessageId.get(message.messageId)?.ref ?? null;
       const rawName = String(message.authorName || 'unknown');
       const name = cleanValue(rawName);

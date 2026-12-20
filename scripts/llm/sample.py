@@ -21,12 +21,15 @@ import sentencepiece as spm
 import torch
 
 from model import Config, MicroLM
+from episode_prompt import (corpus_format, fit_prompt, has_piece, message_text,
+                            speaker_token, verify_tokenizer)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--corpus", default="corpus")
 parser.add_argument("--ckpt", default="scripts/llm/out/ckpt-e8.pt")
 parser.add_argument("--speaker", type=int, default=None, help="話者の順位 (speakers.json)")
 parser.add_argument("--reply-as", type=int, default=None, help="この話者に返させる")
+parser.add_argument("--channel", default="0", help="episode/固有話者コーパスの channel 順位 (0..15 または x)")
 parser.add_argument("--prompt", default="")
 parser.add_argument("--n", type=int, default=5)
 parser.add_argument("--max-new", type=int, default=150)
@@ -37,32 +40,59 @@ args = parser.parse_args()
 
 corpus = Path(args.corpus)
 sp = spm.SentencePieceProcessor(model_file=str(corpus / "tok.model"))
-speakers = json.loads((corpus / "speakers.json").read_text(encoding="utf8"))
+speaker_path = corpus / "speakers.json"
+speakers = json.loads(speaker_path.read_text(encoding="utf8")) if speaker_path.is_file() else []
+fmt = corpus_format(sp)
 
 blob = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+try:
+    verify_tokenizer(blob, corpus / "tok.model")
+except ValueError as exc:
+    parser.error(str(exc))
 saved = blob["config"]
-cfg = Config(
-    vocab_size=saved["vocab_size"], n_layers=saved["n_layers"], d_model=saved["d_model"],
-    n_heads=saved["n_heads"], context=saved["context"], dropout=0.0
-)
+cfg_values = {key: value for key, value in saved.items() if key in Config.__dataclass_fields__}
+cfg_values.update(n_kv_heads=saved.get("n_kv_heads", 0), ffn_dim=saved.get("ffn_dim", 0),
+                  qk_norm=saved.get("qk_norm", False), ple=saved.get("ple", False),
+                  dropout=0.0, attn_dropout=0.0)
+cfg = Config(**cfg_values)
+if cfg.vocab_size != sp.vocab_size():
+    raise SystemExit(f"checkpoint/tokenizer 語彙不一致: {cfg.vocab_size} != {sp.vocab_size()}")
 model = MicroLM(cfg)
 model.load_state_dict(blob["model"])
 model.eval()
 
-print(f"{args.ckpt} (epoch {blob.get('epoch')} / val {blob.get('val_loss'):.4f})")
+val = blob.get("val_loss")
+print(f"{args.ckpt} (epoch {blob.get('epoch')} / val {val:.4f})" if val is not None
+      else f"{args.ckpt} (epoch {blob.get('epoch')} / val 未評価)")
 
 end_id = sp.piece_to_id("<|end|>")
+if not has_piece(sp, "<|end|>"):
+    raise SystemExit("tokenizer に <|end|> が無い")
 
 
 def build_prompt():
+    if fmt in ("episode", "legacy_named"):
+        if args.prompt and args.speaker is None:
+            raise SystemExit("この tokenizer で --prompt を使うには --speaker が必要")
+        target = args.reply_as if args.reply_as is not None else args.speaker
+        if target is None:
+            target = 0
+        speaker_token(sp, target)
+        turns = []
+        if args.prompt:
+            speaker_token(sp, args.speaker)
+            turns.append({"id": 0, "speaker": args.speaker, "text": args.prompt})
+        prompt, _, _ = fit_prompt(sp, turns, target, channel=args.channel,
+                                  reply_to=0 if turns else None, fmt=fmt,
+                                  max_turns=1, context=cfg.context, reserve=args.max_new)
+        return prompt
+
+    if args.speaker is not None or args.reply_as is not None:
+        raise SystemExit("この tokenizer に固有話者順位は無い")
+
     parts = ["<|conv|>"]
-    if args.speaker is not None:
-        parts.append(f"<|s{args.speaker}|>")
     if args.prompt:
-        parts.append(args.prompt)
-    # 相手に返させたいなら、次の話者トークンまで置いて続きを書かせる
-    if args.reply_as is not None:
-        parts.append(f"<|s{args.reply_as}|>")
+        parts.append(message_text(args.prompt))
     return "".join(parts)
 
 
@@ -80,7 +110,10 @@ def pretty(text):
     return text.replace("<|other|>", "\nだれか: ").strip()
 
 
-prompt = build_prompt()
+try:
+    prompt = build_prompt()
+except ValueError as exc:
+    parser.error(str(exc))
 ids = torch.tensor([sp.encode(prompt, out_type=int)], dtype=torch.long)
 
 generated = []

@@ -21,6 +21,13 @@ class Config:
     n_layers: int = int(os.environ.get("LLM_LAYERS", 6))
     d_model: int = int(os.environ.get("LLM_DMODEL", 256))
     n_heads: int = int(os.environ.get("LLM_HEADS", 4))
+    # 0 は従来の MHA (K/V heads = Q heads)。旧checkpointの qkv.weight shapeを維持。
+    n_kv_heads: int = int(os.environ.get("LLM_KV_HEADS", 0))
+    # T4ではnative GQAがmath SDPAへ落ちる環境がある。autoはTuringでだけ
+    # compact K/VをSDPA直前にQ head数へ展開し、他GPUはnativeを使う。
+    gqa_backend: str = os.environ.get("LLM_GQA_BACKEND", "auto")
+    # 0 は従来の幅計算。明示値は新しい大きさの振りに使う。
+    ffn_dim: int = int(os.environ.get("LLM_FFN_DIM", 0))
     context: int = int(os.environ.get("LLM_CONTEXT", 512))
     dropout: float = float(os.environ.get("LLM_DROPOUT", 0.1))
     # アテンション内の dropout は既定で切る。
@@ -44,8 +51,26 @@ class Config:
     # 学習が安定し、学習率を上げられる
     qk_norm: bool = os.environ.get("LLM_QK_NORM", "0") == "1"
 
+    def __post_init__(self):
+        if self.n_heads <= 0 or self.d_model <= 0 or self.d_model % self.n_heads:
+            raise ValueError("d_model は正で n_heads で割り切れる必要がある")
+        if self.kv_heads <= 0 or self.kv_heads > self.n_heads or self.n_heads % self.kv_heads:
+            raise ValueError("n_kv_heads は n_heads の約数である必要がある")
+        if self.d_head % 2:
+            raise ValueError("RoPE のため d_head は偶数である必要がある")
+        if self.ffn_dim < 0:
+            raise ValueError("ffn_dim は非負である必要がある")
+        if self.gqa_backend not in ("auto", "native", "repeat"):
+            raise ValueError("gqa_backend は auto/native/repeat のいずれか")
+
+    @property
+    def kv_heads(self):
+        return self.n_kv_heads or self.n_heads
+
     @property
     def d_ff(self):
+        if self.ffn_dim:
+            return self.ffn_dim
         # SwiGLU は行列が 3 つなので、4*d_model 相当に合わせて 2/3 に縮める。
         # 64 の倍数に丸めて行列積を素直にする。
         raw = int(self.d_model * 4 * 2 / 3)
@@ -85,6 +110,8 @@ def apply_rope(x, cos, sin, offset=0):
     """
     # x: (B, heads, T, d_head)
     t = x.shape[2]
+    if offset < 0 or offset + t > cos.shape[0]:
+        raise ValueError("RoPE の位置が context を超えた。窓を再prefillする必要がある")
     cos = cos[offset:offset + t].view(1, 1, t, -1)
     sin = sin[offset:offset + t].view(1, 1, t, -1)
 
@@ -103,7 +130,9 @@ class Attention(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
-        self.qkv = nn.Linear(cfg.d_model, cfg.d_model * 3, bias=False)
+        # 同じ qkv.weight key。MHA では以前と同じ [3*d_model, d_model]。
+        self.qkv = nn.Linear(cfg.d_model,
+                             cfg.d_model + 2 * cfg.kv_heads * cfg.d_head, bias=False)
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.dropout = cfg.attn_dropout
         # **RoPE の前に掛ける。**後だと回転した向きごと正規化してしまう
@@ -117,12 +146,12 @@ class Attention(nn.Module):
         Block と MicroLM の戻り値の形を変えると学習側まで書き換えになる。
         """
         b, t, _ = x.shape
-        h, dh = self.cfg.n_heads, self.cfg.d_head
+        h, kvh, dh = self.cfg.n_heads, self.cfg.kv_heads, self.cfg.d_head
 
-        q, k, v = self.qkv(x).split(self.cfg.d_model, dim=2)
+        q, k, v = self.qkv(x).split((self.cfg.d_model, kvh * dh, kvh * dh), dim=2)
         q = q.view(b, t, h, dh).transpose(1, 2)
-        k = k.view(b, t, h, dh).transpose(1, 2)
-        v = v.view(b, t, h, dh).transpose(1, 2)
+        k = k.view(b, t, kvh, dh).transpose(1, 2)
+        v = v.view(b, t, kvh, dh).transpose(1, 2)
 
         if self.qn is not None:
             q, k = self.qn(q).type_as(v), self.kn(k).type_as(v)
@@ -130,9 +159,13 @@ class Attention(nn.Module):
         q = apply_rope(q, cos, sin, offset)
         k = apply_rope(k, cos, sin, offset)
 
+        past_len = 0
         if cache is not None:
             past_k, past_v = cache
             if past_k is not None:
+                past_len = past_k.shape[2]
+                if past_len != offset or past_v.shape[2] != past_len:
+                    raise ValueError("cache 長と RoPE offset が合わない")
                 k = torch.cat((past_k, k), dim=2)
                 v = torch.cat((past_v, v), dim=2)
             self.last_cache = (k, v)
@@ -144,12 +177,26 @@ class Attention(nn.Module):
         # **キャッシュを使って 1 トークンだけ入れるときは is_causal を外す。**
         # 問い合わせが 1 個で鍵が過去全部なので、三角マスクを掛けると
         # 自分より前を全部隠してしまう
-        causal = attn_mask is None and q.shape[2] == k.shape[2]
+        causal = attn_mask is None and past_len == 0
+        if attn_mask is None and past_len and t > 1:
+            query_positions = past_len + torch.arange(t, device=x.device)
+            key_positions = torch.arange(k.shape[2], device=x.device)
+            attn_mask = key_positions[None, :] <= query_positions[:, None]
+        backend = self.cfg.gqa_backend
+        if backend == "auto":
+            backend = ("repeat" if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] < 8
+                       else "native")
+        if kvh != h and backend == "repeat":
+            # cacheは上でcompact KVとして保持済み。SDPA実行時だけ展開する。
+            repeats = h // kvh
+            k = k.repeat_interleave(repeats, dim=1)
+            v = v.repeat_interleave(repeats, dim=1)
         out = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=attn_mask,
             is_causal=causal,
-            dropout_p=self.dropout if self.training else 0.0
+            dropout_p=self.dropout if self.training else 0.0,
+            enable_gqa=kvh != h and backend == "native",
         )
         return self.proj(out.transpose(1, 2).contiguous().view(b, t, self.cfg.d_model))
 
@@ -322,6 +369,11 @@ class MicroLM(nn.Module):
 
         for step in range(max_new_tokens):
             window = idx[:, -self.cfg.context:]
+            # context に達した cache の RoPE 位置はこれ以上進められない。
+            # 最後の context トークンを位置 0 から再prefillして窓と厳密に揃える。
+            if fed >= self.cfg.context:
+                caches = [(None, None) for _ in self.blocks]
+                fed = 0
             if fed == 0:
                 piece, offset = window, 0            # prefill
             else:
@@ -331,12 +383,6 @@ class MicroLM(nn.Module):
 
             # 次の周のために、各層が置いた新しい鍵と値を拾う
             caches = [block.attn.last_cache for block in self.blocks]
-            # 文脈からあふれたら古い方を捨てる (窓と同じ長さに保つ)
-            if fed > self.cfg.context:
-                drop = fed - self.cfg.context
-                caches = [(k[:, :, drop:], v[:, :, drop:]) for k, v in caches]
-                fed = self.cfg.context
-
             logits = logits[:, -1, :]
 
             # 繰り返しペナルティは温度より前に掛ける (transformers と同じ順序)。

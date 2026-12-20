@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from 'node:fs';
 import { db as archive } from '../archive/db.js';
 import { getCursor, getState, loadPublicChannels, memoryCounts, memoryDb, type MemoryCounts } from './store.js';
 import { isLockState, isPauseState, isTotals, type PauseState, type Totals } from './types.js';
@@ -7,6 +8,73 @@ import { isLockState, isPauseState, isTotals, type PauseState, type Totals } fro
 
 const HOUR_MS = 3_600_000;
 const LOCK_FRESH_MS = 10 * 60_000;
+const V3_STATUS_MAX_BYTES = 16_384;
+
+export type V3BuildPhase = 'rebuilding' | 'validating' | 'indexing' | 'complete' | 'failed' | 'budget' | 'paused';
+
+export interface V3BuildStatus {
+  guildId: string;
+  phase: V3BuildPhase;
+  updatedAt: number;
+  windows: number;
+  messages: number;
+  expectedMessages?: number;
+  episodes: number;
+  claims: number;
+  articles: number;
+  spentUsd: number;
+  budgetUsd: number;
+  activeChannels?: number;
+  pendingInclude?: number;
+  pendingExclude?: number;
+  cutoff?: string;
+  error?: string;
+  reason?: string;
+}
+
+/** Read only the operator-supplied status file, never a path from a Discord request. */
+export function v3BuildStatus(guildId: string): V3BuildStatus | null {
+  const path = process.env.MEMORY_V3_BUILD_STATUS_PATH;
+  if (!path) return null;
+  try {
+    if (statSync(path).size > V3_STATUS_MAX_BYTES) return null;
+    const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const row = value as Record<string, unknown>;
+    if (row.guildId !== guildId || !['rebuilding', 'validating', 'indexing', 'complete', 'failed', 'budget', 'paused'].includes(String(row.phase))) return null;
+    const updatedAt = typeof row.updatedAt === 'number' ? row.updatedAt
+      : typeof row.updatedAt === 'string' ? Date.parse(row.updatedAt) : NaN;
+    if (!Number.isFinite(updatedAt) || updatedAt <= 0) return null;
+    for (const key of ['windows', 'messages', 'episodes', 'claims', 'articles'] as const) {
+      if (!Number.isSafeInteger(row[key]) || (row[key] as number) < 0) return null;
+    }
+    for (const key of ['spentUsd', 'budgetUsd'] as const) {
+      if (typeof row[key] !== 'number' || !Number.isFinite(row[key]) || row[key] < 0) return null;
+    }
+    if (row.expectedMessages !== undefined && (!Number.isSafeInteger(row.expectedMessages) || (row.expectedMessages as number) < 0)) return null;
+    if (row.error !== undefined && typeof row.error !== 'string') return null;
+    if (row.reason !== undefined && typeof row.reason !== 'string') return null;
+    return {
+      guildId, phase: row.phase as V3BuildPhase, updatedAt,
+      windows: row.windows as number, messages: row.messages as number,
+      ...(row.expectedMessages === undefined ? {} : { expectedMessages: row.expectedMessages as number }),
+      episodes: row.episodes as number, claims: row.claims as number, articles: row.articles as number,
+      spentUsd: row.spentUsd as number, budgetUsd: row.budgetUsd as number,
+      ...(typeof row.activeChannels === 'number' && Number.isSafeInteger(row.activeChannels) && row.activeChannels >= 0
+        ? { activeChannels: row.activeChannels } : {}),
+      ...(typeof row.pendingInclude === 'number' && Number.isSafeInteger(row.pendingInclude) && row.pendingInclude >= 0
+        ? { pendingInclude: row.pendingInclude } : {}),
+      ...(typeof row.pendingExclude === 'number' && Number.isSafeInteger(row.pendingExclude) && row.pendingExclude >= 0
+        ? { pendingExclude: row.pendingExclude } : {}),
+      ...(typeof row.cutoff === 'string' && Number.isFinite(Date.parse(row.cutoff)) ? { cutoff: row.cutoff } : {}),
+      ...(row.error === undefined ? {} : { error: row.error as string }),
+      ...(row.reason === undefined ? {} : { reason: row.reason as string })
+    };
+  } catch {
+    // Missing or half-written status is not evidence about another guild's build.
+    return null;
+  }
+}
 
 interface SegmentGroup {
   status: string;

@@ -8,14 +8,25 @@
 // ARCHIVE_DB_PATH / MEMORY_DB_PATH を一時ファイルに向けて呼ぶこと。
 
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
+import Database from 'better-sqlite3';
+import { ArticleTree } from '../src/memory/article-tree/store.ts';
 
 process.env.MEMORY_TREE_SYSTEMD_UNIT = '';
+const originalV3StatusPath = process.env.MEMORY_V3_BUILD_STATUS_PATH;
+delete process.env.MEMORY_V3_BUILD_STATUS_PATH;
 const { db: archive } = await import('../src/archive/db.js');
 const { ensureModelBudget, reserveModelCall, finishModelCall } = await import('../src/ai/cost.js');
 const store = await import('../src/memory/store.js');
 const { runBuild, setPaused } = await import('../src/memory/build.js');
 const { memoryCommand } = await import('../src/memory/command.js');
+const { articleTreeView, handleMemoryComponent: handleMemoryV3Component } = await import('../src/memory/explore.js');
+const { articleBuildControl, waitForArticleBuildResume } = await import('../src/memory/article-tree/control.js');
+const { writeArticleOverview, articleOverviewSource } = await import('../src/memory/article-tree/root-overview.js');
+const { migrateArticleBranchLeads } = await import('../src/memory/article-tree/branch-lead.js');
 
 const GUILD = '910000000000000001';
 const CHANNEL = '910000000000000010';
@@ -35,11 +46,14 @@ store.ensureSeeds(GUILD);
 archive.prepare('DELETE FROM messages WHERE guild_id = ?').run(GUILD);
 archive.prepare("INSERT OR REPLACE INTO messages (message_id, guild_id, channel_id, author_id, author_name, content, created_at, char_count) VALUES ('1400000000000000001', ?, ?, 'u', 'たこ', '統治機能を作った', ?, 8)")
   .run(GUILD, CHANNEL, Date.now() - 3_600_000);
+archive.prepare("INSERT OR REPLACE INTO messages (message_id, guild_id, channel_id, author_id, author_name, content, created_at, char_count) VALUES ('1400000000000000002', ?, ?, 'u', 'たこ', 'ロール限定の段落', ?, 9)")
+  .run(GUILD, ROLE_GATED, Date.now() - 1_800_000);
 store.recordSegment(GUILD, { channelId: CHANNEL, fromId: '1', toId: '2', fromMs: 0, toMs: 1, messages: 400, chars: 9000 }, { status: 'done', now: Date.now() - 600_000 });
 store.setState(`totals:${GUILD}`, { messages: 1000, channels: 1, at: Date.now() });
 store.ensureNode(GUILD, 'people/たこ', { summary: 'sakana の作者' });
+store.ensureNode(GUILD, 'projects/sakana-bot', { summary: 'Discord の bot' });
 store.addPending(GUILD, 'people/たこ', ['sakana bot を作っている [e1]']);   // 知識が足されたページだけが記憶として出る
-store.writePage(GUILD, 'people/たこ', { body: 'sakana bot を作っている [e1]' });
+store.writePage(GUILD, 'people/たこ', { body: 'sakana bot を作っている [[projects/sakana-bot|sakana project]] [e1]' });
 const episode = store.insertEpisode(GUILD, { title: '統治機能を作った', summary: 'たこが統治機能を作った。', channelId: CHANNEL,
   atMs: Date.now() - 3_600_000, endMs: Date.now() - 3_600_000, sources: ['1400000000000000001'], importance: 2 });
 store.linkEpisodeNodes(GUILD, episode, ['people/たこ'], Date.now());
@@ -56,7 +70,7 @@ const interaction = ({ sub, admin = true, gated = false, options = {} }) => {
     inCachedGuild: () => true,
     user: { id: 'u1', username: 'tako', displayName: 'tako', avatar: null },
     member: { id: 'u1', gated, permissions: { has: (flag) => admin && flag === PermissionFlagsBits.ManageGuild } },
-    options: { getSubcommand: () => sub, getString: (name) => options[name] ?? null },
+    options: { getSubcommand: () => sub, getString: (name) => options[name] ?? null, getChannel: () => options.channel },
     reply: async (payload) => { calls.push(['reply', payload]); },
     deferReply: async (payload) => { calls.push(['deferReply', payload]); },
     editReply: async (payload) => { calls.push(['editReply', payload]); }
@@ -82,6 +96,66 @@ assert.match(shown, /400 \/ 1,000 件 \(40\.0%\)/, 'progress against the counted
 assert.match(shown, /あと約/, 'an ETA from the last hour');
 assert.match(shown, /\$0\.003/, 'memory spending from the ledger');
 assert.match(shown, /1 \/ 1 を最新まで読んだ|0 \/ 1 を最新まで読んだ/, 'channel progress');
+assert.match(shown, /V3 再構築.*進捗情報なし/s, 'V3 stays distinct from the current builder');
+
+// V3 is rebuilt in a separate database. The bot only reads an operator-supplied
+// aggregate status file, and a file for another guild must not expose its data.
+const statusDir = mkdtempSync(join(tmpdir(), 'sakana-memory-v3-status-'));
+const statusPath = join(statusDir, 'status.json');
+process.env.MEMORY_V3_BUILD_STATUS_PATH = statusPath;
+try {
+  const v3 = {
+    guildId: GUILD, phase: 'rebuilding', updatedAt: Date.now(), windows: 14,
+    messages: 400, expectedMessages: 1000, episodes: 8, claims: 5,
+    articles: 3, spentUsd: 0.75, budgetUsd: 2
+  };
+  writeFileSync(statusPath, JSON.stringify(v3));
+  const current = interaction({ sub: 'status' });
+  await memoryCommand.execute(current);
+  const currentText = embedText(current.calls[1][1]);
+  assert.match(currentText, /V3 再構築.*再構築中.*400 \/ 1,000 件 \(40\.0%\)/s);
+  assert.match(currentText, /区間 14.*出来事 8 \/ 主張 5 \/ 記事 3.*\$0\.750 \/ \$2\.000/s);
+  assert.match(currentText, /更新 <t:\d+:R>/);
+  assert.match(currentText, /400 \/ 1,000 件 \(40\.0%\)/, 'V2 remains visible alongside V3');
+
+  writeFileSync(statusPath, JSON.stringify({ ...v3, guildId: 'other', error: 'secret other guild' }));
+  const foreign = interaction({ sub: 'status' });
+  await memoryCommand.execute(foreign);
+  assert.match(embedText(foreign.calls[1][1]), /V3 再構築 \(別DB\): 進捗情報なし/);
+  assert.doesNotMatch(embedText(foreign.calls[1][1]), /secret other guild/);
+
+  writeFileSync(statusPath, JSON.stringify({ ...v3, phase: 'failed', updatedAt: Date.now() - 300_000, error: 'build failed' }));
+  const failed = interaction({ sub: 'status' });
+  await memoryCommand.execute(failed);
+  assert.match(embedText(failed.calls[1][1]), /V3 再構築 \(別DB\): 失敗.*⚠ 更新が2分以上前.*エラー: build failed/s);
+
+  writeFileSync(statusPath, JSON.stringify({ ...v3, phase: 'rebuilding', error: 'retrying window' }));
+  const retry = interaction({ sub: 'status' });
+  await memoryCommand.execute(retry);
+  assert.match(embedText(retry.calls[1][1]), /再構築中.*エラー: retrying window/s);
+
+  writeFileSync(statusPath, JSON.stringify({ ...v3, phase: 'paused', updatedAt: Date.now() - 300_000, reason: 'OpenAI key provisioning' }));
+  const paused = interaction({ sub: 'status' });
+  await memoryCommand.execute(paused);
+  const pausedText = embedText(paused.calls[1][1]);
+  assert.match(pausedText, /一時停止中.*理由: OpenAI key provisioning/s);
+  assert.doesNotMatch(pausedText, /⚠ 更新が2分以上前/, 'intentional pause is not stale-running');
+
+  writeFileSync(statusPath, JSON.stringify({ ...v3, phase: 'budget', error: 'budget reached' }));
+  const budgetStop = interaction({ sub: 'status' });
+  await memoryCommand.execute(budgetStop);
+  assert.match(embedText(budgetStop.calls[1][1]), /予算上限で停止.*エラー: budget reached/s);
+
+  writeFileSync(statusPath, JSON.stringify({ ...v3, messages: 'raw messages should not render' }));
+  const malformed = interaction({ sub: 'status' });
+  await memoryCommand.execute(malformed);
+  assert.match(embedText(malformed.calls[1][1]), /V3 再構築 \(別DB\): 進捗情報なし/);
+  assert.doesNotMatch(embedText(malformed.calls[1][1]), /raw messages should not render/);
+} finally {
+  if (originalV3StatusPath === undefined) delete process.env.MEMORY_V3_BUILD_STATUS_PATH;
+  else process.env.MEMORY_V3_BUILD_STATUS_PATH = originalV3StatusPath;
+  rmSync(statusDir, { recursive: true, force: true });
+}
 
 // pause で builder が止まる
 await memoryCommand.execute(interaction({ sub: 'pause' }));
@@ -223,6 +297,187 @@ assert.match(embedText(search.calls[1][1]), /統治機能を作った/);
   };
 }
 
+// Explicit V3-only mode reads the configured ArticleTree database, validates each
+// source against the live archive and viewer ACL, and never falls back to V2.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'sakana-memory-article-command-'));
+  const articlePath = join(dir, 'articles.sqlite');
+  const prior = {
+    only: process.env.MEMORY_V3_ONLY,
+    path: process.env.MEMORY_ARTICLE_TREE_DB_PATH,
+    guild: process.env.MEMORY_ARTICLE_TREE_GUILD_ID
+  };
+  const articleDb = new Database(articlePath);
+  try {
+    const source = { id: '1400000000000000001', channelId: CHANNEL, authorId: 'u', authorName: 'たこ',
+      createdAt: archive.prepare('SELECT created_at FROM messages WHERE guild_id=? AND message_id=?').get(GUILD, '1400000000000000001').created_at,
+      editedAt: null, replyTo: null, content: '統治機能を作った' };
+    const restrictedSource = { id: '1400000000000000002', channelId: ROLE_GATED, authorId: 'u', authorName: 'たこ',
+      createdAt: archive.prepare('SELECT created_at FROM messages WHERE guild_id=? AND message_id=?').get(GUILD, '1400000000000000002').created_at,
+      editedAt: null, replyTo: null, content: 'ロール限定の段落' };
+    const tree = new ArticleTree(articleDb);
+    const conv = [{ id: 'c1', sources: [source, restrictedSource] }];
+    tree.publish('window1', { pages: [{ path: 'events/governance', title: '統治機能', summary: '既存概要を更新して仕様を追記。', aliases: [],
+      paragraphs: [{ text: '# 統治機能\n統治機能を作った。[[projects/bot|Sakana]] の記録。', sourceIds: [source.id] },
+        { text: '## 仕様\n次の段落。\n- 設定\n- 権限', sourceIds: [source.id] }] }, { path: 'projects/bot', title: 'Sakana', summary: '', aliases: [],
+      paragraphs: [{ text: 'ボットの話。', sourceIds: [source.id] }] },
+    { path: 'events', title: '出来事', summary: '', aliases: [], paragraphs: [{ text: 'この親記事固有の記録。', sourceIds: [source.id] }] },
+    { path: 'secrets/partial', title: '部分公開', summary: '', aliases: [], paragraphs: [
+      { text: '読める段落。', sourceIds: [source.id] }, { text: '読めない段落。', sourceIds: [restrictedSource.id] }] },
+    ...Array.from({ length: 12 }, (_, i) => ({ path: `topics/sharedterm-${String(i + 1).padStart(2, '0')}`,
+      title: `SharedTerm ${String(i + 1).padStart(2, '0')}`, summary: '', aliases: [],
+      paragraphs: [{ text: `独立した SharedTerm ${String(i + 1).padStart(2, '0')} の記録。`, sourceIds: [source.id] }] }))],
+    skipped: [] }, new Map([[source.id, source], [restrictedSource.id, restrictedSource]]), conv);
+    articleDb.exec('CREATE TABLE article_path_redirects (path TEXT PRIMARY KEY, target TEXT NOT NULL REFERENCES article_pages(path))');
+    articleDb.prepare('INSERT INTO article_path_redirects(path,target) VALUES (?,?)').run('old/governance', 'events/governance');
+    writeArticleOverview(articleDb, [{ heading: '概要', text: 'このサーバーでは統治機能を皆で作ってきた。（1、2）',
+      paths: ['events/governance'], sources: [articleOverviewSource(source)] },
+    { heading: '共同開発', text: 'ボットを皆で育てる。', sources: [articleOverviewSource(source)] }]);
+    articleDb.exec('CREATE TABLE article_branch_overview (path TEXT PRIMARY KEY, body TEXT NOT NULL)');
+    articleDb.prepare('INSERT INTO article_branch_overview VALUES (?,?)').run('events', JSON.stringify([
+      { heading: '概要', text: '統治機能を作った経緯をまとめた記事。', paths: ['events/governance'], sources: [articleOverviewSource(source)] }
+    ]));
+    assert.equal(migrateArticleBranchLeads(articleDb, tree, () => true, id => id === source.id ? source : undefined), 1);
+    assert.equal(migrateArticleBranchLeads(articleDb, tree, () => true, () => undefined), 0);
+    assert.equal(articleDb.prepare('SELECT count(*) FROM article_windows').pluck().get(), 1);
+    assert.match(tree.read('events').paragraphs[0].text, /統治機能を作った経緯/);
+    assert.match(tree.read('events').paragraphs[1].text, /親記事固有の記録/);
+    const partialParagraphId = articleDb.prepare("SELECT id FROM article_paragraphs WHERE path='secrets/partial' AND text='読める段落。'").pluck().get();
+    articleDb.close();
+    process.env.MEMORY_V3_ONLY = '1';
+    process.env.MEMORY_ARTICLE_TREE_DB_PATH = articlePath;
+    process.env.MEMORY_ARTICLE_TREE_GUILD_ID = GUILD;
+    const commandOptions = memoryCommand.data.toJSON().options;
+    assert.ok(!commandOptions.some(option => option.name === 'episode'));
+    assert.equal(commandOptions.find(option => option.name === 'search').description, '記事を探す');
+    assert.deepEqual(commandOptions.find(option => option.name === 'url').options, []);
+    const result = interaction({ sub: 'explore', options: { path: 'events/governance' } });
+    await memoryCommand.execute(result);
+    assert.match(embedText(result.calls[1][1]), /統治機能を作った/);
+    assert.match(embedText(result.calls[1][1]), /https:\/\/discord\.com\/channels/);
+    const article = result.calls[1][1].embeds[0].toJSON();
+    assert.equal(article.title, '統治機能');
+    assert.match(article.description, /^統治機能を作った/);
+    assert.match(article.description, /\*\*仕様\*\*\n次の段落。\n- 設定\n- 権限/);
+    assert.doesNotMatch(article.description, /既存概要を更新|^#{1,6} /m);
+    const home = articleTreeView(GUILD, () => true);
+    assert.match(home.embeds[0].toJSON().description, /^このサーバーでは/);
+    assert.match(home.embeds[0].toJSON().description, /\*\*共同開発\*\*\nボットを皆で育てる/);
+    assert.match(embedText(home), /統治機能を皆で作ってきた/);
+    assert.match(embedText(home), /discord\.com\/channels/);
+    assert.doesNotMatch(embedText(home), /（1、2）/);
+    const rootArticles = home.components.flatMap(row => row.toJSON().components).find(part => part.placeholder === '📖 概要から記事を読む');
+    assert.ok(rootArticles?.options.length,
+      'the overview links open their ordinary article URLs');
+    assert.doesNotMatch(embedText(articleTreeView(GUILD, () => false)), /統治機能を皆で作ってきた/);
+    const cite = interaction({ sub: 'explore' });
+    cite.customId = `memx:cite:m:${CHANNEL}:1400000000000000001`;
+    cite.isStringSelectMenu = () => false;
+    assert.equal(await handleMemoryV3Component(cite), true);
+    assert.match(replyText(cite.calls[0][1]), /discord\.com\/channels/);
+    const oldCitation = interaction({ sub: 'explore' });
+    oldCitation.customId = 'memx:cite:e:1';
+    oldCitation.isStringSelectMenu = () => false;
+    assert.equal(await handleMemoryV3Component(oldCitation), true);
+    assert.match(replyText(oldCitation.calls[0][1]), /この発言は開けません/);
+    const denied = articleTreeView(GUILD, () => false, { path: 'events/governance' });
+    assert.match(embedText(denied), /記事は開けないか、まだありません/);
+    assert.doesNotMatch(embedText(denied), /統治機能|events\/governance/);
+    const redirected = articleTreeView(GUILD, () => true, { path: 'old/governance' });
+    assert.equal(redirected.embeds[0].toJSON().title, '統治機能', 'an exact old URL opens its redirect target');
+    assert.match(embedText(redirected), /次の段落/);
+    const excerpt = articleTreeView(GUILD, id => id === CHANNEL, { path: `~excerpt/${partialParagraphId}` });
+    assert.match(embedText(excerpt), /読める段落/);
+    assert.doesNotMatch(embedText(excerpt), /読めない段落|部分公開|secrets\/partial/);
+    assert.match(excerpt.embeds[0].toJSON().title, /段落/);
+
+    const directory = interaction({ sub: 'explore', options: { path: 'events' } });
+    await memoryCommand.execute(directory);
+    const directoryView = directory.calls[1][1];
+    assert.match(directoryView.embeds[0].toJSON().description, /^統治機能を作った経緯/);
+    assert.match(embedText(directoryView), /統治機能/);
+    assert.match(embedText(directoryView), /親記事固有の記録/);
+    assert.ok(!directoryView.components.some(row => row.toJSON().components.some(part => /子ページ|分類/.test(part.placeholder ?? ''))));
+    const buttons = (view) => view.components.flatMap(row => row.toJSON().components);
+    async function clickArticle(customId, values, { shared = false, channel = CHANNEL } = {}) {
+      const int = interaction({ sub: 'explore' });
+      int.customId = customId;
+      int.values = values;
+      int.isStringSelectMenu = () => Boolean(values);
+      int.isModalSubmit = () => false;
+      int.channel = fakeGuild.channels.cache.get(channel);
+      int.channelId = channel;
+      int.message = { flags: { has: () => !shared } };
+      int.deferUpdate = async () => int.calls.push(['deferUpdate']);
+      assert.equal(await handleMemoryV3Component(int), true);
+      return int.calls.at(-1)[1];
+    }
+    const menu = buttons(directoryView).find(element => element.options);
+    assert.doesNotMatch(JSON.stringify(menu.options), /既存概要を更新/);
+    const opened = await clickArticle(menu.custom_id, [menu.options[0].value]);
+    assert.match(embedText(opened), /統治機能を作った/);
+    assert.match(embedText(opened), /次の段落/);
+    assert.doesNotMatch(embedText(opened), /最近の出来事/);
+    assert.ok(opened.components.length <= 5, 'related links, referrers and body paging fit Discord’s five rows');
+    assert.ok(!buttons(opened).some(element => /年表|出来事/.test(element.label ?? element.placeholder ?? '')));
+    const related = buttons(opened).find(element => element.options?.some(item => item.label.startsWith('🔗')));
+    const target = await clickArticle(related.custom_id, [related.options.find(item => item.label.startsWith('🔗')).value]);
+    assert.ok(buttons(target).some(element => element.options?.some(item => item.label.startsWith('↩ '))));
+    const fallbackSearch = articleTreeView(GUILD, () => true, { path: 'events/governance', query: 'sharedterm' });
+    assert.match(embedText(fallbackSearch), /topics\/sharedterm-01/, 'a related search falls back to Wiki-wide article search');
+    const linkedSearch = articleTreeView(GUILD, () => true, { path: 'events/governance', query: 'Sakana' });
+    assert.match(embedText(linkedSearch), /projects\/bot/, 'the topic search prioritizes a linked article');
+    const fallbackButtons = buttons(fallbackSearch);
+    const nextSearch = fallbackButtons.find(element => element.label === '次 ▶');
+    assert.ok(nextSearch, 'Wiki-wide search results paginate past the first ten articles');
+    const secondSearch = await clickArticle(nextSearch.custom_id);
+    assert.match(embedText(secondSearch), /topics\/sharedterm-11/);
+    const oldFolder = articleTreeView(GUILD, () => true, { path: 'topics' });
+    assert.ok(buttons(oldFolder).some(element => element.label === '🔍 この話題を探す'));
+    assert.equal(buttons(oldFolder).filter(element => element.options).length, 0,
+      'an old virtual folder does not enumerate articles that share its path prefix');
+    assert.doesNotMatch(JSON.stringify(buttons(oldFolder)), /topics\/sharedterm-/,
+      'a virtual folder does not enumerate its path-prefix members');
+    assert.match(embedText(await clickArticle(buttons(opened).find(element => element.label === '📢 みんなに見せる').custom_id)), /統治機能を作った/);
+    const searchV3 = interaction({ sub: 'search', options: { query: '統治機能' } });
+    await memoryCommand.execute(searchV3);
+    assert.match(embedText(searchV3.calls[1][1]), /events\/governance/);
+    assert.doesNotMatch(embedText(searchV3.calls[1][1]), /出来事/);
+    assert.doesNotMatch(embedText(searchV3.calls[1][1]), /既存概要を更新/);
+    archive.prepare('UPDATE messages SET deleted=1 WHERE message_id=?').run(source.id);
+    assert.match(embedText(await clickArticle(menu.custom_id, [menu.options[0].value])), /記事は開けないか、まだありません/);
+    archive.prepare('UPDATE messages SET deleted=0 WHERE message_id=?').run(source.id);
+    const statusV3 = interaction({ sub: 'status' });
+    await memoryCommand.execute(statusV3);
+    const statusText = embedText(statusV3.calls[1][1]);
+    assert.equal(statusV3.calls[1][1].embeds[0].toJSON().title, '🧠 記憶 V3');
+    assert.doesNotMatch(statusText, /ページ 2 \/ 出来事|読んだ発言/);
+    const pause = interaction({ sub: 'pause' });
+    await memoryCommand.execute(pause);
+    assert.match(replyText(pause.calls[1][1]), /停止を予約/);
+    const phases = [];
+    const boundary = waitForArticleBuildResume(articlePath, phase => phases.push(phase), 1);
+    assert.deepEqual(phases, ['paused']);
+    const add = interaction({ sub: 'include', options: { channel: fakeGuild.channels.cache.get(ROLE_GATED) } });
+    await memoryCommand.execute(add);
+    assert.match(replyText(add.calls[1][1]), /次回の対象に追加/);
+    assert.deepEqual(articleBuildControl(articlePath).include, [ROLE_GATED]);
+    const resume = interaction({ sub: 'resume' });
+    await memoryCommand.execute(resume);
+    await boundary;
+    assert.deepEqual(phases, ['paused', 'rebuilding']);
+    const legacyBlocked = interaction({ sub: 'episode', options: { id: 'e1' } });
+    await memoryCommand.execute(legacyBlocked);
+    assert.match(replyText(legacyBlocked.calls[1][1]), /memory search/);
+  } finally {
+    if (prior.only === undefined) delete process.env.MEMORY_V3_ONLY; else process.env.MEMORY_V3_ONLY = prior.only;
+    if (prior.path === undefined) delete process.env.MEMORY_ARTICLE_TREE_DB_PATH; else process.env.MEMORY_ARTICLE_TREE_DB_PATH = prior.path;
+    if (prior.guild === undefined) delete process.env.MEMORY_ARTICLE_TREE_GUILD_ID; else process.env.MEMORY_ARTICLE_TREE_GUILD_ID = prior.guild;
+    try { articleDb.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // explore: メニューでたどる。部品は Discord の制限内で組み立てられる
 const { citeControl, handleMemoryComponent, rootView } = await import('../src/memory/explore.js');
 const explore = interaction({ sub: 'explore', admin: false, options: { path: '' } });
@@ -289,8 +544,12 @@ for (const [label, view] of [['root', rootJson], ['people', peopleJson], ['tako'
 assert.match(takoJson.embeds[0].description, /sakana bot を作っている/);
 // 本文の [[リンク]] は太字の名前に、[e12] は消して読みやすく
 assert.doesNotMatch(takoJson.embeds[0].description, /\[\[|\[e\d+\]/, 'links and citations are rendered for people');
+assert.match(takoJson.embeds[0].description, /\*\*sakana project\*\*/, 'Discord shows the explicit wiki link label');
+assert.doesNotMatch(embedText({ embeds: takoJson.embeds }), /つながり:/, 'the old co-occurrence panel is gone');
 assert.match(takoJson.embeds[0].author.name, /記憶 › people › たこ/, 'a page shows where it is');
 const siteNodeId = takoOption.value.split(':')[1];
+const pageMenu = takoJson.components.flatMap((row) => row.components).find((c) => c.type === 3 && c.custom_id === 'memx:open:pages');
+assert.ok(pageMenu?.options.some((option) => option.label.includes('sakana project')), 'the current article body exposes its linked page in the navigation menu');
 const siteButtons = (view) => view.components.flatMap((row) => row.components).filter((c) => c.type === 2 && c.custom_id?.startsWith('memx:site:'));
 assert.deepEqual(siteButtons(takoJson).map((b) => b.custom_id), [`memx:site:n:${siteNodeId}`], 'a page has a button that opens it on the site');
 assert.deepEqual(siteButtons(rootJson).map((b) => b.custom_id), ['memx:site:root'], 'the root has one for the site home');
@@ -491,6 +750,12 @@ const bigView = () => ({
 assert.ok(bytesOf(bigView()) > SHARED_BYTES, `the sample is over the limit (${bytesOf(bigView())} bytes)`);
 const fitted = fitShared(bigView());
 assert.ok(bytesOf(fitted) <= SHARED_BYTES, `a shared view fits (${bytesOf(fitted)} bytes)`);
+const featuredOptions = Array.from({ length: 22 }, (_, i) => ({ label: `Wiki記事 ${i + 1}`, value: `article-${i}` }));
+const featuredView = fitShared({ content: '', embeds: [new EmbedBuilder().setDescription('Wikiの概要')], components: [
+  new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('memx:a3:open:featured')
+    .setPlaceholder('関連記事を読む').addOptions(featuredOptions))
+] });
+assert.equal(fitShared(featuredView).components[0].toJSON().components[0].options.length, 22);
 assert.match(json(fitted).embeds[0].description, /^猫語で話す bot 開発者。/, 'the shared view still shows the page');
 assert.ok(json(fitted).components[0].components[0].options.length >= 5, 'and keeps a menu');
 checkLimits(json(fitted), 'big shared');
@@ -570,6 +835,25 @@ assert.match(scoped, HIDDEN);
 assert.equal(toolRefs.entries.length, 0, 'no citation number for a hidden quote');
 assert.match(runMemoryTool({ guildId: GUILD, channelScope: { mode: 'all', ids: [] } }, { episode: `e${gatedEpisode}` }), /秘密の作戦会議/);
 assert.match(runMemoryTool({ guildId: GUILD }, { episode: `e${gatedEpisode}` }), /秘密の作戦会議/, 'without a scope (builder CLI) nothing changes');
+{
+  const sourceArchive = new Database(':memory:');
+  sourceArchive.exec(`CREATE TABLE channels (channel_id TEXT PRIMARY KEY, name TEXT);
+    CREATE TABLE messages (message_id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT, author_id TEXT, author_name TEXT, content TEXT, created_at INTEGER, deleted INTEGER DEFAULT 0);`);
+  sourceArchive.prepare('INSERT INTO channels (channel_id, name) VALUES (?, ?)').run(CHANNEL, 'editor archive');
+  sourceArchive.prepare(`INSERT INTO messages (message_id, guild_id, channel_id, author_id, author_name, content, created_at, deleted)
+    VALUES (?, ?, ?, 'editor', 'editor user', 'read from editor archive', ?, 0)`).run('1400000000000000001', GUILD, CHANNEL, Date.now() - 3_600_000);
+  const editorRead = runMemoryTool({ guildId: GUILD, sourceArchive }, { episode: `e${episode}` });
+  assert.match(editorRead, /editor archive/);
+  assert.match(editorRead, /read from editor archive/, 'episode sources can be read from the selected editor archive');
+  sourceArchive.close();
+}
+{
+  const scoped = runMemoryTool({ guildId: GUILD, allowPage: (path) => path !== 'projects/sakana-bot', allowEpisode: (id) => id !== episode }, { path: 'people/たこ' });
+  assert.doesNotMatch(scoped, /projects\/sakana-bot|sakana project/, 'editor page boundaries hide linked targets and labels');
+  assert.doesNotMatch(scoped, new RegExp(`e${episode}\\b`), 'editor episode boundaries hide related event listings');
+  assert.match(runMemoryTool({ guildId: GUILD, allowEpisode: () => false }, { episode: `e${episode}` }), /ありません/, 'a blocked event cannot be opened');
+  assert.doesNotMatch(runMemoryTool({ guildId: GUILD, allowPage: () => false }, { query: 'sakana' }), /people\/たこ|projects\/sakana-bot/, 'search results honor page boundaries');
+}
 // Vex renders original sources with the shared Discord formatter. A hidden source and a
 // foreign-guild row must be filtered before the formatter allocates any citation refs.
 const MULTILINE = '1400000000000000004';

@@ -24,6 +24,8 @@ import { handleArchiveComponent } from './archive/commands.js';
 import { handleMemoryComponent } from './memory/explore.js';
 import { setVisibilityClient } from './archive/visibility.js';
 import { startMemorySnapshots } from './memory/snapshot.js';
+import { legacyMemoryEnabled } from './memory/article-tree/config.js';
+import { warmArticleRecall } from './memory/article-tree/chat-recall.js';
 import {
   catchupAllGuilds,
   indexLiveEdit,
@@ -42,26 +44,16 @@ import { sweepEnabledGuilds } from './archive/embed-job.js';
 import { hasVectors, sweepMemoryVectors } from './memory/vectors.js';
 import { memoryWorker } from './embed/worker.js';
 import { embedConfig } from './embed/config.js';
-import { governanceConfig } from './governance/config.js';
-import { handleGovernanceComponent } from './governance/commands.js';
-import { handleGovernanceMention } from './governance/intake.js';
-import { deleteActivity } from './governance/db.js';
 import {
-  onGuildChannelCreate,
-  onGuildRoleDelete,
-  onTrustedRoleChange,
-  recordCourtSubmission,
-  recordCourtSubmissionEdit,
-  recordGovernanceMessage,
-  detectAutomaticEnforcement,
-  runGovernanceScheduler
-} from './governance/service.js';
-import {
-  enforceMessageRestrictions,
-  enforceReactionRestrictions,
-  enforceThreadRestrictions,
-  enforceVoiceRestrictions
-} from './governance/restrictions.js';
+  v3Config,
+  restoreSanctionsOnJoin,
+  handleV3Component,
+  pauseV3BallotsOnDisconnect,
+  handleReportMention,
+  recordV3Message,
+  recordV3Deletion,
+  runGovernanceV3Scheduler
+} from './governance-v3/index.js';
 
 const token = process.env.DISCORD_TOKEN;
 const ossTargetUsername = process.env.OSS_TARGET_USERNAME ?? 'kurage.1';
@@ -136,7 +128,20 @@ client.on('shardError', (error) => {
 // 切断した時点で「連続して繋がっている」保証が切れる。
 // 以降の新着で区間を伸ばすと、切れていた間の穴を取ったことにしてしまうので、
 // 追いつき済みの印を捨てて再接続後のキャッチアップに任せる。
-client.on(Events.ShardDisconnect, () => {
+function pauseBallotsForDisconnect(guildId: string): void {
+  if (!v3Config.enabled || !isAllowedGuild(guildId)) return;
+  try {
+    pauseV3BallotsOnDisconnect(guildId);
+  } catch (error) {
+    console.error('Failed to extend v3 ballots on disconnect in guild', guildId, error);
+  }
+}
+
+client.on(Events.GuildUnavailable, (guild) => pauseBallotsForDisconnect(guild.id));
+client.on(Events.ShardDisconnect, (_event, shardId) => {
+  for (const guild of client.guilds.cache.values()) {
+    if (guild.shardId === shardId) pauseBallotsForDisconnect(guild.id);
+  }
   console.log('Shard disconnected. Coverage tracking will re-verify on reconnect.');
   resetCatchup();
 });
@@ -163,19 +168,22 @@ client.once(Events.ClientReady, (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
   setVisibilityClient(readyClient);
   // 記憶の builder (別プロセス) が読んでよいチャンネルの控え
-  startMemorySnapshots(readyClient);
+  if (legacyMemoryEnabled()) startMemorySnapshots(readyClient);
   console.log(
     agentEnabled
       ? 'AI agent is enabled. Mention the bot to use it.'
-      : 'OPENROUTER_API_KEY is not set. The AI agent is disabled.'
+      : 'AI provider key is not set. The AI agent is disabled.'
   );
 
   // 起動後の最初の記憶検索でモデル cold start を避ける。利用可能な記憶ベクトルが
   // 許可サーバーにあり、エージェントと意味検索が有効な場合だけ、バックグラウンドで一度起動する。
   if (agentEnabled && embedConfig.enabled && embedConfig.prewarm) {
     try {
-      if (readyClient.guilds.cache.some((guild) => isAllowedGuild(guild.id) && hasVectors(guild.id))) {
+      if (legacyMemoryEnabled() && readyClient.guilds.cache.some((guild) => isAllowedGuild(guild.id) && hasVectors(guild.id))) {
         memoryWorker().prewarm();
+      }
+      for (const guild of readyClient.guilds.cache.values()) {
+        if (isAllowedGuild(guild.id)) warmArticleRecall(guild.id);
       }
     } catch (error) {
       console.error('Failed to check memory vectors before worker prewarm:', error);
@@ -207,11 +215,13 @@ client.once(Events.ClientReady, (readyClient) => {
 
   // 記憶 (ページと出来事) の意味ベクトル。builder が書き直したぶんだけを夜に振り直し、
   // 初回 (全部が未計算) は起動の少しあとに始める。重い Python は、振るあいだだけ起きる。
-  const sweepMemory = () => sweepMemoryVectors().catch((error: unknown) => {
-    console.error('Memory vector sweep failed:', error);
-  });
-  cron.schedule('0 20 5 * * *', sweepMemory);
-  setTimeout(sweepMemory, 120_000).unref();
+  if (legacyMemoryEnabled()) {
+    const sweepMemory = () => sweepMemoryVectors().catch((error: unknown) => {
+      console.error('Memory vector sweep failed:', error);
+    });
+    cron.schedule('0 20 5 * * *', sweepMemory);
+    setTimeout(sweepMemory, 120_000).unref();
+  }
 
   // 落ちていた間に流れたメッセージを取りに行く。
   // live indexing は追いつくまで区間を伸ばさないので、ここで埋めないと
@@ -220,12 +230,14 @@ client.once(Events.ClientReady, (readyClient) => {
     console.error('Catch-up failed:', error);
   });
 
-  if (governanceConfig.enabled) {
-    const run = () => runGovernanceScheduler(readyClient).catch((error: unknown) => {
-      console.error('Governance scheduler failed:', error);
+  if (v3Config.enabled) {
+    // After a restart the downtime is unknown. Never steal voting time from human observers.
+    for (const guild of readyClient.guilds.cache.values()) pauseBallotsForDisconnect(guild.id);
+    const run = () => readyClient.isReady() && runGovernanceV3Scheduler(readyClient).catch((error: unknown) => {
+      console.error('Governance v3 scheduler failed:', error);
     });
     run();
-    const timer = setInterval(run, Math.max(10_000, governanceConfig.schedulerIntervalMs));
+    const timer = setInterval(run, Math.max(10_000, v3Config.schedulerIntervalMs));
     timer.unref();
   }
 
@@ -278,6 +290,10 @@ client.once(Events.ClientReady, (readyClient) => {
 
 client.on(Events.GuildMemberAdd, async (member) => {
   try {
+    if (!member.user.bot && v3Config.enabled && isAllowedGuild(member.guild.id)) {
+      await restoreSanctionsOnJoin(member.guild, member.id).catch((error: unknown) =>
+        console.error('Failed to restore v3 sanction roles on join:', error));
+    }
     await handleGuildMemberAdd(member);
   } catch (error) {
     console.error('Unhandled error in guild member add handler:', error);
@@ -344,28 +360,14 @@ async function handleMessageCreate(message: Message): Promise<void> {
     ambientJudge.cancel(message.channelId);
     // 自分が答えた相手を覚える。その人の次の発言は、名前が無くても会話の続きとして見る
     if (message.author.id === message.client.user.id) ambientJudge.noteOwn(message.channelId, message.content);
-    // AIだけのコミュニティではbotの通常会話も立法上の事実資料になる。
-    // 統治面の公式投稿はrecordGovernanceMessage側で除外し、botを自動処罰の対象にはしない。
-    if (governanceConfig.enabled) {
-      recordGovernanceMessage(message);
-      if (message.author.id !== message.client.user.id && await handleGovernanceMention(message)) return;
-    }
+    // 統治面の公式投稿・bot投稿は巡回や相談対象に含めない
     return;
   }
 
-  // 制裁はXP・活動資格・AI呼び出しより先に適用する。削除対象の発言が投票資格へ
-  // 混ざったり、制限中の依頼がモデルまで届いたりしないようにする。
-  if (governanceConfig.enabled && await enforceMessageRestrictions(message)) return;
-  if (governanceConfig.enabled) {
-    const courtResult = await recordCourtSubmission(message);
-    // 上訴制限で削除した投稿をXP・活動記録・通常agentへ流さない。
-    if (courtResult === 'blocked') return;
-    const activityRecorded = recordGovernanceMessage(message);
-    if (activityRecorded) {
-      await detectAutomaticEnforcement(message).catch((error: unknown) => {
-        console.error('Automatic governance enforcement failed:', error);
-      });
-    }
+  if (v3Config.enabled) {
+    await recordV3Message(message).catch((error: unknown) => {
+      console.error('Governance v3 message hook failed:', error);
+    });
   }
 
   // メッセージ送信時にText XPを付与 (ProBot仕様: 1分に1回, 15〜25XPをランダム付与)
@@ -390,9 +392,8 @@ async function handleMessageCreate(message: Message): Promise<void> {
     return;
   }
 
-  // @通報 は一般agentより先に、権限を持たない構造化受付へ渡す。
-  // role mentionを一般会話の文脈として解釈させると、統治操作との境界が曖昧になる。
-  if (governanceConfig.enabled && await handleGovernanceMention(message)) {
+  // @通報 は一般agentより先に統治v3の通報受付へ渡す。
+  if (v3Config.enabled && await handleReportMention(message)) {
     return;
   }
 
@@ -428,16 +429,13 @@ client.on(Events.MessageUpdate, async (_oldMessage, newMessage) => {
     if (!isAllowedGuild(newMessage.guildId)) return;
     const message = newMessage.partial ? await newMessage.fetch() : newMessage;
     indexLiveEdit(message);
-    if (governanceConfig.enabled) {
-      deleteActivity(message.id);
-      if (message.author.bot) {
-        recordGovernanceMessage(message);
-        return;
+    if (v3Config.enabled) {
+      recordV3Deletion(message);
+      if (!message.author.bot) {
+        await recordV3Message(message).catch((error: unknown) => {
+          console.error('Governance v3 message update hook failed:', error);
+        });
       }
-      if (await enforceMessageRestrictions(message)) return;
-      const courtResult = await recordCourtSubmissionEdit(message);
-      if (courtResult === 'blocked') return;
-      recordGovernanceMessage(message);
     }
   } catch (error) {
     console.error('Unhandled error in message update handler:', error);
@@ -448,7 +446,9 @@ client.on(Events.MessageDelete, (message) => {
   try {
     if (!isAllowedGuild(message.guildId)) return;
     markLiveDelete(message);
-    if (governanceConfig.enabled) deleteActivity(message.id);
+    if (v3Config.enabled) {
+      recordV3Deletion(message);
+    }
   } catch (error) {
     console.error('Unhandled error in message delete handler:', error);
   }
@@ -459,7 +459,9 @@ client.on(Events.MessageBulkDelete, (messages) => {
     for (const message of messages.values()) {
       if (!isAllowedGuild(message.guildId)) continue;
       markLiveDelete(message);
-      if (governanceConfig.enabled) deleteActivity(message.id);
+      if (v3Config.enabled) {
+        recordV3Deletion(message);
+      }
     }
   } catch (error) {
     console.error('Unhandled error in bulk delete handler:', error);
@@ -480,7 +482,6 @@ client.on(Events.MessageReactionAdd, async (reaction, user) => {
   try {
     // 許可外のサーバーでは制裁も含めて何もしない (他のイベントと同じ門)
     if (!isAllowedGuild(reaction.message.guildId)) return;
-    if (governanceConfig.enabled && await enforceReactionRestrictions(reaction, user)) return;
     await handleReactionChange(reaction);
   } catch (error) {
     console.error('Unhandled error in reaction add handler:', error);
@@ -497,7 +498,6 @@ client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
   try {
     // 許可外のサーバーでは制裁も含めて何もしない (他のイベントと同じ門)
     if (!isAllowedGuild(newState.guild.id)) return;
-    if (governanceConfig.enabled && await enforceVoiceRestrictions(oldState, newState)) return;
     handleVoiceStateUpdate(oldState, newState);
   } catch (error) {
     console.error('Unhandled error in voice state handler:', error);
@@ -547,6 +547,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 
 async function handleInteractionCreate(interaction: Interaction): Promise<void> {
+  // Allow private DM buttons/modals strictly for governance-v3 rule-violation defense & re-review
+  // (ownership and allowed-guild checks are strictly enforced inside handleV3Component).
+  if (
+    interaction.guildId === null &&
+    v3Config.enabled &&
+    (interaction.isButton() || interaction.isModalSubmit()) &&
+    (interaction.customId.startsWith('gov3:case:') || interaction.customId.startsWith('gov3:modal:'))
+  ) {
+    if (await handleV3Component(interaction, isAllowedGuild)) return;
+  }
+
   if (!isAllowedGuild(interaction.guildId)) {
     if (interaction.isRepliable()) {
       await interaction.reply({
@@ -561,17 +572,14 @@ async function handleInteractionCreate(interaction: Interaction): Promise<void> 
   if ((interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit())
     && await handleMemoryComponent(interaction)) return;
 
-  const governanceComponent = interaction.isButton()
-    || interaction.isModalSubmit()
-    || interaction.isRoleSelectMenu()
-    || interaction.isUserSelectMenu();
-  if (governanceComponent && governanceConfig.enabled && await handleGovernanceComponent(interaction)) return;
+  const governanceComponent = interaction.isButton() || interaction.isModalSubmit();
+  if (governanceComponent && v3Config.enabled && await handleV3Component(interaction, isAllowedGuild)) return;
 
   if (interaction.isButton()) {
     await handleArchiveComponent(interaction);
     return;
   }
-  if (governanceComponent) return;
+  if (interaction.isModalSubmit()) return;
 
   // 補完は isChatInputCommand() が false なので、下の分岐まで来ると黙って落ちる。
   // 候補が出ないだけで理由が表示されないので、ここで先に捌く。
@@ -621,33 +629,5 @@ async function handleInteractionCreate(interaction: Interaction): Promise<void> 
     }
   }
 }
-
-client.on(Events.GuildMemberUpdate, (oldMember, newMember) => {
-  if (!governanceConfig.enabled || !isAllowedGuild(newMember.guild.id)) return;
-  onTrustedRoleChange(oldMember, newMember).catch((error: unknown) => {
-    console.error('Failed to audit trusted role change:', error);
-  });
-});
-
-client.on(Events.ChannelCreate, (channel) => {
-  if (!governanceConfig.enabled || !isAllowedGuild(channel.guildId)) return;
-  onGuildChannelCreate(channel).catch((error: unknown) => {
-    console.error('Failed to sync governance channel permissions:', error);
-  });
-});
-
-client.on(Events.GuildRoleDelete, (role) => {
-  if (!governanceConfig.enabled || !isAllowedGuild(role.guild.id)) return;
-  onGuildRoleDelete(role).catch((error: unknown) => {
-    console.error('Failed to fail-close after trusted role deletion:', error);
-  });
-});
-
-client.on(Events.ThreadCreate, (thread) => {
-  if (!governanceConfig.enabled || !isAllowedGuild(thread.guildId)) return;
-  enforceThreadRestrictions(thread).catch((error: unknown) => {
-    console.error('Failed to enforce thread restriction:', error);
-  });
-});
 
 client.login(token);

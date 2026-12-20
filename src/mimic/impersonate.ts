@@ -17,7 +17,8 @@ import {
   assignPlainRoles, buildPlainPrompt, isUnusableReply, labelFor, plainOwnTurns, plainText, type PlainTurn
 } from './plain.js';
 import { buildPrompt, messageText, ownTurns, type PromptTurn } from './serialize.js';
-import { exampleTurns, hasOptedOut, tokenFor, type ChannelScope } from './speakers.js';
+import { episodeBody, episodeChannel, episodePrompt, episodeSpeaker, episodeRoles, type EpisodeRequest } from './episode.js';
+import { exampleTurns, hasOptedOut, tokenFor, type ChannelScope, type ExampleTurn } from './speakers.js';
 
 /** どちらの手で作ったか。'token' / 'label' は重みに焼き付いた本人、'examples' は実発言から真似。 */
 export type ImpersonateHow = 'token' | 'label' | 'examples' | 'empty' | 'opted-out';
@@ -35,6 +36,7 @@ interface BuiltPrompt {
   prompt: string;
   how: ImpersonateHow;
   trailing: string;
+  episode?: EpisodeRequest;
 }
 
 type PromptOptions = Required<Pick<ImpersonateOptions, 'topic' | 'guildId' | 'channelScope'>>;
@@ -51,9 +53,9 @@ const MAX_TRIES = Number(process.env.MIMIC_MAX_TRIES ?? 3);
  * 一度も見ていない入力を受け取り、例外を出さずに静かに崩れる (evex-1 に <|a|> を
  * 渡して実際に壊した)。既定は推論サーバーの申告から判定し、env で上書きできる。
  */
-export async function mimicFormat(engine = 'evex-3.5'): Promise<'plain' | 'tokens'> {
+export async function mimicFormat(engine = 'evex-3.5'): Promise<'plain' | 'tokens' | 'episode'> {
   const { format } = endpointFor(engine);
-  if (format === 'plain' || format === 'tokens') return format;
+  if (format === 'plain' || format === 'tokens' || format === 'episode') return format;
 
   const scheme = await roleScheme(engine);
   // 申告が取れないときは素の形式とみなす。llama.cpp で配信する evex-ft-1 は
@@ -63,7 +65,13 @@ export async function mimicFormat(engine = 'evex-3.5'): Promise<'plain' | 'token
 
 /** その人の話者トークンが使えるか (上位48人 かつ 独自トークンの世代)。 */
 export async function canUseToken(userId: string, engine = 'evex-3.5'): Promise<boolean> {
-  if (await mimicFormat(engine) !== 'tokens') return false;
+  const format = await mimicFormat(engine);
+  if (format === 'episode') {
+    const token = episodeSpeaker(userId);
+    const scheme = await roleScheme(engine);
+    return Boolean(token && scheme?.speakers.includes(token));
+  }
+  if (format !== 'tokens') return false;
 
   const scheme = await roleScheme(engine);
   // 相対の役だけの世代 (evex-2) は個人に紐づかないので不可
@@ -145,6 +153,43 @@ function plainPrompt(
   };
 }
 
+export function episodeImpersonatePrompt(userId: string, { topic, channelId, guildId, channelScope, askerId }: PromptOptions &
+  { channelId: string | null; askerId: string | null }): BuiltPrompt {
+  const named = episodeSpeaker(userId);
+  // Seven pairs plus a topic stay within the 15 context turns of export-episodes.mjs.
+  const examples = named ? [] : exampleTurns(userId, { guildId, channelScope, limit: 7 });
+  return episodeImpersonateFromExamples(userId, examples, { topic, channelId, askerId });
+}
+
+/** Historical prompt authors are unavailable in exampleTurns; do not assign them the live asker's identity. */
+export function episodeImpersonateFromExamples(userId: string, examples: readonly ExampleTurn[],
+  { topic, channelId, askerId }: { topic: string | null; channelId: string | null; askerId: string | null }): BuiltPrompt {
+  const named = episodeSpeaker(userId);
+  const liveAsker = askerId ?? '__episode_live_asker__';
+  const historicalAsker = (i: number): string => `__episode_historical_asker_${i}__`;
+  const authors: string[] = [];
+  for (const [i, example] of examples.entries()) {
+    if (example.prompt) authors.push(historicalAsker(i));
+    authors.push(userId);
+  }
+  if (topic) authors.push(liveAsker);
+  authors.push(userId);
+  const roles = episodeRoles(authors);
+  const speaker = (id: string): string => episodeSpeaker(id) ?? roles.get(id) ?? '<|z|>';
+  const turns: EpisodeRequest['turns'] = [];
+  for (const [i, example] of examples.entries()) {
+    const parent = example.prompt ? `e${turns.length}` : null;
+    if (example.prompt) turns.push({ id: parent!, speaker: speaker(historicalAsker(i)), text: example.prompt, reply_to: null });
+    turns.push({ id: `e${turns.length}`, speaker: speaker(userId), text: example.reply, reply_to: parent });
+  }
+  if (topic) turns.push({ id: `e${turns.length}`, speaker: speaker(liveAsker), text: topic, reply_to: null });
+  const target = speaker(userId);
+  const episode: EpisodeRequest = {
+    turns, target, channel: episodeChannel(channelId), reply_to: topic ? turns.at(-1)?.id ?? null : null
+  };
+  return { prompt: episodePrompt(episode), episode, how: named ? 'token' : examples.length ? 'examples' : 'empty', trailing: target };
+}
+
 /**
  * その人として1発言書かせる。
  *
@@ -163,6 +208,8 @@ export async function impersonate(
   const format = await mimicFormat(engine);
   const built = format === 'plain'
     ? plainPrompt(userId, { topic, channelId, askerId, guildId, channelScope })
+    : format === 'episode'
+      ? episodeImpersonatePrompt(userId, { topic, channelId, guildId, channelScope, askerId })
     : await tokenPrompt(userId, { topic, engine, guildId, channelScope });
 
   if (built.how === 'empty') return { text: null, how: 'empty' };
@@ -170,17 +217,21 @@ export async function impersonate(
   // 同じ人の連投は残し、他人が喋り出したら切る。末尾に置いたラベルが要る
   const cut = format === 'plain'
     ? (text: string) => plainOwnTurns(text, built.trailing)
-    : (text: string) => ownTurns(text, built.trailing);
+    : format === 'episode' ? episodeBody : (text: string) => ownTurns(text, built.trailing);
 
-  // 一番長い候補を残す。上書きにすると、引き直しで使える返答を捨てることがある
-  // (1 回目が「うーん」で 3 回目が添付だけ → 空になる)
+  // 旧形式は既存の長さ基準で引き直す。episode は短い相槌も自然な本文なので、
+  // 最初の使用可能な1件をそのまま採用する。
   let text = '';
   for (let attempt = 0; attempt < MAX_TRIES; attempt += 1) {
     const result = await generate({
-      prompt: built.prompt, engine, stopLabel: built.trailing
+      prompt: built.prompt, episode: built.episode, engine, stopLabel: built.trailing
     });
-    const got = cut(continuationOf(result.text, built.prompt));
-    if (!isUnusableReply(got) && got.length > text.length) text = got;
+    const got = cut(format === 'episode'
+      ? (typeof result.completion === 'string' ? result.completion : '')
+      : continuationOf(result.text, built.prompt));
+    if (!got || isUnusableReply(got)) continue;
+    if (format === 'episode') { text = got; break; }
+    if (got.length > text.length) text = got;
     if (text.length >= MIN_CHARS) break;
   }
 

@@ -27,6 +27,7 @@ import type {
   User
 } from 'discord.js';
 import type { AgentRequest } from '../ai/runtime.js';
+import type { GovernanceHistoryReader } from './history-tool.js';
 import type { NotificationDescriptor } from './notifications.js';
 import type {
   ActivityMessage,
@@ -198,6 +199,7 @@ export interface JudicialSeatOutput {
 
 /** 国会の席ひとつぶんの結論。 */
 export interface AgendaDecision {
+  civicClosure?: import('./civic-review.js').EarlyClosure;
   decision: 'legislate' | 'defer' | 'reject';
   relation: 'new' | 'amend_law' | 'amend_constitution' | null;
   targetType: string | null;
@@ -225,6 +227,7 @@ export interface DraftSanction {
 }
 
 export interface DraftOffense {
+  civic?: unknown;
   code: string;
   title: string;
   elements: string[];
@@ -302,7 +305,7 @@ export interface ScreeningConsensus {
 }
 
 export interface ScreeningPanel {
-  outputs: { candidates: ScreeningCandidate[] }[];
+  outputs: { candidates: ScreeningCandidate[]; decline?: import('./screening-reasons.js').ScreeningDecline }[];
   traces: SeatTrace[];
   failedSeats: number;
   required: number;
@@ -414,16 +417,19 @@ export interface ToolDefinition {
 }
 
 export interface ToolContext {
+  reportPost?: ToolRow;
   guildId: string;
+  history: GovernanceHistoryReader;
   caseId: number | null;
   constitution: Constitution | null;
   defaultLookbackDays: number;
 }
 
 /** 公開活動の行。アーカイブに全文があればそれで差し替え、出典を付ける。 */
-export type ToolRow = ActivityMessage & { source?: string; conversation?: unknown };
+export type ToolRow = ActivityMessage & { source?: string; conversation?: unknown; nearby?: ToolRow[] };
 
 export interface ToolsetOptions {
+  reportPost?: ToolRow;
   guildId: string;
   allowed: readonly string[];
   caseId?: number | null;
@@ -433,6 +439,7 @@ export interface ToolsetOptions {
 }
 
 export interface ToolsetCheckpoint {
+  history?: ReturnType<GovernanceHistoryReader['checkpoint']>;
   trace: InvestigationStep[];
   retrieved: [string, RetrievedRecord][];
   spentBytes: number;
@@ -507,6 +514,7 @@ export interface GovernanceSurfaces {
   parliamentForumId: string;
   courtForumId: string;
   courtChatChannelId: string;
+  recordsChannelId?: string;
   procedureChannelId: string;
   legacyGuideChannelId: string;
   legacyGazetteChannelId: string;
@@ -514,6 +522,8 @@ export interface GovernanceSurfaces {
 }
 
 export interface RecordUpdateOptions {
+  /** Optional direct notice to the party of a civic case only. */
+  notifyAccused?: boolean;
   state?: string | null;
   components?: ButtonRow[];
   files?: AttachmentPayload[];
@@ -569,6 +579,7 @@ export interface GovernanceCallOptions<T> {
 }
 
 export interface GovernanceAgentOptions<T> extends GovernanceCallOptions<T> {
+  reportPost?: ToolRow;
   role: { tools: readonly string[] };
   maximumSteps?: number;
 }
@@ -611,6 +622,7 @@ export type MentionMessage = Message;
 
 /** 証拠にした投稿。保存・照合に使う全文と会話の形。 */
 export interface SourceEvidence {
+  nearby?: ToolRow[];
   messageId: string;
   channelId: string;
   authorId: string;
@@ -674,11 +686,6 @@ export interface InvestigationOutcome {
   resultType?: string;
   resultId?: number | string;
   result?: Record<string, unknown>;
-}
-
-export interface InvestigationContext {
-  settings: { caseLimit: number | undefined };
-  targetUserIds: string[];
 }
 
 export interface ScreenedCase {
@@ -765,6 +772,9 @@ export interface AttemptMember {
 
 /** 投票・承認・拒否権の操作 (ボタン)。検査では同じ形の偽物を渡す。 */
 export interface GovernanceActor {
+  id?: string;
+  channelId?: string | null;
+  message?: { id: string } | null;
   guildId: string | null;
   guild: Guild | null;
   user: User;

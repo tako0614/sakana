@@ -41,6 +41,17 @@ export interface MemoryRefTable {
  */
 export interface MemoryToolContext {
   guildId: string;
+  /** Optional read-only archive selected by an editor/runtime; defaults to the bot archive. */
+  sourceArchive?: typeof archive;
+  /** Optional editor boundary for page and episode projections. */
+  allowPage?: (path: string) => boolean;
+  allowEpisode?: (id: number) => boolean;
+  /** Extra editor boundary for vector results; built-in page/episode limits still apply afterward. */
+  filterMeaning?: (result: Meaning) => Meaning;
+  allowClaim?: (id: number) => boolean;
+  allowChunk?: (chunk: Meaning['chunks'][number]) => boolean;
+  /** V3-only, verified current source IDs by paragraph. */
+  pageSources?: (path: string) => Array<{ paragraphOrd: number; messageIds: string[] }>;
   refs?: MemoryRefTable | null;
   channelScope?: ChannelScope | null;
   canQuote?: QuoteFilter | null;
@@ -61,7 +72,7 @@ export const memoryToolDefinition: ToolDefinition = {
   type: 'function',
   function: {
     name: 'memory',
-    description: '記憶 (このサーバーの過去ログを整理したもの) を読む。path でページ (説明・子・つながり・出来事)、'
+    description: '記憶 (このサーバーの過去ログを整理したもの) を読む。path でページ (説明・子・本文内リンク・出来事)、'
       + 'path と section でページの中の1つの節だけ、path と with で2つが両方関わった出来事、query で検索、'
       + 'episode で出来事と根拠の発言 (引用番号つき) を開く。',
     parameters: {
@@ -85,17 +96,58 @@ const episodeLine = (episode: { id: number; kind: string; title: string; at_ms: 
   `e${episode.id} ${day(episode.at_ms)}${episode.kind ? ` [${episode.kind}]` : ''} ${episode.title}`;
 
 /** ページの中の1つの節だけ開く。長いページを丸ごと読まずに、見つかった話の周りだけ読める。 */
-function openSection(node: MemoryNode, section: string): string {
+function openSection(ctx: MemoryToolContext, node: MemoryNode, section: string): string {
   const head = `# ${node.path} § ${section}${node.summary ? ` — ${node.summary}` : ''}`;
   const text = sectionOf(node.body, section) ?? (section === '新しい知識' && node.pending ? node.pending.trim() : sectionOf(node.pending, section));
   if (!text) {
     const headings = [...headingsOf(node.body), ...(node.pending ? ['新しい知識'] : [])];
     return [head, `節「${section}」はありません。`, ...(headings.length ? [`節: ${headings.join(' / ')}`] : []), 'section を外すとページ全体を開けます。'].join('\n');
   }
-  return [head, text.length > BODY_CHARS ? `${text.slice(0, BODY_CHARS)}\n…(以下略)` : text, '', 'ページ全体は section を外して開く。根拠は [e番号] を episode で開く。'].join('\n');
+  return [pageReferences(ctx, head), pageReferences(ctx, text.length > BODY_CHARS ? `${text.slice(0, BODY_CHARS)}\n…(以下略)` : text),
+    ...paragraphLinks(ctx, node.path), '', 'ページ全体は section を外して開く。根拠は [e番号] を episode で開く。'].join('\n');
 }
 
-function openPage(guildId: string, node: MemoryNode): string {
+/** Keep exact source coordinates beside a V3 article, compact enough for a tool result. */
+function paragraphLinks(ctx: MemoryToolContext, path: string): string[] {
+  if (!ctx.pageSources) return [];
+  const sourceArchive = ctx.sourceArchive ?? archive;
+  const verified = ctx.pageSources(path);
+  const ids = [...new Set(verified.flatMap((part) => part.messageIds))];
+  if (!ids.length) return [];
+  const rows = new Map<string, { channel_id: string }>();
+  for (let i = 0; i < ids.length; i += 400) {
+    const part = ids.slice(i, i + 400);
+    const found = sourceArchive.prepare(`SELECT message_id, channel_id FROM messages WHERE guild_id = ? AND deleted = 0
+      AND message_id IN (${part.map(() => '?').join(',')})`).all(ctx.guildId, ...part) as Array<{ message_id: string; channel_id: string }>;
+    for (const row of found) rows.set(row.message_id, row);
+  }
+  const lines = verified.map((part, index) => {
+    const links = part.messageIds.slice(0, 3).flatMap((id) => {
+      const row = rows.get(id);
+      return row && quotable(ctx, row.channel_id)
+        ? [`[↗](https://discord.com/channels/${ctx.guildId}/${row.channel_id}/${id})`] : [];
+    });
+    return links.length ? `¶${index + 1} ${links.join(' ')}` : '';
+  }).filter(Boolean);
+  return lines.length ? [`段落の原文: ${lines.join(' · ')}`] : [];
+}
+
+/** Hide a page reference when the caller's editor boundary excludes its target. */
+function pageReferences(ctx: MemoryToolContext, text: string): string {
+  return text
+    .replace(/\[\[([^\]\n]+?)\]\]/g, (whole, inner: string) => {
+    const [path = ''] = inner.split('|', 2);
+    const target = path.trim().replace(/^\/+|\/+$/g, '');
+    return ctx.allowPage && !ctx.allowPage(target) ? '記憶のページ' : whole;
+    })
+    .replace(/\[e(\d+)\]/g, (whole, rawId: string) => {
+      const id = Number(rawId);
+      return ctx.allowEpisode && !ctx.allowEpisode(id) ? '' : whole;
+    });
+}
+
+function openPage(ctx: MemoryToolContext, node: MemoryNode): string {
+  const guildId = ctx.guildId;
   const lines = [`# ${node.path || '(根)'}${node.summary ? ` — ${node.summary}` : ''}`];
   if (node.aliases.length) lines.push(`別名: ${node.aliases.join(', ')}`);
   if (node.first_at) {
@@ -103,28 +155,26 @@ function openPage(guildId: string, node: MemoryNode): string {
     const to = day(node.last_at ?? node.first_at).slice(0, 7);
     lines.push(`期間: ${from === to ? from : `${from}〜${to}`}`);
   }
-  if (node.body) lines.push('', node.body.length > BODY_CHARS ? `${node.body.slice(0, BODY_CHARS)}\n…(以下略)` : node.body);
+  if (node.body) lines.push('', pageReferences(ctx, node.body.length > BODY_CHARS ? `${node.body.slice(0, BODY_CHARS)}\n…(以下略)` : node.body), ...paragraphLinks(ctx, node.path));
   // 長いページ (v2 の人物の子ページは時期ごとの節で数十万字になる) は頭しか見えないので、節の一覧を添えて section で開けるようにする
   if (node.body.length > BODY_CHARS) {
     const headings = headingsOf(node.body);
     if (headings.length) lines.push('', `節 (section で 1 つずつ開ける): ${headings.slice(0, 60).join(' / ')}${headings.length > 60 ? ` …ほか ${headings.length - 60} 件` : ''}`);
   }
-  if (node.pending) lines.push('', 'まだ本文に統合していない新しい知識:', node.pending.trim().split('\n').slice(0, 20).join('\n'));
+  if (node.pending) lines.push('', 'まだ本文に統合していない新しい知識:', pageReferences(ctx, node.pending.trim().split('\n').slice(0, 20).join('\n')));
 
-  const children = listChildren(guildId, node.path, 41);
+  const children = listChildren(guildId, node.path, ctx.allowPage ? 1000 : 200).filter((child) => !ctx.allowPage || ctx.allowPage(child.path));
   if (children.length) {
     lines.push('', `子ページ${children.length > 40 ? ' (重い順に40件)' : ''}:`);
     for (const child of children.slice(0, 40)) {
       lines.push(`- [[${child.path}]] ${child.summary || ''}${child.children ? ` [子${child.children}]` : ''}`.trimEnd());
     }
   }
-  if (node.path) {
-    const links = linkedPages(guildId, node.path, 8);
-    if (links.length) lines.push('', `つながり: ${links.map((link) => `[[${link.path}]]`).join(' ')}`);
-    const episodes = episodesFor(guildId, node.path, 8);
-    if (episodes.length) {
-      lines.push('', '関わった出来事 (重要・新しい順。episode で根拠を開ける):', ...episodes.map((episode) => `- ${episodeLine(episode)}`));
-    }
+  const legacyLinks = node.path ? linkedPages(guildId, node.path, 8).filter((link) => !ctx.allowPage || ctx.allowPage(link.path)) : [];
+  if (legacyLinks.length) lines.push('', `つながり: ${legacyLinks.map((link) => `[[${link.path}]]`).join(' ')}`);
+  const episodes = episodesFor(guildId, node.path, ctx.allowEpisode ? 1000 : 100).filter((episode) => !ctx.allowEpisode || ctx.allowEpisode(episode.id)).slice(0, 8);
+  if (episodes.length) {
+    lines.push('', '関わった出来事 (重要・新しい順。episode で根拠を開ける):', ...episodes.map((episode) => `- ${episodeLine(episode)}`));
   }
   if (!node.body && !node.pending && children.length === 0) lines.push('', '(まだ中身がありません)');
   return lines.join('\n');
@@ -142,21 +192,25 @@ function quotable(ctx: MemoryToolContext, channelId: string): boolean {
 }
 
 function openEpisode(ctx: MemoryToolContext, id: number): string {
+  if (ctx.allowEpisode && !ctx.allowEpisode(id)) return `出来事 e${id} はありません。`;
   const episode = getEpisode(ctx.guildId, id);
   if (!episode) return `出来事 e${id} はありません。`;
-  const channel = archive.prepare<[string], { name: string }>('SELECT name FROM channels WHERE channel_id = ?').get(episode.channel_id);
+  const sourceArchive = ctx.sourceArchive ?? archive;
+  const channel = sourceArchive.prepare<[string], { name: string }>('SELECT name FROM channels WHERE channel_id = ?').get(episode.channel_id);
   const lines = [
     `e${episode.id} ${day(episode.at_ms)} #${channel?.name ?? episode.channel_id}${episode.kind ? ` [${episode.kind}]` : ''} — ${episode.title}`,
     episode.summary,
-    `関わり: ${episode.nodes.map((path) => `[[${path}]]`).join(' ') || '-'}`
+    `関わり: ${episode.nodes.filter((path) => !ctx.allowPage || ctx.allowPage(path)).map((path) => `[[${path}]]`).join(' ') || '-'}`
   ];
-  if (episode.before.length) lines.push(`前の出来事: ${episode.before.map(episodeLine).join(' / ')}`);
-  if (episode.after.length) lines.push(`後の出来事: ${episode.after.map(episodeLine).join(' / ')}`);
+  const before = episode.before.filter((item) => !ctx.allowEpisode || ctx.allowEpisode(item.id));
+  const after = episode.after.filter((item) => !ctx.allowEpisode || ctx.allowEpisode(item.id));
+  if (before.length) lines.push(`前の出来事: ${before.map(episodeLine).join(' / ')}`);
+  if (after.length) lines.push(`後の出来事: ${after.map(episodeLine).join(' / ')}`);
 
   // 根拠の発言。いま読んでよいチャンネルで、消されていないものだけ。依頼した人が見られないチャンネルのものは省く
   const open = new Set(loadPublicChannels(ctx.guildId)?.channelIds ?? []);
   const ids = [...new Set([...(episode.highlights ?? []), ...episode.sources])].slice(0, 12);
-  const rows = ids.length ? archive.prepare<string[], SourceRow>(`
+  const rows = ids.length ? sourceArchive.prepare<string[], SourceRow>(`
     SELECT m.*, c.name AS channel_name
     FROM messages m LEFT JOIN channels c ON c.channel_id = m.channel_id
     WHERE m.guild_id = ? AND m.message_id IN (${ids.map(() => '?').join(',')}) AND m.deleted = 0 ORDER BY m.created_at, m.message_id
@@ -206,8 +260,8 @@ export function runMemoryTool(ctx: MemoryToolContext, args: MemoryToolArgs = {})
 
   const query = String(args.query ?? '').trim();
   if (query) {
-    const pages = searchNodes(guildId, query, 6);
-    const episodes = searchEpisodes(guildId, query, 6);
+    const pages = searchNodes(guildId, query, ctx.allowPage ? 512 : 30).filter((row) => !ctx.allowPage || ctx.allowPage(row.path)).slice(0, 6);
+    const episodes = searchEpisodes(guildId, query, ctx.allowEpisode ? 512 : 30).filter((row) => !ctx.allowEpisode || ctx.allowEpisode(row.id)).slice(0, 6);
     if (!pages.length && !episodes.length) return `記憶に「${query}」は見つかりませんでした。原文は search で探せます。`;
     return [
       ...(pages.length ? ['ページ:', ...pages.map((row) => `- [[${row.path}]] ${row.summary || ''}${row.snippet ? `\n  ${row.snippet.replace(/\n/g, ' ')}` : ''}`)] : []),
@@ -217,23 +271,23 @@ export function runMemoryTool(ctx: MemoryToolContext, args: MemoryToolArgs = {})
 
   const path = String(args.path ?? '').replace(/^\[\[|\]\]$/g, '').replace(/^\/+|\/+$/g, '').trim();
   const node = getNode(guildId, path) ?? (path ? getNode(guildId, normalizePath(path) ?? '') : null);
-  if (!node || (path && !node.path)) {
-    const guess = searchNodes(guildId, nameOf(path), 5);
+  if (!node || (path && !node.path) || (ctx.allowPage && !ctx.allowPage(node.path))) {
+    const guess = searchNodes(guildId, nameOf(path), ctx.allowPage ? 512 : 20).filter((row) => !ctx.allowPage || ctx.allowPage(row.path)).slice(0, 5);
     return [`ページ ${path} はありません。`, ...(guess.length ? ['近いもの:', ...guess.map((row) => `- [[${row.path}]] ${row.summary || ''}`)] : [])].join('\n');
   }
 
   const section = String(args.section ?? '').trim();
   const other = String(args.with ?? '').replace(/^\[\[|\]\]$/g, '').trim();
-  if (section && !other) return openSection(node, section);
+  if (section && !other) return openSection(ctx, node, section);
   if (other) {
     const target = getNode(guildId, other) ?? getNode(guildId, normalizePath(other) ?? '');
-    if (!target) return `ページ ${other} はありません。`;
-    const shared = sharedEpisodes(guildId, node.path, target.path, 15);
+    if (!target || (ctx.allowPage && !ctx.allowPage(target.path))) return `ページ ${other} はありません。`;
+    const shared = sharedEpisodes(guildId, node.path, target.path, ctx.allowEpisode ? 1000 : 50).filter((episode) => !ctx.allowEpisode || ctx.allowEpisode(episode.id)).slice(0, 15);
     if (!shared.length) return `[[${node.path}]] と [[${target.path}]] が両方関わった出来事は記録にありません。`;
     return [`[[${node.path}]] と [[${target.path}]] が両方関わった出来事 (古い順):`,
       ...shared.map((episode) => `- ${episodeLine(episode)}: ${episode.summary.slice(0, 160)}`)].join('\n');
   }
-  return openPage(guildId, node);
+  return openPage(ctx, node);
 }
 
 /**
@@ -245,8 +299,17 @@ export async function runMemoryToolWithMeaning(ctx: MemoryToolContext, args: Mem
   const base = runMemoryTool(ctx, args);
   const query = String(args.query ?? '').trim();
   if (!query || args.episode) return base;
-  const meaning = await meaningOf(ctx.guildId, query, { nodeLimit: 3, episodeLimit: 3, chunkLimit: 4, timeoutMs: 3000 });
-  if (!meaning) return base;
+  const rawMeaning = await meaningOf(ctx.guildId, query, { nodeLimit: 12, episodeLimit: 12, chunkLimit: 16, timeoutMs: 3000,
+    ...(ctx.allowPage && ctx.allowEpisode && ctx.allowClaim && ctx.allowChunk
+      ? { scope: { allowPage: ctx.allowPage, allowEpisode: ctx.allowEpisode, allowClaim: ctx.allowClaim, allowChunk: ctx.allowChunk } } : {}) });
+  if (!rawMeaning) return base;
+  const editedMeaning = ctx.filterMeaning ? ctx.filterMeaning(rawMeaning) : rawMeaning;
+  const meaning: Meaning = {
+    nodes: editedMeaning.nodes.filter((node) => !ctx.allowPage || ctx.allowPage(node.path)).slice(0, 3),
+    episodes: editedMeaning.episodes.filter((episode) => !ctx.allowEpisode || ctx.allowEpisode(episode.id)).slice(0, 3),
+    chunks: editedMeaning.chunks.filter((chunk) => (!ctx.allowPage || ctx.allowPage(chunk.path))
+      && (!ctx.allowEpisode || chunk.episodeIds.every((id) => ctx.allowEpisode?.(id) ?? true))).slice(0, 4)
+  };
   // すでに言葉の検索で出たものは繰り返さない
   const fresh: Meaning = {
     nodes: meaning.nodes.filter((node) => !base.includes(`[[${node.path}]]`)),
@@ -264,12 +327,12 @@ export async function runMemoryToolWithMeaning(ctx: MemoryToolContext, args: Mem
  * system に入れる根。概要と、最上位ごとの重いページの名前だけ。記憶が無ければ空文字。
  * 長さは固定上限で切るので、記憶が育っても毎回の入力は増えない。
  */
-export function memoryRootPrompt(guildId: string): string {
+export function memoryRootPrompt(guildId: string, scope?: Pick<MemoryToolContext, 'allowPage' | 'allowEpisode'>): string {
   if (!hasMemory(guildId)) return '';
   const root = getNode(guildId, '');
-  const lines = root?.body ? [root.body, ''] : [];
+  const lines = !scope && root?.body ? [root.body, ''] : [];
   for (const top of topLevels(guildId)) {
-    const children = listChildren(guildId, top, 30);
+    const children = listChildren(guildId, top, scope?.allowPage ? 1000 : 30).filter((child) => !scope?.allowPage || scope.allowPage(child.path)).slice(0, 30);
     if (children.length === 0) continue;
     let line = `- ${top}/ (${children.length >= 30 ? '30+' : children.length}):`;
     for (const child of children) {

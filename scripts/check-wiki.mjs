@@ -312,6 +312,7 @@ const deps = {
 
   const category = await page(`${P}/wiki/people`);
   assert.match(category.text, /<li><a href="\/1255359848644608035\/wiki\/people\/%E3%81%9F%E3%81%93"><b>たこ<\/b><\/a>/, 'a category lists its children');
+  assert.doesNotMatch(category.text, /tab=links/, 'a page with no legacy co-occurrence rows has no links tab');
   assert.match(category.text, /&lt;b&gt;裁判所&lt;\/b&gt;を作った人/, 'summaries are escaped');
   const bare = await page(`${P}/wiki/people/%E3%81%9F%E3%81%93/%E6%8A%80%E8%A1%93`);
   assert.match(bare.text, /まだ本文にまとめられていません/, 'a page with only notes says so and shows them');

@@ -1,0 +1,20 @@
+[Unit]
+Description=Sakana V3 memory rebuild (%i)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/root/sakana/data/memory-v3-rebuild-%i/run.json
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=/root/sakana
+UMask=0077
+Nice=8
+Environment=TMPDIR=/root/sakana/data/memory-v3-rebuild-%i
+ExecStart=/usr/bin/flock -n /root/sakana/data/memory-v3-rebuild-%i/writer.lock /usr/bin/python3 -B /root/sakana/data/memory-v3-rebuild-%i/supervise.py /root/sakana/data/memory-v3-rebuild-%i/run.json
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target

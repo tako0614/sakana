@@ -99,11 +99,18 @@ class CachedMicroLM(torch.nn.Module):
 
 def load_model(source: Path) -> MicroLM:
     raw = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    if (raw.get("n_kv_heads", 0) not in (0, raw["n_heads"]) or
+            raw.get("ffn_dim", 0) or raw.get("qk_norm", False) or raw.get("ple", False)):
+        raise SystemExit("export-web.py はこの GQA/FFN/QK/PLE model に未対応。ONNX 出力を中止")
     cfg = Config(
         vocab_size=raw["vocab_size"],
         n_layers=raw["n_layers"],
         d_model=raw["d_model"],
         n_heads=raw["n_heads"],
+        n_kv_heads=0,
+        ffn_dim=0,
+        qk_norm=False,
+        ple=False,
         context=raw["context"],
         dropout=0.0,
         attn_dropout=0.0,

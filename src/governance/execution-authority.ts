@@ -2,7 +2,27 @@ import {
   constitutionForSubject, getActiveConstitution, getCase, getGovernanceGuild, getSanction,
   lawForCase, legalApprovalResult, listCaseApprovals, sanctionApprovalHash
 } from './db.js';
-import { errorMessage, type Sanction } from './types.js';
+import { getCivicPolicy } from './civic-policy.js';
+import { errorMessage, type CaseRecord, type Sanction } from './types.js';
+
+/** The case's immutable legal snapshot decides which execution system owns it. */
+export function isCivicCase(record: CaseRecord): boolean {
+  const pinned = constitutionForSubject('case', record);
+  return Boolean(pinned && getCivicPolicy(pinned));
+}
+
+/** A pinned civic case or a currently civic guild cannot start a legacy punitive effect. */
+export function legacyExecutionBlocked(record: CaseRecord): boolean {
+  return isCivicCase(record) || Boolean(getCivicPolicy(getActiveConstitution(record.guild_id)));
+}
+
+/** Existing judgments remain recorded; their old Discord effects cannot start after adoption. */
+export function assertLegacyCaseExecution(record: CaseRecord): void {
+  if (legacyExecutionBlocked(record)) {
+    throw Object.assign(new Error('市民手続では旧方式の処分を新たに執行できません。'),
+      { code: 'CIVIC_ROLE_REGISTRATION_MISSING' });
+  }
+}
 
 export interface SanctionExecutionCheck {
   expectedHash?: string | null;
@@ -25,6 +45,7 @@ export function assertSanctionExecution(sanctionId: number | string, { expectedH
   if (expectedMode && governance.enforcement_mode !== expectedMode) fail('執行モードが変更されています。');
   // 事件や憲法が読めなければ、執行の根拠を確かめられない。
   if (!record) fail('現在の裁定は執行を許可していません。');
+  assertLegacyCaseExecution(record);
   const constitution = constitutionForSubject('case', record);
   if (!constitution) fail('現在の裁定は執行を許可していません。');
   if (record.finalized_at || (constitution.policy.autonomous

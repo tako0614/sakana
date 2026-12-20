@@ -1,3 +1,7 @@
+import { parallelIssues, syncFeedback } from './civic-feedback.js';
+import { syncRuleGuide } from './civic-rule-guide.js';
+import { observePublicBurst } from './civic-patrol.js';
+import { cleanupReview } from './civic-cleanup.js';
 import {
   PermissionFlagsBits,
   type Client,
@@ -13,6 +17,7 @@ import { discordStructure } from '../conversation/message.js';
 import { governanceConfig } from './config.js';
 import { humanAuthorityLabel } from './human-authority.js';
 import { db as archiveDb } from '../archive/db.js';
+import { db as applicationDb } from '../db.js';
 import {
   activateRestriction,
   addCaseEvidence,
@@ -53,6 +58,7 @@ import {
   getCurrentLawVersion,
   getOperationalSetting,
   getProposal,
+  getProposalByForumThread,
   repairInstitutionProposalScope,
   detainedSeconds,
   getSanction,
@@ -67,7 +73,7 @@ import {
   listGovernanceGuilds,
   listLaws,
   listOpenCasesForLaw,
-  listProposals,
+  listPendingProposals,
   listSanctionsForLaw,
   markActionRunning,
   markEvidenceDisclosed,
@@ -103,6 +109,7 @@ import {
   ensureGovernanceParliamentForum,
   postAuthorityChange,
   postCourtUpdate,
+  courtActionButtons,
   postCourtRecord,
   postProposalUpdate,
   publicMemberLabel,
@@ -122,6 +129,7 @@ import {
   isAppealable,
   normalizeActivityContent,
   requiredApprovals,
+  canonicalJson,
   sha256,
   policeProcedure,
   validateAutomaticTrigger,
@@ -129,7 +137,21 @@ import {
 } from './policy.js';
 import { governanceActionAllowed, reserveRestrictedAgentCall } from './restrictions.js';
 import { notifyCaseParty } from './notifications.js';
-import { publishInstrument, syncLawSite } from './lawsite.js';
+import { syncLawNames } from './lawsite-names.js';
+import { publishFormalLawNotice, publishInstrument, syncLawSite } from './lawsite.js';
+import { civicLawAtTime, recordLawPromulgation, civicProposalPolicy } from './db.js';
+import { getCivicPolicy, isAutonomousLoop } from './civic-policy.js';
+import { runAutonomousPerceptionAndPatrol } from './autonomous-loop.js';
+import { civicDetectionWindow } from './civic-legality.js';
+import { acceptsCivicAnswer, civicCourtMessage, civicCourtThread, closeCivicHearing, ensureCivicHearing } from './civic-hearing.js';
+import { civicCharge, pinCivicActs, verifyCivicIntake } from './civic-verdict.js';
+import { beginCivicAppeal, civicJudgment, civicOriginalChoice, clearCivicCase, decideCivicCase, endCivicAppealWindow,
+  confirmJudgmentNotice, interruptAppealNotice, judgmentNotice, judgmentNoticeText,
+  executeCivicJudgment, maintainCivicJudgments, referCivicCase, overturnCivicJudgments, releaseCivicEffects,
+  considerCivicPreservation, endCivicPreservation, runCivicExpirySweep } from './civic-justice.js';
+import { civicChoice, readCivicStatute, sentenceLabel } from './civic-sentencing.js';
+import { civicChallengeForEvent, getCivicIssue, pruneCivicEvidence, rememberCivicChallenge } from './civic-store.js';
+import { consultationDesk, recordConsultation, pruneCivicSourceHistory, recordCivicForumThread, recordCivicForumReply, removeCivicForumReply } from './civic-sources.js';
 import { investigationSummary } from './tools.js';
 import type { AgendaOutcome } from './parliament.js';
 import { runInstitutionProcedures } from './institutions.js';
@@ -138,7 +160,7 @@ import { procedureExhausted, recordProcedureVisit } from './procedure-runtime.js
 import { requiresManualExecution, manualExecutionDetail, requestManualExecution } from './manual-execution.js';
 
 import { closeGovernanceVote, compileConstitution, durationMilliseconds } from './rules.js';
-import { assertSanctionExecution } from './execution-authority.js';
+import { assertSanctionExecution, isCivicCase, legacyExecutionBlocked } from './execution-authority.js';
 import { selectHumanMembers, type HumanMemberCandidate } from './human-authority.js';
 import {
   errorMessage,
@@ -235,6 +257,7 @@ function investigationLines(panel: PanelTraces, policy: ConstitutionPolicy | nul
 
 const RETRY_BASE_MS = 5 * 60_000;
 const RETRY_MAX_MS = 60 * 60_000;
+const RETRY_EXTENDED_MAX_MS = 24 * 60 * 60_000;
 
 function proposalRuntime(proposal: Proposal): ProposalRuntime | null {
   const constitution = constitutionForSubject('proposal', proposal);
@@ -337,9 +360,14 @@ function acceptedWorkflowError(message: string, resultType: string, resultId: un
 
 export function retryPatch(record: { failure_count?: number | null } | null | undefined, error: unknown, now = Date.now()) {
   const failureCount = Number(record?.failure_count ?? 0) + 1;
+  // Keep 5m..60m for the first 5 attempts, then back off up to 24h so deterministic
+  // validation/compilation failures never spin hourly forever and waste AI budget.
+  const delayMs = failureCount <= 5
+    ? Math.min(RETRY_MAX_MS, RETRY_BASE_MS * (2 ** Math.min(failureCount - 1, 4)))
+    : Math.min(RETRY_EXTENDED_MAX_MS, 3 * RETRY_MAX_MS * (2 ** Math.min(failureCount - 6, 3)));
   return {
     failure_count: failureCount,
-    retry_after: now + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * (2 ** Math.min(failureCount - 1, 4))),
+    retry_after: now + delayMs,
     last_error: errorMessage(error).slice(0, 500)
   };
 }
@@ -396,6 +424,7 @@ function governanceSurface(channel: { id: string; parentId?: string | null } | n
     governance.parliament_forum_id,
     governance.court_forum_id,
     governance.court_chat_channel_id,
+    governance.records_channel_id,
     governance.procedure_channel_id,
     governance.operations_thread_id
   ].filter((id): id is string => Boolean(id)));
@@ -409,6 +438,8 @@ function publicChannel(message: GovernanceMessage, governance: GovernanceGuild |
   const isAgendaDiscussion = channel.isThread?.()
     && channel.parentId === governance?.parliament_forum_id;
   if (governanceSurface(channel, governance) && (!isAgendaDiscussion || message.author?.bot)) return false;
+  // Constitutional hearings can share the forum, but are never ordinary agenda evidence.
+  if (isAgendaDiscussion && getCaseByPublicThread(message.channelId)) return false;
   const everyone = message.guild?.roles?.everyone;
   return Boolean(everyone && 'permissionsFor' in channel && channel.permissionsFor?.(everyone)?.has(PermissionFlagsBits.ViewChannel));
 }
@@ -422,9 +453,38 @@ export function recordGovernanceMessage(message: GovernanceMessage): boolean {
   if (!message?.guildId) return false;
   const governance = governanceGuild(message.guildId);
   if (!governance || !publicChannel(message, governance)) return false;
+  if (governance.judiciary_role_id && message.content?.includes('<@&' + governance.judiciary_role_id + '>')) return false;
   const constitution = activeConstitution(message.guildId);
   if (!constitution) return false;
   const policy = constitution.policy;
+  const civic = getCivicPolicy(constitution);
+  if (civic && governance.status === 'active' && message.channel.isThread?.()
+    && message.channel.parentId === governance.parliament_forum_id) {
+    if (message.author.bot || message.author.system || message.webhookId) return false;
+    // The eligibility threshold for conversation activity does not limit ordinary forum replies.
+    if (message.channelId === consultationDesk(message.guildId, governance.parliament_forum_id)) {
+      const allowReply = isAutonomousLoop(constitution);
+      if (!message.reference || allowReply) {
+        const intake = recordConsultation(message,civic.proposalsPerDay,Date.now(),{allowReply});
+        if (allowReply && intake?.accepted) void message.react?.('👀')?.catch?.(() => {});
+      }
+    } else if (message.channelId === message.id) {
+      const { channel, guild, member } = message;
+      const bot = guild?.members.me;
+      if (member?.id === message.author.id && guild && bot
+        && channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel)
+        && channel.permissionsFor(member)?.has(PermissionFlagsBits.ReadMessageHistory)
+        && channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ReadMessageHistory)
+        && channel.permissionsFor(bot)?.has(PermissionFlagsBits.ViewChannel)
+        && channel.permissionsFor(bot)?.has(PermissionFlagsBits.ReadMessageHistory)
+        && governanceActionAllowed(message.guildId, message.author.id, 'petition')) {
+        recordCivicForumThread({guildId:message.guildId, threadId:message.channelId, authorId:message.author.id,
+          createdAt:message.createdTimestamp,now:Date.now(),limit:civic.proposalsPerDay});
+      }
+    } else if (getProposalByForumThread(message.channelId)) {
+      recordCivicForumReply(message);
+    }
+  }
   const normalized = normalizeActivityContent(message.content);
   if (Array.from(normalized).length < policy.eligibility.minimumVisibleCharacters || /^[/!]/.test(normalized)) return false;
   return Boolean(recordActivity({
@@ -439,6 +499,11 @@ export function recordGovernanceMessage(message: GovernanceMessage): boolean {
     structureJson: JSON.stringify({ ...discordStructure(message), observedAt: null }),
     createdAt: message.createdTimestamp
   }));
+}
+
+export function recordGovernanceDeletion(message: GovernanceMessage | PartialMessage, now = Date.now()): void {
+  if (!message.guildId) return;
+  removeCivicForumReply({ guildId: message.guildId, threadId:message.channelId, messageId:message.id, deletedAt:now });
 }
 
 // GuildMember は roles.cache (Collection)、API の素のメンバーは roles が ID の配列。
@@ -488,8 +553,12 @@ export function reserveGovernanceIntakeAttempt(
   const governance = governanceGuild(guildId);
   const constitution = activeConstitution(guildId);
   if (!member || !guildId || !governance || !constitution) return { ok: true, governed: false };
-  const restricted = reserveRestrictedAgentCall(guildId, member.id, eventId);
-  if (!restricted.ok) return { ...restricted, governed: true, scope: 'sanction' };
+  // An ordinary chat restriction must not remove the independent right to seek review.
+  // The statutory constitutional-challenge quota below still applies to every petitioner.
+  if (!getCivicPolicy(constitution)) {
+    const restricted = reserveRestrictedAgentCall(guildId, member.id, eventId);
+    if (!restricted.ok) return { ...restricted, governed: true, scope: 'sanction' };
+  }
   const limit = constitution.policy.judiciary.constitutionalChallengesPerMemberPerDay;
   return {
     ...reserveAgentAttempt(
@@ -576,9 +645,13 @@ export async function buildElectorateSnapshot(guild: Guild, proposalId: number) 
   const allowedScopes: readonly string[] = policy.voting.allowedScopes;
   if (!allowedScopes.includes(scope)) throw new Error('この投票scopeは現行憲法で許可されていません。');
   const members = await guild.members.fetch();
+  const civic = civicProposalPolicy(proposal);
+  if (civic && (!Number.isSafeInteger(guild.memberCount) || members.size !== guild.memberCount)) {
+    throw new Error('全体投票の名簿がそろっていないので、まだ投票を開始できません。');
+  }
   const rows: { userId: string; eligibleGeneral: boolean; trusted: boolean }[] = [];
   for (const member of members.values()) {
-    if (member.user.bot) continue;
+    if (member.user.bot || member.user.system || (civic && member.pending)) continue;
     const trusted = Boolean(governance.trusted_role_id) && member.roles.cache.has(governance.trusted_role_id);
     const included = scope === 'all' || (scope === 'trusted' && trusted);
     if (included) {
@@ -600,6 +673,22 @@ export async function snapshotHumanAuthority(
     { guild, trustedRoleId: governance?.trusted_role_id, operators: governanceConfig.operators, exclude }) };
 }
 
+async function requireLiveVotingCard(interaction: GovernanceActor, proposal: Proposal) {
+  if (interaction.user.bot || interaction.user.system) throw new Error('本人の投票だけを受け付けます。');
+  if (civicProposalPolicy(proposal)?.voteMode !== 'all') return;
+  const vote = proposal.workflow_context.publicVote;
+  if (!vote?.card || !vote.announced || vote.closed || interaction.channelId !== vote.card.channelId
+    || interaction.message?.id !== vote.card.messageId || vote.card.channelId !== governanceGuild(proposal.guild_id)?.procedure_channel_id) {
+    throw new Error('このカードは現在の採決に使用できません。');
+  }
+  if (!interaction.id || !interaction.guild || interaction.guild.id !== proposal.guild_id) {
+    throw new Error('投票したサーバーまたは操作を確認できません。');
+  }
+  const { verifyCivicAllInteraction } = await import('./civic-all-vote.js');
+  await verifyCivicAllInteraction(interaction.guild, proposal, interaction.user.id);
+  return { operationId: interaction.id, channelId: vote.card.channelId, messageId: vote.card.messageId };
+}
+
 export async function exerciseHumanVeto(interaction: GovernanceActor, subjectType: string, subjectId: number) {
   requireGovernance(interaction.guildId);
   const proposal = subjectType === 'proposal' ? getProposal(subjectId) : null;
@@ -607,6 +696,12 @@ export async function exerciseHumanVeto(interaction: GovernanceActor, subjectTyp
   const record = proposal ?? caseRecord;
   if (!record || record.guild_id !== interaction.guildId || interaction.user.bot) throw new Error('拒否権の対象が見つかりません。');
   const guild = requireValue(interaction.guild, 'サーバー内でのみ使えます。');
+  if (proposal) {
+    const receipt = await requireLiveVotingCard(interaction,proposal);
+    if (receipt && getProposal(subjectId)?.workflow_context.publicVote?.card?.messageId !== receipt.messageId) {
+      throw new Error('拒否権の対象カードが変わりました。');
+    }
+  }
   const result = castHumanVeto(subjectType, subjectId, interaction.user.id);
   // Persisted vetoes block commit/execution even if their Discord notice fails.
   if (proposal) {
@@ -758,10 +853,12 @@ const REVIEW_TARGET_NAMES: Record<string, string> = { law: '法律', case: '判�
 
 export async function castAndPublishVote(interaction: GovernanceActor, proposalId: number, choice: string) {
   const { governance } = requireGovernance(interaction.guildId);
-  if (getProposal(proposalId)?.guild_id !== interaction.guildId) throw new Error('このサーバーの投票案件ではありません。');
+  const current = getProposal(proposalId);
+  if (!current || current.guild_id !== interaction.guildId) throw new Error('このサーバーの投票案件ではありません。');
+  const receipt = await requireLiveVotingCard(interaction,current);
   if (!governanceActionAllowed(interaction.guildId, interaction.user.id, 'vote')) throw new Error('投票権が制裁により停止されています。');
   const guild = requireValue(interaction.guild, 'サーバー内でのみ使えます。');
-  const result = castProposalVote(proposalId, interaction.user.id, choice);
+  const result = castProposalVote(proposalId, interaction.user.id, choice, receipt);
   const proposal = result.proposal;
   const label = VOTE_LABELS[choice];
   const oldLabel = (result.oldChoice === null ? undefined : VOTE_LABELS[result.oldChoice]) ?? result.oldChoice;
@@ -785,13 +882,24 @@ export async function fileCriminalCase(guild: Guild, reporter: Reporter, input: 
   const offense = law.provisions.offenses?.find((entry) => entry.code === input.offenseCode);
   if (!offense) throw new Error('その法律に指定された犯罪構成要件がありません。');
   const evidenceRows = (input.evidences ?? [input.evidence]).map(caseEvidenceSubmission);
+  if (getCivicPolicy(constitution) && evidenceRows.some((entry) => !civicLawAtTime(guild.id,law.id,entry.occurredAt))) {
+    throw new Error('行為時点の成立・正式公示・施行を確認できないため、この法律で追及できません。');
+  }
   if (!evidenceRows.length || evidenceRows.some((entry) => Number(entry.occurredAt) < law.effective_at)) {
     throw new Error('法律の施行前の行為には適用できません。');
   }
   if (!input.attemptReserved) requireGovernanceAiAttempt(reporter, input.eventId ?? `case:${reporter.id}:${Date.now()}`);
   const procedure = policeProcedure(policy);
+  // Screened reports also carry a deduplication key. Only the burst detector
+  // must satisfy the statutory automatic trigger in addition to the evidence.
+  const automatic = !!input.policeEventKey &&
+    !(input.official && input.attemptReserved && input.eventId && /^ai-screen:[a-f0-9]{64}$/.test(input.policeEventKey));
+  const acts = offense.civic !== undefined && getCivicPolicy(constitution)
+    ? await verifyCivicIntake(guild, input.accused.id, law, offense, evidenceRows, automatic) : null;
+  if (offense.civic !== undefined && (!acts || !procedure)) throw new Error('この手続では市民処分を審理できません。');
   const latestEvidence = evidenceRows.at(-1);
-  const caseRecord = requireCase(createCase({
+  const caseRecord = applicationDb.transaction(() => {
+    const created = requireCase(createCase({
     guildId: guild.id,
     reporterId: reporter.id,
     accusedId: input.accused.id,
@@ -800,15 +908,18 @@ export async function fileCriminalCase(guild: Guild, reporter: Reporter, input: 
     summary: requireText(input.summary, '申立ての内容がありません。'),
     status: procedure ? 'police_review' : 'filing',
     defenseUntil: null,
-    allegedAt: latestEvidence?.occurredAt,
+    allegedAt: acts?.at(-1)?.occurred_at ?? latestEvidence?.occurredAt,
     constitutionId: constitution.id,
     procedureVersion: procedure ? 2 : 1,
     policeEventKey: input.policeEventKey ?? null,
     reporterType: input.official ? 'ai' : 'member'
   }));
-  for (const evidence of evidenceRows) {
-    addCaseEvidence({ caseId: caseRecord.id, submittedBy: reporter.id, ...evidence });
-  }
+    for (const evidence of evidenceRows) {
+      addCaseEvidence({ ...evidence, caseId: created.id, submittedBy: reporter.id });
+    }
+    if (acts) pinCivicActs(created,acts);
+    return created;
+  })();
   try {
     if (policy.autonomous) {
       await advanceCase(guild, caseRecord);
@@ -878,6 +989,7 @@ function sanctionLabel(sanction: { type?: string; duration_seconds?: number | nu
 // 憲法が定める上限の範囲で置く。経過時間は後の期間処分から差し引く。
 async function detainForCourt(guild: Guild, caseRecord: CaseRecord, procedure: PoliceProcedurePolicy) {
   const { governance } = requireGovernance(guild.id);
+  if (legacyExecutionBlocked(caseRecord)) return null; // No legacy detention without enacted grounds and an authorized role.
   if (getCaseDetention(caseRecord.id)) return null;
   const now = Date.now();
   const seconds = Math.min(
@@ -928,7 +1040,36 @@ export async function releaseCaseDetention(guild: Guild, caseId: number): Promis
   return released;
 }
 
+// Preserve the decision and appeal history. A missing lawful role registration
+// is a reason for non-execution, never a finding of guilt or innocence.
+const recordCivicNonexecution = applicationDb.transaction((record: CaseRecord): CaseRecord => {
+  const current = requireCase(getCase(record.id));
+  if (!legacyExecutionBlocked(current)) throw new Error('適用中の執行制度を再確認してください。');
+  if (current.status === 'unenforceable') return current;
+  const sanction = getCaseSanction(current.id);
+  const detail = parseExecutionDetail(sanction?.execution_detail);
+  if (sanction && !sanction.executed_at && !['reversing', 'reversed', 'pending_manual_execution', 'pending_manual_reversal'].includes(sanction.status)) {
+    updateSanction(sanction.id, { status: 'unavailable' });
+  }
+  if (sanction && !sanction.executed_at && (detail['effectIntent'] || detail['effectReceipt'])) {
+    enqueueAction({ guildId: current.guild_id, actionType: 'sanction_reverse', targetId: sanction.id,
+      payload: { sanctionId: sanction.id }, idempotencyKey: `civic-effect-reconcile:${sanction.id}` });
+  }
+  if (getCaseDetention(current.id)?.status === 'active') releaseDetention(current.id);
+  const result = requireCase(updateCase(current.id, {
+    status: 'unenforceable', finalized_at: Date.now(), retry_after: null, last_error: null,
+    workflowEventType: 'civic.execution_unavailable', workflowPayload: { reason: 'role_registration_missing' }
+  }));
+  writeAudit({ guildId: current.guild_id, actorType: 'system', action: 'civic.execution_unavailable',
+    targetType: 'case', targetId: current.id, detail: { reason: 'role_registration_missing', sanctionId: sanction?.id ?? null } });
+  enqueueAction({ guildId: current.guild_id, actionType: 'institution_notice', targetId: current.id,
+    payload: { text: `C-${current.id}  市民手続への移行後は旧方式の処分を新規に執行しません。審理記録と取消手続は維持します。` },
+    idempotencyKey: `civic-execution-unavailable:${current.id}` });
+  return result;
+});
+
 async function continuePoliceSanction(guild: Guild, caseRecord: CaseRecord, sanction: Sanction, procedure: PoliceProcedurePolicy): Promise<CaseRecord> {
+  if (!sanction.executed_at && legacyExecutionBlocked(caseRecord)) return recordCivicNonexecution(caseRecord);
   const policy = casePolicy(caseRecord);
   const courtFirst = oneOf(procedure.courtFirstSanctions, sanction.type)
     || (Boolean(policy.autonomous) && sanction.type === 'timeout' && Number(sanction.duration_seconds) > policy.judiciary.immediateTimeoutMaximumSeconds);
@@ -1023,7 +1164,9 @@ async function finishPoliceReview(guild: Guild, caseRecord: CaseRecord): Promise
   ].join('\n');
   const { governance } = requireGovernance(guild.id);
   if (panel.verdict !== 'responsible' || !panel.sanction) {
-    current = requireCase(updateCase(current.id, { status: 'acquitted', finalized_at: Date.now() }));
+    current = requireCase(updateCase(current.id, {
+      status: 'acquitted', finalized_at: Date.now(), retry_after: null, last_error: null
+    }));
     await postEnforcementRecord(guild, governance, [
       '## 不受理',
       `対象: ${publicMemberLabel(current.accused_id, '動作確認用アカウント')}`,
@@ -1032,6 +1175,8 @@ async function finishPoliceReview(guild: Guild, caseRecord: CaseRecord): Promise
     ].join('\n'), { files: [{ attachment: Buffer.from(policeAudit), name: '警察の判断.md' }] });
     return current;
   }
+  if (civicCharge(current)) return finishCaseFiling(guild, referCivicCase(current.id, panel.panelId));
+  if (legacyExecutionBlocked(current)) return recordCivicNonexecution(current);
   const profile = profileForSanction(law, panel.sanction, lawPolicy);
   const trialFirst = oneOf(procedure.courtFirstSanctions, panel.sanction.type)
     || (Boolean(lawPolicy.autonomous) && panel.sanction.type === 'timeout' && Number(panel.sanction.durationSeconds) > lawPolicy.judiciary.immediateTimeoutMaximumSeconds);
@@ -1059,7 +1204,8 @@ async function finishCaseFiling(guild: Guild, caseRecord: CaseRecord): Promise<C
   const thread = await createCourtCaseThread(guild, governance, current, {
     onPartial: (patch) => { current = requireCase(updateCase(current.id, patch)); }
   });
-  const defenseUntil = Date.now() + casePeriod(current, 'defense', 'defense_window', procedure?.contestMilliseconds ?? policy.judiciary.defenseMilliseconds);
+  const civic=!!civicJudgment(current.id);
+  const defenseUntil = civic ? null : Date.now() + casePeriod(current, 'defense', 'defense_window', procedure?.contestMilliseconds ?? policy.judiciary.defenseMilliseconds);
   current = requireCase(updateCase(current.id, {
     status: 'defense',
     public_thread_id: thread.publicThreadId,
@@ -1069,6 +1215,11 @@ async function finishCaseFiling(guild: Guild, caseRecord: CaseRecord): Promise<C
     failure_count: 0,
     last_error: null
   }));
+  if (defenseUntil===null) {
+    const served=await ensureCivicHearing(guild,current);
+    await considerCivicPreservation(guild,served);
+    return requireCase(getCase(served.id));
+  }
   await ensureEvidenceDisclosures(guild, current);
   await postCourtUpdate(guild, current, `答弁期限: <t:${Math.floor(defenseUntil / 1000)}:F>`, { state: '答弁' });
   await notifyCaseParty(guild, current, 'defense', defenseUntil);
@@ -1080,6 +1231,8 @@ export async function addEvidenceToCase(guild: Guild, member: { id: string }, ca
   if (!caseRecord || caseRecord.guild_id !== guild.id) throw new Error('事件が見つかりません。');
   if (!['defense', 'appeal'].includes(caseRecord.status)) throw new Error('証拠受付中ではありません。');
   if (![caseRecord.reporter_id, caseRecord.accused_id].includes(member.id)) throw new Error('この事件の当事者ではありません。');
+  const civic=!!civicJudgment(caseId);
+  if(civic && !acceptsCivicAnswer(caseRecord))throw new Error('現在は答弁受付中ではありません。');
   const defenseEvidenceOwner = caseRecord.accused_id ?? caseRecord.reporter_id;
   if (caseRecord.procedure_version === 2 && member.id !== defenseEvidenceOwner) {
     throw new Error('迅速裁判の取締り側証拠は開始時点で固定されています。新しい行為は別事件として申し立ててください。');
@@ -1088,7 +1241,8 @@ export async function addEvidenceToCase(guild: Guild, member: { id: string }, ca
     throw new Error(`証拠は事件ごとに${CASE_EVIDENCE_LIMIT}件までです。関連する内容を1件の提出にまとめてください。`);
   }
   const id = addCaseEvidence({ caseId, submittedBy: member.id, ...caseEvidenceSubmission(evidence) });
-  await ensureEvidenceDisclosures(guild, getCase(caseId));
+  if(civic)await ensureCivicHearing(guild,caseRecord);
+  else await ensureEvidenceDisclosures(guild, getCase(caseId));
   return id;
 }
 
@@ -1124,10 +1278,12 @@ async function publishDecisionRecord(guild: Guild, caseRecord: CaseRecord, phase
   const evidenceOrder = new Map(evidence.map((entry, index) => [entry.id, index + 1]));
   const law = getLaw(caseRecord.law_id);
   const phaseLabel = phase === 'appeal' ? '上訴審' : '第一審';
+  const offense = law?.provisions.offenses?.find(o=>o.code===caseRecord.offense_code);
+  const statute = offense?.civic === undefined ? null : readCivicStatute(offense);
   const publicLines = panel.outputs.map((output, index) => [
     `席 ${index + 1}: ${VERDICT_LABELS[output.verdict] ?? output.verdict}`,
     `採用証拠: ${(output.evidenceIds ?? []).map((id) => `証拠 ${evidenceOrder.get(id) ?? '?'}`).join('、') || 'なし'}`,
-    `処分: ${output.sanction ? `${output.sanction.type}${output.sanction.durationSeconds ? ` ${output.sanction.durationSeconds}秒` : ''}` : '-'}`
+    `処分: ${output.sanction ? statute ? sentenceLabel(civicChoice(statute, output.sanction)) : sanctionLabel(output.sanction) : '-'}`
   ].join(' / '));
   await postCourtUpdate(guild, caseRecord, [
     `判決記録（${phaseLabel}）`,
@@ -1169,8 +1325,21 @@ export async function fileConstitutionalChallenge(guild: Guild, reporter: { id: 
   const target = reviewTarget(input.targetType, input.targetId);
   if (!target || target.record.guild_id !== guild.id) throw new Error('審査対象が見つかりません。');
   const reason = requireText(input.reason, '審査を求める理由がありません。');
+  const civic = getCivicPolicy(constitution);
+  const eventKey = civic && input.eventId ? sha256(canonicalJson(['constitutional', input.eventId, reporter.id])) : null;
+  const priorId = eventKey && civicChallengeForEvent(guild.id,eventKey);
+  if (priorId) {
+    const prior = requireCase(getCase(priorId));
+    if (prior.kind !== 'constitutional' || prior.guild_id !== guild.id || prior.reporter_id !== reporter.id
+      || prior.challenged_type !== target.type || String(prior.challenged_id) !== String(target.record.id)) {
+      throw new Error('同じ申立ての対象を変更できません。');
+    }
+    return prior;
+  }
   const existing = findOpenConstitutionalCase(guild.id, target.type, target.record.id);
-  if (existing) throw new Error('同じ対象の違憲審査が進行中です。裁判所で確認してください。');
+  if (existing) throw new Error(isCivicCase(existing)
+    ? `同じ対象の違憲審査 #${existing.id} が進行中です。裁判所で確認できます。`
+    : '同じ対象の違憲審査が進行中です。裁判所で確認してください。');
   if (!input.system && !input.attemptReserved) {
     const attempt = reserveAgentAttempt(
       guild.id,
@@ -1182,20 +1351,24 @@ export async function fileConstitutionalChallenge(guild: Guild, reporter: { id: 
     );
     if (!attempt.ok) throw new Error(`違憲審査申立ての24時間枠に達しました (${attempt.used}/${attempt.limit})。`);
   }
-  const caseRecord = requireCase(createCase({
-    guildId: guild.id,
-    kind: 'constitutional',
-    reporterId: reporter.id,
-    challengedType: target.type,
-    challengedId: target.record.id,
-    summary: reason,
-    status: 'filing',
-    defenseUntil: null,
-    constitutionId: constitution.id,
-    procedureVersion: policeProcedure(policy) ? 2 : 1,
-    reporterType: input.official ? 'ai' : 'member'
-  }));
-  addCaseEvidence({ caseId: caseRecord.id, submittedBy: reporter.id, content: reason, occurredAt: Date.now() });
+  const caseRecord = applicationDb.transaction(() => {
+    const record = requireCase(createCase({
+      guildId: guild.id,
+      kind: 'constitutional',
+      reporterId: reporter.id,
+      challengedType: target.type,
+      challengedId: target.record.id,
+      summary: reason,
+      status: 'filing',
+      defenseUntil: null,
+      constitutionId: constitution.id,
+      procedureVersion: policeProcedure(policy) ? 2 : 1,
+      reporterType: input.official ? 'ai' : 'member'
+    }));
+    addCaseEvidence({ caseId: record.id, submittedBy: reporter.id, content: reason, occurredAt: Date.now() });
+    if (eventKey) rememberCivicChallenge(guild.id,eventKey,record.id);
+    return record;
+  })();
   try {
     if (policy.autonomous) {
       await advanceCase(guild, caseRecord);
@@ -1237,7 +1410,7 @@ async function courtMessageContext(message: GovernanceMessage | PartialMessage):
   if (!member && members?.fetch && message.author) {
     member = await members.fetch(message.author.id).catch(() => null);
   }
-  const isAppealRestricted = Boolean(governance?.appeal_role_id
+  const isAppealRestricted = Boolean(governance?.appeal_role_id && !getCivicPolicy(getActiveConstitution(message.guildId))
     && member?.roles?.cache?.has(governance.appeal_role_id));
   const caseRecord = message.channel?.isThread?.() ? getCaseByPublicThread(message.channelId) : null;
   if (isAppealRestricted
@@ -1260,7 +1433,10 @@ async function courtMessageContext(message: GovernanceMessage | PartialMessage):
 export async function recordCourtSubmission(message: GovernanceMessage): Promise<boolean | 'blocked'> {
   const { caseRecord, blocked } = await courtMessageContext(message);
   if (blocked) return 'blocked';
-  if (!caseRecord) return false;
+  if (!caseRecord || caseRecord.guild_id!==message.guildId) return false;
+  // Formal positions use the case buttons. A normal forum reply, including
+  // discussion under a constitutional challenge, is not a pleading or an offense.
+  if(isCivicCase(caseRecord))return false;
   const isParty = [caseRecord.reporter_id, caseRecord.accused_id].filter(Boolean).includes(message.author.id);
   if (caseRecord.procedure_version === 2) {
     const deleted = await message.delete().then(() => true).catch(() => false);
@@ -1353,6 +1529,10 @@ function legalApproval(caseId: number, now?: number) {
 }
 
 function queueExecution(caseRecord: CaseRecord, sanction: Sanction): void {
+  if (legacyExecutionBlocked(caseRecord)) {
+    recordCivicNonexecution(caseRecord);
+    return;
+  }
   if (['pending_manual_execution', 'pending_manual_reversal'].includes(sanction.status)) return;
   if (requiresManualExecution(sanction) && ['reversing', 'reversed', 'unavailable'].includes(sanction.status)) return;
   const constitution = constitutionForCase(caseRecord);
@@ -1391,6 +1571,7 @@ async function trustedApprovers(guild: Guild, governance: GovernanceGuild | null
 }
 
 async function beginCaseApproval(guild: Guild, caseRecord: CaseRecord, sanction: Sanction, text: string): Promise<unknown> {
+  if (legacyExecutionBlocked(caseRecord)) return recordCivicNonexecution(caseRecord);
   if (constitutionForCase(caseRecord).policy.autonomous) return beginLegalApproval(guild, caseRecord, sanction, text);
   const governance = governanceGuild(guild.id);
   const electorate = specialElectorateName(guild, governance);
@@ -1465,10 +1646,13 @@ async function admitDiscoveredEvidence(guild: Guild, caseRecord: CaseRecord, pan
     added.push(row);
   }
   if (!added.length) return null;
+  const civic=!!civicJudgment(caseRecord.id);
   const until = Date.now() + policy.judiciary.defenseMilliseconds;
   const reopened = requireCase(updateCase(caseRecord.id, {
     status: 'defense',
-    defense_until: until,
+    defense_until: civic ? null : until,
+    decision_due_at: civic ? null : until,
+    response_completed_at:null,
     redefense_count: Number(caseRecord.redefense_count ?? 0) + 1,
     panel_id: panel.panelId
   }));
@@ -1480,6 +1664,7 @@ async function admitDiscoveredEvidence(guild: Guild, caseRecord: CaseRecord, pan
     targetId: caseRecord.id,
     detail: { messageIds: added.map((row) => row.messageId), redefenseCount: reopened.redefense_count }
   });
+  if(civic)return ensureCivicHearing(guild,reopened);
   await ensureEvidenceDisclosures(guild, reopened);
   await postCourtUpdate(guild, reopened, [
     `審理の中で、事件記録に無い記録が${added.length}件見つかりました。`,
@@ -1491,6 +1676,32 @@ async function admitDiscoveredEvidence(guild: Guild, caseRecord: CaseRecord, pan
   ].filter(Boolean).join('\n'), { state: '答弁' });
   await notifyCaseParty(guild, reopened, 'defense', until);
   return reopened;
+}
+
+async function ensureCivicRulingNotice(guild:Guild,record:CaseRecord):Promise<CaseRecord> {
+  const receipt=judgmentNotice(record);
+  const appeal=record.workflow_handler==='appeal_window';
+  if(receipt && !appeal)return record;
+  try{
+    const thread=await civicCourtThread(guild,record);
+    const valid=(message:Awaited<ReturnType<typeof civicCourtMessage>>)=>
+      message && message.author.id===guild.client.user.id && message.content===judgmentNoticeText(record) &&
+        (!appeal || message.components.some(r=>'components' in r &&
+          r.components.some(b=>'customId' in b && b.customId===`gov:court:${record.id}:appeal` && !b.disabled)));
+    if(receipt) {
+      if(receipt.thread_id===thread.id && valid(await civicCourtMessage(thread,receipt.message_id)))return record;
+      interruptAppealNotice(record.id,receipt.message_id);
+      record=requireCase(getCase(record.id));
+      if(record.workflow_handler!=='appeal_window')return record;
+    }
+    const message=await postCourtUpdate(guild,record,judgmentNoticeText(record),
+      {state:appeal?'上訴':'確定',components:appeal?courtActionButtons(record):[],notifyAccused:true});
+    if(!message || !valid(message))throw new Error('判決通知先または上訴ボタンを確認できません。');
+    return confirmJudgmentNotice(record.id,requireValue(record.panel_id,'判断席の記録がありません。'),thread.id,message.id);
+  }catch(error){
+    if(appeal && receipt)interruptAppealNotice(record.id,receipt.message_id);
+    throw error;
+  }
 }
 
 async function adjudicateCriminalCase(guild: Guild, caseRecord: CaseRecord, phase = 'initial'): Promise<CaseRecord | undefined> {
@@ -1505,8 +1716,10 @@ async function adjudicateCriminalCase(guild: Guild, caseRecord: CaseRecord, phas
   if (!offense) throw new Error('犯罪構成要件が法律にありません。');
   const appeal = phase === 'appeal' ? getAppeal(caseRecord.id) : null;
   const originalSanction = getCaseSanction(caseRecord.id);
+  const civicCourt = civicCharge(caseRecord);
   const panelCase: PanelCase = {
     ...caseRecord,
+    ...(civicCourt ? {originalSanction:civicOriginalChoice(caseRecord.id)} : {}),
     ...(phase === 'appeal' ? { appealGrounds: appeal?.grounds } : {}),
     ...(['trial', 'appeal'].includes(phase) && originalSanction ? {
       originalSanction: {
@@ -1519,7 +1732,8 @@ async function adjudicateCriminalCase(guild: Guild, caseRecord: CaseRecord, phas
   // 憲法第六条6。やり直しの上限に達していない間だけ、席は事件記録に無い記録を
   // 追加候補として挙げられる。上限後は既に示された証拠だけで判断する。
   const maximumRedefense = policy.investigation?.maximumRedefense ?? 0;
-  const allowNewEvidence = Number(caseRecord.redefense_count ?? 0) < maximumRedefense;
+  // The appeal procedure has no transition back to first-instance defense.
+  const allowNewEvidence = !(civicCourt && phase === 'appeal') && Number(caseRecord.redefense_count ?? 0) < maximumRedefense;
   const panel = await runJudicialPanel({
     guildId: guild.id,
     caseRecord: panelCase,
@@ -1532,6 +1746,11 @@ async function adjudicateCriminalCase(guild: Guild, caseRecord: CaseRecord, phas
     phase,
     allowNewEvidence
   });
+  if (civicCourt) {
+    const fresh = requireCase(getCase(caseRecord.id));
+    if (fresh.status !== caseRecord.status || fresh.panel_id !== caseRecord.panel_id ||
+        (phase === 'appeal' && getAppeal(caseRecord.id)?.status !== 'pending')) return fresh;
+  }
   if (allowNewEvidence && panel.newEvidence?.length) {
     const reopened = await admitDiscoveredEvidence(guild, caseRecord, panel, policy);
     if (reopened) return reopened;
@@ -1542,7 +1761,8 @@ async function adjudicateCriminalCase(guild: Guild, caseRecord: CaseRecord, phas
   }));
   await publishDecisionRecord(guild, caseRecord, phase, panel);
   if (panel.verdict !== 'responsible' || !panel.sanction) {
-    updateCase(caseRecord.id, { status: phase === 'appeal' ? 'overturned' : 'acquitted', finalized_at: Date.now() });
+    if (civicCourt) clearCivicCase(caseRecord.id,phase==='appeal');
+    else updateCase(caseRecord.id, { status: phase === 'appeal' ? 'overturned' : 'acquitted', finalized_at: Date.now() });
     const existing = getCaseSanction(caseRecord.id);
     if (existing) {
       updateSanction(existing.id, { status: 'reversing' });
@@ -1552,6 +1772,15 @@ async function adjudicateCriminalCase(guild: Guild, caseRecord: CaseRecord, phas
       ? '上訴審で原判決を取り消しました。'
       : `構成要件の立証が必要票 ${policy.judiciary.guiltyVotesRequired}/${policy.judiciary.panelSeats} に達せず、責任なしで確定しました。`, { state: '取消' });
     return;
+  }
+
+  if (civicCourt) {
+    const ruling = decideCivicCase(caseRecord.id, phase === 'appeal' ? 'appeal' : 'trial', panel.panelId);
+    return ensureCivicRulingNotice(guild,ruling);
+  }
+  if (legacyExecutionBlocked(caseRecord)) {
+    if (phase === 'appeal') updateAppeal(caseRecord.id, { status: 'upheld', decided_at: Date.now() });
+    return recordCivicNonexecution(caseRecord);
   }
 
   if (procedure && phase === 'trial') {
@@ -1680,8 +1909,18 @@ async function adjudicateConstitutionalCase(guild: Guild, caseRecord: CaseRecord
   // 判断を保留した席・失敗した席は、取消にも合憲にも数えない (1席の注入や不調で法を失わせない)。
   const voidingVotes = Math.max(requiredUnconstitutional, Math.floor(institution.seats / 2) + 1);
   const target = reviewTarget(caseRecord.challenged_type, caseRecord.challenged_id);
-  if (!target) throw new Error('違憲審査対象がありません。');
-  const reviewTargetData = buildConstitutionalReviewTarget(target);
+  if (!target || target.record.guild_id!==guild.id || caseRecord.guild_id!==guild.id) throw new Error('違憲審査対象がありません。');
+  // Keep the challenged act distinct from the petition. A participant cannot supply
+  // an authoritative target, change the seat mandate, or replace the enacted text.
+  const reviewTargetData = {
+    act: buildConstitutionalReviewTarget(target),
+    untrustedChallenge: {
+      grounds: caseRecord.summary,
+      submissions: listCurrentCaseSubmissions(caseRecord.id).map(entry => ({
+        kind: entry.kind, content: entry.content, contentHash: entry.content_hash,
+      })),
+    },
+  };
   const challengedId = requireValue(caseRecord.challenged_id, '違憲審査対象がありません。');
   let panel = await runConstitutionalPanel({
     guildId: guild.id,
@@ -1715,67 +1954,63 @@ async function adjudicateConstitutionalCase(guild: Guild, caseRecord: CaseRecord
   if (!decided && panel.outputs.length < institution.seats) {
     throw new Error(`違憲審査のAI席がそろわず結論が出ませんでした (${panel.outputs.length}/${institution.seats})。対象を維持したまま再審査します。`);
   }
-  await postCourtRecord(guild, caseRecord, '違憲審査パネルの理由と憲法条文参照を添付します。', {
-    files: [{
-      attachment: Buffer.from(`${JSON.stringify({
-        target: REVIEW_TARGET_NAMES[target.type] ?? '統治行為',
-        outputs: publicPanelOutputs(panel.outputs)
-      }, null, 2)}\n`),
-      name: '違憲審査記録.json'
-    }]
-  });
-  if (constitutional >= requiredConstitutional) {
-    updateCase(caseRecord.id, { status: 'final', verdict: { verdict: 'constitutional', panelId: panel.panelId }, finalized_at: Date.now() });
-    await postCourtUpdate(guild, requireCase(getCase(caseRecord.id)), `合憲 ${constitutional}/${institution.seats}で対象を維持します。`, { state: '確定' });
-    return;
-  }
-  if (unconstitutional < voidingVotes) {
-    // 判断不能は取消ではない。法律・判決・処分・行政行為と既存の処分はそのまま維持する。
-    updateCase(caseRecord.id, { status: 'constitutional_uncertain', verdict: { verdict: 'uncertain', panelId: panel.panelId }, finalized_at: Date.now() });
-    await postCourtUpdate(guild, requireCase(getCase(caseRecord.id)),
-      `合憲 ${constitutional}/${institution.seats}・違憲 ${unconstitutional}/${institution.seats}で、どちらも必要票に達しませんでした。対象と既存の処分はそのまま維持します。`,
-      { state: '確定' });
-    return;
-  }
-  if (target.type === 'law') {
-    updateLaw(target.record.id, { status: 'unconstitutional', ended_at: Date.now() });
-    for (const pendingCase of listOpenCasesForLaw(target.record.id)) {
-      updateCase(pendingCase.id, {
-        status: 'dismissed',
-        verdict: { verdict: 'dismissed', reason: 'law_unconstitutional' },
-        finalized_at: Date.now()
-      });
-      await postCourtUpdate(guild, requireCase(getCase(pendingCase.id)), '適用法が違憲審査で維持されなかったため、この事件は処罰なしで終了しました。', { state: '取消' });
+  const result = constitutional >= requiredConstitutional ? 'constitutional'
+    : unconstitutional >= voidingVotes ? 'unconstitutional' : 'uncertain';
+  const conclusion = result==='constitutional' ? `合憲 ${constitutional}/${institution.seats}で対象を維持します。`
+    : result==='uncertain' ? `合憲 ${constitutional}/${institution.seats}・違憲 ${unconstitutional}/${institution.seats}で、どちらも必要票に達しませんでした。対象と既存の処分はそのまま維持します。`
+    : `違憲 ${unconstitutional}/${institution.seats}で対象を取り消しました。`;
+  // An administrative reversal can require Discord work. Revoking a judgment or
+  // statute, by contrast, must not wait for the first successful forum send.
+  if(result==='unconstitutional' && target.type==='administrative_act')await reverseAdministrativeAct(guild,target.record);
+  const release=applicationDb.transaction(()=>{
+    const review=requireCase(getCase(caseRecord.id));
+    if(review.finalized_at || review.guild_id!==guild.id || review.challenged_type!==target.type ||
+      String(review.challenged_id)!==String(target.record.id) || review.workflow_state!==caseRecord.workflow_state)
+      throw new Error('審査の対象または状態が変わりました。');
+    const users=new Set<string>();
+    if(result==='unconstitutional'){
+      if(target.type==='law'){
+        const law=getLaw(target.record.id);
+        if(!law || law.guild_id!==guild.id || law.content_hash!==target.record.content_hash)throw new Error('審査対象法が変わりました。');
+        updateLaw(law.id,{status:'unconstitutional',ended_at:law.ended_at??Date.now()});
+        for(const user of overturnCivicJudgments(guild.id,'law',law.id))users.add(user);
+        for(const pendingCase of listOpenCasesForLaw(law.id)){
+          if(pendingCase.guild_id!==guild.id || pendingCase.finalized_at)continue;
+          updateCase(pendingCase.id,{status:'dismissed',verdict:{verdict:'dismissed',reason:'law_unconstitutional'},finalized_at:Date.now()});
+          enqueueAction({guildId:guild.id,actionType:'constitutional_notice',targetId:pendingCase.id,
+            payload:{text:'適用法が違憲審査で維持されなかったため、この事件は処罰なしで終了しました。',state:'取消'},
+            idempotencyKey:`constitutional-dismiss:${pendingCase.id}:${caseRecord.id}`});
+        }
+        for(const sanction of listSanctionsForLaw(law.id)){
+          updateSanction(sanction.id,{status:'reversing',reversed_at:Date.now()});
+          enqueueAction({guildId:guild.id,actionType:'sanction_reverse',targetId:sanction.id,
+            payload:{sanctionId:sanction.id},idempotencyKey:`sanction-reverse:${sanction.id}`});
+        }
+      }else if(target.type==='sanction'){
+        updateSanction(target.record.id,{status:'reversing'});
+        enqueueAction({guildId:guild.id,actionType:'sanction_reverse',targetId:target.record.id,
+          payload:{sanctionId:target.record.id},idempotencyKey:`sanction-reverse:${target.record.id}`});
+      }else if(target.type==='case'){
+        const sanction=getCaseSanction(target.record.id);
+        for(const user of overturnCivicJudgments(guild.id,'case',target.record.id))users.add(user);
+        if(!civicJudgment(target.record.id))updateCase(target.record.id,{status:'overturned',finalized_at:Date.now()});
+        if(sanction)enqueueAction({guildId:guild.id,actionType:'sanction_reverse',targetId:sanction.id,
+          payload:{sanctionId:sanction.id},idempotencyKey:`sanction-reverse:${sanction.id}`});
+      }
     }
-    for (const sanction of listSanctionsForLaw(target.record.id)) {
-      updateSanction(sanction.id, { status: 'reversing', reversed_at: Date.now() });
-      enqueueAction({
-        guildId: guild.id,
-        actionType: 'sanction_reverse',
-        targetId: sanction.id,
-        payload: { sanctionId: sanction.id },
-        idempotencyKey: `sanction-reverse:${sanction.id}`
-      });
-    }
-  } else if (target.type === 'sanction') {
-    updateSanction(target.record.id, { status: 'reversing' });
-    enqueueAction({ guildId: guild.id, actionType: 'sanction_reverse', targetId: target.record.id, payload: { sanctionId: target.record.id }, idempotencyKey: `sanction-reverse:${target.record.id}` });
-  } else if (target.type === 'case') {
-    const sanction = getCaseSanction(target.record.id);
-    updateCase(target.record.id, { status: 'overturned', finalized_at: Date.now() });
-    if (sanction) enqueueAction({ guildId: guild.id, actionType: 'sanction_reverse', targetId: sanction.id, payload: { sanctionId: sanction.id }, idempotencyKey: `sanction-reverse:${sanction.id}` });
-  } else {
-    await reverseAdministrativeAct(guild, target.record);
+    updateCase(caseRecord.id,{status:result==='uncertain'?'constitutional_uncertain':'final',
+      verdict:{verdict:result,panelId:panel.panelId},finalized_at:Date.now()});
+    enqueueAction({guildId:guild.id,actionType:'constitutional_notice',targetId:caseRecord.id,
+      payload:{text:conclusion,state:result==='unconstitutional'?'取消':'確定',
+        panel:{target:REVIEW_TARGET_NAMES[target.type]??'統治行為',outputs:publicPanelOutputs(panel.outputs)}},
+      idempotencyKey:`constitutional-decision:${caseRecord.id}:${panel.panelId}`});
+    return [...users];
+  })();
+  if(release.length)await releaseCivicEffects(guild,release);
+  if(result==='unconstitutional' && target.type==='law'){
+    try{syncLawSite(guild);}catch(error){console.error(`Failed to queue law ${target.record.id} for the public law site:`,error);}
   }
-  updateCase(caseRecord.id, { status: 'final', verdict: { verdict: 'unconstitutional', panelId: panel.panelId }, finalized_at: Date.now() });
-  await postCourtUpdate(guild, requireCase(getCase(caseRecord.id)), `違憲 ${unconstitutional}/${institution.seats}で対象を取り消しました。`, { state: '取消' });
-  if (target.type === 'law') {
-    try {
-      syncLawSite(guild);
-    } catch (error) {
-      console.error(`Failed to queue law ${target.record.id} for the public law site:`, error);
-    }
-  }
+  await processGovernanceOutbox(guild.client);
 }
 
 const decisionOutputs = (caseId: number): unknown[] => listCaseDecisions(caseId).map((entry) => entry.output);
@@ -1806,6 +2041,21 @@ function buildConstitutionalReviewTarget(target: ReviewTarget): unknown {
       decisions: sourceCase ? decisionOutputs(sourceCase.id) : []
     };
   }
+  if (target.type === 'administrative_act' && target.record.kind === 'civic.duplicate_removal') {
+    return cleanupReview(target.record);
+  }
+  if (target.type === 'administrative_act' && target.record.guild_id === '1255359848644608035'
+      && target.record.kind === 'akagumi.integrity.removal') {
+    const act = target.record;
+    const evidence = applicationDb.prepare<[string,number], {
+      body:string; body_hash:string; law_id:number; law_hash:string; created_at:number
+    }>(`SELECT body,body_hash,law_id,law_hash,created_at FROM akagumi_integrity_evidence
+        WHERE guild_id=? AND administrative_act_id=?`).get(act.guild_id,act.id);
+    if (!evidence || sha256(evidence.body) !== evidence.body_hash ||
+        evidence.body_hash !== act.detail['contentHash'] || getLaw(evidence.law_id)?.content_hash !== evidence.law_hash)
+      throw Error('投稿削除の審査資料を照合できません。');
+    return { act, law: getLaw(evidence.law_id), untrustedOriginalPost: evidence.body, occurredAt: evidence.created_at };
+  }
   return target.record;
 }
 
@@ -1813,7 +2063,13 @@ async function reverseAdministrativeAct(guild: Guild, act: AdministrativeAct): P
   if (act.status === 'reversed') return;
   const detail = isRecord(act.detail) ? act.detail : {};
   const { operation, before, userId, roleId } = detail;
-  if (operation === 'operational_setting') {
+  if (act.guild_id === guild.id && act.kind === 'civic.duplicate_removal') {
+    cleanupReview(act); // Vacate the act below. Discord cannot restore a deleted post.
+  } else if (guild.id === '1255359848644608035' && act.guild_id === guild.id && act.kind === 'akagumi.integrity.removal') {
+    // Discord cannot restore the original message. Vacate the admonition without reposting private evidence.
+    if (!applicationDb.prepare('SELECT 1 FROM akagumi_integrity_evidence WHERE guild_id=? AND administrative_act_id=?')
+      .get(guild.id,act.id)) throw Error('取消対象の記録がありません。');
+  } else if (operation === 'operational_setting') {
     const key = detail['key'];
     if (typeof key !== 'string' || typeof before !== 'number') throw new Error('この行政行為の設定値を読めません。');
     setOperationalSetting(guild.id, key, before, guild.client.user.id);
@@ -1897,6 +2153,14 @@ export async function approveCase(interaction: GovernanceActor, caseId: number, 
 export async function appealCase(guild: Guild, member: { id: string }, caseId: number, grounds: string): Promise<CaseRecord> {
   const caseRecord = getCase(caseId);
   const sanction = getCaseSanction(caseId);
+  if (caseRecord && caseRecord.guild_id===guild.id && civicCharge(caseRecord)) {
+    const appealed=beginCivicAppeal(guild.id,caseId,member.id,grounds);
+    try{return await ensureCivicHearing(guild,appealed);}
+    catch(error){
+      updateCase(caseId,retryPatch(getCase(caseId),error));
+      throw acceptedWorkflowError('上訴を受理しました。通知を再試行します。通知まで答弁期間は始まりません。','case',caseId);
+    }
+  }
   if (!caseRecord || !sanction || caseRecord.guild_id !== guild.id) throw new Error('事件または刑が見つかりません。');
   const policy = casePolicy(caseRecord);
   if (caseRecord.accused_id !== member.id) throw new Error('被告本人だけが上訴できます。');
@@ -1975,6 +2239,11 @@ export async function withdrawContest(guild: Guild, member: { id: string }, case
   const caseRecord = getCase(caseId);
   if (!caseRecord || caseRecord.guild_id !== guild.id) throw new Error('事件が見つかりません。');
   if (caseRecord.accused_id !== member.id) throw new Error('申立てた本人だけが取り下げられます。');
+  if (civicCharge(caseRecord)) {
+    const withdrawn=endCivicAppealWindow(caseId,member.id);
+    await postCourtUpdate(guild, withdrawn,'上訴の取下げを受理しました。直前の審級の判断に基づき執行の可否を確認します。',{state:'取下げ'});
+    return withdrawn;
+  }
   if (!['defense', 'appeal'].includes(caseRecord.status)) throw new Error('いま取り下げられる申立てはありません。');
   const sanction = getCaseSanction(caseId);
   if (!sanction) throw new Error('対象の処分がありません。');
@@ -2018,17 +2287,22 @@ export async function withdrawContest(guild: Guild, member: { id: string }, case
 const isAutomaticTrigger = shape({ windowSeconds: isNumber, minimumMessages: isNumber });
 
 export async function detectAutomaticEnforcement(message: GovernanceMessage): Promise<CaseRecord | null> {
-  if (!message?.guildId || message.author?.bot) return null;
+  if (!message?.guildId || message.author?.bot || message.webhookId || message.author.system) return null;
   const { constitution } = requireGovernance(message.guildId);
+  const civic = getCivicPolicy(constitution);
   const procedure = policeProcedure(constitution.policy);
   if (!procedure || !publicChannel(message, governanceGuild(message.guildId))) return null;
+  if (civic && !constitution.rules?.recovery) {
+    void observePublicBurst(message).catch(() => console.warn('公開投稿の反復を再確認できませんでした。'));
+  }
   for (const law of listLaws(message.guildId).filter((entry) => entry.status === 'active')) {
     if (Number(message.createdTimestamp) < Number(law.effective_at)) continue;
+    if (civic && !civicLawAtTime(message.guildId,law.id,message.createdTimestamp)) continue;
     for (const offense of law.provisions.offenses ?? []) {
       const trigger = offense.automaticTrigger;
       if (!validateAutomaticTrigger(trigger) || !isAutomaticTrigger(trigger)) continue;
       const windowMs = trigger.windowSeconds * 1000;
-      const recent = recentUserActivity(
+      const records = recentUserActivity(
         message.guildId,
         message.author.id,
         message.channelId,
@@ -2036,6 +2310,7 @@ export async function detectAutomaticEnforcement(message: GovernanceMessage): Pr
         message.createdTimestamp,
         100
       );
+      const recent = civic ? civicDetectionWindow(law,records,message.createdTimestamp-windowMs,message.createdTimestamp) : records;
       if (recent.length < trigger.minimumMessages) continue;
       if (findRecentPoliceCase(message.guildId, message.author.id, law.id, offense.code, message.createdTimestamp - windowMs)) continue;
       const triggerEvidence = recent.slice(-trigger.minimumMessages);
@@ -2043,6 +2318,20 @@ export async function detectAutomaticEnforcement(message: GovernanceMessage): Pr
       if (!first) continue;
       const eventKey = `auto:${law.id}:${offense.code}:${message.author.id}:${message.channelId}:${first.message_id}:${message.id}`;
       if (findCaseByPoliceEvent(message.guildId, eventKey)) continue;
+      if (civic) {
+        if (!offense.civic || !message.guild || message.channel.isDMBased() || message.channel.isThread() ||
+            governanceSurface(message.channel, governanceGuild(message.guildId)) ||
+            !message.channel.permissionsFor(message.guild.roles.everyone)?.has(PermissionFlagsBits.ReadMessageHistory) ||
+            triggerEvidence.at(-1)?.message_id !== message.id) continue;
+        const {revalidateInvestigationEvidence} = await import('./intake.js');
+        const fresh = await revalidateInvestigationEvidence({guild:message.guild}, triggerEvidence.map(row=>({
+          messageId:row.message_id,channelId:row.channel_id,authorId:message.author.id,
+          contentHash:row.content_hash,occurredAt:row.created_at,content:row.content,
+        })),[message.author.id]);
+        if (fresh.length !== triggerEvidence.length || fresh.some((row,i) =>
+          row.content !== triggerEvidence[i]?.content || row.occurredAt !== triggerEvidence[i]?.created_at) ||
+          findRecentPoliceCase(message.guildId,message.author.id,law.id,offense.code,message.createdTimestamp-windowMs)) continue;
+      }
       const reporter = { id: message.guild?.client?.user?.id ?? 'system' };
       return fileCriminalCase(requireValue(message.guild, 'サーバー内でのみ使えます。'), reporter, {
         accused: message.member ?? { id: message.author.id },
@@ -2057,6 +2346,7 @@ export async function detectAutomaticEnforcement(message: GovernanceMessage): Pr
           occurredAt: entry.created_at
         })),
         attemptReserved: true,
+        official: true,
         policeEventKey: eventKey
       });
     }
@@ -2070,6 +2360,7 @@ export async function completeCaseResponse(guild: Guild, member: { id: string },
   const responseController = caseRecord.accused_id ?? caseRecord.reporter_id;
   if (responseController !== member.id) throw new Error('回答する当事者本人だけが回答を完了できます。');
   if (!['defense', 'appeal'].includes(caseRecord.status)) throw new Error('現在は回答受付中ではありません。');
+  if (civicJudgment(caseId) && !acceptsCivicAnswer(caseRecord)) throw new Error('現在は答弁受付中ではありません。');
   if (!caseProcedure(caseRecord)) throw new Error('この事件は回答完了による即時判定に対応していません。');
   const now = Date.now();
   const current = requireCase(updateCase(caseRecord.id, {
@@ -2078,6 +2369,7 @@ export async function completeCaseResponse(guild: Guild, member: { id: string },
     decision_due_at: now,
     retry_after: null
   }));
+  if(civicJudgment(caseId))await endCivicPreservation(guild,caseId,'response_completed');
   await postCourtUpdate(guild, current, `${publicMemberLabel(member.id)} が回答を完了しました。判定を開始します。`, { state: '審理' });
   await advanceCase(guild, current, now);
   await processGovernanceOutbox(guild.client);
@@ -2091,6 +2383,7 @@ export async function submitCaseAnswer(guild: Guild, member: { id: string }, cas
     throw new Error('この事件の当事者だけが回答できます。');
   }
   if (!['defense', 'appeal'].includes(caseRecord.status)) throw new Error('現在は回答受付中ではありません。');
+  if(civicJudgment(caseId) && !acceptsCivicAnswer(caseRecord))throw new Error('現在は答弁受付中ではありません。');
   const normalized = String(content ?? '').trim();
   if (!normalized || normalized.length > 8000) throw new Error('回答は1文字以上8000文字以内で入力してください。');
   const count = listCurrentCaseSubmissions(caseRecord.id).filter((entry) => entry.kind === caseRecord.status).length;
@@ -2105,6 +2398,7 @@ async function ensureAppealRestriction(guild: Guild, sanctionId: number): Promis
   if (governance?.enforcement_mode !== 'live') return;
   await processGovernanceOutbox(guild.client);
   let sanction = requireValue(getSanction(sanctionId), '上訴対象の処分がありません。');
+  if (legacyExecutionBlocked(requireCase(getCase(sanction.case_id)))) return;
   if (!sanction.execution_detail) {
     // shadow中にoutboxが完了したあとliveへ切り替わった場合も、再審より先に
     // 必ず制限を実体化する。適用できなければ例外で審理を止める。
@@ -2174,10 +2468,43 @@ export function advanceCase(guild: Guild, caseRecord: { id: number }, now = Date
 }
 
 async function advanceCaseState(guild: Guild, caseRecord: CaseRecord, now: number): Promise<unknown> {
+  if(caseRecord.guild_id!==guild.id)throw new Error('このサーバーの事件ではありません。');
   if (caseRecord.retry_after && caseRecord.retry_after > now) return;
   if (recoveryOf(activeConstitution(guild.id)?.rules) && caseRecord.kind !== 'constitutional'
     && !caseRecord.review_count && !getAppeal(caseRecord.id)) return;
   const constitution = constitutionForCase(caseRecord);
+  if (civicJudgment(caseRecord.id)) {
+    if(caseRecord.status==='defense'||caseRecord.status==='appeal'){
+      const defense=caseRecord.status==='defense';
+      try{
+        caseRecord=await ensureCivicHearing(guild,caseRecord);
+      }catch(error){
+        if(defense)await endCivicPreservation(guild,caseRecord.id,'hearing_interrupted');
+        throw error;
+      }
+      if(!caseRecord.response_completed_at && Number(caseRecord.defense_until)>Date.now()){
+        if(defense)await considerCivicPreservation(guild,caseRecord);
+        return;
+      }
+      if(defense)await endCivicPreservation(guild,caseRecord.id,'defense_closed');
+      caseRecord=closeCivicHearing(caseRecord);
+      if(defense)return caseRecord;
+    }
+    if (caseRecord.workflow_handler==='appeal_window') {
+      caseRecord=await ensureCivicRulingNotice(guild,caseRecord);
+      const deadline = civicJudgment(caseRecord.id)?.appeal_until;
+      if(!deadline) throw new Error('上訴期限を確認できません。');
+      if(deadline>Date.now()) return;
+      return endCivicAppealWindow(caseRecord.id);
+    }
+    if (caseRecord.workflow_handler==='sanction_execution') {
+      if(!judgmentNotice(caseRecord)) await ensureCivicRulingNotice(guild,caseRecord);
+      return executeCivicJudgment(guild,caseRecord.id);
+    }
+  }
+  if (caseRecord.kind !== 'constitutional' && (['approval', 'execution'].includes(caseRecord.status)
+      || ['human_approval','sanction_execution'].includes(caseRecord.workflow_handler ?? ''))
+    && legacyExecutionBlocked(caseRecord)) return recordCivicNonexecution(caseRecord);
   if (constitution.policy.autonomous) {
     const instance = requireValue(getWorkflowInstance('case', caseRecord.id), '案件の手続状態がありません。');
     const { workflow, stage } = caseStage(caseRules(caseRecord), instance);
@@ -2332,12 +2659,18 @@ function finalizeElapsedSummarySanctions(guildId: string, now: number): void {
 
 
 export async function runGovernanceScheduler(client: Client): Promise<void> {
+  await runCivicExpirySweep(client).catch((error:unknown)=>console.error('Civic deadline sweep failed:',error));
   if (schedulerRunning) return;
   schedulerRunning = true;
   try {
     const now = Date.now();
     if (now - lastPruneAt >= DAY_MS) {
       pruneGovernance();
+      const {cutoff, protectedThreadIds, protectedSourceIds} = pruneCivicEvidence(now);
+      // A template edit must not erase records a currently enacted policy still considers.
+      const recentDays = Math.max(1, ...listGovernanceGuilds().map(g => getCivicPolicy(getActiveConstitution(g.guild_id))?.recentDays ?? 0));
+      pruneCivicSourceHistory({ now, recentDays, repliesBefore:cutoff,
+        originsBefore:cutoff, protectedThreadIds, protectedSourceIds });
       lastPruneAt = now;
     }
     expireRestrictions(now);
@@ -2351,7 +2684,9 @@ export async function runGovernanceScheduler(client: Client): Promise<void> {
     }
     for (const governance of listGovernanceGuilds()) {
       const guild = client.guilds.cache.get(governance.guild_id) ?? await client.guilds.fetch(governance.guild_id).catch(() => null);
-      if (!guild) continue;
+      if (!guild || guild.available === false) continue;
+      await import('./civic-pardon-discord.js').then(m=>m.maintainPardons(guild)).catch((e:unknown)=>console.error('恩赦投票の同期に失敗',guild.id,e));
+      await maintainCivicJudgments(guild).catch((error:unknown)=>console.error(`Failed to reconcile civic effects in ${guild.id}:`,error));
       finalizeElapsedSummarySanctions(guild.id, now);
       for (const detention of expiredDetentions.filter((entry) => entry.guild_id === guild.id)) {
         writeAudit({
@@ -2375,6 +2710,8 @@ export async function runGovernanceScheduler(client: Client): Promise<void> {
       try {
         syncLawSite(guild, { verifyExisting: !verifiedStatuteGuilds.has(guild.id) });
         verifiedStatuteGuilds.add(guild.id);
+        void syncRuleGuide(guild).catch(error => console.error('ルール案内の同期に失敗', guild.id, error));
+        void syncLawNames(guild).catch(error => console.error('法令集の表示名を同期できませんでした', guild.id, error));
       } catch (error) {
         console.error(`Failed to sync the public law site in ${guild.id}:`, error);
       }
@@ -2406,18 +2743,34 @@ export async function runGovernanceScheduler(client: Client): Promise<void> {
       } catch (error) {
         console.error(`Failed to resume mention investigations in ${guild.id}:`, error);
       }
-      for (const proposal of listProposals(guild.id, { limit: 100 })
-        .filter((entry) => {
-          const handler = proposalRuntime(entry)?.state?.handler;
-          return handler && !['terminal', 'parliament_agenda'].includes(handler);
-        })) {
+      const cycleConstitution = activeConstitution(guild.id);
+      const daily = getCivicPolicy(cycleConstitution);
+      if (daily && !cycleConstitution?.rules?.recovery)
+        await syncFeedback(guild,currentGovernance,daily,now).catch(error => console.error('意見交換の同期に失敗',error));
+      const advanceOne = async (proposal: Proposal) => {
+        if (proposal.retry_after && proposal.retry_after > now) return;
         try {
+          const runtime = proposalRuntime(proposal);
+          if (!runtime || runtime.state.handler === 'terminal') return;
+          if (runtime.state.handler === 'parliament_agenda' && !getCivicIssue(proposal.id)) {
+            // The daily review owns unselected civic requests. Previously opened business
+            // and constitutional amendments must not disappear on adoption of the new law.
+            if (!daily || civicProposalPolicy(proposal) || !runtime.constitution.policy.autonomous) return;
+            const { ensureAgendaPost } = await import('./parliament.js');
+            await advanceProposal(guild,await ensureAgendaPost(guild,currentGovernance,proposal),now);
+            return;
+          }
           await advanceProposal(guild, proposal, now);
         } catch (error) {
           updateProposal(proposal.id, retryPatch(getProposal(proposal.id), error));
           console.error(`Failed to advance proposal ${proposal.id}:`, error);
         }
-      }
+      };
+      const pending = listPendingProposals(guild.id);
+      const independent = pending.filter(p=> daily && p.kind==='law' && getCivicIssue(p.id) &&
+        ['parliament_agenda','legislation_draft'].includes(p.workflow_handler ?? ''));
+      for (const p of pending) if (!independent.includes(p)) await advanceOne(p);
+      await parallelIssues(independent,advanceOne);
       await runInstitutionProcedures(guild, now);
       const cases = listCases(guild.id, { limit: 1000 }).filter((entry) => entry.workflow_handler !== 'terminal' && !entry.finalized_at);
       for (const caseRecord of cases) {
@@ -2432,6 +2785,13 @@ export async function runGovernanceScheduler(client: Client): Promise<void> {
           console.error(`Failed to advance case ${caseRecord.id}:`, error);
         }
       }
+      if (cycleConstitution && isAutonomousLoop(cycleConstitution)) {
+        try {
+          await runAutonomousPerceptionAndPatrol(guild, currentGovernance, cycleConstitution, now);
+        } catch (error) {
+          console.error(`Autonomous perception/patrol failed in ${guild.id}:`, error);
+        }
+      }
       try {
         const { runParliamentSession, recordParliamentFailure } = await import('./parliament.js');
         const session = await runParliamentSession(guild, currentGovernance, now).catch((error: unknown) => {
@@ -2442,7 +2802,11 @@ export async function runGovernanceScheduler(client: Client): Promise<void> {
         });
         if (session) {
           const { ensureGovernanceUx } = await import('./ux.js');
-          currentGovernance = (await ensureGovernanceUx(guild, governanceGuild(guild.id))).governance;
+          try {
+            currentGovernance = (await ensureGovernanceUx(guild, governanceGuild(guild.id))).governance;
+          } catch (error) {
+            console.error(`Failed to refresh governance UX after parliament in ${guild.id}:`, error);
+          }
         }
       } catch (error) {
         console.error(`Parliament session failed in ${guild.id}:`, error);
@@ -2470,6 +2834,7 @@ const stringList = (value: unknown): string[] => (isStringArray(value) ? value :
 
 async function reverseDiscordSanction(guild: Guild, governance: GovernanceGuild, sanction: Sanction, { reverseExternal }: { reverseExternal: boolean }): Promise<void> {
   deactivateRestrictionForSanction(sanction.id);
+  if (isCivicCase(requireCase(getCase(sanction.case_id)))) return;
   const detail = parseExecutionDetail(sanction.execution_detail);
   await releaseAppealRestriction(guild, governance, sanction.user_id, [
     ...stringList(detail['fallbackChannelIds']),
@@ -2540,6 +2905,37 @@ async function drainGovernanceOutbox(client: Client): Promise<void> {
       }
       const governance = governanceGuild(action.guild_id);
       const guild = client.guilds.cache.get(action.guild_id) ?? await client.guilds.fetch(action.guild_id);
+      if (action.action_type === 'civic_court_notice' || action.action_type === 'constitutional_notice') {
+        const record=requireCase(getCase(requireId(action.target_id,'判決通知の事件番号')));
+        const civic=action.action_type==='civic_court_notice';
+        const row=civicJudgment(record.id);
+        if(record.guild_id!==guild.id || civic && !row)throw new Error('裁判記録を確認できません。');
+        const payload=action.payload;
+        const history=payload['history']===true;
+        if (civic && !history && (payload['state']!==row!.state || payload['resumedBy']!==row!.resumed_by ||
+            payload['endsAt']!==row!.ends_at)) {
+          completeAction(action.id);
+          continue;
+        }
+        if(history && payload['event']==='uncertain' && !applicationDb.prepare(
+          "SELECT 1 FROM civic_preservations WHERE case_id=? AND guild_id=? AND state='releasing'").get(record.id,guild.id)){
+          completeAction(action.id);
+          continue;
+        }
+        const text=requireText(payload['text'],'通知内容がありません。');
+        const files=payload['panel'] && !civic ? [{
+          attachment:Buffer.from(JSON.stringify(payload['panel'],null,2)+'\n'),name:'違憲審査記録.json'}]:[];
+        const state=payload['state']==='取消'||row?.state==='overturned'?'取消':'確定';
+        // Historic entries do not replace the current defense form or its action buttons.
+        const sent=history?await postCourtRecord(guild,record,text).catch(()=>null):
+          await postCourtUpdate(guild,record,text,{state,files}).catch(()=>null);
+        if(!sent){
+          const link=record.public_thread_id ? `[事件 #${record.id}](https://discord.com/channels/${guild.id}/${record.public_thread_id})`:`事件 #${record.id}`;
+          await postEnforcementRecord(guild,requireValue(governance,'outbox target is missing'),`${link}　${text}`,{files});
+        }
+        completeAction(action.id);
+        continue;
+      }
       if (action.action_type === 'institution_notice') {
         await postEnforcementRecord(guild, requireValue(governance, 'outbox target is missing'), String(action.payload['text']));
         completeAction(action.id);
@@ -2547,6 +2943,13 @@ async function drainGovernanceOutbox(client: Client): Promise<void> {
       }
       if (action.action_type === 'legislation_notice') {
         const proposal = requireProposal(getProposal(idOrNull(action.payload['proposalId'])));
+        const enacted = action.payload['enacted'];
+        if (proposal.kind === 'law' && (civicProposalPolicy(proposal) || proposal.source === 'operator_civic_request')) {
+          if (!isRecord(enacted) || enacted.kind !== 'law' || typeof enacted.id !== 'number') throw new Error('成立した法律を確認できません。');
+          const law = requireValue(getLaw(enacted.id),'成立した法律の正本がありません。');
+          if (law.guild_id !== guild.id || law.proposal_id !== proposal.id) throw new Error('公示の法律と議案が一致しません。');
+          if (law.published_at == null) recordLawPromulgation(await publishFormalLawNotice(guild,law));
+        }
         await postProposalUpdate(guild, proposal, `## 成立しました\n${proposal.title}\n法令で定めるAI審査・採択と、必要な人間の投票を完了しました。`, {
           state: '成立', files: [{ name: '成立全文.json', attachment: Buffer.from(JSON.stringify(proposal.body, null, 2)) }]
         });
@@ -2556,26 +2959,43 @@ async function drainGovernanceOutbox(client: Client): Promise<void> {
       }
       const sanction = getSanction(idOrNull(action.payload['sanctionId']));
       if (!governance || !sanction) throw new Error('outbox target is missing');
+      const effectCase = requireCase(getCase(sanction.case_id));
+      if (sanction.guild_id !== guild.id || effectCase.guild_id !== guild.id) throw new Error('処分のサーバーが一致しません。');
+      const blocked = legacyExecutionBlocked(effectCase);
+      // Settle outstanding requests before the old completion shortcut. A report
+      // of non-execution, a reversal or a past effect's receipt stays deliverable.
+      if (blocked && ((action.action_type === 'sanction_execute' && !sanction.executed_at)
+          || (action.action_type === 'manual_sanction_notice' && action.payload['kind'] === 'execute' && !action.payload['report']))) {
+        if (!['reversed','reversing','pending_manual_reversal','expired'].includes(sanction.status)
+            && !effectCase.finalized_at && ['approval','execution','police_review'].includes(effectCase.status)) {
+          recordCivicNonexecution(effectCase);
+        } else if (!sanction.executed_at && ['proposed', 'queued', 'pending_approval'].includes(sanction.status)) {
+          updateSanction(sanction.id, {status: 'unavailable'});
+          reconcileSanctionEffect(action);
+        }
+        completeAction(action.id);
+        continue;
+      }
       if (action.action_type === 'manual_sanction_notice') {
         const report = narrow(action.payload['report'], isManualReport, 'manual report');
         const pending = narrow(manualExecutionDetail(sanction)['manualRequest'], isPendingManualRequest, 'manual execution request');
         if (report || (pending?.kind === action.payload['kind'] && pending?.requestedAt === action.payload['requestedAt'])) {
           const text = report
             ? `管理者 ${publicMemberLabel(report.reportedBy)} が${report.result === 'not_executed' ? '未執行のままの取消' : report.kind === 'execute' ? `${sanction.type}の執行完了` : '処分取消への対応完了'}を報告しました。`
-            : `人間の管理者による${pending?.kind === 'execute' ? `${sanction.type}の手動執行` : sanction.type === 'ban' ? 'BAN解除' : '取消通知・再参加案内'}を待っています。「手続」の同じ案件カードから完了を記録してください。`;
+            : `人間の管理者による${pending?.kind === 'execute' ? `${sanction.type}の手動執行` : sanction.type === 'ban' ? 'BAN解除' : '取消通知・再参加案内'}を待っています。同じ案件のカードから完了を記録してください。`;
           const caseRecord = requireValue(getCase(sanction.case_id), '処分の事件が見つかりません。');
           if (caseRecord.public_thread_id) await postCourtUpdate(guild, caseRecord, text);
           else await postEnforcementRecord(guild, governance, `C-${caseRecord.id}: ${text}`);
         }
       } else if (action.action_type === 'appeal_restrict') {
-        if (governance.enforcement_mode === 'live') {
+        if (!blocked && governance.enforcement_mode === 'live') {
           const detail = await applyAppealRestriction(guild, governance, sanction.user_id);
           updateSanction(sanction.id, { execution_detail: JSON.stringify(detail) });
         }
       } else if (action.action_type === 'sanction_pause_for_trial') {
         const detail = parseExecutionDetail(sanction.execution_detail);
         await reverseDiscordSanction(guild, governance, sanction, { reverseExternal: sanction.type === 'timeout' });
-        if (governance.enforcement_mode === 'live') {
+        if (!legacyExecutionBlocked(effectCase) && governance.enforcement_mode === 'live') {
           const courtOnly = await applyAppealRestriction(guild, governance, sanction.user_id);
           updateSanction(sanction.id, {
             status: 'under_review',
@@ -2722,6 +3142,15 @@ async function drainGovernanceOutbox(client: Client): Promise<void> {
     } catch (error) {
       const execution = action.action_type === 'sanction_execute' ? parseExecutionDetail(getSanction(idOrNull(action.payload['sanctionId']))?.execution_detail) : {};
       const code = isRecord(error) ? error['code'] : undefined;
+      if (code === 'CIVIC_ROLE_REGISTRATION_MISSING' && action.action_type === 'sanction_execute') {
+        const stopped = getSanction(idOrNull(action.payload['sanctionId']));
+        const record = stopped ? getCase(stopped.case_id) : null;
+        if (record && !record.finalized_at && !stopped?.executed_at && legacyExecutionBlocked(record)) {
+          recordCivicNonexecution(record);
+          completeAction(action.id);
+          continue;
+        }
+      }
       if (code === 'EXECUTION_REVOKED' || (code === 'EXECUTION_FORBIDDEN' && (execution['effectIntent'] || execution['effectReceipt']))) {
         reconcileSanctionEffect(action);
         completeAction(action.id);
@@ -2810,6 +3239,7 @@ export async function onGuildRoleDelete(role: Role): Promise<void> {
 
 export async function onGuildChannelCreate(channel: NonThreadGuildBasedChannel | GuildBasedChannel): Promise<void> {
   const governance = governanceGuild(channel.guildId);
-  if (!governance || channel.id === governance.court_forum_id) return;
+  if (!governance || !governance.appeal_role_id || getCivicPolicy(getActiveConstitution(channel.guildId)) ||
+    channel.id === governance.court_forum_id) return;
   await syncAppealRoleOverwrites(channel.guild, governance.appeal_role_id, governance.court_forum_id, { strict: true });
 }

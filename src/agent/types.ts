@@ -102,9 +102,12 @@ export interface AgentContext {
   extraCostUsd: number;
   /** 依頼の発言の ID (image の look が message 省略のときに読む発言) */
   requestMessageId?: string | null;
+  /** 依頼の発言。Wiki検索用に Bot への呼びかけを本文から除いたもの。 */
+  requestMessage?: AgentMessage;
   /** image の look を呼んだ回数 */
   looks?: number;
   channelScope: ChannelScope;
+  shareableHistory?: (channelId: string) => boolean;
   browserFull: boolean;
   canAttach: boolean;
   setStatus?: (status: string) => void;

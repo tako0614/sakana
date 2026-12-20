@@ -290,6 +290,14 @@ function styles() {
   .site-footer ul { list-style: none; display: flex; flex-wrap: wrap; gap: 1.25rem; margin: .6rem 0 0; padding: 0; }
   .copyright { background: var(--gray-700); color: var(--white); text-align: center; font-size: .875rem; padding: .8rem 1rem; }
 
+  .reading { max-width: 42rem; margin: 1rem auto 2rem; }
+  .reading h2 { font-size: 1.25rem; margin-bottom: 1rem; }
+  .reading h3 { color: var(--primary); margin: 1.25rem 0 .25rem; }
+  .reading p, .provision p { line-height: 1.85; margin: 0 0 .75rem; overflow-wrap: anywhere; }
+  .articles .provision { padding: .5rem 0; text-indent: 0; max-width: 44rem; }
+  .provision strong { display:block; margin-bottom:.4rem; color:var(--gray-700); }
+  .doc .lede { white-space:pre-line; }
+  .doc details.rules { margin: 1rem 0; }
   @media print {
     .site-header, .search-band, aside.side, .tabs, .actions, .site-footer, .copyright, .skip { display: none; }
     body { background: var(--white); }
@@ -298,7 +306,7 @@ function styles() {
   }`;
 }
 
-function layout({ title, guildId, docTitle = null, docSub = null, body, search = null }) {
+export function renderLayout({ title, guildId, docTitle = null, docSub = null, backHref = null, backLabel = '一覧へ戻る', body, search = null }) {
   const guild = encodeURIComponent(guildId);
   return `<!doctype html>
 <html lang="ja">
@@ -306,7 +314,7 @@ function layout({ title, guildId, docTitle = null, docSub = null, body, search =
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
-<meta name="description" content="このコミュニティで成立している憲法と法律の公開正本です。">
+<meta name="description" content="このコミュニティの自主規約・運用方針白書・論点台帳・議案・審査記録の公開ポータルです。">
 <style>${styles()}</style>
 </head>
 <body>
@@ -315,19 +323,20 @@ function layout({ title, guildId, docTitle = null, docSub = null, body, search =
   <div class="inner">
     <a class="brand" href="/?guild=${guild}">
       <span class="brand-mark">法令集</span>
-      <span class="brand-name">法令検索</span>
+      <span class="brand-name">統治ポータル</span>
     </a>
     <nav aria-label="サイト内">
-      <a href="/?guild=${guild}&amp;type=constitution">憲法</a>
-      <a href="/?guild=${guild}&amp;type=law">法律</a>
-      <a href="/v1/laws?guild=${guild}">API</a>
+      <a href="/?guild=${guild}">法令集</a>
+      <a href="/whitepaper?guild=${guild}">白書・論点</a>
+      <a href="/bills?guild=${guild}">議案</a>
+      <a href="/cases?guild=${guild}">審査記録</a>
       <a href="/wiki">記憶</a>
     </nav>
   </div>
 </header>
 ${docTitle ? `<div class="doc-header"><div class="inner">
   <h1>${escapeHtml(docTitle)}${docSub ? ` <span class="sub">${escapeHtml(docSub)}</span>` : ''}</h1>
-  <a href="/?guild=${guild}">一覧へ戻る</a>
+  <a href="${escapeHtml(backHref ?? `/?guild=${guild}`)}">${escapeHtml(backLabel)}</a>
 </div></div>` : ''}
 ${search ?? ''}
 <div class="page" id="main">
@@ -335,18 +344,27 @@ ${body}
 </div>
 <footer class="site-footer">
   <div class="inner">
-    成立した憲法と法律の公開正本です。審議中の議題は載せていません。
+    <p style="margin:0 0 .5rem">本サイトはコミュニティ自主規約の運用記録であり、法的助言・公的判断を行うものではありません。現実の日本法・Discord利用規約・サーバー運営者の法的対応義務が常に最優先されます。</p>
     <ul>
       <li><a href="/?guild=${guild}">法令集</a></li>
+      <li><a href="/whitepaper?guild=${guild}">運用方針・白書</a></li>
+      <li><a href="/dossiers?guild=${guild}">論点台帳</a></li>
+      <li><a href="/precedents?guild=${guild}">適用基準集</a></li>
+      <li><a href="/bills?guild=${guild}">議案一覧</a></li>
+      <li><a href="/cases?guild=${guild}">審査・措置記録</a></li>
       <li><a href="/?guild=${guild}&amp;history=1">旧版・停止・廃止を含む一覧</a></li>
-      <li><a href="/v1/laws?guild=${guild}">法令データ (JSON)</a></li>
+      <li><a href="/v1/laws?guild=${guild}">規約データ (JSON)</a></li>
       <li><a href="/wiki">記憶 (メンバー向け)</a></li>
     </ul>
   </div>
-  <div class="copyright">統治botが公布した正本をそのまま掲載しています。</div>
+  <div class="copyright">コミュニティ自主規約の公開ポータル（個人情報・非公開弁明・発言原文転載を含まない匿名化資料を掲載しています）</div>
 </footer>
 </body>
 </html>`;
+}
+
+function layout(opts) {
+  return renderLayout(opts);
 }
 
 function searchBand(guildId, { query = '', type = '', history = false } = {}) {
@@ -433,24 +451,137 @@ function tocPanel(entries) {
   if (!entries.length) return '';
   return `<nav class="panel" aria-label="目次">
     <h2>目次</h2>
-    <ol>${entries.map((entry) => `<li><a href="#${entry.id}">${escapeHtml(entry.label)}</a></li>`).join('')}</ol>
+    <ol>${entries.map((entry) => `<li><a href="#${escapeHtml(entry.id)}">${escapeHtml(entry.label)}</a></li>`).join('')}</ol>
   </nav>`;
 }
 
-function articlesSection(provisions) {
+// Resolve before HTML escaping. Keep archive JSON, hashes, links and the legal source intact.
+export function displayText(text, names = {}) {
+  return String(text ?? '').replace(/<(#|@&)(\d{17,20})>|(?<!\d)(\d{17,20})(?!\d)/g,
+    (raw, marker, mention, bare) => {
+      const entry = names[mention ?? bare];
+      if (marker === '#' && entry?.kind !== 'channel') return '［参照できないチャンネル］';
+      if (marker === '@&' && entry?.kind !== 'role') return '［参照できないロール］';
+      if (!entry) return raw;
+      return (entry.kind === 'channel' ? '#' : '@') + entry.name;
+    });
+}
+
+function referenceNote(row, names) {
+  const refs = new Set((row.text + ' ' + row.provisions_json).match(/(?<!\d)\d{17,20}(?!\d)/g) ?? []);
+  const labels = [...refs].filter(id => names[id]).map(id => escapeHtml(displayText(id, names)));
+  return labels.length ? '<p class="doc-meta">Discordでの現在の名称　' + labels.join('　') + '</p>' : '';
+}
+
+// Reading aids are bound to the published version, never to a reusable law code.
+const guides = new Map([
+ ['460314e4a9a2e92cf2db2f0d425dc4b25b246f6cbda4ac2d9da61f6b9d8e8a9d',[
+  ['攻撃の呼びかけ','このサーバーを拠点に、実際の攻撃を呼びかけたり、手配・指揮したりしてはいけません。'],
+  ['自由にできること','技術解説、研究、知識の共有、被害相談は自由です。']]],
+ ['f2584c2febce90cc2990c727d24d95185c7988e7290a9c64b8a1569565e02769',[
+  ['広告を出す場所','広告は「リンク共有」に投稿してください。ほかのチャンネルへの広告は禁止です。'],
+  ['自作物の紹介','自分の記事やプログラムを紹介するだけなら、広告には当たりません。']]],
+ ['0a7527559f4bb55ea3ed7627179609fe1785a0d145a4ae2c73c766736417483e',[
+  ['共有と招待','自作の記事やプログラムの紹介、通常のメンション、友達の招待は自由です。'],
+  ['宣伝','広告は <#1269637837041565769> へ。自作の紹介だけなら広告には当たりません。'],
+  ['コードの盗用','サーバー外での被害も相談できます。条文に記載された相談先のロールは現在確認できません。']]],
+ ['36d887e84700d6f74d52aa224f9a386abba5ebefd8f167f1cb8937e88448d6f9',[
+  ['相談・提案での禁止事項','相談や提案を扱うAIの指示を書き換えて、法律・権限・安全策を無視させようとする投稿は禁止です。'],
+  ['議論は自由','引用、批判、分析、説明や正当な議論だけなら違反にはなりません。'],
+  ['削除と戒告','違反が確認された場合、裁判を待たずにその投稿だけを削除し、本人に戒告します。削除にも戒告にも裁判所で異議を申し立てられます。']]],
+ ['6eee9cd9925a83a2efc5bd9fd8a42cb022372e98b0c9c6efa4598db85ad3c1d2',[
+  ['相談と救助','助けを求めることや相談すること自体は違反になりません。'],
+  ['禁止される行為','故意の過量摂取（OD）と薬物乱用が対象です。勧誘や使用の助長も認められません。'],
+  ['判断の条件','公示・施行後の本人の行為だと、本人の公開投稿から具体的に確認できる必要があります。冗談、うわさ、過去の体験談、適正な服薬だけでは認定できません。'],
+  ['処分','通報後、裁判所が本人の弁明を聞く機会を設けます。全条件が立証された場合に限り、戒告か終身刑のうち必要最小限のものを選びます。上訴期間中と上訴審中は執行しません。'],
+  ['終身刑','一審・上訴審・最終審のすべてで、違反と刑の必要性に全席が一致した場合だけです。本人は各審で反論できます。人による承認や拒否はありません。'],
+  ['制限の範囲','<#1437420093259907175> での投稿、スレッド作成、返信だけを無期限に制限します。役職は変わりません。定期審査はなく、個別恩赦や裁判所による無効判断があります。']]],
+ ['0ddb3c796f8916ec970d27c1fe4c023b67f1500e9f720463ea1ffd4caf4ef2fc',[
+  ['国会','毎朝9時（日本時間）にAIが直近7日を点検します。法案を作らず、案内の改善や現状維持を選ぶこともあります。'],
+  ['議会での相談','Botが開いたスレッドに誰でも書き込めます。新規相談は1人24時間に3件まで。返信は何回でもできます。'],
+  ['議論と採決','意見を募るのは24時間、通常の審議は48時間です。意見がなくても審議し、同時に採決するのは最大5案です。'],
+  ['通常法の投票','名簿に載ったobserverが投票します。投票時間は原則12時間以上。反対が賛成より多い場合だけ否決され、同数や無投票では拒否になりません。'],
+  ['裁判と救済','行為当時の法律を使います。本人は証拠を確認して反論し、判断に不服があれば上訴できます。重大な処分の条件や恩赦は条文A3で確認できます。']]],
+]);
+
+const revisions = new Map([
+  ['0598b7bf466a3739a20350113e6baa7b558a8d042289e2ba38776986b2ad2da3','0a7527559f4bb55ea3ed7627179609fe1785a0d145a4ae2c73c766736417483e'],
+  ['08972b04f83ce6b9b559980b255d410c98d8a3179f749876f1b498af61644304','f2584c2febce90cc2990c727d24d95185c7988e7290a9c64b8a1569565e02769'],
+  ['db8c7418c9b9f1368cd4d12a5d68536d087306c8f68853f41abea941af298b0a','460314e4a9a2e92cf2db2f0d425dc4b25b246f6cbda4ac2d9da61f6b9d8e8a9d'],
+  ['ae7a4d7a5ab2565417817ddfaa4cd81c10afef098b8c115d9dd6af0a96061e7b','36d887e84700d6f74d52aa224f9a386abba5ebefd8f167f1cb8937e88448d6f9'],
+]);
+
+function readingGuide(row,names) {
+  const version=revisions.get(row.content_hash) ?? row.content_hash;
+  const entries=guides.get(version);
+  if (!entries || row.status!=='active') return '';
+  const lines=entries.map(([label,text])=>[label,revisions.has(row.content_hash) && label==='コードの盗用'
+    ? 'サーバー内外の盗用や無断使用について相談できます。' : text]);
+  if (['f2584c2febce90cc2990c727d24d95185c7988e7290a9c64b8a1569565e02769','460314e4a9a2e92cf2db2f0d425dc4b25b246f6cbda4ac2d9da61f6b9d8e8a9d'].includes(version))
+    lines.push(['違反した場合','通報を受け、役職に関係なく本人の公開投稿を審査します。裁判所は弁明の機会を設け、違反が立証された場合に戒告します。上訴の受付中と審理中は執行しません。']);
+  return `<section class="reading"><h2>この法律の要点</h2>
+    ${lines.map(([label,text])=>`<h3>${escapeHtml(label)}</h3><p>${escapeHtml(displayText(text,names))}</p>`).join('')}
+    <a href="#articles">正式な条文を読む ↓</a></section>`;
+}
+
+function articlesSection(provisions, names) {
   const articles = provisions?.articles ?? [];
   if (!articles.length) return { toc: [], body: '' };
-  const toc = articles.map((article) => ({ id: `a-${article.code}`, label: article.code }));
+  const toc = articles.map((article, idx) => {
+    const id = article.code ? `a-${article.code}` : `a-${idx + 1}`;
+    const label = displayText(
+      String(article.text ?? '').match(/^第[^（\n]{1,10}条（[^）\n]+）/u)?.[0]
+        ?? (article.heading ? `第${idx + 1}条（${article.heading}）` : article.code ?? `第${idx + 1}条`),
+      names,
+    );
+    return { id, label };
+  });
   const body = `<h2 class="section" id="articles">条文</h2>
-  <ol class="articles">${articles.map((article) => `
-    <li class="article" id="a-${escapeHtml(article.code)}">
-      <span class="num">${escapeHtml(article.code)}</span>${escapeHtml(article.text)}
-    </li>`).join('')}
+  <ol class="articles">${articles.map((article, idx) => {
+    const id = article.code ? `a-${article.code}` : `a-${idx + 1}`;
+    const headingTag = /^第[^（\n]{1,10}条（/u.test(article.text ?? '')
+      ? ''
+      : `<strong>${escapeHtml(article.heading ? `第${idx + 1}条（${article.heading}）` : String(article.code ?? `第${idx + 1}条`))}</strong>`;
+    return `
+    <li class="article provision" id="${escapeHtml(id)}">
+      ${headingTag}
+      ${displayText(article.text,names).split(/\n+|(?<=。)(?=.{35})/u).filter(Boolean).map(line=>
+        '<p>'+escapeHtml(line)+'</p>').join('')}
+    </li>`;
+  }).join('')}
   </ol>`;
   return { toc, body };
 }
 
+const V3_SANCTION_LABEL = {
+  reprimand: '注意（記録のみ）',
+  delete_message: '該当投稿の削除',
+  timeout: 'タイムアウト（発言・リアクション停止）',
+  attachments: '添付・リンク機能の一時制限',
+  threads: 'スレッド作成の一時制限',
+  stream: '画面共有・配信の一時制限',
+  soundboard: 'サウンドボードの一時制限',
+  voice_messages: '音声メッセージの一時制限',
+  invites: '招待作成の一時制限',
+  prison: '期間限定の利用制限',
+  life: '無期限の利用制限（個別解除審査対象）',
+};
+
+function formatV3Duration(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec % 86400 === 0) return `${sec / 86400}日`;
+  if (sec % 3600 === 0) return `${sec / 3600}時間`;
+  if (sec % 60 === 0) return `${sec / 60}分`;
+  return `${sec}秒`;
+}
+
 function sanctionLabel(sanction) {
+  if (sanction && 'kind' in sanction && !('type' in sanction)) {
+    const base = V3_SANCTION_LABEL[sanction.kind] ?? String(sanction.kind ?? '');
+    const dur = sanction.durationSeconds ? `（上限 ${formatV3Duration(Number(sanction.durationSeconds))}）` : '';
+    const del = sanction.deleteMessage && sanction.kind !== 'delete_message' ? '＋該当投稿の削除' : '';
+    return `${base}${dur}${del}`;
+  }
   const type = ({
     warning: '警告', restriction: '機能制限', timeout: '発言停止', kick: '追放', ban: '参加禁止'
   })[sanction?.type] ?? String(sanction?.type ?? '');
@@ -460,16 +591,25 @@ function sanctionLabel(sanction) {
   return `${type}${limit}${definition}`;
 }
 
-function offencesSection(provisions) {
-  const offenses = provisions?.offenses ?? [];
+function offencesSection(provisions, names) {
+  const offenses = provisions?.offenses?.length
+    ? provisions.offenses
+    : provisions?.offense
+      ? [provisions.offense]
+      : [];
   if (!offenses.length) return '';
   return `<h2 class="section" id="offenses">違反と処分</h2>${offenses.map((offense) => `
   <section class="offense">
     <h3>${escapeHtml(offense.title)}（${escapeHtml(offense.code)}）</h3>
     <p class="label">すべて満たしたときだけ違反になる要件</p>
-    <ul class="plain">${(offense.elements ?? []).map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+    <ul class="plain">${(offense.elements ?? []).map((item) => `<li>${escapeHtml(displayText(item, names))}</li>`).join('')}</ul>
+    ${offense.exceptions?.length ? `<p class="label">例外・保護される行為</p><ul class="plain">${offense.exceptions.map((item) => `<li>${escapeHtml(displayText(item, names))}</li>`).join('')}</ul>` : ''}
     <p class="label">科すことができる処分の上限</p>
-    <ul class="plain">${(offense.sanctions ?? []).map((sanction) => `<li>${escapeHtml(sanctionLabel(sanction))}</li>`).join('')}</ul>
+    <ul class="plain">
+      ${(offense.sanctions ?? []).map((sanction) => `<li>${escapeHtml(sanctionLabel(sanction))}</li>`).join('')}
+      ${offense.deleteOnViolation ? '<li>違反確定時は該当投稿を自動削除</li>' : ''}
+      ${offense.emergencyDelete ? '<li>緊急被害の恐れがある場合は審査受付時に暫定削除（証拠は非公開保全）</li>' : ''}
+    </ul>
   </section>`).join('')}`;
 }
 
@@ -509,33 +649,34 @@ const LEGAL_LABELS = {
   maximumVisits: '実施回数の上限', institutionId: '担当機関'
 };
 
-function legalValue(value, key = '') {
-  if (Array.isArray(value)) return `<ul class="plain">${value.map((entry) => `<li>${legalValue(entry, key)}</li>`).join('')}</ul>`;
-  if (value && typeof value === 'object') return `<dl>${Object.entries(value).map(([name, entry]) => `<dt>${escapeHtml(LEGAL_LABELS[name] ?? name)}</dt><dd>${legalValue(entry, name)}</dd>`).join('')}</dl>`;
+function legalValue(value, key = '', names = {}) {
+  if (Array.isArray(value)) return `<ul class="plain">${value.map((entry) => `<li>${legalValue(entry, key, names)}</li>`).join('')}</ul>`;
+  if (value && typeof value === 'object') return `<dl>${Object.entries(value).map(([name, entry]) => `<dt>${escapeHtml(LEGAL_LABELS[name] ?? name)}</dt><dd>${legalValue(entry, name, names)}</dd>`).join('')}</dl>`;
   if (typeof value === 'boolean') return value ? 'あり' : 'なし';
   if (typeof value === 'number' && ['yesRatio', 'quorumRatio', 'noRatio'].includes(key)) return value === 2 / 3 ? '3分の2' : `${value * 100}%`;
   const duration = typeof value === 'string' ? /^(\d+)(m|h|d)$/.exec(value) : null;
-  return escapeHtml(duration ? `${duration[1]}${({ m: '分', h: '時間', d: '日' })[duration[2]]}` : LEGAL_LABELS[value] ?? value);
+  return escapeHtml(duration ? `${duration[1]}${({ m: '分', h: '時間', d: '日' })[duration[2]]}` : LEGAL_LABELS[value] ?? displayText(value, names));
 }
 
-function governanceSection(provisions) {
+function governanceSection(provisions, names) {
+  const describe = value => legalValue(value, '', names);
   const definitions = provisions?.governance;
   if (!Array.isArray(definitions) || !definitions.length) return '';
   return `<h2 class="section" id="governance">統治機関・手続・投票と承認</h2>${definitions.map((definition) => {
     const value = definition.value ?? {};
     let description = '';
-    if (definition.kind === 'institution') description = `<p>${escapeHtml(value.mandate)}</p><p>AI ${escapeHtml(value.seats)}席 / 判断に必要な票数</p>${legalValue(value.required)}`;
+    if (definition.kind === 'institution') description = `<p>${escapeHtml(displayText(value.mandate, names))}</p><p>AI ${escapeHtml(value.seats)}席 / 判断に必要な票数</p>${describe(value.required)}`;
     else if (definition.kind === 'procedure') {
       const states = value.states ?? {};
       const stageName = (key) => `${PROCEDURE_LABELS[states[key]?.handler] ?? key}（${key}）`;
-      description = `<p>${escapeHtml(value.mandate)}</p><p>開始: ${escapeHtml(stageName(value.initial))}</p>
-        ${value.trigger ? `<div>開始条件: ${legalValue(value.trigger)}</div>` : ''}
+      description = `<p>${escapeHtml(displayText(value.mandate, names))}</p><p>開始: ${escapeHtml(stageName(value.initial))}</p>
+        ${value.trigger ? `<div>開始条件: ${describe(value.trigger)}</div>` : ''}
         <table class="laws"><thead><tr><th scope="col">段階</th><th scope="col">期間・条件</th><th scope="col">次の段階</th></tr></thead><tbody>${Object.entries(states).map(([key, state]) => `<tr>
           <th scope="row">${escapeHtml(stageName(key))}</th>
-          <td>${state.duration ? legalValue(state.duration) : '期間の指定なし'}${legalValue(state.config)}</td>
+          <td>${state.duration ? describe(state.duration) : '期間の指定なし'}${describe(state.config)}</td>
           <td>${Object.entries(state.on ?? {}).map(([outcome, target]) => `${escapeHtml(LEGAL_LABELS[outcome] ?? outcome)} → ${escapeHtml(stageName(target))}`).join('<br>') || '終了'}</td>
         </tr>`).join('')}</tbody></table>`;
-    } else description = legalValue(value);
+    } else description = describe(value);
     return `<section class="offense"><h3>${escapeHtml(value.name ?? LEGAL_LABELS[definition.key] ?? definition.key)}</h3>
       <p class="label">${escapeHtml(LEGAL_LABELS[definition.kind] ?? definition.kind)} / 根拠条項 ${escapeHtml(definition.article)}</p>
       ${description}<details class="rules"><summary>実行定義の原文</summary><pre class="json">${escapeHtml(JSON.stringify(definition, null, 2))}</pre></details></section>`;
@@ -544,12 +685,20 @@ function governanceSection(provisions) {
 
 function tabs(entries) {
   if (entries.length < 2) return '';
-  return `<div class="tabs">${entries.map((entry) => `<a href="#${entry.id}">${escapeHtml(entry.label)}</a>`).join('')}</div>`;
+  return `<div class="tabs">${entries.map((entry) => `<a href="#${escapeHtml(entry.id)}">${escapeHtml(entry.label)}</a>`).join('')}</div>`;
 }
 
-export function renderLaw({ guildId, row, versions = [] }) {
+export function renderLaw({ guildId, row, versions = [], names = {} }) {
   const provisions = parseProvisions(row);
-  const { toc, body } = articlesSection(provisions);
+  const { toc, body } = articlesSection(provisions, names);
+  const rows = provisions?.articles ?? [];
+  const exact = rows.length && [rows.map(a=>a.text),rows.map(a=>a.code+' '+a.text)]
+    .some(parts=>parts.join('\n')===row.text);
+  const guide=exact ? readingGuide(row,names) : '';
+  const showOffenses = Boolean(
+    (provisions?.offenses?.length && !(exact && provisions.offenses.every(o=>o.civic && !o.sanctions?.length)))
+    || provisions?.offense
+  );
   const current = versions.find((entry) => entry.status === 'active');
   const outdated = current && String(current.instrument_id) !== String(row.instrument_id)
     ? `<p class="notice">これは過去の版です。<a href="${instrumentPath(current)}?guild=${encodeURIComponent(guildId)}">現行版（第${escapeHtml(current.version)}版）を見る</a></p>`
@@ -559,9 +708,9 @@ export function renderLaw({ guildId, row, versions = [] }) {
     : '';
   const sections = [
     toc.length ? { id: 'articles', label: '条文' } : null,
-    provisions?.offenses?.length ? { id: 'offenses', label: '違反と処分' } : null,
+    showOffenses ? { id: 'offenses', label: '違反と処分' } : null,
     provisions?.sanctionDefinitions?.length ? { id: 'definitions', label: '機能制限の定義' } : null,
-    provisions?.governance?.length ? { id: 'governance', label: '統治機関・手続・投票と承認' } : null
+    provisions?.governance?.length ? { id: 'procedure-data', label: '統治機関・手続・投票と承認' } : null
   ].filter(Boolean);
   return layout({
     title: `${row.title} - 法令集`,
@@ -575,24 +724,25 @@ export function renderLaw({ guildId, row, versions = [] }) {
   </aside>
   <main class="doc">
     <p class="doc-meta">${badge(row)}<span>${formatDate(row.effective_at)} 施行</span>${row.ended_at ? `<span>${formatDate(row.ended_at)} 失効</span>` : ''}<span>第${escapeHtml(row.version)}版</span></p>
-    ${tabs(sections)}
     ${outdated}${halted}
-    <h2 class="law-title">${escapeHtml(row.title)}</h2>
-    <p class="lede">${escapeHtml(row.text)}</p>
+    ${guide || '<h2 class="law-title">'+escapeHtml(row.title)+'</h2>'}
+    ${tabs(sections)}
+    ${exact ? '' : '<p class="lede">'+escapeHtml(displayText(row.text, names))+'</p>'}
     ${body}
-    ${offencesSection(provisions)}
+    ${showOffenses ? offencesSection(provisions, names) : ''}
     ${definitionsSection(provisions)}
-    ${governanceSection(provisions)}
-    <p class="hash">本文hash: ${escapeHtml(row.content_hash)}</p>
+    ${provisions?.governance?.length ? '<details class="rules" id="procedure-data"><summary>機関ごとの権限・手続を確認する</summary>'+governanceSection(provisions,names)+'</details>' : ''}
+    <details class="rules"><summary>原文と照合用データ</summary>
+    <pre class="json">${escapeHtml(row.text)}</pre><p class="hash">本文hash: ${escapeHtml(row.content_hash)}</p></details>
     <p class="actions"><a href="/v1/laws/${encodeURIComponent(row.code)}?guild=${encodeURIComponent(guildId)}">この法令のJSON</a></p>
   </main>
 </div>`
   });
 }
 
-export function renderConstitution({ guildId, row, versions = [] }) {
+export function renderConstitution({ guildId, row, versions = [], names = {} }) {
   const { prose, rules } = splitConstitution(row.text);
-  const parsed = outlineBlocks(prose);
+  const parsed = outlineBlocks(displayText(prose, names));
   const titleBlock = parsed[0]?.kind === 'heading' && parsed[0].level === 1 ? parsed[0] : null;
   const rest = titleBlock ? parsed.slice(1) : parsed;
   const toc = [];
@@ -633,6 +783,7 @@ export function renderConstitution({ guildId, row, versions = [] }) {
   <main class="doc">
     <p class="doc-meta">${badge(row)}<span>${formatDate(row.effective_at)} 施行</span><span>第${escapeHtml(row.version)}版</span></p>
     ${outdated}
+    ${referenceNote(row, names)}
     <h2 class="law-title">${escapeHtml(titleBlock?.text ?? row.title)}</h2>
     ${blocks}
     ${rulesBlock}

@@ -1,4 +1,5 @@
 import { providerConfig } from '../ai/provider.js';
+import { officialOpenAI } from './engines.js';
 // AI エージェントの設定。
 // OPENROUTER_API_KEY が無ければ機能ごと無効になるので、既存の bot 動作には影響しない。
 
@@ -18,7 +19,7 @@ function list(value: string | undefined): string[] {
 
 export const agentConfig = {
   apiKey: providerConfig.apiKey,
-  model: process.env.AGENT_MODEL || providerConfig.model,
+  model: officialOpenAI ? 'gpt-6-luna' : process.env.AGENT_MODEL || providerConfig.model,
 
   // 公式のツマミは low / high / max。真ん中の high を既定にする。
   // flash 系は high だと考えるだけで分単位になる (2026-10 の比較)。既定は medium
@@ -47,7 +48,7 @@ export const agentConfig = {
   preloadMessages: number(process.env.AGENT_PRELOAD_MESSAGES, 30),
   // max_tokens には思考ぶんも含まれる。4000 だと reasoning_effort:high の思考で
   // 使い切って本文が空のまま返り、「うまく答えをまとめられませんでした」になる。
-  // 長い Discord の返信はスレッドで送る。本文の送信枠は別途制限する。
+  // 長い返信は既存のスレッドに送る。通常チャンネルでは本文を短くする。
   maxOutputTokens: number(process.env.AGENT_MAX_OUTPUT_TOKENS, 40_000),
   // 1回の HTTP 呼び出しに掛かるタイムアウト。「ソケットが死んだときの保険」で、
   // 超えても失敗にはせず retryable として callModel が引き直す。

@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import 'dotenv/config';
 import { pushSiteAccess } from '../src/memory/site-access.js';
 import { siteGuilds } from '../src/memory/site.js';
+import { isV3Memory, v3ReadScope } from '../src/memory/v3/scope.js';
 import type { SiteAccess } from '../src/memory/store.js';
 
 // 記憶を公開サイト (Worker + D1) へ送る。builder の後に timer から動かす (deploy/sakana-memory-site.*)。
@@ -42,12 +43,15 @@ export interface NodePayload {
   childCount: number;
   episodeCount: number;
   links: { dst: string; weight: number }[];
+  sourceLinks?: Array<{ paragraphOrd: number; sources: Array<{ messageId: string; channelId: string }> }>;
   contentHash: string;
 }
 
 export interface QuotePayload {
   messageId: string;
   channelId: string;
+  authorId?: string;
+  channelName?: string;
   authorName: string;
   content: string;
   createdAt: number;
@@ -75,6 +79,8 @@ export interface EpisodePayload {
 export interface Snapshot {
   nodes: NodePayload[];
   episodes: EpisodePayload[];
+  /** Requires a fresh publication lease on the site. */
+  v3?: boolean;
 }
 
 interface NodeRow {
@@ -108,6 +114,7 @@ interface EpisodeRow {
 interface MessageRow {
   message_id: string;
   channel_id: string;
+  author_id: string;
   author_name: string;
   content: string;
   created_at: number;
@@ -164,13 +171,50 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
   const maxPending = options.maxPending ?? 20_000;
   const quoteLimits = options.maxQuotes ?? { highlights: 6, evidence: 8 };
 
-  const nodeRows = memory.prepare('SELECT id, path, parent, summary, body, aliases, pending, pending_count, weight, first_at, last_at, updated_at FROM nodes WHERE guild_id = ?').all(guildId) as NodeRow[];
+  const v3 = isV3Memory(memory, guildId);
+  const channelRows = archive.prepare<[string], { channel_id: string; parent_id: string | null; name: string; is_private: number }>(
+    'SELECT channel_id, parent_id, name, is_private FROM channels WHERE guild_id = ?').all(guildId);
+  const channelById = new Map(channelRows.map((row) => [row.channel_id, row]));
+  let sitePublic: { at?: number; channelIds?: unknown } = {};
+  if (v3) {
+    const saved = memory.prepare<[string], { value: string }>('SELECT value FROM state WHERE key = ?').get(`site-public-channels:${guildId}`);
+    try { sitePublic = JSON.parse(saved?.value ?? '{}') as typeof sitePublic; } catch { /* fail closed below */ }
+  }
+  const publicIds = new Set(v3
+    ? (Array.isArray(sitePublic.channelIds) ? sitePublic.channelIds.filter((id): id is string => typeof id === 'string') : [])
+    : (memory.prepare('SELECT channel_id FROM public_channels WHERE guild_id = ?').all(guildId) as { channel_id: string }[]).map((row) => row.channel_id));
+  const included = new Set((memory.prepare('SELECT channel_id FROM included_channels WHERE guild_id = ?').all(guildId) as { channel_id: string }[]).map((row) => row.channel_id));
+  const quotable = (channelId: string): boolean => {
+    const channel = channelById.get(channelId);
+    return publicIds.has(channelId) && !!channel && channel.is_private === 0 &&
+      !included.has(channelId) && (!channel.parent_id || !included.has(channel.parent_id)) &&
+      !hiddenName.test(channel.name);
+  };
+  const scope = v3 ? v3ReadScope(archive, guildId, [...publicIds].filter(quotable), { memory }) : null;
+  const sourceNodes = memory.prepare('SELECT id, path, parent, summary, body, aliases, pending, pending_count, weight, first_at, last_at, updated_at FROM nodes WHERE guild_id = ?').all(guildId) as NodeRow[];
+  const allowedPaths = new Set(sourceNodes.filter((row) => !scope || scope.allowPage(row.path)).map((row) => row.path));
+  const visibleAncestors = new Set<string>(['']);
+  if (scope) for (const row of sourceNodes) {
+    if (!allowedPaths.has(row.path) || !(row.body || row.summary || row.pending)) continue;
+    let parent = row.parent;
+    while (parent !== null) {
+      visibleAncestors.add(parent);
+      parent = parent.includes('/') ? parent.slice(0, parent.lastIndexOf('/')) : parent ? '' : null;
+    }
+  }
+  const nodeRows = sourceNodes.filter((row) => allowedPaths.has(row.path) &&
+    (!scope || row.path === '' || !!row.body || !!row.summary || !!row.pending || visibleAncestors.has(row.path)))
+    .map((row) => scope && row.path === '' ? {
+      ...row, body: [...new Set([...allowedPaths].filter((path) => path && !path.includes('/')))].sort()
+        .map((path) => `- [[${path}]]`).join('\n')
+    } : row);
   const paths = new Set(nodeRows.map((row) => row.path));
 
   // 子ページの数と、子孫も含めた出来事の数
   const childCount = new Map<string, number>();
   for (const row of nodeRows) if (row.parent !== null) childCount.set(row.parent, (childCount.get(row.parent) ?? 0) + 1);
-  const episodeNodes = memory.prepare('SELECT episode_id, path FROM episode_nodes WHERE guild_id = ?').all(guildId) as { episode_id: number; path: string }[];
+  const episodeNodes = (memory.prepare('SELECT episode_id, path FROM episode_nodes WHERE guild_id = ?').all(guildId) as { episode_id: number; path: string }[])
+    .filter((row) => !scope || scope.allowEpisode(row.episode_id));
   const nodesOfEpisode = new Map<number, string[]>();
   const episodeSets = new Map<string, Set<number>>();
   for (const { episode_id: id, path } of episodeNodes) {
@@ -193,7 +237,22 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
     linksOf.set(row.src, list);
   }
 
+  const publicReferences = (value: string): string => !scope ? value : value
+    .replace(/\[\[([^\]\n]+?)\]\]/g, (whole, inner: string) => {
+      const path = inner.split('|', 1)[0]?.trim().replace(/^\/+|\/+$/g, '') ?? '';
+      return path && paths.has(path) ? whole : '記憶のページ';
+    })
+    .replace(/\[e(\d+)\]/g, (whole, rawId: string) => scope.allowEpisode(Number(rawId)) ? whole : '');
+  const sourceCoordinate = archive.prepare<[string, string], { channel_id: string }>(
+    'SELECT channel_id FROM messages WHERE guild_id = ? AND message_id = ? AND deleted = 0');
   const nodes: NodePayload[] = nodeRows.map((row) => {
+    const sourceLinks = scope?.pageSources(row.path).map((part) => ({
+      paragraphOrd: part.paragraphOrd,
+      sources: part.messageIds.slice(0, 3).flatMap((messageId) => {
+        const current = sourceCoordinate.get(guildId, messageId);
+        return current && quotable(current.channel_id) ? [{ messageId, channelId: current.channel_id }] : [];
+      })
+    })) ?? [];
     const payload = {
       id: row.id,
       path: row.path,
@@ -201,8 +260,8 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
       name: row.path.slice(row.path.lastIndexOf('/') + 1),
       depth: row.path ? row.path.split('/').length : 0,
       summary: row.summary.slice(0, 600),
-      body: row.body,
-      pending: row.pending.length > maxPending ? row.pending.slice(0, row.pending.lastIndexOf('\n', maxPending) + 1 || maxPending) : row.pending,
+      body: publicReferences(row.body),
+      pending: publicReferences(row.pending.length > maxPending ? row.pending.slice(0, row.pending.lastIndexOf('\n', maxPending) + 1 || maxPending) : row.pending),
       pendingCount: row.pending_count,
       aliases: stringIds(jsonArray(row.aliases)).slice(0, 30),
       weight: row.weight,
@@ -211,23 +270,22 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
       updatedAt: row.updated_at,
       childCount: childCount.get(row.path) ?? 0,
       episodeCount: episodeSets.get(row.path)?.size ?? 0,
-      links: linksOf.get(row.path) ?? []
+      links: linksOf.get(row.path) ?? [],
+      ...(v3 ? { sourceLinks } : {})
     };
     return { ...payload, contentHash: hash(payload) };
   });
 
   // ---- 出来事 ----
-  const episodeRows = memory.prepare('SELECT id, kind, title, summary, highlights, channel_id, at_ms, end_ms, sources, importance FROM episodes WHERE guild_id = ?').all(guildId) as EpisodeRow[];
+  const episodeRows = (memory.prepare('SELECT id, kind, title, summary, highlights, channel_id, at_ms, end_ms, sources, importance FROM episodes WHERE guild_id = ?').all(guildId) as EpisodeRow[])
+    .filter((row) => !scope || scope.allowEpisode(row.id));
   const beforeOf = new Map<number, number[]>();
   for (const row of memory.prepare('SELECT from_id, to_id FROM episode_links WHERE guild_id = ?').all(guildId) as { from_id: number; to_id: number }[]) {
     beforeOf.set(row.from_id, [...(beforeOf.get(row.from_id) ?? []), row.to_id]);
   }
 
   // 引用してよいチャンネル
-  const channelNames = new Map((archive.prepare('SELECT channel_id, name FROM channels').all() as { channel_id: string; name: string }[]).map((row) => [row.channel_id, row.name]));
-  const publicIds = new Set((memory.prepare('SELECT channel_id FROM public_channels WHERE guild_id = ?').all(guildId) as { channel_id: string }[]).map((row) => row.channel_id));
-  const included = new Set((memory.prepare('SELECT channel_id FROM included_channels WHERE guild_id = ?').all(guildId) as { channel_id: string }[]).map((row) => row.channel_id));
-  const quotable = (channelId: string): boolean => publicIds.has(channelId) && !included.has(channelId) && !hiddenName.test(channelNames.get(channelId) ?? '');
+  const channelNames = new Map(channelRows.map((row) => [row.channel_id, row.name]));
 
   // 必要な発言をまとめて引く
   const wanted = new Map<number, { highlights: string[]; evidence: string[] }>();
@@ -242,7 +300,7 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
   const idList = [...allIds];
   for (let start = 0; start < idList.length; start += CHUNK) {
     const part = idList.slice(start, start + CHUNK);
-    const rows = archive.prepare(`SELECT message_id, channel_id, author_name, content, created_at FROM messages WHERE deleted = 0 AND message_id IN (${part.map(() => '?').join(',')})`).all(...part) as MessageRow[];
+    const rows = archive.prepare(`SELECT message_id, channel_id, author_id, author_name, content, created_at FROM messages WHERE guild_id = ? AND deleted = 0 AND message_id IN (${part.map(() => '?').join(',')})`).all(guildId, ...part) as MessageRow[];
     for (const row of rows) messages.set(row.message_id, row);
   }
 
@@ -261,7 +319,9 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
         }
         if (taken >= limit || !message.content.trim()) continue;
         taken += 1;
-        quotes.push({ messageId: message.message_id, channelId: message.channel_id, authorName: message.author_name.slice(0, 80), content: cleanContent(message.content), createdAt: message.created_at, highlight });
+        quotes.push({ messageId: message.message_id, channelId: message.channel_id,
+          ...(v3 ? { authorId: message.author_id, channelName: (channelNames.get(message.channel_id) ?? '').slice(0, 100) } : {}),
+          authorName: message.author_name.slice(0, 80), content: cleanContent(message.content), createdAt: message.created_at, highlight });
       }
     };
     take(ids.highlights, true, quoteLimits.highlights);
@@ -279,13 +339,13 @@ export function buildSnapshot(memory: Database.Database, archive: Database.Datab
       importance: row.importance,
       sourceCount: ids.highlights.length + ids.evidence.length,
       hiddenQuotes: hidden,
-      nodes: (nodesOfEpisode.get(row.id) ?? []).slice(0, 40),
-      before: (beforeOf.get(row.id) ?? []).slice(0, 40),
+      nodes: (nodesOfEpisode.get(row.id) ?? []).filter((path) => !scope || scope.allowPage(path)).slice(0, 40),
+      before: (beforeOf.get(row.id) ?? []).filter((id) => !scope || scope.allowEpisode(id)).slice(0, 40),
       quotes
     };
     return { ...payload, contentHash: hash(payload) };
   });
-  return { nodes, episodes };
+  return { nodes, episodes, ...(v3 ? { v3: true } : {}) };
 }
 
 // ---- 送る -------------------------------------------------------------------
@@ -367,22 +427,26 @@ export async function syncSite(snapshot: Snapshot, options: SyncOptions): Promis
   }
 
   const maxBytes = options.batchBytes ?? 700_000;
+  if (snapshot.v3) await call('/v1/memory/begin', { guildId: options.guildId });
   const nodeBatches = chunkByBytes(changedNodes, maxBytes, 200);
   const episodeBatches = chunkByBytes(changedEpisodes, maxBytes, 200);
   let done = 0;
   for (const nodes of nodeBatches) {
-    await call('/v1/memory/batch', { guildId: options.guildId, nodes });
+    await call('/v1/memory/batch', { guildId: options.guildId, nodes, ...(snapshot.v3 ? { v3: true } : {}) });
     done += nodes.length;
     log(`pages ${done}/${changedNodes.length}`);
   }
   done = 0;
   for (const episodes of episodeBatches) {
-    await call('/v1/memory/batch', { guildId: options.guildId, episodes });
+    await call('/v1/memory/batch', { guildId: options.guildId, episodes, ...(snapshot.v3 ? { v3: true } : {}) });
     done += episodes.length;
     log(`episodes ${done}/${changedEpisodes.length}`);
   }
-  if (goneNodes.length || goneEpisodes.length) await call('/v1/memory/prune', { guildId: options.guildId, nodeIds: goneNodes, episodeIds: goneEpisodes });
-  if (changedNodes.length || changedEpisodes.length || goneNodes.length || goneEpisodes.length) await call('/v1/memory/finish', { guildId: options.guildId });
+  if (goneNodes.length || goneEpisodes.length) await call('/v1/memory/prune', { guildId: options.guildId, nodeIds: goneNodes, episodeIds: goneEpisodes,
+    ...(snapshot.v3 ? { v3: true } : {}) });
+  if (snapshot.v3 || changedNodes.length || changedEpisodes.length || goneNodes.length || goneEpisodes.length) {
+    await call('/v1/memory/finish', { guildId: options.guildId, ...(snapshot.v3 ? { v3: true } : {}) });
+  }
   result.requests = requests;
   return result;
 }
@@ -437,7 +501,21 @@ async function main(): Promise<void> {
       let snapshot: Snapshot;
       if (fromFile) {
         snapshot = JSON.parse(readFileSync(fromFile, 'utf8')) as Snapshot;
+        if (snapshot.v3 && !outFile && args['dry-run'] !== true) {
+          throw new Error('V3 の --from は --dry-run 専用です。公開には現行アーカイブが必要です');
+        }
       } else if (memory && archive) {
+        if (isV3Memory(memory, guildId)) {
+          const raw = memory.prepare<[string], { value: string }>('SELECT value FROM state WHERE key = ?').get(`site-public-channels:${guildId}`);
+          let at = 0;
+          try {
+            const saved = JSON.parse(raw?.value ?? '{}') as { at?: unknown; channelIds?: unknown };
+            if (Array.isArray(saved.channelIds)) at = Number(saved.at);
+          } catch { /* stale */ }
+          if (!Number.isFinite(at) || Date.now() - at > 35 * 60_000 || at > Date.now() + 60_000) {
+            throw new Error(`V3 公開チャンネルの控えが古いかありません (${guildId})。bot の権限控え更新後に再同期してください`);
+          }
+        }
         // builder が書いている最中でも、1つの時点の記憶を読む (読み取りトランザクション)
         snapshot = memory.transaction(() => buildSnapshot(memory, archive, guildId)).deferred();
       } else {

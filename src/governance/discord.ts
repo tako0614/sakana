@@ -3,6 +3,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
+  ChannelFlags,
   Collection,
   OverwriteType,
   PermissionFlagsBits,
@@ -23,7 +24,16 @@ import {
   type User
 } from 'discord.js';
 import { governanceCategoryName } from './config.js';
+import { storedCivicSetupPolicy } from './civic-setup.js';
+import { getCivicPolicy } from './civic-policy.js';
+import { civicDiscussionContent, civicDiscussionName, civicHourLabel } from './civic-display.js';
+import { consultationDesk, saveConsultationDesk } from './civic-sources.js';
+import { getCivicIssue } from './civic-store.js';
+import { mandatoryReview } from './civic-justice.js';
+import { isCivicCase } from './execution-authority.js';
 import {
+  governanceDatabase,
+  getActiveConstitution,
   getCaseDetention,
   getCaseSanction,
   getConstitution,
@@ -54,9 +64,19 @@ import {
 } from './types-service.js';
 
 const PARLIAMENT_TAGS = ['議題', '議論中', '投票中', '成立', '不成立'];
+function civicParliamentTopic(civic: import('./types.js').CivicPolicy): string {
+  return [
+    `新しい相談は固定の「相談・提案」へ。議題には自由に返信できます。`,
+    `AI議会は毎日${civicHourLabel(civic.hourJst)}（日本時間）に直近${civic.recentDays}日を振り返ります。`,
+    `公示から${civic.discussionHours}時間の返信を参考にします。採決は「投票」で行います。`
+  ].join('\n');
+}
 const PARLIAMENT_TOPIC = '作りたい法律や直したい制度をここへ投稿します。定期的に開く国会がすべての投稿を議題として読みます。';
 const COURT_TAGS = ['回答待ち', '判断中', '処分中', '処分確定', '取消', '責任なし', '棄却', '合憲', '違憲', '判断不能'];
 export const COURT_TOPIC = '警察の処分が争われた事件と、警察が実行できない処分の事件だけを審理します。答弁・証拠・上訴も同じ投稿で扱います。';
+const CIVIC_COURT_TOPIC = '事件ごとの投稿で、答弁・証拠の提出や上訴ができます。違憲審査は固定の「申立て」から。';
+export const CIVIC_PROCEDURE_TOPIC = '法案の採決と恩赦への同意はこちら。案件があるときだけボタンが表示されます。';
+export const RECORDS_TOPIC = '国会・裁判・執行の記録と法令集。審議中の法案は「議会」へ。';
 export const GOVERNANCE_PROCEDURE_NAME = '手続';
 export const GOVERNANCE_PROCEDURE_TOPIC = 'いま投票・執行承認できる案件だけを表示します。本文と議論は議会・裁判所にあります。';
 
@@ -162,8 +182,8 @@ function proposalDeadline(proposal: Proposal): string | null {
 
 function courtDeadline(caseRecord: CaseRecord): number | null {
   if (caseRecord.status === 'defense' && caseRecord.defense_until) return caseRecord.defense_until;
-  if (caseRecord.status === 'appeal_window') return getCaseSanction(caseRecord.id)?.appeal_deadline ?? null;
-  if (caseRecord.status === 'appeal') return caseRecord.retry_after ?? null;
+  if (caseRecord.status === 'appeal_window') return getCaseSanction(caseRecord.id)?.appeal_deadline ?? caseRecord.decision_due_at ?? null;
+  if (caseRecord.status === 'appeal') return caseRecord.defense_until ?? caseRecord.retry_after ?? null;
   return null;
 }
 
@@ -180,6 +200,7 @@ function courtAccessState(caseRecord: CaseRecord): string {
     }
     return live ? '通常（上訴を選択中）' : '通常（上訴を選択中・実執行停止中）';
   }
+  if (caseRecord.status === 'appeal' && isCivicCase(caseRecord) && !getCaseSanction(caseRecord.id)) return '通常（上訴中も権限の変更なし）';
   if (caseRecord.status === 'appeal') return live
     ? '被申立人はこの事件投稿だけ（上訴中）'
     : '通常（上訴中・実執行停止中）';
@@ -266,15 +287,78 @@ export function governanceProcedureOverwrites(guild: Guild): RequiredOverwrite[]
   return readOnlyTextOverwrites(guild);
 }
 
-export async function createGovernanceProcedureChannel(guild: Guild, categoryId: string): Promise<TextChannel> {
+const studioGuild = '1255359848644608035';
+const studioAdmin = '1343126925048021023';
+const studioObserver = '1255803402898898964';
+
+function voteOverwrites(guild: Guild): RequiredOverwrite[] {
+  if (guild.id !== studioGuild) return governanceProcedureOverwrites(guild);
+  const [everyone, bot] = readOnlyTextOverwrites(guild);
+  return [
+    { id: guild.id, type: OverwriteType.Role, deny: [...everyone!.deny!, ...everyone!.allow!] },
+    { id: studioObserver, type: OverwriteType.Role, allow: everyone!.allow, deny: everyone!.deny },
+    bot!
+  ];
+}
+
+export async function createGovernanceProcedureChannel(guild: Guild, categoryId: string, topic = GOVERNANCE_PROCEDURE_TOPIC): Promise<TextChannel> {
   return guild.channels.create({
-    name: GOVERNANCE_PROCEDURE_NAME,
+    name: topic === RECORDS_TOPIC ? '記録' : topic === CIVIC_PROCEDURE_TOPIC ? '投票' : GOVERNANCE_PROCEDURE_NAME,
     type: ChannelType.GuildText,
-    parent: categoryId,
-    topic: GOVERNANCE_PROCEDURE_TOPIC,
-    permissionOverwrites: governanceProcedureOverwrites(guild),
+    parent: topic === CIVIC_PROCEDURE_TOPIC && guild.id === studioGuild ? studioAdmin : categoryId,
+    topic,
+    permissionOverwrites: topic === CIVIC_PROCEDURE_TOPIC ? voteOverwrites(guild) : governanceProcedureOverwrites(guild),
     reason: `${guild.name} governance procedure hub`
   });
+}
+
+// Saved IDs alone must never turn a private or unrelated channel into a public log.
+export function requireCivicTextChannel(
+  guild: Guild, channel: GuildBasedChannel | null, id: string, categoryId: string | null, name: '記録' | '投票'
+): TextChannel {
+  const privateVote = guild.id === studioGuild && name === '投票';
+  if (privateVote) categoryId = studioAdmin;
+  if (!categoryId || channel?.type !== ChannelType.GuildText || channel.guildId !== guild.id
+    || channel.id !== id || channel.parentId !== categoryId || channel.name !== name) {
+    throw new Error(`${name}チャンネルの設定を確認してください。`);
+  }
+  const expected = privateVote ? voteOverwrites(guild) : governanceProcedureOverwrites(guild);
+  if (privateVote && channel.permissionOverwrites.cache.size !== expected.length)
+    throw new Error('投票チャンネルに追加の権限があります。');
+  for (const entry of expected) {
+    const current = channel.permissionOverwrites.cache.get(entry.id);
+    if (!current || current.type !== entry.type
+      || entry.allow?.some(bit => !current.allow.has(bit, false) || current.deny.has(bit, false))
+      || entry.deny?.some(bit => !current.deny.has(bit, false) || current.allow.has(bit, false))) {
+      throw new Error(`${name}チャンネルの権限を確認してください。`);
+    }
+  }
+  return channel;
+}
+
+async function fetchRecordThread(
+  guild: Guild, governance: GovernanceGuild, id: string, name: '運営変更' | '執行記録' | '国会記録'
+): Promise<AnyThreadChannel | null> {
+  if (!id) return null;
+  const thread = await guild.channels.fetch(id, { force: true }).catch((error: unknown) => {
+    if (errorCode(error) === 10003) return null;
+    throw error;
+  });
+  if (!thread) return null;
+  if (!thread.isThread?.() || (governance.records_channel_id
+    && (thread.id !== id || thread.name !== name || thread.guildId !== guild.id || thread.parentId !== governance.records_channel_id))) {
+    throw new Error('記録スレッドの設定を確認してください。');
+  }
+  return thread;
+}
+
+async function recordParent(guild: Guild, governance: GovernanceGuild) {
+  const id = governance.records_channel_id;
+  if (!id) return guild.channels.fetch(governance.procedure_channel_id);
+  if (governance.guild_id !== guild.id || id === governance.procedure_channel_id) {
+    throw new Error('記録と投票のチャンネル設定を確認してください。');
+  }
+  return requireCivicTextChannel(guild, await guild.channels.fetch(id, { force: true }), id, governance.category_id, '記録');
 }
 
 // 警察の処分の公開先。裁判所は争われた事件だけを扱うので、ここが取締りの記録になる。
@@ -283,11 +367,10 @@ export async function ensureGovernanceEnforcementThread(
   governance: GovernanceGuild,
   procedureMessage: Message | null = null
 ): Promise<AnyThreadChannel> {
-  const existing = governance.enforcement_thread_id
-    ? await guild.channels.fetch(governance.enforcement_thread_id).catch(() => null)
-    : null;
-  if (existing?.isThread?.()) return existing;
-  const channel = await guild.channels.fetch(governance.procedure_channel_id).catch(() => null);
+  const existing = await fetchRecordThread(guild, governance, governance.enforcement_thread_id, '執行記録');
+  if (existing && !governance.records_channel_id) return existing;
+  const channel = await recordParent(guild, governance);
+  if (existing) return existing;
   if (!channel?.isTextBased?.()) throw new Error('手続channelが見つかりません。');
   const starter = procedureMessage
     ?? await channel.messages.fetch(governance.procedure_message_id).catch(() => null);
@@ -324,11 +407,10 @@ export async function ensureGovernanceParliamentThread(
   governance: GovernanceGuild,
   procedureMessage: Message | null = null
 ): Promise<AnyThreadChannel> {
-  const existing = governance.parliament_thread_id
-    ? await guild.channels.fetch(governance.parliament_thread_id).catch(() => null)
-    : null;
-  if (existing?.isThread?.()) return existing;
-  const channel = await guild.channels.fetch(governance.procedure_channel_id).catch(() => null);
+  const existing = await fetchRecordThread(guild, governance, governance.parliament_thread_id, '国会記録');
+  if (existing && !governance.records_channel_id) return existing;
+  const channel = await recordParent(guild, governance);
+  if (existing) return existing;
   if (!channel?.isTextBased?.()) throw new Error('手続channelが見つかりません。');
   const starter = procedureMessage
     ?? await channel.messages.fetch(governance.procedure_message_id).catch(() => null);
@@ -362,16 +444,19 @@ export async function ensureGovernanceOperationsThread(
   governance: GovernanceGuild,
   procedureMessage: Message | null = null
 ): Promise<AnyThreadChannel> {
-  let thread: GuildBasedChannel | null = governance.operations_thread_id
-    ? await guild.channels.fetch(governance.operations_thread_id).catch(() => null)
-    : null;
-  if (!thread?.isThread?.()) {
-    const channel = await guild.channels.fetch(governance.procedure_channel_id).catch(() => null);
+  let thread = await fetchRecordThread(guild, governance, governance.operations_thread_id, '運営変更');
+  const channel = !thread || governance.records_channel_id ? await recordParent(guild, governance) : null;
+  if (!thread) {
     if (!channel?.isTextBased?.()) throw new Error('手続channelが見つかりません。');
     const starter = procedureMessage
       ?? await channel.messages.fetch(governance.procedure_message_id).catch(() => null);
     if (!starter) throw new Error('手続の案内messageが見つかりません。');
-    thread = starter.thread ?? await guild.channels.fetch(starter.id).catch(() => null);
+    if (governance.records_channel_id && (starter.channelId !== channel.id || starter.guildId !== guild.id
+      || starter.author.id !== guild.client.user.id || starter.id !== governance.procedure_message_id)) {
+      throw new Error('記録の案内メッセージを確認してください。');
+    }
+    thread = !governance.records_channel_id && starter.thread
+      ? starter.thread : await fetchRecordThread(guild, governance, starter.thread?.id ?? starter.id, '運営変更');
     if (!thread?.isThread?.()) {
       thread = await starter.startThread({
         name: '運営変更',
@@ -411,6 +496,7 @@ function everyoneForumOverwrite(guild: Guild, { discuss }: { discuss: boolean })
       PermissionFlagsBits.SendMessages,
       PermissionFlagsBits.CreatePublicThreads,
       PermissionFlagsBits.CreatePrivateThreads,
+      PermissionFlagsBits.ManageThreads,
       ...(!discuss ? [PermissionFlagsBits.SendMessagesInThreads] : [])
     ]
   };
@@ -512,7 +598,7 @@ export async function ensureGovernanceMentionRoles(guild: Guild, governance: Gov
   return { judiciaryRoleId: judiciary.id };
 }
 
-export function governancePermissionReport(guild: Guild): GovernancePermissionReport {
+export function governancePermissionReport(guild: Guild, civic = false): GovernancePermissionReport {
   const me = guild.members.me;
   const required: [string, bigint][] = [
     ['ManageChannels', PermissionFlagsBits.ManageChannels],
@@ -522,10 +608,9 @@ export function governancePermissionReport(guild: Guild): GovernancePermissionRe
     ['MentionEveryone', PermissionFlagsBits.MentionEveryone],
     ['CreatePublicThreads', PermissionFlagsBits.CreatePublicThreads],
     ['SendMessages', PermissionFlagsBits.SendMessages],
-    ['AttachFiles', PermissionFlagsBits.AttachFiles],
-    ['MoveMembers', PermissionFlagsBits.MoveMembers],
-    ['ModerateMembers', PermissionFlagsBits.ModerateMembers]
+    ['AttachFiles', PermissionFlagsBits.AttachFiles]
   ];
+  if (!civic) required.push(['MoveMembers', PermissionFlagsBits.MoveMembers], ['ModerateMembers', PermissionFlagsBits.ModerateMembers]);
   const missing = required.filter(([, permission]) => !me?.permissions?.has(permission)).map(([name]) => name);
   return { ok: missing.length === 0, missing };
 }
@@ -536,7 +621,8 @@ export async function createGovernanceSurfaces(
   guild: Guild,
   { resources = {}, onProgress = null }: { resources?: SetupResources; onProgress?: ((state: SetupResources) => unknown) | null } = {}
 ): Promise<GovernanceSurfaces> {
-  const core = governancePermissionReport(guild);
+  const civicSetup=Object.hasOwn(resources,'civicSetupPolicy');
+  const core = governancePermissionReport(guild,civicSetup);
   const bootstrapRequired = ['ManageChannels', 'ManageRoles', 'ManageThreads', 'ManageMessages'];
   const blocking = core.missing.filter((name) => bootstrapRequired.includes(name));
   if (blocking.length > 0) throw new Error(`初期化に必要なbot権限がありません: ${blocking.join(', ')}`);
@@ -557,11 +643,24 @@ export async function createGovernanceSurfaces(
   };
   const channel = async (key: string, type: ChannelType, create: () => Promise<GuildBasedChannel>): Promise<GuildBasedChannel> => {
     const saved = resourceId(state[key]);
+    if (saved && civicSetup) {
+      const existing = await guild.channels.fetch(saved, { force: true });
+      if (!existing || existing.id !== saved || existing.guildId !== guild.id || existing.type !== type
+        || (key !== 'categoryId' && existing.parentId !== (key === 'procedureChannelId' && guild.id === studioGuild ? studioAdmin : state['categoryId']))) {
+        throw new Error('導入途中のチャンネル設定を確認してください。');
+      }
+      if (key === 'recordsChannelId' || key === 'procedureChannelId') {
+        requireCivicTextChannel(guild, existing, saved, resourceId(state['categoryId']), key === 'recordsChannelId' ? '記録' : '投票');
+      }
+      return existing;
+    }
     const existing = saved ? await guild.channels.fetch(saved).catch(() => null) : null;
     return existing?.type === type ? existing : remember(key, await create());
   };
 
-  const appealRole = await role('appealRoleId', () => guild.roles.create({
+  // A civic appeal never restricts a participant. Do not grant an old
+  // system-wide posting denial role or install it on every channel.
+  const appealRole = civicSetup ? null : await role('appealRoleId', () => guild.roles.create({
     name: '上訴中',
     permissions: [],
     mentionable: false,
@@ -578,11 +677,18 @@ export async function createGovernanceSurfaces(
     type: ChannelType.GuildCategory,
     reason: `${guild.name} governance bootstrap`
   }));
+  if (civicSetup && guild.id === studioGuild && category.type === ChannelType.GuildCategory) {
+    const anchor = (await guild.channels.fetch()).get('1255366069233651733');
+    if (anchor?.type !== ChannelType.GuildCategory || anchor.guildId !== guild.id)
+      throw Error('フォーラムカテゴリを確認してください。');
+    const target = anchor.position + (category.position < anchor.position ? 0 : 1);
+    if (category.position !== target) await category.setPosition(target, { reason: 'フォーラムの直下に統治を配置' });
+  }
   const parliament = await channel('parliamentForumId', ChannelType.GuildForum, () => guild.channels.create({
     name: '議会',
     type: ChannelType.GuildForum,
     parent: category.id,
-    topic: PARLIAMENT_TOPIC,
+    topic: civicSetup ? civicParliamentTopic(storedCivicSetupPolicy(resources)) : PARLIAMENT_TOPIC,
     availableTags: PARLIAMENT_TAGS.map((name) => ({ name, moderated: true })),
     defaultAutoArchiveDuration: ThreadAutoArchiveDuration.OneWeek,
     permissionOverwrites: [everyoneForumOverwrite(guild, { discuss: true }), botOverwrite(guild)],
@@ -592,29 +698,36 @@ export async function createGovernanceSurfaces(
     name: '裁判所',
     type: ChannelType.GuildForum,
     parent: category.id,
-    topic: COURT_TOPIC,
+    topic: civicSetup ? CIVIC_COURT_TOPIC : COURT_TOPIC,
     availableTags: COURT_TAGS.map((name) => ({ name, moderated: true })),
     defaultAutoArchiveDuration: ThreadAutoArchiveDuration.OneWeek,
     permissionOverwrites: courtForumOverwrites(guild),
     reason: `${guild.name} governance court`
   }));
-  const procedure = await channel('procedureChannelId', ChannelType.GuildText, () => createGovernanceProcedureChannel(guild, category.id));
+  const records = civicSetup ? await channel('recordsChannelId', ChannelType.GuildText, () =>
+    createGovernanceProcedureChannel(guild, category.id, RECORDS_TOPIC)) : null;
+  const procedure = await channel('procedureChannelId', ChannelType.GuildText, () =>
+    createGovernanceProcedureChannel(guild, category.id, civicSetup ? CIVIC_PROCEDURE_TOPIC : GOVERNANCE_PROCEDURE_TOPIC));
   const legacyCourtChat = resourceId(state['courtChatChannelId']);
+  if (legacyCourtChat && (legacyCourtChat === records?.id || legacyCourtChat === procedure.id)) {
+    throw new Error('旧裁判チャンネルの設定を確認してください。');
+  }
   if (legacyCourtChat && legacyCourtChat !== court.id) {
     const legacy = await guild.channels.fetch(legacyCourtChat).catch(() => null);
     await retireLegacyCourtChat(legacy, guild.name);
   }
   state = { ...state, courtChatChannelId: court.id };
   await onProgress?.(state);
-  await syncAppealRoleOverwrites(guild, appealRole.id, court.id);
+  if(appealRole)await syncAppealRoleOverwrites(guild, appealRole.id, court.id);
   return {
-    appealRoleId: appealRole.id,
+    appealRoleId: appealRole?.id??'',
     judiciaryRoleId: judiciaryRole.id,
     categoryId: category.id,
     parliamentForumId: parliament.id,
     courtForumId: court.id,
     // DB互換用の旧column。公開裁判所Forumと同じIDを保存し、別channelは作らない。
     courtChatChannelId: court.id,
+    recordsChannelId: records?.id,
     procedureChannelId: procedure.id,
     legacyGuideChannelId: resourceId(resources['guideChannelId']),
     legacyGazetteChannelId: resourceId(resources['gazetteChannelId']),
@@ -629,10 +742,84 @@ function syncedTags(forum: ForumChannel, names: readonly string[]): GuildForumTa
   });
 }
 
+const deskSync = new Map<string, Promise<void>>();
+const deskName = '相談・提案';
+async function reconcileDesk(guild: Guild, forum: ForumChannel, limit: number): Promise<void> {
+  const bot = botMember(guild);
+  const saved = consultationDesk(guild.id,forum.id);
+  const content = [
+    '困りごとや提案をここに書いてください。AIが毎日確認し、必要な議題を立てます。',
+    `新しい相談は1人24時間に${limit}件まで。会話には「返信」を使ってください。返信は何度でもできます。`,
+    '違憲審査や上訴は裁判所で受け付けます。'
+  ].join('\n');
+  let thread;
+  if (saved) {
+    const found = await guild.channels.fetch(saved,{force:true,cache:false}).catch((error:unknown)=>{
+      if (errorCode(error) === 10003) return null;
+      throw error;
+    });
+    if (found) {
+      if (!found.isThread() || found.id !== saved || found.parentId !== forum.id || found.ownerId !== bot.id)
+        throw Error('議会の相談窓口を確認できません。');
+      thread = found;
+    }
+  }
+  if (!thread) {
+    // A crash may leave a sent starter without its SQLite binding.
+    const active = await forum.threads.fetchActive(false);
+    thread = [...active.threads.values()].find(t => t.parentId === forum.id && t.ownerId === bot.id && t.name === deskName);
+    if (!thread) {
+      thread = await forum.threads.create({name:deskName,autoArchiveDuration:ThreadAutoArchiveDuration.OneWeek,
+        message:{content,allowedMentions:{parse:[]}},reason:'議会の相談窓口'});
+    }
+    if (thread.parentId !== forum.id || thread.ownerId !== bot.id) throw Error('議会の相談窓口の作成を確認できません。');
+    saveConsultationDesk(guild.id,forum.id,thread.id);
+  }
+  if (thread.locked) throw Error('議会の相談窓口はロックされています。');
+  if (thread.archived) await thread.setArchived(false,'議会の相談窓口を再開');
+  if (!thread.flags?.has(ChannelFlags.Pinned)) await thread.pin('相談・提案の入口を固定');
+  const starter = await thread.fetchStarterMessage({force:true,cache:false});
+  if (!starter || starter.author.id !== bot.id) throw Error('議会の相談案内を確認できません。');
+  if (starter.content !== content) await starter.edit({content,allowedMentions:{parse:[]}});
+}
+
+function ensureDesk(guild: Guild, forum: ForumChannel, limit: number): Promise<void> {
+  const pending = deskSync.get(forum.id);
+  if (pending) return pending;
+  const work = reconcileDesk(guild,forum,limit).finally(()=>deskSync.delete(forum.id));
+  deskSync.set(forum.id, work);
+  return work;
+}
+
 export async function ensureGovernanceParliamentForum(guild: Guild, governance: GovernanceGuild): Promise<ForumChannel> {
-  const forum = await guild.channels.fetch(governance.parliament_forum_id).catch(() => null);
+  const forum = await guild.channels.fetch(governance.parliament_forum_id, {force:true,cache:false}).catch(() => null);
   if (!forum || forum.type !== ChannelType.GuildForum) throw new Error('議会Forumが見つかりません。');
-  if (forum.topic !== PARLIAMENT_TOPIC) await forum.setTopic(PARLIAMENT_TOPIC, '議会の説明を同期');
+  const active = governance.status === 'active' ? getActiveConstitution(guild.id) : null;
+  const civic = !active?.rules?.recovery && getCivicPolicy(active);
+  if (civic) {
+    const permissions = forum.permissionsFor(guild.roles.everyone);
+    if (!permissions?.has(PermissionFlagsBits.ViewChannel) || !permissions.has(PermissionFlagsBits.ReadMessageHistory)) {
+      throw new Error('非公開の議会は自動で公開できません。公開範囲を確認してください。');
+    }
+    if (forum.id !== governance.parliament_forum_id || forum.guildId !== guild.id ||
+      governance.guild_id !== guild.id || forum.id === governance.court_forum_id ||
+      (governance.category_id && forum.parentId !== governance.category_id)) throw Error('議会の設定を確認してください。');
+    const bot = botMember(guild);
+    if (!forum.permissionsFor(bot)?.has(PermissionFlagsBits.ManageThreads)) throw Error('Botに議題管理権限が必要です。');
+    // Keep the bot able to manage pinned topics even when @everyone is denied.
+    if (!forum.permissionOverwrites.cache.get(bot.id)?.allow.has(PermissionFlagsBits.ManageThreads)) {
+      await forum.permissionOverwrites.edit(bot.id, {ManageThreads:true,SendMessages:true,SendMessagesInThreads:true},
+        {reason:'議会の相談窓口と議題の管理'});
+    }
+    await ensureDesk(guild,forum,civic.proposalsPerDay);
+    const discussion = { SendMessages: false, SendMessagesInThreads: true, CreatePublicThreads: false,
+      CreatePrivateThreads: false, ManageThreads: false };
+    if (!permissionStateMatches(forum, guild.id, discussion)) {
+      await forum.permissionOverwrites.edit(guild.id, discussion, { reason: '議題の管理はBotに限定し、相談と返信を開放する' });
+    }
+  }
+  const topic = civic ? civicParliamentTopic(civic) : PARLIAMENT_TOPIC;
+  if (forum.topic !== topic) await forum.setTopic(topic, '議会の説明を同期');
   const tags = syncedTags(forum, PARLIAMENT_TAGS);
   if (JSON.stringify(forum.availableTags.map((tag) => tag.name)) !== JSON.stringify(PARLIAMENT_TAGS)) {
     await forum.setAvailableTags(tags, '議会の公開状態を簡潔に同期');
@@ -640,16 +827,64 @@ export async function ensureGovernanceParliamentForum(guild: Guild, governance: 
   return forum;
 }
 
+governanceDatabase.exec(`CREATE TABLE IF NOT EXISTS civic_court_desks (
+  guild_id TEXT PRIMARY KEY, forum_id TEXT NOT NULL, thread_id TEXT NOT NULL UNIQUE
+)`);
+
+export function courtDeskId(guildId: string, forumId: string) {
+  return governanceDatabase.prepare<[string,string],{thread_id:string}>(
+    'SELECT thread_id FROM civic_court_desks WHERE guild_id=? AND forum_id=?'
+  ).get(guildId,forumId)?.thread_id;
+}
+
+async function syncCourtDesk(guild: Guild, forum: ForumChannel) {
+  const bot = botMember(guild);
+  const name = '申立て';
+  const content = '法律や処分が憲法に反すると考えたら「違憲審査」を押してください。申立ての理由は公開されます。\n答弁・証拠提出・上訴は「自分の事件」から事件を開いてください。';
+  const components = [new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId('gov:challenge').setLabel('違憲審査').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId('gov:contest_list:0').setLabel('自分の事件').setStyle(ButtonStyle.Secondary)
+  )];
+  const saved = courtDeskId(guild.id,forum.id);
+  const existing = saved ? await guild.channels.fetch(saved,{force:true,cache:false}).catch((e:unknown)=>{
+    if (errorCode(e) === 10003) return null;
+    throw e;
+  }) : null;
+  if (existing && (!existing.isThread() || existing.parentId !== forum.id || existing.ownerId !== bot.id)) throw Error('裁判所の受付を確認できません。');
+  const thread = existing ?? [...(await forum.threads.fetchActive(false)).threads.values()].find(t =>
+    t.parentId === forum.id && t.ownerId === bot.id && t.name === name) ??
+    await forum.threads.create({name,autoArchiveDuration:ThreadAutoArchiveDuration.OneWeek,
+      message:{content,components,allowedMentions:{parse:[]}},reason:'裁判所の申立て窓口'});
+  if (!thread.isThread() || thread.parentId !== forum.id || thread.ownerId !== bot.id || thread.locked) throw Error('裁判所の受付を確認できません。');
+  if (thread.archived) await thread.setArchived(false,'裁判所の受付を再開');
+  const starter = await thread.fetchStarterMessage({force:true,cache:false});
+  if (!starter || starter.id !== thread.id || starter.author.id !== bot.id) throw Error('裁判所の受付投稿を確認できません。');
+  if (starter.content !== content || !starter.components.some(row=>JSON.stringify(row.toJSON()).includes('gov:challenge')))
+    await starter.edit({content,components,allowedMentions:{parse:[]}});
+  if (!thread.flags?.has(ChannelFlags.Pinned)) await thread.pin('裁判所の受付を固定');
+  if (saved !== thread.id) governanceDatabase.prepare('INSERT OR REPLACE INTO civic_court_desks VALUES(?,?,?)').run(guild.id,forum.id,thread.id);
+}
+
 export async function ensureGovernanceCourtForum(guild: Guild, governance: GovernanceGuild): Promise<ForumChannel> {
   const forum = await guild.channels.fetch(governance.court_forum_id).catch(() => null);
   if (!forum || forum.type !== ChannelType.GuildForum) throw new Error('裁判所Forumが見つかりません。');
-  if (forum.topic !== COURT_TOPIC) await forum.setTopic(COURT_TOPIC, '裁判所を公開審理へ同期');
+  const civic = getCivicPolicy(getActiveConstitution(guild.id));
+  const topic = civic ? CIVIC_COURT_TOPIC : COURT_TOPIC;
+  if (forum.topic !== topic) await forum.setTopic(topic, '裁判所を公開審理へ同期');
   const tags = syncedTags(forum, COURT_TAGS);
   if (JSON.stringify(forum.availableTags.map((tag) => tag.name)) !== JSON.stringify(COURT_TAGS)) {
     await forum.setAvailableTags(tags, '裁判所の公開状態を簡潔に同期');
   }
   await reconcileCourtForumPermissions(forum, guild);
-  await syncAppealRoleOverwrites(guild, governance.appeal_role_id, forum.id);
+  if (civic && governance.status === 'active') {
+    if (forum.guildId !== guild.id || governance.guild_id !== guild.id || forum.id === governance.parliament_forum_id) throw Error('裁判所の設定を確認してください。');
+    const work = deskSync.get(forum.id) ?? syncCourtDesk(guild,forum).finally(()=>deskSync.delete(forum.id));
+    deskSync.set(forum.id,work);
+    await work;
+  }
+  if (governance.appeal_role_id && !civic) {
+    await syncAppealRoleOverwrites(guild, governance.appeal_role_id, forum.id);
+  }
   return forum;
 }
 
@@ -812,13 +1047,13 @@ export function contestButtons(guildId: string, sanctionId: number, disabled = f
 
 const PROPOSAL_NEXT_ACTIONS: Record<string, string> = {
   agenda: 'この投稿で討論できます。次の国会が読みます。',
-  voting: '「手続」の案件カードから投票できます。',
+  voting: '案件のボタンから投票できます。',
   enacted: '成立しました。現行本文は法令集にあります。',
   rejected: '成立しませんでした。'
 };
 const PROPOSAL_HANDLER_NEXT_ACTIONS: Record<string, string> = {
   parliament_agenda: 'この投稿で討論できます。次の国会が読みます。',
-  public_vote: '「手続」の案件カードから投票できます。',
+  public_vote: '案件のボタンから投票できます。',
   terminal: '結論が確定しました。'
 };
 
@@ -834,6 +1069,20 @@ function proposalStarterContent(proposal: Proposal, nextAction = proposalNextAct
   const voting = proposalHandler(proposal) === 'public_vote';
   const deferrals = Number(proposal.deferrals ?? 0);
   const deadline = proposalDeadline(proposal);
+  const issue = getCivicIssue(proposal.id);
+  if (issue && issue.guild_id === proposal.guild_id) {
+    const live = voting && proposal.workflow_context.publicVote?.announced
+      && !proposal.workflow_context.publicVote.closed && Number(proposal.stage_ends_at) > Date.now();
+    const progress = [
+      `**状況**　${voting && !live ? '採決の準備・公示確認中' : proposalStateLabel(displayState, proposalHandler(proposal))}`,
+      live && governance?.procedure_channel_id
+        ? `[投票する](https://discord.com/channels/${proposal.guild_id}/${governance.procedure_channel_id})` : null
+    ].filter(Boolean).join('\n');
+    const hours = issue.opinion_until && issue.opened_at
+      ? (issue.opinion_until - issue.opened_at) / 3_600_000 : getCivicPolicy(getActiveConstitution(proposal.guild_id))?.discussionHours;
+    if (hours === undefined || !Number.isFinite(hours) || hours < 0) throw new Error('意見の法定期間が不明です。');
+    return civicDiscussionContent(issue, hours, issue.opinion_until, progress);
+  }
   return [
     `# ${proposal.title}`,
     '',
@@ -844,7 +1093,7 @@ function proposalStarterContent(proposal: Proposal, nextAction = proposalNextAct
     deadline ? `期限: ${deadline}` : null,
     `いま必要なこと: ${oneLine(nextAction)}`,
     voting && governance?.procedure_channel_id
-      ? `[手続で投票](https://discord.com/channels/${proposal.guild_id}/${governance.procedure_channel_id})`
+      ? `[投票する](https://discord.com/channels/${proposal.guild_id}/${governance.procedure_channel_id})`
       : null,
     '討論、国会の判断、結論はこの投稿にまとまります。'
   ].filter(Boolean).join('\n').slice(0, 2_000);
@@ -856,7 +1105,7 @@ const COURT_NEXT_ACTIONS: Record<string, string> = {
   contest_window: '被処分者は下のボタンから裁判所の審理を求められます。',
   defense: '当事者は下のボタンから回答します。',
   deliberation: '回答を締め切り、判断しています。',
-  approval: '特別有権者は「手続」の案件カードから承認します。',
+  approval: '特別有権者は案件のボタンから承認します。',
   appeal_window: '被申立人は下のボタンから上訴できます。',
   appeal: '上訴審の回答または判定を待っています。',
   execution: '確定した処分を処理しています。',
@@ -901,23 +1150,24 @@ function courtStarterContent(caseRecord: CaseRecord, nextAction = courtNextActio
     deadline ? `期限: <t:${Math.floor(deadline / 1000)}:F>` : null,
     `いま必要なこと: ${oneLine(nextAction)}`,
     caseRecord.status === 'approval' && governance?.procedure_channel_id
-      ? `[手続で執行承認](https://discord.com/channels/${caseRecord.guild_id}/${governance.procedure_channel_id})`
+      ? `[執行承認](https://discord.com/channels/${caseRecord.guild_id}/${governance.procedure_channel_id})`
       : null,
     '答弁、証拠、判断、上訴はこの投稿にまとまります。'
   ].filter(Boolean).join('\n').slice(0, 2_000);
 }
 
 // 公開ログから国会が自分で立てた議題。人間が立てたスレと同じ扱いで討論に開く。
-export async function createAgendaPost(guild: Guild, governance: GovernanceGuild, proposal: Proposal): Promise<{ threadId: string; messageId: string }> {
-  const forum = await guild.channels.fetch(governance.parliament_forum_id);
+export async function createAgendaPost(guild: Guild, governance: GovernanceGuild, proposal: Proposal,
+  announcement?: { title: string; content: string }): Promise<{ threadId: string; messageId: string }> {
+  const forum = await guild.channels.fetch(governance.parliament_forum_id, {force:true,cache:false});
   if (!hasThreadCreator(forum)) throw new Error('議会Forumが見つかりません。');
   const stageTag = tagId(forum, proposalStateLabel(proposal.status, 'parliament_agenda'));
   const thread = await forum.threads.create({
-    name: proposal.title.slice(0, 100),
+    name: (announcement?.title ?? proposal.title).slice(0, 100),
     appliedTags: stageTag ? [stageTag] : [],
     autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek,
     message: {
-      content: proposalStarterContent(proposal),
+      content: announcement?.content ?? proposalStarterContent(proposal),
       allowedMentions: { parse: [] }
     },
     reason: `${guild.name} governance agenda ${proposal.id}`
@@ -961,13 +1211,18 @@ export async function postProposalUpdate(
   return message;
 }
 
+function courtParent(governance: GovernanceGuild, _record: CaseRecord): string {
+  return governance.court_forum_id;
+}
+
 export async function createCourtCaseThread(
   guild: Guild,
   governance: GovernanceGuild,
   caseRecord: CaseRecord,
   { onPartial = null }: { onPartial?: ((patch: { public_thread_id: string }) => unknown) | null } = {}
 ): Promise<{ publicThreadId: string }> {
-  const forum = await guild.channels.fetch(governance.court_forum_id);
+  const parentId = courtParent(governance, caseRecord);
+  const forum = await guild.channels.fetch(parentId);
   if (!hasThreadCreator(forum)) throw new Error('裁判所Forumが見つかりません。');
   const answerTag = tagId(forum, courtPublicState(caseRecord));
   const publicThread = caseRecord.public_thread_id
@@ -983,7 +1238,8 @@ export async function createCourtCaseThread(
     },
     reason: `${guild.name} governance case ${caseRecord.id}`
   });
-  if (!publicThread) throw new Error('裁判所の事件投稿が見つかりません。');
+  if (!publicThread || (caseRecord.kind === 'constitutional' && isCivicCase(caseRecord) &&
+    (!publicThread.isThread() || publicThread.parentId !== parentId))) throw new Error('裁判所の事件投稿が見つかりません。');
   await onPartial?.({ public_thread_id: publicThread.id });
   return { publicThreadId: publicThread.id };
 }
@@ -992,7 +1248,7 @@ export async function postCourtUpdate(
   guild: Guild,
   caseRecord: CaseRecord,
   text: string,
-  { state = null, components = [], files = [] }: RecordUpdateOptions = {}
+  { state = null, components = [], files = [], notifyAccused = false }: RecordUpdateOptions = {}
 ): Promise<Message | null> {
   const thread = await fetchRecordChannel(guild, caseRecord.public_thread_id);
   if (!thread?.isThread?.()) return null;
@@ -1010,7 +1266,8 @@ export async function postCourtUpdate(
     content: text.slice(0, 2000),
     components: withoutDecisionRows(components, ['approve']),
     files,
-    allowedMentions: { parse: [] }
+    allowedMentions: notifyAccused && caseRecord.accused_id && isCivicCase(caseRecord)
+      ? { parse: [], users: [caseRecord.accused_id] } : { parse: [] }
   });
   if (caseClosed(caseRecord)) await closeRecordThread(thread);
   return message;
@@ -1018,6 +1275,9 @@ export async function postCourtUpdate(
 
 function proposalForumState(proposal: Proposal): string {
   if (proposal.workflow_status === 'queued') return '待機';
+  if (proposalHandler(proposal) === 'public_vote' && getCivicIssue(proposal.id)
+    && (!proposal.workflow_context.publicVote?.announced || proposal.workflow_context.publicVote.closed
+      || Number(proposal.stage_ends_at) <= Date.now())) return '議論中';
   return proposalStateLabel(proposal.status, proposalHandler(proposal));
 }
 
@@ -1066,7 +1326,11 @@ async function syncRecordThread(thread: AnyThreadChannel, { name, content, compo
     await starter.edit({ content, components, allowedMentions: { parse: [] } });
   }
   if (removeActions.length) await removeOldDecisionRows(thread, removeActions);
-  if (state) await setForumState(thread, state);
+  if (state === 'owner_restart') {
+    // The thread title and notice explain this administrative closure. A vote-result tag would be misleading.
+    const keep = thread.appliedTags.filter(id => !PARLIAMENT_TAGS.some(name => tagId(thread.parent,name) === id));
+    if (keep.length !== thread.appliedTags.length) await thread.setAppliedTags(keep, '制度変更による終了');
+  } else if (state) await setForumState(thread, state);
   if (closed) await closeRecordThread(thread);
   else if (wasArchived) await thread.setArchived(true, '公開表示の同期完了');
 }
@@ -1090,11 +1354,12 @@ export async function syncGovernanceRecordUi(guild: Guild, governance: Governanc
     const thread = await guild.channels.fetch(proposal.forum_thread_id).catch(() => null);
     if (!thread?.isThread?.() || thread.parentId !== governance.parliament_forum_id) continue;
     try {
+      const issue = getCivicIssue(proposal.id);
       await syncRecordThread(thread, {
-        name: proposal.title.slice(0, 100),
+        name: issue ? civicDiscussionName(issue) : proposal.title.slice(0, 100),
         content: proposalStarterContent(proposal),
         components: [],
-        state: proposalForumState(proposal),
+        state: issue?.conclusion === 'owner_restart' ? 'owner_restart' : proposalForumState(proposal),
         removeActions: ['vote'],
         closed: proposalClosed(proposal)
       });
@@ -1106,7 +1371,7 @@ export async function syncGovernanceRecordUi(guild: Guild, governance: Governanc
   for (const caseRecord of listCases(guild.id, { limit: 500 })) {
     if (!caseRecord.public_thread_id || caseRecord.summary.startsWith('[E2E:')) continue;
     const thread = await guild.channels.fetch(caseRecord.public_thread_id).catch(() => null);
-    if (!thread?.isThread?.() || thread.parentId !== governance.court_forum_id) continue;
+    if (!thread?.isThread?.() || thread.parentId !== courtParent(governance, caseRecord)) continue;
     try {
       await syncRecordThread(thread, {
         name: courtThreadName(caseRecord),
@@ -1128,7 +1393,7 @@ export async function syncGovernanceRecordUi(guild: Guild, governance: Governanc
 export function courtActionButtons(caseRecord: CaseRecord): ButtonRow[] {
   if (caseRecord.status === 'appeal_window') {
     return [new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:appeal`).setLabel('上訴する').setStyle(ButtonStyle.Primary)
+      new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:appeal`).setLabel(caseRecord.workflow_state==='final_window'?'上告する':'上訴する').setStyle(ButtonStyle.Primary)
     )];
   }
   // 警察の処分に不服がある間は、事件記録からも直接争えるようにする。
@@ -1146,7 +1411,9 @@ export function courtActionButtons(caseRecord: CaseRecord): ButtonRow[] {
     new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:answer`).setLabel('回答を書く').setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:evidence`).setLabel('証拠を出す').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:complete`).setLabel('回答完了').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:withdraw`).setLabel('取り下げる').setStyle(ButtonStyle.Danger)
+    ...(isCivicCase(caseRecord) && (caseRecord.status === 'defense' ? !getCaseSanction(caseRecord.id) : mandatoryReview(caseRecord.id)) ? [] : [
+      new ButtonBuilder().setCustomId(`gov:court:${caseRecord.id}:withdraw`).setLabel('取り下げる').setStyle(ButtonStyle.Danger)
+    ])
   )];
 }
 

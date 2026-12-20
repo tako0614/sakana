@@ -179,9 +179,48 @@ interface BudgetTotals {
 }
 
 function budgetTotals(row: BudgetRow): BudgetTotals {
-  return { calls:Number(row.calls) || 0,reported_usd:Number(row.reported_usd) || 0,
+  const totals = { calls:Number(row.calls) || 0,reported_usd:Number(row.reported_usd) || 0,
     estimated_usd:Number(row.estimated_usd) || 0,reserved_usd:Number(row.reserved_usd) || 0,
     unknown_calls:Number(row.unknown_calls) || 0 };
+  if (row.id !== v3CampaignId(row.guild_id)) return totals;
+
+  // Older V3 candidates keyed budgets by cap or model. Keep those entries
+  // intact for settlement and count them toward the candidate's lifetime cap.
+  const prefix = `${row.id}:`;
+  const previous = db.prepare<[string, string, string], BudgetTotals>(`SELECT
+    COALESCE(SUM(calls),0) AS calls, COALESCE(SUM(reported_usd),0) AS reported_usd,
+    COALESCE(SUM(estimated_usd),0) AS estimated_usd, COALESCE(SUM(reserved_usd),0) AS reserved_usd,
+    COALESCE(SUM(unknown_calls),0) AS unknown_calls
+    FROM ai_model_budgets WHERE guild_id=? AND id>=? AND id<?`).get(row.guild_id, prefix, `${row.id};`);
+  if (previous) for (const key of Object.keys(totals) as Array<keyof BudgetTotals>) totals[key] += previous[key];
+  return totals;
+}
+
+const v3CampaignId = (guildId: string): string => `memory-v3:${guildId}`;
+
+/** Set a candidate's cumulative V3 cap, including spend and reservations from older runs. */
+export function ensureV3CampaignBudget(guildId: string, maxCost: number): ModelBudgetStatus {
+  if (!/^\d+$/.test(guildId)) throw codedError('MODEL_BUDGET_INVALID', 'V3 requires a Discord guild ID');
+  return configureModelBudget({ id: v3CampaignId(guildId), guildId, limitUsd: maxCost });
+}
+
+/** Apply an operator-configured build cap while preserving the existing ledger. */
+export function configureModelBudget(input: ModelBudgetInput): ModelBudgetStatus {
+  ledger();
+  const { id, guildId, limitUsd } = budgetInput(input);
+  const result = db.prepare(`INSERT INTO ai_model_budgets
+    (id,guild_id,limit_usd,paused,pause_reason,created_at,updated_at,totals_version) VALUES(?,?,?,0,NULL,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET limit_usd=excluded.limit_usd,
+      paused=CASE WHEN ai_model_budgets.pause_reason='exhausted' THEN 0 ELSE ai_model_budgets.paused END,
+      pause_reason=CASE WHEN ai_model_budgets.pause_reason='exhausted' THEN NULL ELSE ai_model_budgets.pause_reason END,
+      updated_at=excluded.updated_at
+    WHERE ai_model_budgets.guild_id=excluded.guild_id AND
+      (ai_model_budgets.limit_usd<>excluded.limit_usd OR ai_model_budgets.pause_reason='exhausted')`);
+  const now = Date.now();
+  result.run(id, guildId, limitUsd, now, now, BUDGET_TOTALS_VERSION);
+  const status = modelBudgetStatus(id);
+  if (status.guildId !== guildId) throw codedError('MODEL_BUDGET_CONFLICT', 'Model budget belongs to a different guild', { budgetId: id, guildId });
+  return status;
 }
 
 export function ensureModelBudget(input: ModelBudgetInput): ModelBudgetStatus {
@@ -337,10 +376,12 @@ export interface ReserveModelCallInput {
   role?: string;
   runId?: string | null;
   budgetId?: string | null;
+  /** A caller that can wait for its in-flight calls to settle may retry admission. */
+  pauseOnLimit?: boolean;
 }
 
 export function reserveModelCall({ model, messages, tools, outputTokens, guildId = null, role = 'chat', runId = null,
-  budgetId = null }: ReserveModelCallInput, now = Date.now()): ModelReservation {
+  budgetId = null, pauseOnLimit = true }: ReserveModelCallInput, now = Date.now()): ModelReservation {
   ledger();
   if (budgetId !== null && (typeof budgetId !== 'string' || !budgetId.trim()))
     throw codedError('MODEL_BUDGET_INVALID', 'Model budget requires a nonempty id');
@@ -367,7 +408,9 @@ export function reserveModelCall({ model, messages, tools, outputTokens, guildId
       const committed = budgetTotals(budget);
       const charged = committed.reported_usd + committed.estimated_usd + committed.reserved_usd;
       if (charged+upper > budget.limit_usd) {
-        db.prepare<[number, string]>("UPDATE ai_model_budgets SET paused=1,pause_reason='exhausted',updated_at=? WHERE id=?").run(now,budgetId);
+        if (pauseOnLimit) {
+          db.prepare<[number, string]>("UPDATE ai_model_budgets SET paused=1,pause_reason='exhausted',updated_at=? WHERE id=?").run(now,budgetId);
+        }
         return { error:codedError('MODEL_BUDGET_EXHAUSTED', 'Model budget is exhausted', {
           budgetId,remainingUsd:Math.max(0,budget.limit_usd-charged)
         }) };
@@ -387,30 +430,33 @@ export function reserveModelCall({ model, messages, tools, outputTokens, guildId
 }
 /** data は provider の応答そのもの (途中で失敗したときは読めた分だけ、または無し)。 */
 export function finishModelCall(reservation: Pick<ModelReservation, 'id'>, data: unknown,
-  { noCharge = false, status }: { noCharge?: boolean; status?: string } = {}): void {
+  { noCharge = false, status, estimatedUsd, pauseOnLimit = true }:
+  { noCharge?: boolean; status?: string; estimatedUsd?: number; pauseOnLimit?: boolean } = {}): void {
   ledger();
   const response = isRecord(data) ? data : {};
   const reported = isRecord(response.usage) ? response.usage.cost : undefined;
-  // A token-derived estimate is not an OpenRouter bill. Keep unknown reservations.
+  // Keep reported charges and token-based estimates in separate ledger columns.
   const cost = noCharge ? 0 : typeof reported === 'number' && Number.isFinite(reported) && reported >= 0 ? reported : null;
+  const estimate = cost === null && typeof estimatedUsd === 'number' && Number.isFinite(estimatedUsd) && estimatedUsd >= 0
+    ? estimatedUsd : null;
   const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
   db.transaction(() => {
     const call = db.prepare<[string], { budget_id: string | null; status: string; reserved_usd: number }>('SELECT budget_id,status,reserved_usd FROM ai_model_calls WHERE id=?').get(reservation.id);
     if (!call || call.status !== 'pending') return;
-    const updated = db.prepare<[string, string | null, string | null, string | null, number | null, string]>(`UPDATE ai_model_calls SET status=?,provider=?,generation_id=?,usage=?,reported_usd=?
+    const updated = db.prepare<[string, string | null, string | null, string | null, number | null, number | null, string]>(`UPDATE ai_model_calls SET status=?,provider=?,generation_id=?,usage=?,reported_usd=?,estimated_usd=?
       WHERE id=? AND status='pending'`)
-      .run(status ?? (noCharge ? 'no_charge' : cost === null ? 'unknown' : 'reported'),text(response.provider),
-        text(response.id),response.usage ? JSON.stringify(response.usage) : null,cost,reservation.id);
+      .run(status ?? (noCharge ? 'no_charge' : cost !== null ? 'reported' : estimate !== null ? 'estimated' : 'unknown'),
+        text(response.provider),text(response.id),response.usage ? JSON.stringify(response.usage) : null,cost,estimate,reservation.id);
     if (!updated.changes) return;
     if (call.budget_id) {
-      if (cost !== null) db.prepare<[number, number, number, string]>(`UPDATE ai_model_budgets SET
-        reported_usd=reported_usd+?,reserved_usd=max(0,reserved_usd-?),
+      if (cost !== null || estimate !== null) db.prepare<[number, number, number, number, string]>(`UPDATE ai_model_budgets SET
+        reported_usd=reported_usd+?,estimated_usd=estimated_usd+?,reserved_usd=max(0,reserved_usd-?),
         unknown_calls=max(0,unknown_calls-1),updated_at=? WHERE id=?`)
-        .run(cost,call.reserved_usd,Date.now(),call.budget_id);
+        .run(cost ?? 0,estimate ?? 0,call.reserved_usd,Date.now(),call.budget_id);
       const budget = budgetRow(call.budget_id);
       const totals = budgetTotals(budget);
       const committed = totals.reported_usd+totals.estimated_usd+totals.reserved_usd;
-      if (committed > 0 && committed >= budget.limit_usd)
+      if (pauseOnLimit && committed > 0 && committed >= budget.limit_usd)
         db.prepare<[number, string]>("UPDATE ai_model_budgets SET paused=1,pause_reason='exhausted',updated_at=? WHERE id=?")
           .run(Date.now(),call.budget_id);
     }

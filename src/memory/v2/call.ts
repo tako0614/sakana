@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ensureModelBudget } from '../../ai/cost.js';
-import { requestModel, type MaxPrice, type ReasoningOptions } from '../../ai/provider.js';
+import { providerConfig, requestModel, type MaxPrice, type ReasoningOptions } from '../../ai/provider.js';
 import {
   StopRun, avoidProvider, avoidedProviders, forgetAvoidedProviders, parseModelJson, recordProvider, treeConfig
 } from '../build.js';
@@ -34,7 +34,7 @@ const deepseekPrefs = { quantizations: ['fp8'], order: ['DeepInfra'] } as const;
 export const v2Config = {
   /** S1 抽出: 読むだけなので安いモデルで。思考は軽く */
   extract: {
-    models: list(process.env.MEMORY_V2_EXTRACT_MODELS, 'z-ai/glm-5.3-flash,inclusionai/ling-3.0-flash'),
+    models: providerConfig.directOpenAI ? [providerConfig.model] : list(process.env.MEMORY_V2_EXTRACT_MODELS, 'z-ai/glm-5.3-flash,inclusionai/ling-3.0-flash'),
     reasoning: effort(process.env.MEMORY_V2_EXTRACT_REASONING, LOW),
     outputTokens: Number(process.env.MEMORY_V2_EXTRACT_TOKENS || 24000),
     temperature: 0.2,
@@ -42,7 +42,7 @@ export const v2Config = {
   } satisfies StageSpec,
   /** S2 検証: 抽出とは別のモデルが根拠に照らして判定する */
   verify: {
-    models: list(process.env.MEMORY_V2_VERIFY_MODELS, DEEPSEEK),
+    models: providerConfig.directOpenAI ? [providerConfig.model] : list(process.env.MEMORY_V2_VERIFY_MODELS, DEEPSEEK),
     reasoning: effort(process.env.MEMORY_V2_VERIFY_REASONING, MEDIUM),
     outputTokens: Number(process.env.MEMORY_V2_VERIFY_TOKENS || 24000),
     temperature: 0,
@@ -50,7 +50,7 @@ export const v2Config = {
   } satisfies StageSpec,
   /** S4〜S6 組み立て: 検証済みの主張から文章にする */
   compose: {
-    models: list(process.env.MEMORY_V2_COMPOSE_MODELS, DEEPSEEK),
+    models: providerConfig.directOpenAI ? [providerConfig.model] : list(process.env.MEMORY_V2_COMPOSE_MODELS, DEEPSEEK),
     // 書き直しの作業なので推論は要らない (切ると費用が約 4 割減る)。保存した出力は推論の設定ごとに別なので、途中で変えると書き直しになる
     reasoning: effort(process.env.MEMORY_V2_COMPOSE_REASONING ?? 'off', LOW),
     outputTokens: Number(process.env.MEMORY_V2_COMPOSE_TOKENS || 24000),

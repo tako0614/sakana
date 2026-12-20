@@ -1383,10 +1383,19 @@ await assert.rejects(
 );
 
 const { governanceCommands } = await import('../src/governance/commands.js');
-assert.deepEqual(governanceCommands.map((command) => command.data.name), ['governance'],
-  '公開統治slash commandは管理用governanceだけ');
-assert.equal(governanceCommands[0].data.toJSON().options?.length ?? 0, 0,
-  '/governanceは未導入なら確認画面、導入済みなら運営者だけの技術運用パネルを開く単一command');
+assert.deepEqual(governanceCommands.map((command) => command.data.name), ['governance', 'governance-civic', 'governance-extra', 'pardon'],
+  '公開統治コマンドは管理、制度導入、臨時国会、恩赦提案に限定する');
+const pardonOptions = governanceCommands.find(c=>c.data.name==='pardon').data.toJSON().options;
+assert.deepEqual(pardonOptions.map(o=>[o.name,o.required]),[['case',true],['reason',true]]);
+const setupOptions = governanceCommands[0].data.toJSON().options ?? [];
+assert.deepEqual(setupOptions.map((option) => option.name), ['vote_mode','observer_role'],
+  '/governanceの初回導入で通常法の採決方式と専用ロールを選べる');
+assert.ok(setupOptions.every((option) => !option.required), '運営画面を開くたびに方式を指定する必要はない');
+const civicOptions = governanceCommands[1].data.toJSON().options ?? [];
+assert.deepEqual(civicOptions.map((option) => option.name), ['vote_mode', 'observer_role'],
+  '導入案では従来の全体投票か専用observerロールを選ぶ');
+assert.equal(civicOptions[0].required, true);
+assert.equal(civicOptions[1].required ?? false, false);
 const { ChannelType, PermissionFlagsBits, PermissionsBitField } = await import('discord.js');
 const {
   appealRestrictedChannelAccessible,

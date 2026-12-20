@@ -99,10 +99,11 @@ def classify(reply):
 def load(path):
     blob = torch.load(path, map_location="cpu", weights_only=False)
     saved = blob["config"]
-    cfg = Config(
-        vocab_size=saved["vocab_size"], n_layers=saved["n_layers"], d_model=saved["d_model"],
-        n_heads=saved["n_heads"], context=saved["context"], dropout=0.0, attn_dropout=0.0,
-    )
+    cfg_values = {key: value for key, value in saved.items() if key in Config.__dataclass_fields__}
+    cfg_values.update(n_kv_heads=saved.get("n_kv_heads", 0), ffn_dim=saved.get("ffn_dim", 0),
+                      qk_norm=saved.get("qk_norm", False), ple=saved.get("ple", False),
+                      dropout=0.0, attn_dropout=0.0)
+    cfg = Config(**cfg_values)
     model = MicroLM(cfg)
     model.load_state_dict(blob["model"])
     model.eval()

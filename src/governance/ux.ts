@@ -10,7 +10,6 @@ import {
   TextInputStyle,
   UserSelectMenuBuilder,
   type Guild,
-  type GuildBasedChannel,
   type GuildMember,
   type InteractionReplyOptions,
   type Message,
@@ -18,10 +17,15 @@ import {
   type OverwriteType,
   type TextChannel
 } from 'discord.js';
+import { civicRoleWarnings } from './civic-personal.js';
+import { civicHourLabel } from './civic-display.js';
 import { governanceCategoryName, isGovernanceOperator, parseOperationalSetting, type OperationalSettingKey } from './config.js';
 import {
   createAdministrativeAct,
+  civicProposalPolicy,
+  civicRestrictionRoleReserved,
   getActiveConstitution,
+  getCase,
   getCaseSanction,
   getConstitution,
   getWorkflowInstance,
@@ -32,8 +36,10 @@ import {
   listActionFailures,
   listCaseApprovals,
   listCases,
+  listLaws, getLawPublication, getStatutePublication,
+  civicLawAtTime,
   listNotificationFailures,
-  listProposals,
+  listPendingProposals,
   listSanctions,
   proposalVoteSummary,
   retryFailedActions,
@@ -45,6 +51,7 @@ import {
 import {
   GOVERNANCE_PROCEDURE_NAME,
   GOVERNANCE_PROCEDURE_TOPIC,
+  CIVIC_PROCEDURE_TOPIC, RECORDS_TOPIC,
   componentCustomId,
   createGovernanceProcedureChannel,
   ensureGovernanceCourtForum,
@@ -54,6 +61,7 @@ import {
   governancePermissionReport,
   postAuthorityChange,
   publicMemberLabel,
+  requireCivicTextChannel,
   retireGovernanceCourtChat
 } from './discord.js';
 import {
@@ -74,10 +82,16 @@ import type {
 } from './types.js';
 import { setTrustedMember } from './service.js';
 import { policeProcedure } from './policy.js';
+import { getCivicPolicy } from './civic-policy.js';
+import { civicSentencingContext } from './civic-penalties.js';
+import { validateCivicPenalLaw, readCivicStatute, seriousSentence } from './civic-sentencing.js';
+import { maintainCivicJudgments } from './civic-justice.js';
 import { lawSiteLink } from './lawsite.js';
 import { humanAuthorityLabel } from './human-authority.js';
+import { legacyExecutionBlocked } from './execution-authority.js';
 import { manualExecutionDetail } from './manual-execution.js';
 import {
+  errorCode,
   errorMessage,
   isBoolean,
   isRecord,
@@ -117,7 +131,7 @@ function proposalHandler(proposal: Proposal): string | null {
 }
 
 function activeProposals(guildId: string, limit = 100): Proposal[] {
-  return listProposals(guildId, { limit }).filter((proposal) => proposalHandler(proposal) !== 'terminal');
+  return listPendingProposals(guildId).filter((proposal) => proposalHandler(proposal) !== 'terminal').slice(0, limit);
 }
 
 function activeCases(guildId: string, statuses: readonly string[], limit: number): CaseRecord[] {
@@ -222,7 +236,7 @@ function operationsComponents(governance: GovernanceGuild): ButtonRow[] {
       new ButtonBuilder().setCustomId('gov:admin:electorate').setLabel('特別有権者を設定').setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId('gov:admin:notifications').setLabel('通知上限').setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId('gov:admin:recovery').setLabel('診断・復旧').setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setLabel('公開手続を開く').setStyle(ButtonStyle.Link)
+      new ButtonBuilder().setLabel(governance.records_channel_id ? '投票を開く' : '公開手続を開く').setStyle(ButtonStyle.Link)
         .setURL(`https://discord.com/channels/${governance.guild_id}/${governance.procedure_channel_id}`)
     )
   ];
@@ -231,7 +245,8 @@ function operationsComponents(governance: GovernanceGuild): ButtonRow[] {
 export async function renderGovernanceOperationsPanel(guild: Guild, governance: GovernanceGuild): Promise<GovernancePanelPayload> {
   const constitution = getActiveConstitution(guild.id);
   const policy = constitution?.policy;
-  const permissions = governancePermissionReport(guild);
+  const civic = getCivicPolicy(constitution);
+  const permissions = governancePermissionReport(guild, Boolean(civic));
   const failures = listActionFailures(guild.id);
   const workflows = workflowFailures(governance);
   const counts = activeCounts(guild.id);
@@ -246,18 +261,23 @@ export async function renderGovernanceOperationsPanel(guild: Guild, governance: 
       '',
       'この画面は `/governance` を実行した運営者だけに表示されています。投票・承認などの統治手続は公開チャンネルで行います。',
       '',
-      `状態: **${stateLabel(governance)}** / 執行: **${enforcementLabel(governance)}**`,
+      `状態: **${stateLabel(governance)}** / 執行: **${enforcementLabel(governance)}${civic ? '・市民手続' : ''}**`,
       `憲法: v${constitution?.version ?? '?'} / 議題 ${counts.agenda}件 / 投票中 ${counts.voting}件 / 事件 ${counts.cases}件`,
       `Bot権限: ${permissions.ok ? 'OK' : `不足: ${permissions.missing.join('、')}`}`,
       `失敗した処理: ${failures.length + workflows.length}件`,
+      ...(civic ? [
+        civic.observerRoleId ? `通常法の採決は <@&${civic.observerRoleId}> の人が対象です。名簿は採決ごとに固定します。`
+          : '通常法の採決は全体投票です。特別有権者の拒否条件を適用します。',
+        '投票方式や専用ロールの変更は `/governance-civic` で提案できます。'
+      ] : []),
       `特別有権者: ${electorate}`,
-      `国会(${policy?.autonomous ? '法律で規定' : '憲法で規定'}): ${(policy?.legislation.sessionIntervalMilliseconds ?? 0) / 3_600_000}時間ごと / 1回 ${policy?.legislation.agendaLimit ?? '?'}議題${policy?.autonomous ? '' : ` / 継続審議 ${policy?.legislation.maximumDeferrals ?? '?'}回`} / 自律起案 ${policy?.legislation.logScan ? '有効' : '無効'}${governance.last_session_at ? ` / 前回 <t:${Math.floor(Number(governance.last_session_at) / 1000)}:R>` : ''}`,
+      `国会(${policy?.autonomous ? '法律で規定' : '憲法で規定'}): ${(policy?.legislation.sessionIntervalMilliseconds ?? 0) / 3_600_000}時間ごと / ${constitution?.rules?.$schema === 'sakana.legal-system/v2' && constitution.rules.parliament.openDiscussion ? '議題数の上限なし・同時採決は最大'+civic?.maxBallots+'案' : '1回 '+(policy?.legislation.agendaLimit ?? '?')+'議題'}${policy?.autonomous ? '' : ` / 継続審議 ${policy?.legislation.maximumDeferrals ?? '?'}回`} / 自律起案 ${policy?.legislation.logScan ? '有効' : '無効'}${governance.last_session_at ? ` / 前回 <t:${Math.floor(Number(governance.last_session_at) / 1000)}:R>` : ''}`,
       `AI受付: 一般 ${String(settingValue(guild.id, 'general_daily_calls'))}回/日 / ${electorateName} ${String(settingValue(guild.id, 'trusted_daily_calls'))}回/日`,
       `AI調査: 既定の遡り ${settingValue(guild.id, 'investigation_lookback_days')}日 / 最大事件 ${settingValue(guild.id, 'investigation_case_limit')}件`,
       `通知上限: 全体 ${String(settingValue(guild.id, 'notification_everyone_daily_limit'))}回 / ${electorateName} ${String(settingValue(guild.id, 'notification_trusted_daily_limit'))}回 / 当事者1人 ${String(settingValue(guild.id, 'notification_user_daily_limit'))}回（各24時間）`,
       `通知実績（24時間）: 送信 ${notificationStats.delivered} / 上限・権限で抑制 ${notificationStats.suppressed} / 失敗 ${notificationStats.failed}`,
       '',
-      `公開手続: <#${governance.procedure_channel_id}>`,
+      governance.records_channel_id ? `記録 <#${governance.records_channel_id}>　投票 <#${governance.procedure_channel_id}>` : `公開手続: <#${governance.procedure_channel_id}>`,
       'ここで変更できるのはBotの運用値だけです。統治の条件を変えるには、根拠となる憲法・法律の改正手続が必要です。'
     ].join('\n').slice(0, 1_900),
     components: operationsComponents(governance),
@@ -277,6 +297,16 @@ function procedureComponents(governance: GovernanceGuild, supportsImmediateRevie
   const link = (label: string, channelId: string) => new ButtonBuilder().setLabel(label).setStyle(ButtonStyle.Link)
     .setURL(`https://discord.com/channels/${governance.guild_id}/${channelId}`);
   const lawSite = lawSiteLink(governance.guild_id);
+  if (governance.records_channel_id) {
+    const pages = [link('法案・審議',governance.parliament_forum_id),link('裁判所',governance.court_forum_id),
+      governance.guild_id === '1255359848644608035' ? null : link('投票',governance.procedure_channel_id),
+      lawSite ? new ButtonBuilder().setLabel('法令集').setStyle(ButtonStyle.Link).setURL(lawSite) : null].filter(isPresent);
+    const records = [governance.parliament_thread_id ? link('国会記録',governance.parliament_thread_id) : null,
+      governance.enforcement_thread_id ? link('執行記録',governance.enforcement_thread_id) : null,
+      governance.operations_thread_id ? link('運営変更',governance.operations_thread_id) : null,
+      new ButtonBuilder().setCustomId('gov:contest_list:0').setLabel('自分の事件').setStyle(ButtonStyle.Secondary)].filter(isPresent);
+    return [new ActionRowBuilder<ButtonBuilder>().addComponents(...pages),new ActionRowBuilder<ButtonBuilder>().addComponents(...records)];
+  }
   const destinations = [
     link('議会', governance.parliament_forum_id),
     link('裁判所', governance.court_forum_id),
@@ -344,7 +374,7 @@ export function renderProposalVoteAction(guild: Guild, proposal: Proposal): Gove
     key: `vote:${proposal.id}`,
     notification,
     content: [
-      notification.mention,
+      ...(civicProposalPolicy(proposal)?.voteMode === 'all' ? [] : [notification.mention]),
       `**${safeLabel(proposal.title, 180)}**`,
       `対象: ${proposal.vote_scope === 'all' ? '全員' : '特別有権者'}${deadline(proposal.stage_ends_at)}`,
       `現在: 賛成 ${summary.yes} / 反対 ${summary.no} / 棄権 ${summary.abstain}`,
@@ -388,33 +418,38 @@ function manualRequestOf(sanction: Sanction) {
 }
 
 export function renderGovernanceActionCards(guild: Guild): GovernanceActionCard[] {
-  const proposals = activeProposals(guild.id, 100)
-    .filter((proposal) => proposalHandler(proposal) === 'public_vote' && proposal.forum_thread_id);
+  const proposals = listPendingProposals(guild.id)
+    .filter((proposal) => proposalHandler(proposal) === 'public_vote' && proposal.forum_thread_id
+      && !civicProposalPolicy(proposal));
   const approvals = activeCases(guild.id, ['approval'], 100)
-    .filter((caseRecord) => caseRecord.public_thread_id && getCaseSanction(caseRecord.id));
+    .filter((caseRecord) => caseRecord.public_thread_id && getCaseSanction(caseRecord.id) && !legacyExecutionBlocked(caseRecord));
   return [
     ...proposals.map((proposal) => renderProposalVoteAction(guild, proposal)),
     ...approvals.map((caseRecord) => renderCaseApprovalAction(guild, caseRecord)),
     ...listSanctions(guild.id, ['pending_manual_execution', 'pending_manual_reversal']).map((sanction): GovernanceActionCard => {
       const request = manualRequestOf(sanction);
       const execute = request.kind === 'execute';
-      const buttons = [new ButtonBuilder().setCustomId(`gov:manual:${sanction.id}:${request.key}-done`)
+      const record = getCase(sanction.case_id);
+      const blocked = execute && (!record || legacyExecutionBlocked(record));
+      const buttons = blocked ? [] : [new ButtonBuilder().setCustomId(`gov:manual:${sanction.id}:${request.key}-done`)
         .setLabel(execute ? '執行完了' : '取消への対応完了').setStyle(ButtonStyle.Success)];
-      if (!execute && !request.priorExecutionReported) buttons.push(new ButtonBuilder()
+      if ((!execute || blocked) && !request.priorExecutionReported) buttons.push(new ButtonBuilder()
         .setCustomId(`gov:manual:${sanction.id}:${request.key}-not_executed`).setLabel('未執行のまま取消').setStyle(ButtonStyle.Secondary));
       return { key: `manual:${sanction.id}`, content: [
-        `## C-${sanction.case_id} / ${execute ? '管理者の執行待ち' : '管理者の取消対応待ち'}`,
+        `## C-${sanction.case_id} / ${blocked ? '旧方式の執行停止' : execute ? '管理者の執行待ち' : '管理者の取消対応待ち'}`,
         `対象: ${publicMemberLabel(sanction.user_id)} / 処分: ${sanctionName(sanction)}`,
-        execute ? '管理者がDiscordで手動執行した後、「執行完了」を押してください。'
+        blocked ? '制度が変更されました。新たな処分は行わず、未執行の場合だけ取消を記録してください。'
+          : execute ? '管理者がDiscordで手動執行した後、「執行完了」を押してください。'
           : sanction.type === 'ban' ? '管理者がDiscordでBANを解除した後、対応完了を押してください。'
             : '管理者が取消を本人へ伝え、再参加を案内した後、対応完了を押してください。',
         'ボタンは管理者の完了報告を記録します。'
-      ].join('\n'), components: [new ActionRowBuilder<ButtonBuilder>().addComponents(buttons)], allowedMentions: { parse: [] } };
+      ].join('\n'), components: buttons.length ? [new ActionRowBuilder<ButtonBuilder>().addComponents(buttons)] : [], allowedMentions: { parse: [] } };
     })
   ];
 }
 
 function actionCardKey(message: Message): string | null {
+  if (message.content?.startsWith('[civic-all:')) return null;
   for (const row of message.components ?? []) {
     const components: unknown[] = isRecord(row) && Array.isArray(row['components']) ? row['components'] : [];
     for (const component of components) {
@@ -428,7 +463,7 @@ function actionCardKey(message: Message): string | null {
 export async function syncGovernanceActionCards(guild: Guild, channel: TextChannel): Promise<number> {
   const expected = renderGovernanceActionCards(guild);
   const activeKeys = new Set(expected.map((card) => card.key));
-  const recent = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+  const recent = await channel.messages.fetch({ limit: 100 });
   const existing = new Map<string, Message[]>();
   for (const message of recent?.values?.() ?? []) {
     if (message.author.id !== guild.client.user.id) continue;
@@ -472,22 +507,88 @@ export async function syncGovernanceActionCards(guild: Guild, channel: TextChann
   return expected.length;
 }
 
-export async function renderGovernanceProcedureHub(guild: Guild, governance: GovernanceGuild): Promise<GovernancePanelPayload> {
-  const supportsImmediateReview = Boolean(policeProcedure(getActiveConstitution(guild.id)?.policy));
+function studioLawIndex(guildId: string): string[] {
+  const now = Date.now();
+  const lines: string[] = [];
+  for (const law of listLaws(guildId, { activeOnly: true, limit: 10000 }).sort((a,b) => a.id - b.id)) {
+    if (!law.published_at || law.published_at > now || law.effective_at > now || (law.ended_at && law.ended_at <= now)) continue;
+    const publication = getStatutePublication(guildId, 'law', law.id);
+    if (publication?.content_hash !== law.content_hash) continue;
+    const title = law.title.replace(/[\[\]()<>*_`~@\n\r]/g, '').slice(0, 60);
+    // A promulgation receipt survives removal of the original Discord notice.
+    const web = getLawPublication(guildId, 'law', law.id);
+    const url = web
+      ? web.content_hash === law.content_hash && web.publication_status === '現行法'
+        ? lawSiteLink(guildId, law.id) : null
+      : 'https://discord.com/channels/' + guildId + '/' + publication.forum_thread_id + '/' + publication.forum_message_id;
+    const entry = url ? '・[' + title + '](<' + url + '>)' : '・' + title;
+    if (lines.join('\n').length + entry.length > 1550) {
+      lines.push('ほかの法令は法令集で確認できます。');
+      break;
+    }
+    lines.push(entry);
+  }
+  return lines.length ? ['', '### 現行法', ...lines] : [];
+}
 
-  const proposals = activeProposals(guild.id, 100);
-  const voting = proposals.filter((proposal) => proposalHandler(proposal) === 'public_vote');
-  const agenda = proposals.filter((proposal) => proposalHandler(proposal) === 'parliament_agenda');
-  const approvals = activeCases(guild.id, ['approval'], 20);
-  const policy = getActiveConstitution(guild.id)?.policy;
+export async function renderGovernanceProcedureHub(guild: Guild, governance: GovernanceGuild): Promise<GovernancePanelPayload> {
+  const constitution = getActiveConstitution(guild.id);
+  const civic = getCivicPolicy(constitution);
+  const supportsImmediateReview = Boolean(policeProcedure(constitution?.policy));
+
+  if (governance.records_channel_id) {
+    if (governance.guild_id === '1255359848644608035') {
+      const report = governance.judiciary_role_id ? `<@&${governance.judiciary_role_id}>` : '@通報';
+      return {
+        content: [
+          '# 記録',
+          `相談・提案　<#${governance.parliament_forum_id}>`,
+          `違反の通報　その場で ${report}。投稿を指定するには返信で。`,
+          `上訴・違憲審査　<#${governance.court_forum_id}>`,
+          ...studioLawIndex(guild.id),
+        ].join('\n'),
+        components: procedureComponents(governance, supportsImmediateReview),
+        allowedMentions: { parse: [] },
+      };
+    }
+    return {
+      content: ['# 記録', `法案の内容・意見交換は <#${governance.parliament_forum_id}>、採決は <#${governance.procedure_channel_id}> へ。`,
+        `違反を見たら、その場で ${governance.judiciary_role_id ? `<@&${governance.judiciary_role_id}>` : '@通報'}。投稿を指定するときは返信してください。`,
+        `上訴・違憲審査は <#${governance.court_forum_id}> へ。`].join('\n'),
+      components: procedureComponents(governance, supportsImmediateReview),
+      allowedMentions: { parse: [] }
+    };
+  }
+  if (civic) {
+    return {
+      content: [
+        `# ${guild.name} 手続`,
+        '**投票・承認**　下の案件から選んでください。',
+        civic.voteMode === 'observer'
+          ? `通常法は <@&${civic.observerRoleId}> のみ投票できます。反対が賛成を上回った場合だけ拒否されます。`
+          : '通常法は全体投票です。賛成率・定足数・特別有権者の拒否条件が適用されます。',
+        `**相談・提案**　<#${governance.parliament_forum_id}> へ。`,
+        `違反の通報は <@&${governance.judiciary_role_id}>、上訴・違憲審査は <#${governance.court_forum_id}> へ。`
+      ].join('\n'),
+      components: procedureComponents(governance, supportsImmediateReview),
+      allowedMentions: { parse: [] }
+    };
+  }
+
+  const proposals = listPendingProposals(guild.id);
+  const voting = proposals.filter((p) => proposalHandler(p) === 'public_vote' && (!civicProposalPolicy(p)
+    || (p.workflow_context.publicVote?.announced && !p.workflow_context.publicVote.closed)));
+  const agenda = proposals.filter((p) => !voting.includes(p));
+  const approvals = activeCases(guild.id, ['approval'], 20).filter((record) => !legacyExecutionBlocked(record));
+  const policy = constitution?.policy;
   const intervalMs = policy?.legislation.sessionIntervalMilliseconds ?? 0;
   const nextAt = governance.last_session_at ? Number(governance.last_session_at) + intervalMs : null;
   return {
     content: [
       `# ${guild.name} 手続`,
       '',
-      `法律にしたいことは <#${governance.parliament_forum_id}> へ投稿してください。違反の通報・上訴・違憲審査は <@&${governance.judiciary_role_id}> に自然文で話してください。`,
-      `国会は${Math.round(intervalMs / 3_600_000)}時間ごとに開き、議会の投稿と公開ログを議題として読みます。${nextAt ? `次の開会: <t:${Math.floor(nextAt / 1000)}:R>` : '次の開会: まもなく'}`,
+      `法律にしたいことは <#${governance.parliament_forum_id}> へ投稿してください。違反の通報は <@&${governance.judiciary_role_id}>、上訴・違憲審査は <#${governance.court_forum_id}> へ。`,
+      `国会は${Math.round(intervalMs / 3_600_000)}時間ごとに開きます。${nextAt ? `次回: <t:${Math.floor(nextAt / 1000)}:R>` : '次回: まもなく'}`,
       '投票と執行承認が始まると、この下に操作カードが出ます。',
       policy?.autonomous ? 'AIが調査・起草・審査・修正を進めます。人間の投票・承認が必要な段階と成立条件は、憲法と法律に従います。' : null,
       '',
@@ -498,14 +599,23 @@ export async function renderGovernanceProcedureHub(guild: Guild, governance: Gov
   };
 }
 
-async function fetchTrackedMessage(channel: TextChannel, id: string, prefix: string): Promise<Message | null> {
+async function fetchTrackedMessage(channel: TextChannel, id: string, prefixes: string[], split: boolean): Promise<Message | null> {
+  const matches = (message: Message) => message.author.id === channel.client.user.id
+    && prefixes.includes(message.content.split('\n', 1)[0] ?? '');
   if (id) {
-    const message = await channel.messages.fetch(id).catch(() => null);
-    // 別のアプリ (bot の作り直し前) が書いた投稿は、編集も操作の受け取りもできない。使わずに探し直す。
-    if (message && message.author.id === channel.client.user.id) return message;
+    const message = await channel.messages.fetch({ message: id, force: true }).catch((error: unknown) => {
+      if (errorCode(error) === 10008) return null; // Only Unknown Message proves deletion.
+      throw error;
+    });
+    if (message && message.author.id === channel.client.user.id) {
+      if (split && (message.channelId !== channel.id || message.guildId !== channel.guildId || message.id !== id || !matches(message))) {
+        throw new Error('記録の案内メッセージを確認してください。');
+      }
+      return message;
+    }
   }
-  const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
-  return recent?.find((message) => message.author.id === channel.client.user.id && message.content.startsWith(prefix)) ?? null;
+  const recent = await channel.messages.fetch({ limit: 50 });
+  return recent.find(message => matches(message) && (!split || (message.channelId === channel.id && message.guildId === channel.guildId))) ?? null;
 }
 
 export async function ensureGovernanceUx(
@@ -516,6 +626,27 @@ export async function ensureGovernanceUx(
   let current = governance;
   const category = current.category_id ? await guild.channels.fetch(current.category_id).catch(() => null) : null;
   if (!category || category.type !== ChannelType.GuildCategory) throw new Error('統治カテゴリが見つかりません。');
+  const split = !!current.records_channel_id;
+  const topic = split ? CIVIC_PROCEDURE_TOPIC : GOVERNANCE_PROCEDURE_TOPIC;
+  const name = split ? '投票' : GOVERNANCE_PROCEDURE_NAME;
+  let procedure: TextChannel;
+  let records: TextChannel;
+  if (current.records_channel_id) {
+    if (current.guild_id !== guild.id || category.guildId !== guild.id || category.id !== current.category_id
+      || !current.procedure_channel_id || current.records_channel_id === current.procedure_channel_id
+      || [current.records_channel_id, current.procedure_channel_id].includes(current.court_chat_channel_id)) {
+      throw new Error('記録と投票のチャンネル設定を確認してください。');
+    }
+    procedure = requireCivicTextChannel(guild, await guild.channels.fetch(current.procedure_channel_id, { force: true }),
+      current.procedure_channel_id, category.id, '投票');
+    records = requireCivicTextChannel(guild, await guild.channels.fetch(current.records_channel_id, { force: true }),
+      current.records_channel_id, category.id, '記録');
+    if (records.topic !== RECORDS_TOPIC) await records.setTopic(RECORDS_TOPIC, '記録チャンネルの説明を同期');
+  } else {
+    const existing = current.procedure_channel_id ? await guild.channels.fetch(current.procedure_channel_id).catch(() => null) : null;
+    procedure = existing?.type === ChannelType.GuildText ? existing : await createGovernanceProcedureChannel(guild, category.id, topic);
+    records = procedure;
+  }
   const oldCategoryName = `${guild.name}`.slice(0, 89) + ' Governance';
   if (category.name === oldCategoryName) await category.setName(governanceCategoryName(guild.name), '統治UXの既定名へ移行');
 
@@ -525,45 +656,42 @@ export async function ensureGovernanceUx(
     current = requireRow(updateGovernanceGuild(guild.id, { court_chat_channel_id: court.id }), 'governance guild');
   }
 
-  let procedure: GuildBasedChannel | null = current.procedure_channel_id
-    ? await guild.channels.fetch(current.procedure_channel_id).catch(() => null)
-    : null;
-  if (!procedure || procedure.type !== ChannelType.GuildText) {
-    procedure = await createGovernanceProcedureChannel(guild, category.id);
+  if (procedure.name !== name) {
+    await procedure.setName(name, '公開手続の名称を同期');
   }
-  if (procedure.name !== GOVERNANCE_PROCEDURE_NAME) {
-    await procedure.setName(GOVERNANCE_PROCEDURE_NAME, '公開手続の名称を同期');
-  }
-  if (procedure.topic !== GOVERNANCE_PROCEDURE_TOPIC) {
-    await procedure.setTopic(GOVERNANCE_PROCEDURE_TOPIC, '統治手続の説明を同期');
+  if (procedure.topic !== topic) {
+    await procedure.setTopic(topic, '統治手続の説明を同期');
   }
   const procedureOverwrites = governanceProcedureOverwrites(guild);
-  if (!requiredPermissionOverwritesMatch(procedure, procedureOverwrites)) {
+  if (!split && !requiredPermissionOverwritesMatch(procedure, procedureOverwrites)) {
     await reconcileRequiredPermissionOverwrites(procedure, procedureOverwrites, '手続を公開読み取り専用に同期');
   }
 
   const siblings = [...guild.channels.cache.values()]
     .flatMap((channel) => (channel.parentId === category.id && 'position' in channel ? [channel.position] : []));
   const firstPosition = Math.min(...siblings);
-  if (Number.isFinite(firstPosition) && procedure.position !== firstPosition) {
-    await procedure.setPosition(firstPosition, { reason: '手続をカテゴリ先頭へ移動' });
+  if (Number.isFinite(firstPosition) && records.position !== firstPosition) {
+    await records.setPosition(firstPosition, { reason: '記録をカテゴリ先頭へ移動' });
   }
 
   if (procedure.id !== current.procedure_channel_id) {
     current = requireRow(updateGovernanceGuild(guild.id, { procedure_channel_id: procedure.id }), 'governance guild');
   }
-  let procedureMessage = await fetchTrackedMessage(procedure, current.procedure_message_id, `# ${guild.name} 手続`);
-  if (!procedureMessage) {
-    procedureMessage = await fetchTrackedMessage(procedure, '', `# ${guild.name} 進行中`);
-  }
-  if (!procedureMessage) procedureMessage = await procedure.send(await renderGovernanceProcedureHub(guild, current));
+  let procedureMessage = await fetchTrackedMessage(records, current.procedure_message_id,
+    split ? ['# 記録'] : [`# ${guild.name} 手続`, `# ${guild.name} 進行中`], split);
+  if (!procedureMessage) procedureMessage = await records.send(await renderGovernanceProcedureHub(guild, current));
   if (procedureMessage.id !== current.procedure_message_id) {
     current = requireRow(updateGovernanceGuild(guild.id, { procedure_message_id: procedureMessage.id }), 'governance guild');
   }
-  await ensureGovernanceOperationsThread(guild, current, procedureMessage);
-  // 国会記録は開会時にも作られるが、案内から辿れるよう導入時に用意しておく。
-  await ensureGovernanceParliamentThread(guild, requireGovernanceGuild(guild.id), procedureMessage)
-    .catch((error: unknown) => console.error('国会記録スレを作れませんでした:', errorMessage(error)));
+  // In the studio, the first actual record creates its thread. Keep other setups eager.
+  const lazyRecords = split && guild.id === '1255359848644608035';
+  if (!lazyRecords || current.operations_thread_id) {
+    await ensureGovernanceOperationsThread(guild, current, procedureMessage);
+  }
+  if (!lazyRecords || current.parliament_thread_id) {
+    await ensureGovernanceParliamentThread(guild, requireGovernanceGuild(guild.id), procedureMessage)
+      .catch((error: unknown) => console.error('国会記録スレを作れませんでした:', errorMessage(error)));
+  }
   current = requireGovernanceGuild(guild.id);
   const dashboard = await renderGovernanceProcedureHub(guild, current);
   if (procedureMessage.content !== dashboard.content || !componentsMatch(procedureMessage, dashboard.components)) {
@@ -650,19 +778,39 @@ function electoratePanel(governance: GovernanceGuild): InteractionReplyOptions {
   };
 }
 
-function diagnostics(guild: Guild, governance: GovernanceGuild): { blockers: string[]; warnings: string[] } {
-  const permission = governancePermissionReport(guild);
+export function diagnostics(guild: Guild, governance: GovernanceGuild): { blockers: string[]; warnings: string[] } {
+  const constitution = getActiveConstitution(guild.id);
+  const civic = getCivicPolicy(constitution);
+  const permission = governancePermissionReport(guild, Boolean(civic));
   const failures = listActionFailures(guild.id);
   const workflows = workflowFailures(governance);
-  const constitution = getActiveConstitution(guild.id);
+  // Observer ballots do not ping everyone. Ordinary public notification requests remain permission-checked.
+  const requiredMissing = permission.missing.filter(name => !(name === 'MentionEveryone'
+    && guild.id === '1255359848644608035' && civic?.voteMode === 'observer'));
+  let civicBlocker: string | null = null;
+  let needsIndependentApproval=false;
+  if (civic && constitution) {
+    try {
+      const context=civicSentencingContext(governance,constitution.policy,civic);
+      const laws=listLaws(guild.id,{limit:10000}).filter(law=>law.provisions.offenses?.some(o=>o.civic!==undefined)
+        && civicLawAtTime(guild.id,law.id,Date.now()));
+      if(!laws.length) civicBlocker='正式公示済みの処分法がありません。記録のみを維持します。';
+      for(const law of laws) {
+        validateCivicPenalLaw(law,context);
+        if(law.provisions.offenses?.some(o=>readCivicStatute(o).options.some(s=>seriousSentence(s)&&s.approvals>0)))needsIndependentApproval=true;
+      }
+    } catch { civicBlocker='処分法とサーバーの機能別ロール登録を照合できません。'; }
+  }
   const blockers = [
+    ...civicRoleWarnings(guild.id),
+    civicBlocker,
     governance.status !== 'active' ? '統治機能が一時停止中です' : null,
     !constitution ? '有効な憲法がありません' : null,
-    !permission.ok ? `Bot権限不足: ${permission.missing.join('、')}` : null,
+    requiredMissing.length ? `Bot権限不足: ${requiredMissing.join('、')}` : null,
     failures.length > 0 ? `失敗したDiscord処理が${failures.length}件あります` : null,
     workflows.length > 0 ? `再試行中の統治手続きが${workflows.length}件あります` : null
   ].filter(isPresent);
-  const warnings = governance.trusted_role_id
+  const warnings = (civic && !needsIndependentApproval) || governance.trusted_role_id
     ? []
     : ['特別有権者が未設定のため、承認を必要とする重い刑は執行不能になります。'];
   return { blockers, warnings };
@@ -756,7 +904,18 @@ export async function handleGovernanceUxInteraction(interaction: GovernanceUxInt
   if (interaction.isRoleSelectMenu() && customId === 'gov:admin_role:set') {
     requireOwner(interaction, guild);
     const role = interaction.roles.first();
-    if (!role || role.managed || role.id === guild.id) throw new Error('選択したロールは使用できません。');
+    if (!role || role.managed || [guild.id,governance.appeal_role_id,governance.judiciary_role_id,governance.legislature_role_id].includes(role.id)) {
+      throw new Error('選択したロールは使用できません。');
+    }
+    const active=getActiveConstitution(guild.id);
+    const procedure=getCivicPolicy(active);
+    if(civicRestrictionRoleReserved(guild.id,role.id) || (active && procedure && civicSentencingContext(governance,active.policy,procedure).bindings.some(b=>b.profile.roleId===role.id))) {
+      throw new Error('制限用ロールを投票・承認用ロールとして利用できません。');
+    }
+    if (getCivicPolicy(getActiveConstitution(guild.id))?.observerRoleId === role.id
+      || listPendingProposals(guild.id).some((p) => civicProposalPolicy(p)?.observerRoleId === role.id)) {
+      throw new Error('observer専用ロールを特別有権者（trusted）に兼用できません。');
+    }
     const highest = guild.members.me?.roles.highest.position;
     if (highest === undefined || role.position >= highest) throw new Error('Botの最高ロールより下のロールを選んでください。');
     updateGovernanceGuild(guild.id, { trusted_role_id: role.id });
@@ -789,6 +948,7 @@ export async function handleGovernanceUxInteraction(interaction: GovernanceUxInt
   if (customId === 'gov:admin:toggle_state') {
     const next = governance.status === 'active' ? 'paused' : 'active';
     updateGovernanceGuild(guild.id, { status: next });
+    if(next==='paused')await maintainCivicJudgments(guild);
     createAdministrativeAct({ guildId: guild.id, kind: 'governance_status', actorId: interaction.user.id, summary: `統治機能を${next === 'active' ? '再開' : '一時停止'}`, detail: { before: governance.status, after: next } });
     await postAuthorityChange(guild, requireGovernanceGuild(guild.id), next === 'active' ? '統治機能を再開' : '統治機能を一時停止', `運営者: <@${interaction.user.id}>`);
     await interaction.reply({ content: next === 'active' ? '統治機能を再開しました。' : '新しい統治処理を一時停止しました。', flags: EPHEMERAL });
@@ -812,17 +972,20 @@ export async function handleGovernanceUxInteraction(interaction: GovernanceUxInt
     const { runParliamentSession } = await import('./parliament.js');
     const session = await runParliamentSession(guild, governance, Date.now(), { manual: true });
     const outcomes = session?.outcomes ?? [];
+    const civic = getCivicPolicy(getActiveConstitution(guild.id));
     const count = (decision: string) => outcomes.filter((entry) => entry.decision === decision).length;
     createAdministrativeAct({
       guildId: guild.id,
       kind: 'parliament_session',
       actorId: interaction.user.id,
-      summary: '国会を手動で開会',
+      summary: session ? '国会を手動で開会' : '国会の開会状況を確認',
       detail: { agendaCount: session?.agendaCount ?? 0 }
     });
     await interaction.editReply(session
       ? `国会を開きました。議題 ${session.agendaCount}件（立法 ${count('legislate')} / 継続審議 ${count('defer')} / 不採択 ${count('reject')} / 失敗 ${count('error')}）。`
-      : '有効な憲法がないため開会できません。');
+      : civic
+        ? `日次の議会は日本時間の${civicHourLabel(civic.hourJst)}以降に1回だけ開きます。すでに開会済みか、まだ開会できる時刻・状態ではありません。`
+        : '有効な憲法がないため開会できません。');
     await refreshDashboard(interaction, guild);
     return true;
   }
@@ -857,7 +1020,9 @@ export async function handleGovernanceUxInteraction(interaction: GovernanceUxInt
       report.blockers.length ? `開始できません:\n- ${report.blockers.join('\n- ')}` : '必須条件: OK',
       ...report.warnings.map((warning) => `注意: ${warning}`),
       '',
-      '実執行ではtimeout・各種制限をBotが反映します。ban・kickは必要な承認後に管理者が手動で行い、案件カードの「執行完了」で記録します。'
+      getCivicPolicy(getActiveConstitution(guild.id))
+        ? '確定した判決に基づく戒告・執行猶予と、法定の機能制限だけを扱います。役職は維持します。権限の競合、オーナー、Administratorなどで制限が効かない場合は未執行になります。'
+        : '実執行ではtimeout・各種制限をBotが反映します。ban・kickは必要な承認後に管理者が手動で行い、案件カードの「執行完了」で記録します。'
     ];
     await interaction.reply({
       content: lines.join('\n'),
@@ -876,6 +1041,7 @@ export async function handleGovernanceUxInteraction(interaction: GovernanceUxInt
   }
   if (customId === 'gov:admin:shadow_confirm') {
     updateGovernanceGuild(guild.id, { enforcement_mode: 'shadow' });
+    await maintainCivicJudgments(guild);
     createAdministrativeAct({ guildId: guild.id, kind: 'enforcement_mode', actorId: interaction.user.id, summary: '記録のみに変更', detail: { before: governance.enforcement_mode, after: 'shadow' } });
     await postAuthorityChange(guild, requireGovernanceGuild(guild.id), '実執行を停止', `運営者: <@${interaction.user.id}>`);
     await interaction.update({ content: '記録のみに戻しました。', components: [] });

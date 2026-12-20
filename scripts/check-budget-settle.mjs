@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 
 const { db } = await import('../src/archive/db.js');
-const { ensureModelBudget, finishModelCall, modelBudgetStatus, reserveModelCall, saveModelRates, setModelBudgetPaused, settleUnknownCalls } =
+const { configureModelBudget, ensureModelBudget, finishModelCall, modelBudgetStatus, reserveModelCall, saveModelRates, setModelBudgetPaused, settleUnknownCalls } =
   await import('../src/ai/cost.js');
 
 const now = Date.now();
@@ -65,5 +65,26 @@ setModelBudgetPaused('settle-a', true);
 settleUnknownCalls({ monthUsageUsd: 0.06, now });
 assert.equal(modelBudgetStatus('settle-a').paused, true, 'a manual pause is kept');
 assert.throws(() => settleUnknownCalls({ monthUsageUsd: -1, now }), /nonnegative/);
+
+// Concurrent admission can wait for an active hold without latching a budget pause.
+ensureModelBudget({ id: 'settle-concurrent', guildId: 'g', limitUsd: 0.3 });
+const singleFlight = () => reserveModelCall({ model: 'check/settle-model', messages: [], outputTokens: 100_000,
+  guildId: 'g', budgetId: 'settle-concurrent', pauseOnLimit: false });
+const active = singleFlight();
+assert.throws(singleFlight, error => error.code === 'MODEL_BUDGET_EXHAUSTED');
+assert.equal(modelBudgetStatus('settle-concurrent').paused, false);
+finishModelCall(active, { usage: { cost: 0.001 } }, { pauseOnLimit: false });
+assert.ok(singleFlight());
+
+const previous = modelBudgetStatus('settle-concurrent');
+const raised = configureModelBudget({ id: 'settle-concurrent', guildId: 'g', limitUsd: 0.5 });
+assert.equal(raised.limitUsd, 0.5);
+assert.equal(raised.reservedUsd, previous.reservedUsd);
+assert.equal(raised.spentUsd, previous.spentUsd);
+assert.equal(raised.calls, previous.calls);
+setModelBudgetPaused('settle-concurrent', true);
+assert.equal(configureModelBudget({ id: 'settle-concurrent', guildId: 'g', limitUsd: 0.6 }).pauseReason, 'manual');
+assert.throws(() => configureModelBudget({ id: 'settle-concurrent', guildId: 'another', limitUsd: 1 }),
+  error => error.code === 'MODEL_BUDGET_CONFLICT');
 
 console.log('budget settle ok (OpenRouter の今月の額との差を古い未確定の呼び出しに按分 / 予約を超えない / 走っている呼び出しは残す / 予約で止まった予算は再開・手で止めたものはそのまま)');
