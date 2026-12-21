@@ -126,7 +126,7 @@ export const DEFAULT_FULL_VERIFY_COMMAND: SandboxVerifyCommand = {
   cmd: 'bash',
   args: [
     '-lc',
-    'npx tsc -p tsconfig.json --noEmit && node --import ./node_modules/tsx/dist/loader.mjs host/boot.ts --health-check && node --import ./node_modules/tsx/dist/loader.mjs tests/check-constitution-and-watchdog.mjs',
+    './node_modules/.bin/tsc -p tsconfig.json --noEmit && node --import ./node_modules/tsx/dist/loader.mjs host/boot.ts --health-check && node --import ./node_modules/tsx/dist/loader.mjs tests/check-constitution-and-watchdog.mjs',
   ],
   timeoutMs: 180_000,
 };
