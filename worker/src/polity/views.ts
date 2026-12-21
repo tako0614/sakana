@@ -491,7 +491,7 @@ export function renderProposalDetailView(input: {
     severeHarmCount?: number;
   };
   const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
-  const loginUrl = `/auth/login?g=${encodeURIComponent(input.guildId)}&next=${encodeURIComponent(input.returnTo)}`;
+  const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
 
   const myEvalCard = input.session
     ? `<div class="surface surface-pad-sm">
@@ -632,7 +632,7 @@ export function renderContextView(input: {
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
-  const loginUrl = `/auth/login?g=${encodeURIComponent(input.guildId)}&next=${encodeURIComponent(input.returnTo)}`;
+  const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
 
   if (!input.session) {
     return `

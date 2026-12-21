@@ -15,6 +15,23 @@ const WIKI_OR_AUTH_PATH =
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    // Allow Polity OS login links (`/auth/login?g=<id>&next=/<id>...`) even when Memory Wiki is `off`.
+    if (url.pathname === '/auth/login') {
+      const g = url.searchParams.get('g') ?? '';
+      const next = url.searchParams.get('next') ?? '';
+      const isPolityNext =
+        /^\d{5,25}$/.test(g) &&
+        (next === `/${g}` || /^\/\d{5,25}\/(?:changes|context|chronicle|code|audit)(?:\/|$|\?)/.test(next));
+      if (isPolityNext) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `/${g}/login?next=${encodeURIComponent(next)}`,
+            'cache-control': 'no-store',
+          },
+        });
+      }
+    }
     if (WIKI_OR_AUTH_PATH.test(url.pathname)) {
       const wiki = await handleWiki(request, env);
       if (wiki) return wiki;

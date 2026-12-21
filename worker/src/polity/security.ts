@@ -11,6 +11,11 @@ export interface PolityEnv {
   readonly MEMORY_SESSION_SECRET?: string;
   readonly DEFAULT_GUILD_ID?: string;
   readonly MEMORY_GUILD_IDS?: string;
+  readonly MEMORY_GUILD_ID?: string;
+  readonly MEMORY_ACCESS?: string;
+  readonly MEMORY_SITE_ORIGIN?: string;
+  readonly DISCORD_CLIENT_ID?: string;
+  readonly DISCORD_CLIENT_SECRET?: string;
 }
 
 export const STRICT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -159,6 +164,16 @@ export function resolveDefaultGuildId(env: PolityEnv): string {
   const firstFromList = (env.MEMORY_GUILD_IDS ?? '').split(',')[0]?.trim() ?? '';
   if (/^\d{16,22}$/.test(firstFromList)) return firstFromList;
   return '1255359848644608035';
+}
+
+export function safePolityNext(next: string | null | undefined, guildId: string): string {
+  const value = String(next ?? '');
+  const inside = value === `/${guildId}` || value.startsWith(`/${guildId}/`);
+  return inside && /^\/(?![/\\])[^\u0000-\u001f\\]*$/.test(value) && value.length <= 300 ? value : `/${guildId}`;
+}
+
+export function clearSessionCookie(url: URL, guildId: string): string {
+  return `sk_session_${guildId}=; Max-Age=0; Path=/${guildId}; HttpOnly; SameSite=Lax${url.protocol === 'https:' ? '; Secure' : ''}`;
 }
 
 export interface MarkdownHeading {

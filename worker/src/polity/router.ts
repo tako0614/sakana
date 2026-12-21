@@ -1,6 +1,10 @@
+import { authConfigured, loginRedirect, siteOrigin } from '../wiki/auth.ts';
+import { memoryGuilds } from '../wiki/links.ts';
+import { accessFor } from '../wiki/router.ts';
 import { POLITY_CLIENT_JS } from './client.ts';
 import { renderPageShell, type ActiveTab, type KernelMeta } from './layout.ts';
 import {
+  clearSessionCookie,
   getAuthenticatedSession,
   htmlResponse,
   isHostApiAuthorized,
@@ -9,6 +13,7 @@ import {
   normalizeAllowedCodePath,
   redirectResponse,
   resolveDefaultGuildId,
+  safePolityNext,
   signWebAction,
   type PolityEnv,
 } from './security.ts';
@@ -330,6 +335,40 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     if (subPath.startsWith('/proposal/')) return redirectResponse(`/${guildId}/changes/${subPath.slice(10)}`, 302);
   }
 
+  // Polity Discord OAuth Login & Logout (independent of Memory Wiki on/off setting)
+  if (isRead && subPath === '/login') {
+    const allowedGuilds = memoryGuilds(env);
+    if (!allowedGuilds.includes(guildId) && guildId !== defaultGuildId) {
+      return jsonResponse({ error: 'unknown guild' }, 404);
+    }
+    const canonicalOrigin = siteOrigin(env, url);
+    if (canonicalOrigin !== url.origin) {
+      return redirectResponse(`${canonicalOrigin}${url.pathname}${url.search}`, 302);
+    }
+    if (!authConfigured(env)) {
+      return htmlResponse(
+        '<!doctype html><html lang="ja"><meta charset="utf-8"><title>ログイン未設定 — Sakana</title><body><h1>Discord ログイン設定が未完了です</h1><p>環境変数（DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / SESSION_SECRET）を確認してください。</p></body></html>',
+        503,
+      );
+    }
+    const nextPath = safePolityNext(url.searchParams.get('next'), guildId);
+    const loginUrl = new URL(url.toString());
+    loginUrl.searchParams.set('next', nextPath);
+    return loginRedirect(new Request(loginUrl.toString()), env, guildId);
+  }
+
+  if (subPath === '/logout' && (isRead || request.method === 'POST')) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: `/${guildId}`,
+        'set-cookie': clearSessionCookie(url, guildId),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    });
+  }
+
   // Public Audit Chain JSON API for client-side Web Crypto SHA-256 verification
   if (isRead && subPath === '/api/audit-chain') {
     const { results } = await env.LAWS.prepare(
@@ -356,7 +395,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   // Authenticated Human POST Actions (Same-Origin CSRF + Discord OAuth + HMAC-SHA256)
   if (request.method === 'POST' && subPath === '/context') {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
-    if (!session) return redirectResponse(`/auth/login?g=${encodeURIComponent(guildId)}&next=${encodeURIComponent(`/${guildId}/context`)}`);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/context`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
@@ -412,7 +451,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (request.method === 'POST' && voteMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     const proposalId = decodeURIComponent(voteMatch[1]!);
-    if (!session) return redirectResponse(`/auth/login?g=${encodeURIComponent(guildId)}&next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
@@ -463,7 +502,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (request.method === 'POST' && overrideMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     const proposalId = decodeURIComponent(overrideMatch[1]!);
-    if (!session) return redirectResponse(`/auth/login?g=${encodeURIComponent(guildId)}&next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
@@ -515,7 +554,11 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);
 
-  const { kernel, charter, modules, activeProposalCount } = await loadKernelAndLaws(env, guildId);
+  const [{ kernel, charter, modules, activeProposalCount }, wikiAccess] = await Promise.all([
+    loadKernelAndLaws(env, guildId),
+    accessFor(env, guildId),
+  ]);
+  const wikiEnabled = wikiAccess !== 'off';
   const page = (title: string, activeTab: ActiveTab, bodyHtml: string, status = 200) =>
     htmlResponse(
       renderPageShell({
@@ -527,6 +570,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         session,
         returnTo: url.pathname + url.search,
         activeProposalCount,
+        wikiEnabled,
       }),
       status,
     );

@@ -33,6 +33,7 @@ function createRealSqliteD1() {
   const db = new Database(':memory:');
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0009_polity_os.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0010_polity_native_console.sql'), 'utf8'));
+  db.exec(`CREATE TABLE IF NOT EXISTS memory_site_access (guild_id TEXT PRIMARY KEY, access TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);`);
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];
@@ -271,7 +272,12 @@ async function runSecurityAndMinimalConsoleTests() {
       SESSION_SECRET,
       DEFAULT_GUILD_ID: GUILD_ID,
       MEMORY_GUILD_IDS: GUILD_ID,
+      MEMORY_SITE_ORIGIN: 'https://sakana.takos.jp',
+      DISCORD_CLIENT_ID: '1561330177924141127',
+      DISCORD_CLIENT_SECRET: 'test-discord-client-secret',
     };
+    // Simulate production state where Memory Wiki is set to 'off': Polity Discord login MUST still work!
+    d1.db.prepare(`INSERT INTO memory_site_access (guild_id, access, updated_at, updated_by) VALUES (?, 'off', ?, NULL)`).run(GUILD_ID, Date.now());
 
     const localBridge = {
       isConfigured: () => true,
@@ -340,6 +346,23 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(auditHtml, /SHA-256 を検証/);
     const auditJson = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/audit-chain`), env)).json();
     assert.ok(auditJson.blocks.length >= 1);
+
+    // Discord OAuth Login works even when Memory Wiki is 'off', sets sk_state cookie on /auth and redirects to Discord OAuth2
+    const loginRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/login?next=${encodeURIComponent(`/${GUILD_ID}/context`)}`),
+      env,
+    );
+    assert.equal(loginRes.status, 302);
+    const authTarget = new URL(loginRes.headers.get('location') ?? '');
+    assert.equal(authTarget.origin, 'https://discord.com');
+    assert.equal(authTarget.pathname, '/oauth2/authorize');
+    assert.equal(authTarget.searchParams.get('redirect_uri'), 'https://sakana.takos.jp/auth/callback');
+    assert.match(loginRes.headers.get('set-cookie') ?? '', /sk_state=.*; Path=\/auth;/);
+
+    const logoutRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`), env);
+    assert.equal(logoutRes.status, 302);
+    assert.equal(logoutRes.headers.get('location'), `/${GUILD_ID}`);
+    assert.match(logoutRes.headers.get('set-cookie') ?? '', new RegExp(`sk_session_${GUILD_ID}=; Max-Age=0`));
 
     // Screen 3: 自分の枠 (`/<guildId>/context`) + CSRF 403 + Authenticated OAuth Save & Override
     const sessionToken = await signSession(

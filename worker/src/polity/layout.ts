@@ -18,6 +18,7 @@ export interface PageShellOptions {
   readonly session: Session | null;
   readonly returnTo: string;
   readonly activeProposalCount?: number;
+  readonly wikiEnabled?: boolean;
 }
 
 export function renderPageShell(opts: PageShellOptions): string {
@@ -39,7 +40,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     })
     .join('');
 
-  const loginUrl = `/auth/login?g=${encodeURIComponent(opts.guildId)}&next=${encodeURIComponent(opts.returnTo)}`;
+  const loginUrl = `/${encodeURIComponent(opts.guildId)}/login?next=${encodeURIComponent(opts.returnTo)}`;
   let authHtml = `<a class="login-btn" href="${esc(loginUrl)}">ログイン</a>`;
   if (opts.session) {
     const avatarUrl = opts.session.avatar
@@ -49,10 +50,12 @@ export function renderPageShell(opts: PageShellOptions): string {
     const avatarEl = avatarUrl
       ? `<img class="user-avatar" src="${esc(avatarUrl)}" alt="" width="22" height="22">`
       : `<span class="user-initial" aria-hidden="true">${esc(initial)}</span>`;
-    authHtml = `<a class="user-chip" href="${base}/context" title="Discord ID: ${esc(opts.session.uid)}">${avatarEl}<span>${esc(opts.session.name)}</span></a>`;
+    authHtml = `<a class="user-chip" href="${base}/context" title="Discord ID: ${esc(opts.session.uid)}">${avatarEl}<span>${esc(opts.session.name)}</span></a><a class="nav-ext" href="${base}/logout">ログアウト</a>`;
   }
 
   const commitShort = opts.kernel.activeCommit ? opts.kernel.activeCommit.slice(0, 7) : 'genesis';
+  const wikiTopHtml = opts.wikiEnabled ? `<a class="nav-ext" href="${base}/wiki">記憶Wiki</a>` : '';
+  const wikiFootHtml = opts.wikiEnabled ? `<a href="${base}/wiki">記憶Wiki</a>` : '';
 
   return `<!doctype html>
 <html lang="ja">
@@ -70,7 +73,7 @@ export function renderPageShell(opts: PageShellOptions): string {
       <a class="brand" href="${base}">Sakana</a>
       <nav class="nav" aria-label="メインナビゲーション">${navHtml}</nav>
       <div class="top-right">
-        <a class="nav-ext" href="${base}/wiki">記憶Wiki</a>
+        ${wikiTopHtml}
         ${authHtml}
       </div>
     </div>
@@ -85,7 +88,7 @@ export function renderPageShell(opts: PageShellOptions): string {
       <div class="footer-links">
         <a href="${base}/code">憲法・公開コード</a>
         <a href="${base}/audit">監査ログ</a>
-        <a href="${base}/wiki">記憶Wiki</a>
+        ${wikiFootHtml}
       </div>
       <div class="footer-right">
         <button type="button" id="theme-toggle" class="text-btn">ダーク表示</button>
