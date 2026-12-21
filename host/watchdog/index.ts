@@ -241,6 +241,45 @@ export class PolityWatchdog {
     return state;
   }
 
+  /**
+   * Privileged import of a candidate commit produced inside an unprivileged sandbox clone.
+   * ONLY ever writes into `refs/heads/proposals/<safeId>` — NEVER touches `main`, `HEAD`, or `polity-active`.
+   */
+  importProposalBundle(input: {
+    readonly proposalId: string;
+    readonly baseCommit: string;
+    readonly candidateCommit: string;
+    readonly bundleBase64: string;
+  }): { readonly ok: boolean; readonly branchName: string; readonly candidateCommit: string } {
+    const safeId = input.proposalId.replace(/[^a-zA-Z0-9._-]/g, '-');
+    if (!safeId) throw new Error('Invalid proposalId');
+    if (!/^[0-9a-f]{40}$/i.test(input.baseCommit) || !/^[0-9a-f]{40}$/i.test(input.candidateCommit)) {
+      throw new Error('Invalid commit SHA in importProposalBundle');
+    }
+    const rawBuf = Buffer.from(input.bundleBase64, 'base64');
+    if (rawBuf.length === 0 || rawBuf.length > 10 * 1024 * 1024) {
+      throw new Error(`Proposal bundle size out of bounds (${rawBuf.length} bytes)`);
+    }
+    const branchName = `proposals/${safeId}`;
+    const bundlePath = join(this.runtimeRootDir, `import-${safeId}-${Date.now()}.bundle`);
+    writeFileSync(bundlePath, rawBuf);
+    try {
+      runGit(this.repoDir, ['bundle', 'verify', bundlePath]);
+      runGit(this.repoDir, ['fetch', '--force', bundlePath, `HEAD:refs/heads/${branchName}`]);
+      const resolved = runGit(this.repoDir, ['rev-parse', `refs/heads/${branchName}`]);
+      if (resolved.toLowerCase() !== input.candidateCommit.toLowerCase()) {
+        throw new Error(`Imported bundle commit ${resolved} does not match expected ${input.candidateCommit}`);
+      }
+      execFileSync('git', ['merge-base', '--is-ancestor', input.baseCommit, resolved], {
+        cwd: this.repoDir,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      return { ok: true, branchName, candidateCommit: resolved };
+    } finally {
+      rmSync(bundlePath, { force: true });
+    }
+  }
+
   activateProposal(newCommit: string, evidence: GateEvidence): SlotActivationResult {
     const current = this.readState();
     if (!current) {

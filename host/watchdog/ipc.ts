@@ -12,6 +12,7 @@ export interface IpcRpcRequest {
     | 'ping'
     | 'seal_discord_action'
     | 'verify_web_action'
+    | 'import_proposal_bundle'
     | 'activate_proposal'
     | 'evaluate_post_veto';
   readonly payload: Record<string, unknown>;
@@ -191,6 +192,23 @@ export class WatchdogIpcServer {
           }
           this.storage.appendSignedHumanAction(finalAction);
           return { id, ok: true, result: finalAction };
+        }
+
+        case 'import_proposal_bundle': {
+          const proposalId = String(req.payload.proposalId ?? '');
+          const baseCommit = String(req.payload.baseCommit ?? '');
+          const candidateCommit = String(req.payload.candidateCommit ?? '');
+          const bundleBase64 = String(req.payload.bundleBase64 ?? '');
+          if (!proposalId || !baseCommit || !candidateCommit || !bundleBase64) {
+            return { id, ok: false, error: 'Missing required fields for import_proposal_bundle' };
+          }
+          const imported = this.watchdog.importProposalBundle({
+            proposalId,
+            baseCommit,
+            candidateCommit,
+            bundleBase64,
+          });
+          return { id, ok: true, result: imported };
         }
 
         case 'activate_proposal': {

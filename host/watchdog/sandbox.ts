@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -34,16 +36,35 @@ export interface SandboxPatchResult {
   readonly diffText: string;
   readonly testPassed: boolean;
   readonly testSummary: string;
+  readonly bundleBase64?: string;
   readonly error?: string;
 }
 
-function runGit(repoDir: string, args: readonly string[]): string {
+function createSafeGitEnv(worktreeParent: string): NodeJS.ProcessEnv {
+  const cfgPath = join(worktreeParent, 'safe-gitconfig');
+  if (!existsSync(cfgPath)) {
+    writeFileSync(cfgPath, '[safe]\n\tdirectory = *\n', 'utf8');
+  }
+  return { ...process.env, GIT_CONFIG_GLOBAL: cfgPath };
+}
+
+function runGit(repoDir: string, args: readonly string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync('git', args, {
     cwd: repoDir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 16 * 1024 * 1024,
+    ...(env ? { env } : {}),
   }).trim();
+}
+
+function isDirWritable(dirPath: string): boolean {
+  try {
+    accessSync(dirPath, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function assertSafeRelativePath(sandboxDir: string, relPath: string): { abs: string; normalizedRel: string } {
@@ -69,6 +90,7 @@ export class ProposalSandboxSession {
   readonly branchName: string;
   readonly sandboxDir: string;
   private readonly worktreeParent: string;
+  private readonly gitEnv: NodeJS.ProcessEnv;
   private closed = false;
   private dirtySinceLastVerify = true;
   private lastVerifyPassed = false;
@@ -82,13 +104,12 @@ export class ProposalSandboxSession {
     this.branchName = `proposals/${safeId}`;
     this.worktreeParent = mkdtempSync(join(tmpdir(), `polity-sandbox-${safeId}-`));
     this.sandboxDir = join(this.worktreeParent, 'wt');
+    this.gitEnv = createSafeGitEnv(this.worktreeParent);
 
-    try {
-      runGit(this.repoDir, ['branch', '-D', this.branchName]);
-    } catch {
-      // Branch did not exist yet.
-    }
-    runGit(this.repoDir, ['worktree', 'add', '-b', this.branchName, this.sandboxDir, this.baseCommit]);
+    // Read-only shared clone into user-owned /tmp so unprivileged `polity-runtime`
+    // NEVER requires write permission to root-owned repoDir/.git!
+    runGit(this.worktreeParent, ['clone', '--quiet', '--shared', '--no-checkout', this.repoDir, this.sandboxDir], this.gitEnv);
+    runGit(this.sandboxDir, ['checkout', '--quiet', '-b', this.branchName, this.baseCommit], this.gitEnv);
     this.attachNodeModules();
   }
 
@@ -255,8 +276,8 @@ export class ProposalSandboxSession {
         this.runVerify(options.verifyCommand);
       }
       this.detachNodeModules();
-      runGit(this.sandboxDir, ['add', '-A']);
-      const stagedNames = runGit(this.sandboxDir, ['diff', '--cached', '--name-only']);
+      runGit(this.sandboxDir, ['add', '-A'], this.gitEnv);
+      const stagedNames = runGit(this.sandboxDir, ['diff', '--cached', '--name-only'], this.gitEnv);
       if (!stagedNames) {
         return {
           ok: false,
@@ -271,7 +292,7 @@ export class ProposalSandboxSession {
         };
       }
       const changedFiles = stagedNames.split('\n').map((s) => s.trim()).filter(Boolean);
-      const diffText = runGit(this.sandboxDir, ['diff', '--cached', '--unified=3']);
+      const diffText = runGit(this.sandboxDir, ['diff', '--cached', '--unified=3'], this.gitEnv);
 
       execFileSync(
         'git',
@@ -284,9 +305,25 @@ export class ProposalSandboxSession {
           '-m',
           options.commitMessage,
         ],
-        { cwd: this.sandboxDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+        { cwd: this.sandboxDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: this.gitEnv },
       );
-      const candidateCommit = runGit(this.sandboxDir, ['rev-parse', 'HEAD']);
+      const candidateCommit = runGit(this.sandboxDir, ['rev-parse', 'HEAD'], this.gitEnv);
+
+      // Export a compact Git bundle so unprivileged polity-runtime can ship candidate commits
+      // to privileged root Watchdog over Unix-socket IPC without needing repo write access.
+      const bundlePath = join(this.worktreeParent, 'proposal.bundle');
+      runGit(this.sandboxDir, ['bundle', 'create', bundlePath, `${this.baseCommit}..HEAD`], this.gitEnv);
+      const bundleBase64 = readFileSync(bundlePath).toString('base64');
+
+      // When running same-user (e.g. direct Watchdog / local tests), also push the proposal ref directly.
+      const gitDir = join(this.repoDir, '.git');
+      if (isDirWritable(gitDir) && isDirWritable(join(gitDir, 'objects'))) {
+        try {
+          runGit(this.sandboxDir, ['push', '--force', this.repoDir, `HEAD:refs/heads/${this.branchName}`], this.gitEnv);
+        } catch {
+          // Non-fatal: privileged Watchdog IPC will import via bundleBase64.
+        }
+      }
 
       return {
         ok: this.lastVerifyPassed,
@@ -297,6 +334,7 @@ export class ProposalSandboxSession {
         diffText,
         testPassed: this.lastVerifyPassed,
         testSummary: this.lastVerifySummary,
+        bundleBase64,
       };
     } catch (error) {
       return {
@@ -316,14 +354,6 @@ export class ProposalSandboxSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    try {
-      execFileSync('git', ['worktree', 'remove', '--force', this.sandboxDir], {
-        cwd: this.repoDir,
-        stdio: 'ignore',
-      });
-    } catch {
-      // ignore
-    }
     rmSync(this.worktreeParent, { recursive: true, force: true });
   }
 }
@@ -376,7 +406,7 @@ export function createAndVerifyProposalPatch(options: {
 
 export function readFileAtCommit(repoDir: string, commit: string, relPath: string): string | null {
   try {
-    return execFileSync('git', ['show', `${commit}:${relPath}`], {
+    return execFileSync('git', ['-c', 'safe.directory=*', 'show', `${commit}:${relPath}`], {
       cwd: repoDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],

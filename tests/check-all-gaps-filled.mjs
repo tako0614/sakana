@@ -74,19 +74,26 @@ process.on('SIGTERM', () => process.exit(0));
       memoryDbPath: join(tmpDir, 'memory.sqlite'),
     });
 
-    // Seed multi-year archive messages across 4 chronological epochs + pre/post enactment window
+    // Seed multi-year archive messages using REAL production archive.sqlite schema (message_id, is_bot, channels.is_private)
     const arch = storage.getArchiveDb(false);
-    arch.exec(`CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT, author_id TEXT, author_bot INTEGER DEFAULT 0, content TEXT, created_at INTEGER, deleted INTEGER DEFAULT 0);`);
+    arch.exec(`
+      CREATE TABLE IF NOT EXISTS channels (channel_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, name TEXT DEFAULT '', is_private INTEGER NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER);
+      CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, author_id TEXT NOT NULL, is_bot INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+    `);
     const now = Date.now();
     const DAY = 24 * 60 * 60 * 1000;
+    arch.prepare(`INSERT INTO channels VALUES ('ch-private', ?, 'staff-only', 1, 1, ?)`).run(GUILD_ID, now);
+    arch.prepare(`INSERT INTO messages VALUES ('priv-1', ?, 'ch-private', 'u-staff', 0, '非公開チャンネルの秘密会話（絶対に漏れてはいけない）', ?, 0)`).run(GUILD_ID, now - DAY);
     for (let e = 0; e < 4; e++) {
       const baseTs = now - (400 - e * 100) * DAY;
+      arch.prepare(`INSERT INTO channels VALUES (?, ?, ?, 0, 6, ?)`).run(`ch-ep-${e}`, GUILD_ID, `ep-${e}`, baseTs + 5 * 3600_000);
       for (let i = 0; i < 6; i++) {
         arch
           .prepare(`INSERT INTO messages VALUES (?, ?, ?, ?, 0, ?, ?, 0)`)
           .run(`ep-${e}-${i}`, GUILD_ID, `ch-ep-${e}`, `u-${i}`, `時代${e}の議論メッセージ番号${i}（コミュニティ文化）`, baseTs + i * 3600_000);
       }
     }
+    arch.prepare(`INSERT INTO channels VALUES ('ch-general', ?, 'general', 0, 1, ?)`).run(GUILD_ID, now);
     // Enacted proposal 10 days ago with negative post-enactment feedback
     const enactedAt = now - 10 * DAY;
     storage.polityDb
@@ -304,9 +311,12 @@ process.on('SIGTERM', () => process.exit(0));
     const archiveApi = runtime.getService('society/archive');
     const atlas = archiveApi.getArchiveAtlas(GUILD_ID, now);
     assert.ok(atlas.totalMessages >= 25);
+    const recentPub = archiveApi.getRecentPublicMessages(GUILD_ID, { limit: 100, excludeBots: true });
+    assert.equal(recentPub.some((m) => m.id === 'priv-1'), false, 'Private channel messages must never leak into public archive API');
     const strata = archiveApi.sampleHistoricalStrata(GUILD_ID, { epochCount: 4, samplesPerEpoch: 10 });
     assert.equal(strata.length, 4);
     assert.ok(strata.every((s) => s.sampledMessages.length > 0));
+    assert.equal(strata.flatMap((s) => s.sampledMessages).some((m) => m.id === 'priv-1'), false, 'Private channel messages must never leak into historical strata');
 
     const chronicleApi = runtime.getService('organs/chronicle');
     const compiled = await chronicleApi.compileChronicleAndGaps(GUILD_ID);

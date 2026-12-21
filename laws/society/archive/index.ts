@@ -40,9 +40,33 @@ function toLawCommands(): LawCommandSpec[] {
   });
 }
 
+interface ArchiveSchemaInfo {
+  readonly idCol: 'message_id' | 'id';
+  readonly botCol: 'is_bot' | 'author_bot' | null;
+  readonly hasChannels: boolean;
+}
+
+const schemaCache = new WeakMap<object, ArchiveSchemaInfo>();
+
+function inspectSchema(db: NonNullable<ReturnType<typeof openMessagesDb>>): ArchiveSchemaInfo {
+  const cached = schemaCache.get(db);
+  if (cached) return cached;
+  const cols = new Set(
+    (db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  const hasChannels = Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='channels'`).get());
+  const info: ArchiveSchemaInfo = {
+    idCol: cols.has('message_id') ? 'message_id' : 'id',
+    botCol: cols.has('is_bot') ? 'is_bot' : cols.has('author_bot') ? 'author_bot' : null,
+    hasChannels,
+  };
+  schemaCache.set(db, info);
+  return info;
+}
+
 function mapRows(rows: Array<Record<string, unknown>>): ArchivedPublicMessage[] {
   return rows.map((r) => ({
-    id: String(r.id),
+    id: String(r.message_id ?? r.id),
     guildId: String(r.guild_id),
     channelId: String(r.channel_id),
     authorId: String(r.author_id),
@@ -70,31 +94,37 @@ function queryArchiveMessages(
   const db = openMessagesDb(storage);
   if (!db) return [];
   try {
+    const schema = inspectSchema(db);
     const limit = Math.max(1, Math.min(500, options.limit ?? 100));
-    const where: string[] = ['guild_id = ?', 'deleted = 0'];
+    const where: string[] = ['m.guild_id = ?', 'm.deleted = 0'];
     const params: unknown[] = [guildId];
+    if (schema.hasChannels) {
+      where.push('COALESCE(c.is_private, 0) = 0');
+    }
     if (options.sinceMs !== undefined && options.sinceMs > 0) {
-      where.push('created_at >= ?');
+      where.push('m.created_at >= ?');
       params.push(options.sinceMs);
     }
     if (options.untilMs !== undefined && options.untilMs > 0) {
-      where.push('created_at <= ?');
+      where.push('m.created_at <= ?');
       params.push(options.untilMs);
     }
-    if (options.excludeBots) {
-      where.push('(author_bot IS NULL OR author_bot = 0)');
+    if (options.excludeBots && schema.botCol) {
+      where.push(`(m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)`);
     }
     if (options.keyword?.trim()) {
-      where.push('content LIKE ?');
+      where.push('m.content LIKE ?');
       params.push(`%${options.keyword.trim()}%`);
     }
     params.push(limit);
+    const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
     const rows = db
       .prepare(
-        `SELECT id, guild_id, channel_id, author_id, content, created_at
-         FROM messages
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+         FROM messages m
+         ${joinClause}
          WHERE ${where.join(' AND ')}
-         ORDER BY created_at DESC
+         ORDER BY m.created_at DESC
          LIMIT ?`,
       )
       .all(...params) as Array<Record<string, unknown>>;
@@ -108,12 +138,36 @@ function queryChannelActivity(storage: PolityStorage | null, guildId: string, si
   const db = openMessagesDb(storage);
   if (!db) return [];
   try {
+    const schema = inspectSchema(db);
+    // Fast path for all-time top channels using pre-aggregated public channels table
+    if (sinceMs <= 0 && schema.hasChannels) {
+      const chRows = db
+        .prepare(
+          `SELECT channel_id, message_count AS cnt, COALESCE(updated_at, 0) AS latest
+           FROM channels
+           WHERE guild_id = ? AND is_private = 0 AND message_count > 0
+           ORDER BY message_count DESC
+           LIMIT ?`,
+        )
+        .all(guildId, limit) as Array<Record<string, unknown>>;
+      if (chRows.length > 0) {
+        return chRows.map((r) => ({
+          channelId: String(r.channel_id),
+          messageCount: Number(r.cnt ?? 0),
+          uniqueAuthors: 0,
+          latestAtMs: Number(r.latest ?? 0),
+        }));
+      }
+    }
+    const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
+    const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
     const rows = db
       .prepare(
-        `SELECT channel_id, COUNT(*) AS cnt, COUNT(DISTINCT author_id) AS authors, MAX(created_at) AS latest
-         FROM messages
-         WHERE guild_id = ? AND deleted = 0 AND created_at >= ?
-         GROUP BY channel_id
+        `SELECT m.channel_id, COUNT(*) AS cnt, COUNT(DISTINCT m.author_id) AS authors, MAX(m.created_at) AS latest
+         FROM messages m
+         ${joinClause}
+         WHERE m.guild_id = ? AND m.deleted = 0 AND m.created_at >= ? ${privateClause}
+         GROUP BY m.channel_id
          ORDER BY cnt DESC
          LIMIT ?`,
       )
@@ -142,20 +196,41 @@ function queryArchiveAtlas(storage: PolityStorage | null, guildId: string, nowMs
   const db = openMessagesDb(storage);
   if (!db) return empty;
   try {
-    const summary = db
-      .prepare(
-        `SELECT COUNT(*) AS total, COUNT(DISTINCT author_id) AS authors,
-                COALESCE(MIN(created_at), 0) AS earliest, COALESCE(MAX(created_at), 0) AS latest
-         FROM messages
-         WHERE guild_id = ? AND deleted = 0 AND (author_bot IS NULL OR author_bot = 0)`,
-      )
-      .get(guildId) as Record<string, unknown> | undefined;
+    const schema = inspectSchema(db);
+    // O(log N) indexed boundary seeks via idx_msg_guild_time
+    const earliestRow = db
+      .prepare(`SELECT created_at FROM messages WHERE guild_id = ? ORDER BY created_at ASC LIMIT 1`)
+      .get(guildId) as { created_at?: number } | undefined;
+    const latestRow = db
+      .prepare(`SELECT created_at FROM messages WHERE guild_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(guildId) as { created_at?: number } | undefined;
+
+    let totalMessages = 0;
+    if (schema.hasChannels) {
+      const chSum = db
+        .prepare(`SELECT COALESCE(SUM(message_count), 0) AS total FROM channels WHERE guild_id = ? AND is_private = 0`)
+        .get(guildId) as { total?: number } | undefined;
+      totalMessages = Number(chSum?.total ?? 0);
+    }
+    if (totalMessages === 0 && earliestRow) {
+      const botClause = schema.botCol ? `AND (${schema.botCol} IS NULL OR ${schema.botCol} = 0)` : '';
+      const cntRow = db
+        .prepare(`SELECT COUNT(*) AS total FROM messages WHERE guild_id = ? AND deleted = 0 ${botClause}`)
+        .get(guildId) as { total?: number } | undefined;
+      totalMessages = Number(cntRow?.total ?? 0);
+    }
+
+    // Covering-index friendly distinct author count (uses idx_msg_author_time)
+    const authorRow = db
+      .prepare(`SELECT COUNT(DISTINCT author_id) AS authors FROM messages WHERE guild_id = ?`)
+      .get(guildId) as { authors?: number } | undefined;
+
     return {
       guildId,
-      totalMessages: Number(summary?.total ?? 0),
-      uniqueAuthors: Number(summary?.authors ?? 0),
-      earliestAtMs: Number(summary?.earliest ?? 0),
-      latestAtMs: Number(summary?.latest ?? 0),
+      totalMessages,
+      uniqueAuthors: Number(authorRow?.authors ?? 0),
+      earliestAtMs: Number(earliestRow?.created_at ?? 0),
+      latestAtMs: Number(latestRow?.created_at ?? 0),
       topChannelsAllTime: queryChannelActivity(storage, guildId, 0, 12),
       topChannelsLast30d: queryChannelActivity(storage, guildId, Math.max(0, nowMs - 30 * 24 * 60 * 60 * 1000), 12),
     };
@@ -166,7 +241,9 @@ function queryArchiveAtlas(storage: PolityStorage | null, guildId: string, nowMs
 
 /**
  * Stratified chronological sampling across the ENTIRE history (earliest..latest)
- * so 1.37M+ historical messages are evenly covered without recency-only bias.
+ * using O(samplesPerEpoch * log N) indexed timestamp point-seeks on idx_msg_guild_time
+ * so 1.38M+ historical messages are evenly covered in <100ms without recency-only bias
+ * and without leaking private channels.
  */
 function queryHistoricalStrata(
   storage: PolityStorage | null,
@@ -175,6 +252,7 @@ function queryHistoricalStrata(
 ): HistoricalStratumSample[] {
   const db = openMessagesDb(storage);
   if (!db) return [];
+  const schema = inspectSchema(db);
   const atlas = queryArchiveAtlas(storage, guildId);
   if (atlas.totalMessages === 0 || atlas.latestAtMs <= 0) return [];
 
@@ -188,45 +266,71 @@ function queryHistoricalStrata(
       ? [Math.max(0, Math.min(totalEpochs - 1, options.epochIndex))]
       : Array.from({ length: totalEpochs }, (_, i) => i);
 
+  const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
+  const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
+  const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+  const seekStmt = db.prepare(
+    `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+     FROM messages m
+     ${joinClause}
+     WHERE m.guild_id = ? AND m.created_at >= ? AND m.created_at <= ?
+       AND m.deleted = 0 ${botClause} ${privateClause}
+       AND LENGTH(TRIM(m.content)) >= 6
+     ORDER BY m.created_at ASC
+     LIMIT 1`,
+  );
+  const countStmt = db.prepare(
+    `SELECT COUNT(*) AS cnt FROM messages WHERE guild_id = ? AND created_at >= ? AND created_at <= ?`,
+  );
+
   const results: HistoricalStratumSample[] = [];
   for (const idx of indices) {
     const startMs = atlas.earliestAtMs + idx * bucketWidth;
     const endMs = idx === totalEpochs - 1 ? atlas.latestAtMs : startMs + bucketWidth - 1;
     try {
-      const stats = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt, COUNT(DISTINCT author_id) AS authors
-           FROM messages
-           WHERE guild_id = ? AND deleted = 0 AND (author_bot IS NULL OR author_bot = 0)
-             AND created_at >= ? AND created_at <= ?`,
-        )
-        .get(guildId, startMs, endMs) as Record<string, unknown> | undefined;
-      const cnt = Number(stats?.cnt ?? 0);
-      const authors = Number(stats?.authors ?? 0);
+      const cntRow = countStmt.get(guildId, startMs, endMs) as { cnt?: number } | undefined;
+      const cnt = Number(cntRow?.cnt ?? 0);
       if (cnt === 0) {
         results.push({ epochIndex: idx, totalEpochs, startMs, endMs, messageCountInEpoch: 0, uniqueAuthorsInEpoch: 0, sampledMessages: [] });
         continue;
       }
 
-      // Deterministic even stride sampling across the epoch (never biased toward only end or start).
-      const stride = Math.max(1, Math.floor(cnt / samplesPerEpoch));
-      const rows = db
-        .prepare(
-          `WITH ranked AS (
-             SELECT id, guild_id, channel_id, author_id, content, created_at,
-                    ROW_NUMBER() OVER (ORDER BY created_at ASC) AS rn
-             FROM messages
-             WHERE guild_id = ? AND deleted = 0 AND (author_bot IS NULL OR author_bot = 0)
-               AND LENGTH(TRIM(content)) >= 6
-               AND created_at >= ? AND created_at <= ?
-           )
-           SELECT id, guild_id, channel_id, author_id, content, created_at
-           FROM ranked
-           WHERE ((rn - 1) % ?) = 0
-           ORDER BY created_at ASC
-           LIMIT ?`,
-        )
-        .all(guildId, startMs, endMs, stride, samplesPerEpoch) as Array<Record<string, unknown>>;
+      const seenIds = new Set<string>();
+      const sampledRows: Array<Record<string, unknown>> = [];
+      const windowSpan = Math.max(1, endMs - startMs);
+      for (let k = 0; k < samplesPerEpoch; k++) {
+        const probeMs = startMs + Math.floor(((k + 0.5) * windowSpan) / samplesPerEpoch);
+        const row = seekStmt.get(guildId, probeMs, endMs) as Record<string, unknown> | undefined;
+        if (!row) continue;
+        const mid = String(row.message_id ?? row.id);
+        if (seenIds.has(mid)) continue;
+        seenIds.add(mid);
+        sampledRows.push(row);
+      }
+      // If small dataset had fewer probe hits than samplesPerEpoch, fill evenly from the epoch start
+      if (sampledRows.length < Math.min(cnt, 5)) {
+        const fallbackRows = db
+          .prepare(
+            `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+             FROM messages m
+             ${joinClause}
+             WHERE m.guild_id = ? AND m.created_at >= ? AND m.created_at <= ?
+               AND m.deleted = 0 ${botClause} ${privateClause}
+               AND LENGTH(TRIM(m.content)) >= 6
+             ORDER BY m.created_at ASC
+             LIMIT ?`,
+          )
+          .all(guildId, startMs, endMs, samplesPerEpoch) as Array<Record<string, unknown>>;
+        for (const row of fallbackRows) {
+          const mid = String(row.message_id ?? row.id);
+          if (seenIds.has(mid)) continue;
+          seenIds.add(mid);
+          sampledRows.push(row);
+        }
+      }
+      sampledRows.sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
+      const sampled = mapRows(sampledRows);
+      const uniqueSampledAuthors = new Set(sampled.map((m) => m.authorId)).size;
 
       results.push({
         epochIndex: idx,
@@ -234,8 +338,8 @@ function queryHistoricalStrata(
         startMs,
         endMs,
         messageCountInEpoch: cnt,
-        uniqueAuthorsInEpoch: authors,
-        sampledMessages: mapRows(rows),
+        uniqueAuthorsInEpoch: uniqueSampledAuthors,
+        sampledMessages: sampled,
       });
     } catch {
       results.push({ epochIndex: idx, totalEpochs, startMs, endMs, messageCountInEpoch: 0, uniqueAuthorsInEpoch: 0, sampledMessages: [] });

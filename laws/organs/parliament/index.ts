@@ -288,6 +288,17 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
     });
 
     if (status === 'reviewed_approved') {
+      // Ship candidate commit bundle to privileged root Watchdog over Unix-socket IPC
+      // so unprivileged polity-runtime never needs write permission on the canonical Git repo.
+      const wd = ctxRef.host.watchdog as { call?: (op: string, payload: Record<string, unknown>) => Promise<unknown> } | null | undefined;
+      if (sandbox.bundleBase64 && sandbox.candidateCommit && typeof wd?.call === 'function') {
+        await wd.call('import_proposal_bundle', {
+          proposalId: input.proposalId,
+          baseCommit: input.baseCommit,
+          candidateCommit: sandbox.candidateCommit,
+          bundleBase64: sandbox.bundleBase64,
+        });
+      }
       const brake = ctxRef.services.get<HumanBrakeLawApi>('organs/human-brake');
       if (brake) {
         await brake.publishAndAdvanceProposal(input.proposalId);
