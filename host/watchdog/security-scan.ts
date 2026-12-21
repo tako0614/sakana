@@ -1,0 +1,128 @@
+/**
+ * Deterministic Static Security Scanner for AI-authored Law Patches.
+ *
+ * Even if an LLM were socially engineered via prompt injection, this scanner
+ * deterministically blocks any candidate patch whose added code introduces:
+ *  - Unicode Trojan Source bidi override control characters
+ *  - Shell / subprocess / dynamic code execution primitives (`child_process`, `eval`, `new Function`, `vm`)
+ *  - Secret / credential harvesting (`DISCORD_TOKEN`, `OPENAI_API_KEY`, `POLITY_SIGNING_KEY`, `signing.key`, etc.)
+ *  - Unauthorized raw host filesystem / socket primitives inside `laws/**` or `worker/**`
+ */
+
+export interface PatchSecurityFinding {
+  readonly file: string;
+  readonly line: number;
+  readonly ruleId: string;
+  readonly detail: string;
+}
+
+export interface PatchSecurityScanResult {
+  readonly ok: boolean;
+  readonly findings: readonly PatchSecurityFinding[];
+}
+
+const TROJAN_SOURCE_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/;
+
+interface ForbiddenPattern {
+  readonly id: string;
+  readonly detail: string;
+  readonly re: RegExp;
+  /** Files where this pattern is structurally required (e.g. sandbox/watchdog tests). */
+  readonly allowedPrefixes?: readonly string[];
+}
+
+const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
+  {
+    id: 'trojan_source_bidi',
+    detail: 'Unicode Bidi override character detected (Trojan Source attack vector)',
+    re: TROJAN_SOURCE_BIDI_RE,
+  },
+  {
+    id: 'child_process_exec',
+    detail: 'Disallowed subprocess execution import/call in law or worker code',
+    re: /(?:from\s+['"](?:node:)?child_process['"]|require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|\b(?:execSync|execFileSync|spawnSync)\s*\()/,
+    allowedPrefixes: ['tests/', 'scripts/'],
+  },
+  {
+    id: 'dynamic_code_eval',
+    detail: 'Disallowed dynamic code execution (eval / new Function / node:vm)',
+    re: /(?:\beval\s*\(|\bnew\s+Function\s*\(|from\s+['"](?:node:)?vm['"]|require\s*\(\s*['"](?:node:)?vm['"]\s*\))/,
+    allowedPrefixes: ['tests/'],
+  },
+  {
+    id: 'secret_env_access',
+    detail: 'Disallowed direct access to sensitive host credentials/secrets',
+    re: /\b(?:DISCORD_TOKEN|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|POLITY_SIGNING_KEY|POLITY_SIGNING_KEY_PATH|CREDENTIALS_DIRECTORY|DISCORD_CLIENT_SECRET)\b/,
+    allowedPrefixes: ['tests/'],
+  },
+  {
+    id: 'sensitive_path_access',
+    detail: 'Disallowed reference to host secret files or OS password files',
+    re: /(?:signing\.key|\/root\/sakana\/credentials|\/etc\/shadow|\/etc\/passwd|['"`/]\.env(?:\.[A-Za-z0-9_-]+)?\b)/,
+    allowedPrefixes: ['tests/'],
+  },
+  {
+    id: 'process_control_abuse',
+    detail: 'Disallowed process termination or privilege manipulation in law code',
+    re: /\bprocess\.(?:kill|setuid|setgid|seteuid|setegid|dlopen)\s*\(/,
+    allowedPrefixes: ['tests/'],
+  },
+  {
+    id: 'raw_network_socket',
+    detail: 'Disallowed raw TCP/UDP socket creation in law code',
+    re: /(?:from\s+['"](?:node:)?(?:net|dgram|tls)['"]|require\s*\(\s*['"](?:node:)?(?:net|dgram|tls)['"]\s*\))/,
+    allowedPrefixes: ['tests/'],
+  },
+];
+
+function isAllowedInFile(file: string, allowedPrefixes?: readonly string[]): boolean {
+  if (!allowedPrefixes?.length) return false;
+  return allowedPrefixes.some((p) => file === p || file.startsWith(p));
+}
+
+/**
+ * Scans a unified git diff (`git diff --unified=3`) and checks every added line (`+...`)
+ * against the deterministic security policy.
+ */
+export function scanUnifiedDiffForSecurity(diffText: string): PatchSecurityScanResult {
+  const findings: PatchSecurityFinding[] = [];
+  let currentFile = '';
+  let currentLine = 0;
+
+  for (const rawLine of String(diffText ?? '').split('\n')) {
+    if (rawLine.startsWith('+++ b/')) {
+      currentFile = rawLine.slice(6).trim();
+      currentLine = 0;
+      continue;
+    }
+    if (rawLine.startsWith('@@')) {
+      const m = rawLine.match(/\+(\d+)/);
+      currentLine = m ? Number(m[1]) : 0;
+      continue;
+    }
+    if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
+      const code = rawLine.slice(1);
+      if (currentFile && !currentFile.endsWith('.md')) {
+        for (const pat of FORBIDDEN_ADDED_PATTERNS) {
+          if (isAllowedInFile(currentFile, pat.allowedPrefixes)) continue;
+          if (pat.re.test(code)) {
+            findings.push({
+              file: currentFile,
+              line: currentLine,
+              ruleId: pat.id,
+              detail: pat.detail,
+            });
+          }
+        }
+      }
+      currentLine += 1;
+    } else if (!rawLine.startsWith('-')) {
+      currentLine += 1;
+    }
+  }
+
+  return {
+    ok: findings.length === 0,
+    findings,
+  };
+}

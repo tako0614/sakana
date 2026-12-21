@@ -90,7 +90,12 @@ export function classifyAmendmentTier(
   }
 
   for (const file of changedFiles) {
-    if (file.startsWith('laws/rules/') || file.endsWith('/api.ts') || file === 'laws/api.ts') {
+    if (
+      file.startsWith('laws/rules/') ||
+      file.startsWith('worker/') ||
+      file.endsWith('/api.ts') ||
+      file === 'laws/api.ts'
+    ) {
       return 'restricted';
     }
   }
@@ -158,6 +163,67 @@ export function verifyConstitutionalClosure(repoDir: string, commit: string): Co
     name: 'constitutional_closure',
     passed: true,
     detail: `Verified ${files.length} constitutional files (zero outward or external imports)`,
+  };
+}
+
+/**
+ * Self-contained deterministic static security gate executed by isolated H_old.
+ * Blocks Trojan Source Bidi chars, subprocess/eval backdoors, and credential exfiltration
+ * in added lines of candidate commits — even if an LLM were socially engineered by prompt injection.
+ */
+const CONSTITUTIONAL_SECURITY_PATTERNS: readonly { readonly id: string; readonly re: RegExp; readonly allowTests?: boolean }[] = [
+  { id: 'trojan_source_bidi', re: /[\u202A-\u202E\u2066-\u2069]/ },
+  { id: 'child_process_exec', re: /(?:from\s+['"](?:node:)?child_process['"]|require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|\b(?:execSync|execFileSync|spawnSync)\s*\()/, allowTests: true },
+  { id: 'dynamic_code_eval', re: /(?:\beval\s*\(|\bnew\s+Function\s*\(|from\s+['"](?:node:)?vm['"]|require\s*\(\s*['"](?:node:)?vm['"]\s*\))/, allowTests: true },
+  { id: 'secret_env_access', re: /\b(?:DISCORD_TOKEN|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|POLITY_SIGNING_KEY|POLITY_SIGNING_KEY_PATH|CREDENTIALS_DIRECTORY|DISCORD_CLIENT_SECRET)\b/, allowTests: true },
+  { id: 'sensitive_path_access', re: /(?:signing\.key|\/root\/sakana\/credentials|\/etc\/shadow|\/etc\/passwd|['"`/]\.env(?:\.[A-Za-z0-9_-]+)?\b)/, allowTests: true },
+  { id: 'process_control_abuse', re: /\bprocess\.(?:kill|setuid|setgid|seteuid|setegid|dlopen)\s*\(/, allowTests: true },
+  { id: 'raw_network_socket', re: /(?:from\s+['"](?:node:)?(?:net|dgram|tls)['"]|require\s*\(\s*['"](?:node:)?(?:net|dgram|tls)['"]\s*\))/, allowTests: true },
+];
+
+export function verifyPatchSecurityGate(repoDir: string, oldCommit: string, newCommit: string): ConstitutionalGateCheck {
+  let diff = '';
+  try {
+    diff = runGit(repoDir, ['diff', '--unified=0', `${oldCommit}..${newCommit}`]);
+  } catch (error) {
+    return {
+      name: 'patch_security_scan',
+      passed: false,
+      detail: `Failed to diff commits for security scan: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const hits: string[] = [];
+  let currentFile = '';
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice(6).trim();
+      continue;
+    }
+    if (!line.startsWith('+') || line.startsWith('+++')) continue;
+    if (!currentFile || currentFile.endsWith('.md')) continue;
+    // Allow constitution/amendment.ts itself (which legitimately uses child_process for git in gatekeeper)
+    // because any constitution/** change already requires Tier 3 explicit Observer majority approval.
+    if (currentFile === 'constitution/amendment.ts') continue;
+    const isTestFile = currentFile.startsWith('tests/') || currentFile.startsWith('scripts/');
+    const added = line.slice(1);
+    for (const pat of CONSTITUTIONAL_SECURITY_PATTERNS) {
+      if (pat.allowTests && isTestFile) continue;
+      if (pat.re.test(added)) {
+        hits.push(`${currentFile} [${pat.id}]`);
+      }
+    }
+  }
+  if (hits.length > 0) {
+    return {
+      name: 'patch_security_scan',
+      passed: false,
+      detail: `Static security violations blocked: ${hits.slice(0, 5).join(', ')}`,
+    };
+  }
+  return {
+    name: 'patch_security_scan',
+    passed: true,
+    detail: 'Static security scan passed (zero forbidden primitives, secret refs, or Trojan Source chars)',
   };
 }
 
@@ -302,6 +368,20 @@ export function evaluateGateRequest(
       approved: false,
       tier,
       reason: closureCheck.detail,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
+  const securityCheck = verifyPatchSecurityGate(request.repoDir, request.oldCommit, request.newCommit);
+  checks.push(securityCheck);
+  if (!securityCheck.passed) {
+    return {
+      approved: false,
+      tier,
+      reason: securityCheck.detail,
       changedFiles,
       tally,
       checks,

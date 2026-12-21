@@ -4,7 +4,19 @@ export interface WebPortalSyncApi {
   contextUrl(guildId: string): string | null;
   chronicleUrl(guildId: string): string | null;
   auditUrl(guildId: string): string | null;
+  rulesUrl(guildId: string): string | null;
+  codeUrl(guildId: string, relPath?: string): string | null;
   syncProposal(payload: Record<string, unknown>): Promise<boolean>;
+  syncProposalCitizenEvals(payload: {
+    readonly guildId: string;
+    readonly proposalId: string;
+    readonly entries: readonly {
+      readonly userId: string;
+      readonly score: number;
+      readonly reason: string;
+      readonly overriddenByHuman: boolean;
+    }[];
+  }): Promise<boolean>;
   syncChronicle(payload: Record<string, unknown>): Promise<boolean>;
   syncAuditBlock(payload: Record<string, unknown>): Promise<boolean>;
   syncCitizenContext(payload: Record<string, unknown>): Promise<boolean>;

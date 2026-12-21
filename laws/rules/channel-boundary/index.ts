@@ -1,6 +1,7 @@
 import type { Message } from 'discord.js';
-import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
+import type { LawExecutionContext, LawModule, RuleStatuteSpec, RuntimeEvent } from '../../../constitution/types.js';
 import type { CourtLawApi } from '../../organs/court/api.js';
+import type { RuleModuleApi } from '../core-civility/index.js';
 
 export const CHANNEL_BOUNDARY_CONFIG = {
   /** Channel IDs where sharing external Discord invites is explicitly permitted. */
@@ -19,20 +20,53 @@ export function containsExternalDiscordInvite(content: string): boolean {
   return INVITE_REGEX.test(content);
 }
 
-export function createChannelBoundaryRule(): LawModule {
+export const CHANNEL_BOUNDARY_RULE_SPEC: RuleStatuteSpec = {
+  ruleCode: 'R-04',
+  domain: 'rules/channel-boundary',
+  title: '宣伝・外部招待境界法',
+  summary: '宣伝許可チャンネル以外での連続的な外部Discordサーバー招待リンク投稿を決定論的に抑止し、チャンネルの秩序を保ちます。',
+  severity: 'low',
+  detectionMode: 'deterministic',
+  prohibitedBehaviors: [
+    `宣伝許可チャンネル以外で${CHANNEL_BOUNDARY_CONFIG.windowMs / 60_000}分間に${CHANNEL_BOUNDARY_CONFIG.maxInvitesInWindow + 1}回以上の外部Discord招待リンク連投`,
+  ],
+  protectedBoundaries: [
+    '会話の文脈に沿った単発（10分2回以内）のサーバー紹介や公式コミュニティ案内は許可されます',
+    'GitHub・技術ブログ・ドキュメント・自作アプリURLの共有は本ルールの制限対象外です',
+    '宣伝許可チャンネル内での招待リンク共有は制限されません',
+  ],
+  enforcementLadder: [
+    '1. 10分間の許容回数を超過した招待リンク投稿のみを削除',
+    '2. 本人へ非公開DMで通知（必要なら宣伝チャンネルを案内）',
+    '3. 文脈上必要な案内だった場合は非公開DM弁明で解除可能',
+  ],
+  liveParameters: {
+    maxInvitesInWindow: CHANNEL_BOUNDARY_CONFIG.maxInvitesInWindow,
+    windowMinutes: CHANNEL_BOUNDARY_CONFIG.windowMs / 60_000,
+    promoAllowedChannelsConfigured: CHANNEL_BOUNDARY_CONFIG.promoAllowedChannelIds.length,
+  },
+};
+
+export function createChannelBoundaryRule(): LawModule<RuleModuleApi> {
   const inviteHistory = new Map<string, number[]>();
+
+  const api: RuleModuleApi = {
+    getRuleSpec: () => CHANNEL_BOUNDARY_RULE_SPEC,
+  };
 
   return {
     manifest: {
       domain: 'rules/channel-boundary',
       category: 'rule',
-      title: '宣伝・外部招待境界法',
-      version: '1.0.0',
-      statuteSummary: '宣伝チャンネル以外での連続的な外部Discord招待リンク投稿を決定論的に抑止。',
+      title: CHANNEL_BOUNDARY_RULE_SPEC.title,
+      version: '2.0.0',
+      statuteSummary: CHANNEL_BOUNDARY_RULE_SPEC.summary,
       capabilities: ['discord.read', 'discord.moderate', 'db.polity.read', 'db.polity.write', 'audit.append'],
       dependsOn: ['organs/court'],
       eventTimeoutMs: 3_000,
+      ruleSpec: CHANNEL_BOUNDARY_RULE_SPEC,
     },
+    api,
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       if (event.type !== 'messageCreate') return;
       const snap = event.message as {

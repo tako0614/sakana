@@ -1,6 +1,4 @@
 {
-  // Worker の型検査用 (実行・配備は wrangler が esbuild で .ts を読む)。
-  // 法令集の既存コード (index.js / render.js) はまだ JS のまま。型検査は wiki/ だけにかける
   "compilerOptions": {
     "target": "ES2023",
     "lib": ["ES2023"],
@@ -22,5 +20,5 @@
     "noFallthroughCasesInSwitch": true,
     "useUnknownInCatchVariables": true
   },
-  "include": ["src/wiki/**/*.ts"]
+  "include": ["src/wiki/**/*.ts", "src/polity/**/*.ts"]
 }

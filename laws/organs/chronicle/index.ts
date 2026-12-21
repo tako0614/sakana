@@ -1,5 +1,6 @@
 import { INITIAL_CONSTITUTION } from '../../../constitution/charter.js';
 import type { LawExecutionContext, LawModule } from '../../../constitution/types.js';
+import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
 import type { ArchiveLawApi } from '../../society/archive/api.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
@@ -147,6 +148,14 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
 
       let summaryMd = `## 時代区分 ${nextIdx + 1}/${epochCount} (${startIso} 〜 ${endIso})\n- 発言数: ${sample.messageCountInEpoch}件 / 参加者: ${sample.uniqueAuthorsInEpoch}名`;
       if (ctxRef.host.canonicalAi) {
+        const wrappedExcerpt = wrapUntrustedData('ARCHIVE_EPOCH_LOGS', excerpt, 6000);
+        if (wrappedExcerpt.analysis.flagged) {
+          ctxRef.host.auditAppend?.({
+            eventType: 'prompt_injection_flagged',
+            guildId,
+            payload: { source: 'chronicle_epoch', patterns: wrappedExcerpt.analysis.matchedPatterns },
+          });
+        }
         const res = await ctxRef.host.canonicalAi({
           spec: INITIAL_CONSTITUTION.canonicalLawModel,
           strictCanonical: true,
@@ -157,12 +166,14 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
           messages: [
             {
               role: 'system',
-              content:
+              content: [
+                UNTRUSTED_DATA_SYSTEM_RULE,
                 'あなたは全ログ歴史編纂機関です。特定時代の公開ログ標本から、個人の生引用や個人情報を晒さずに、当時のコミュニティ文化・主要な出来事・技術話題・繰り返し起きた摩擦や要望を簡潔な日本語Markdown（800字以内）で記録してください。',
+              ].join('\n\n'),
             },
             {
               role: 'user',
-              content: `期間: ${startIso} 〜 ${endIso} (総発言 ${sample.messageCountInEpoch}件 / 参加者 ${sample.uniqueAuthorsInEpoch}名)\n標本ログ:\n${excerpt}`,
+              content: `期間: ${startIso} 〜 ${endIso} (総発言 ${sample.messageCountInEpoch}件 / 参加者 ${sample.uniqueAuthorsInEpoch}名)\n標本ログ:\n${wrappedExcerpt.block}`,
             },
           ],
         });
@@ -235,6 +246,21 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
         let evidenceSummary = `施行前ログ ${beforeMsgs.length}件 / 施行後ログ ${afterMsgs.length}件 / 施行後事件 ${caseCountAfter}件`;
 
         if (ctxRef.host.canonicalAi) {
+          const wrappedCtx = wrapUntrustedData(
+            'CITIZEN_CONTEXTS',
+            contexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 200)}`).join('\n') || '（なし）',
+            4500,
+          );
+          const wrappedBefore = wrapUntrustedData(
+            'LOGS_BEFORE',
+            beforeMsgs.slice(-25).map((m) => m.content.slice(0, 120)).join('\n') || '（なし）',
+            3200,
+          );
+          const wrappedAfter = wrapUntrustedData(
+            'LOGS_AFTER',
+            afterMsgs.slice(-25).map((m) => m.content.slice(0, 120)).join('\n') || '（なし）',
+            3200,
+          );
           const res = await ctxRef.host.canonicalAi({
             spec: INITIAL_CONSTITUTION.canonicalLawModel,
             jsonOnly: true,
@@ -246,8 +272,10 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
             messages: [
               {
                 role: 'system',
-                content:
+                content: [
+                  UNTRUSTED_DATA_SYSTEM_RULE,
                   'あなたは法の事後効果検証・サンセット審査機関です。施行前後の公開ログと現在の市民コンテキスト {C(u)} を比較し、その改正が望まれた方向へ寄与したか、副作用や形骸化がないかを検証し、JSON {"outcome": "effective"|"neutral"|"harmful_or_obsolete", "recommendSunset": boolean, "evidenceSummary": string} を返してください。',
+                ].join('\n\n'),
               },
               {
                 role: 'user',
@@ -255,9 +283,9 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
                   `対象改正: ${String(row.title)} (${proposalId}, tier=${String(row.tier)})`,
                   `要約: ${String(row.summary)}`,
                   `変更ファイル: ${changedFiles.join(', ')}`,
-                  `市民コンテキスト {C(u)}:\n${contexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 200)}`).join('\n') || '（なし）'}`,
-                  `施行前ログ(${beforeMsgs.length}件):\n${beforeMsgs.slice(-25).map((m) => m.content.slice(0, 120)).join('\n') || '（なし）'}`,
-                  `施行後ログ(${afterMsgs.length}件 / 事件${caseCountAfter}件):\n${afterMsgs.slice(-25).map((m) => m.content.slice(0, 120)).join('\n') || '（なし）'}`,
+                  `市民コンテキスト {C(u)}:\n${wrappedCtx.block}`,
+                  `施行前ログ(${beforeMsgs.length}件):\n${wrappedBefore.block}`,
+                  `施行後ログ(${afterMsgs.length}件 / 事件${caseCountAfter}件):\n${wrappedAfter.block}`,
                 ].join('\n\n'),
               },
             ],
@@ -358,6 +386,19 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
       let gaps: DirectionRealityGap[] = [];
 
       if (ctxRef.host.canonicalAi && (recentMsgs.length > 0 || contexts.length > 0 || epochDocs.length > 0)) {
+        const wrappedContexts = wrapUntrustedData('CITIZEN_CONTEXTS', contextDigest || '（未登録）', 8000);
+        const wrappedLogs = wrapUntrustedData('RECENT_PUBLIC_LOGS', logDigest || '（新着なし）', 9000);
+        if (wrappedContexts.analysis.flagged || wrappedLogs.analysis.flagged) {
+          ctxRef.host.auditAppend?.({
+            eventType: 'prompt_injection_flagged',
+            guildId,
+            payload: {
+              source: 'chronicle_compile',
+              contextPatterns: wrappedContexts.analysis.matchedPatterns,
+              logPatterns: wrappedLogs.analysis.matchedPatterns,
+            },
+          });
+        }
         const aiRes = await ctxRef.host.canonicalAi({
           spec: INITIAL_CONSTITUTION.canonicalLawModel,
           jsonOnly: true,
@@ -370,6 +411,7 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
             {
               role: 'system',
               content: [
+                UNTRUSTED_DATA_SYSTEM_RULE,
                 'あなたは全ログ歴史編纂機関です。',
                 '【方向性（目的）】＝全市民のコンテキスト枠 {C(u)}、',
                 '【現実（全期間歴史＋直近ログ）】＝全期間時代史(epoch)・トピック別資料(dossier)・全履歴統計・新着公開ログ、の全体を俯瞰照合してください。',
@@ -384,8 +426,8 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
                 `【既存白書】\n${whitepaperMd.slice(0, 1800)}`,
                 `【全期間時代史 (${epochDocs.length}区分)】\n${epochDigest || '（編纂前）'}`,
                 `【既存トピック別資料】\n${dossierDigest || '（なし）'}`,
-                `【全市民コンテキスト方向性 {C(u)} (${contexts.length}枠)】\n${contextDigest || '（未登録）'}`,
-                `【新着公開ログ (${recentMsgs.length}件)】\n${logDigest || '（新着なし）'}`,
+                `【全市民コンテキスト方向性 {C(u)} (${contexts.length}枠)】\n${wrappedContexts.block}`,
+                `【新着公開ログ (${recentMsgs.length}件)】\n${wrappedLogs.block}`,
               ].join('\n\n'),
             },
           ],

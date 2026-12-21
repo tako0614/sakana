@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { scanUnifiedDiffForSecurity } from './security-scan.js';
 
 export interface SandboxFileEdit {
   readonly path: string;
@@ -293,6 +294,26 @@ export class ProposalSandboxSession {
       }
       const changedFiles = stagedNames.split('\n').map((s) => s.trim()).filter(Boolean);
       const diffText = runGit(this.sandboxDir, ['diff', '--cached', '--unified=3'], this.gitEnv);
+
+      // Deterministic static security scan BEFORE committing candidate patch
+      const securityScan = scanUnifiedDiffForSecurity(diffText);
+      if (!securityScan.ok) {
+        const detail = securityScan.findings
+          .slice(0, 5)
+          .map((f) => `${f.file}:${f.line} [${f.ruleId}] ${f.detail}`)
+          .join('; ');
+        return {
+          ok: false,
+          branchName: this.branchName,
+          baseCommit: this.baseCommit,
+          candidateCommit: null,
+          changedFiles,
+          diffText,
+          testPassed: false,
+          testSummary: `Static security scan blocked patch: ${detail}`,
+          error: `Static security gate rejected patch: ${detail}`,
+        };
+      }
 
       execFileSync(
         'git',

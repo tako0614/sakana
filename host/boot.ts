@@ -1,12 +1,16 @@
 import 'dotenv/config';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
-import { INITIAL_CONSTITUTION, renderCharterMarkdown } from '../constitution/charter.js';
+import { CHARTER_ARTICLES, INITIAL_CONSTITUTION, renderCharterMarkdown } from '../constitution/charter.js';
 import { ConstitutionalRuntime, type MountedSubPolity } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
+import { listAllowedPublicLawFiles, registerLivePolityInspector } from '../src/agent/boundary.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
@@ -136,43 +140,165 @@ export async function syncWebPortalMetadata(options: {
   readonly guildId: string;
   readonly cloudflare: CloudflarePhysicsBridge;
   readonly runtime: ConstitutionalRuntime;
+  readonly storage?: PolityStorage | null;
   readonly discord?: DiscordPhysicsGateway | null;
   readonly observerRoleId?: string | null;
 }): Promise<void> {
   if (!options.cloudflare.isConfigured()) return;
   const now = Date.now();
+  const repoDir = options.runtime.host.repoDir;
+  const activeCommit = options.runtime.host.activeCommit;
+  const runtimeStatus = options.runtime.getStatus();
+
+  // 1. Charter & Constitutional Parameters
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
       key: 'charter',
       value: {
         version: INITIAL_CONSTITUTION.version,
+        activeCommit,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
+        maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
+        ordinaryPostVetoWindowMs: INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs,
+        restrictedPreVetoWindowMs: INITIAL_CONSTITUTION.restrictedPreVetoWindowMs,
+        constitutionalApprovalWindowMs: INITIAL_CONSTITUTION.constitutionalApprovalWindowMs,
+        constitutionalProtectedPaths: INITIAL_CONSTITUTION.constitutionalProtectedPaths,
+        articles: CHARTER_ARTICLES,
         markdown: renderCharterMarkdown(),
       },
       updatedAtMs: now,
     })
     .catch(() => {});
 
+  // 2. Active Law Modules, Dependency Graph, Rule Specs & LAW.md Summaries
+  const manifests = options.runtime.listManifests();
+  const trippedSet = new Set(runtimeStatus.trippedDomains.map((t) => t.domain));
+  const modulesPayload = manifests.map((m) => {
+    const lawMdPath = join(repoDir, 'laws', m.domain, 'LAW.md');
+    const lawMd = existsSync(lawMdPath) ? readFileSync(lawMdPath, 'utf8').slice(0, 6000) : '';
+    return {
+      domain: m.domain,
+      category: m.category,
+      title: m.title,
+      version: m.version,
+      tier: classifyAmendmentTier([`laws/${m.domain}/index.ts`], INITIAL_CONSTITUTION),
+      statuteSummary: m.statuteSummary,
+      capabilities: m.capabilities,
+      dependsOn: m.dependsOn ?? [],
+      schedules: (m.schedules ?? []).map((s) => ({ id: s.id, intervalMs: s.intervalMs })),
+      health: trippedSet.has(m.domain) ? 'tripped' : 'healthy',
+      ruleSpec: m.ruleSpec ?? null,
+      lawMd,
+    };
+  });
+
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
       key: 'laws',
       value: {
-        activeCommit: options.runtime.host.activeCommit,
-        modules: options.runtime.listManifests().map((m) => ({
-          domain: m.domain,
-          category: m.category,
-          title: m.title,
-          version: m.version,
-          statuteSummary: m.statuteSummary,
-          capabilities: m.capabilities,
-        })),
+        activeCommit,
+        commandNames: runtimeStatus.commandNames,
+        modules: modulesPayload,
       },
       updatedAtMs: now,
     })
     .catch(() => {});
 
+  // 3. 2B Public Codebase Snapshot (`constitution/**` and `laws/**` ONLY — NEVER `host/**` or `src/**`)
+  try {
+    const allowedFiles = listAllowedPublicLawFiles(repoDir);
+    const filesPayload = allowedFiles.map((relPath) => {
+      const content = readFileSync(join(repoDir, relPath), 'utf8');
+      return {
+        path: relPath,
+        tier: classifyAmendmentTier([relPath], INITIAL_CONSTITUTION),
+        sha256: createHash('sha256').update(content).digest('hex'),
+        sizeBytes: Buffer.byteLength(content, 'utf8'),
+        content,
+      };
+    });
+    await options.cloudflare
+      .pushJson('/api/polity/code-snapshot', {
+        guildId: options.guildId,
+        commitSha: activeCommit,
+        files: filesPayload,
+        updatedAtMs: now,
+      })
+      .catch(() => {});
+  } catch {
+    // Non-fatal if repoDir unavailable in minimal test harness.
+  }
+
+  // 4. Anonymized Live Runtime Telemetry (Case counts, Context stats, AI Spend Ledger, Sub-Polities)
+  const storage = (options.storage ?? options.runtime.host.storage) as PolityStorage | null | undefined;
+  if (storage?.polityDb) {
+    try {
+      const caseStats = storage.polityDb
+        .prepare(`SELECT rule_id AS ruleId, status, COUNT(*) AS count FROM law_cases WHERE guild_id = ? GROUP BY rule_id, status`)
+        .all(options.guildId);
+      const contextStats = storage.polityDb
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS humanCount,
+             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS autoDraftCount,
+             SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedUnknownCount
+           FROM citizen_contexts WHERE guild_id = ?`,
+        )
+        .get(options.guildId) as Record<string, unknown> | undefined;
+      const aiLedger = storage.polityDb
+        .prepare(
+          `SELECT role, provider, model, COUNT(*) AS calls,
+                  SUM(prompt_tokens) AS promptTokens, SUM(completion_tokens) AS completionTokens,
+                  ROUND(SUM(estimated_usd), 6) AS estimatedUsd
+           FROM ai_usage_ledger
+           WHERE guild_id = ? OR guild_id IS NULL
+           GROUP BY role, provider, model
+           ORDER BY calls DESC LIMIT 20`,
+        )
+        .all(options.guildId);
+      const subPolities = storage.polityDb
+        .prepare(
+          `SELECT sub_polity_id AS subPolityId, title, scope_channel_ids_json AS scopeChannelsJson,
+                  granted_capabilities_json AS capabilitiesJson, status, created_at_ms AS createdAtMs
+           FROM sub_polities WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 30`,
+        )
+        .all(options.guildId) as Array<Record<string, unknown>>;
+
+      await options.cloudflare
+        .pushJson('/api/polity/meta', {
+          guildId: options.guildId,
+          key: 'telemetry',
+          value: {
+            activeCommit,
+            loadedDomains: runtimeStatus.loadedDomains.length,
+            trippedDomains: runtimeStatus.trippedDomains,
+            caseStats,
+            contextStats: {
+              humanCount: Number(contextStats?.humanCount ?? 0),
+              autoDraftCount: Number(contextStats?.autoDraftCount ?? 0),
+              deletedUnknownCount: Number(contextStats?.deletedUnknownCount ?? 0),
+            },
+            aiLedger,
+            subPolities: subPolities.map((s) => ({
+              subPolityId: String(s.subPolityId),
+              title: String(s.title),
+              scopeChannelIds: JSON.parse(String(s.scopeChannelsJson || '[]')),
+              grantedCapabilities: JSON.parse(String(s.capabilitiesJson || '[]')),
+              status: String(s.status),
+              createdAtMs: Number(s.createdAtMs ?? 0),
+            })),
+          },
+          updatedAtMs: now,
+        })
+        .catch(() => {});
+    } catch {
+      // Non-fatal telemetry sync error.
+    }
+  }
+
+  // 5. Observer Roster Sync
   const obsRoleId = options.observerRoleId?.trim();
   if (obsRoleId && options.discord?.client?.isReady()) {
     const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
@@ -270,6 +396,18 @@ export function createHostPolityStack(options: {
   });
   runtimeRef = runtime;
 
+  // Bind live read-only inspector so Vexちゃん's `governance` tool directly reads
+  // active manifests, live RuleStatuteSpecs, and 2B code files (`constitution/**`, `laws/**`).
+  registerLivePolityInspector({
+    repoDir,
+    activeCommit: host.activeCommit,
+    listManifests: () => runtime.listManifests(),
+    getHealthStatus: () => {
+      const s = runtime.getStatus();
+      return { loadedDomains: s.loadedDomains, trippedDomains: s.trippedDomains.map((t) => t.domain) };
+    },
+  });
+
   return { runtime, storage, ai, cloudflare, signingKey };
 }
 
@@ -331,7 +469,7 @@ async function main(): Promise<void> {
     if (event.type === 'ready' && cloudflare?.isConfigured()) {
       const targetGuilds = primaryGuildId ? [primaryGuildId] : [...event.guildIds];
       for (const g of targetGuilds) {
-        await syncWebPortalMetadata({ guildId: g, cloudflare, runtime, discord, observerRoleId });
+        await syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId });
       }
       if (!webPollTimer && targetGuilds.length > 0) {
         webPollTimer = setInterval(() => {
@@ -355,9 +493,9 @@ async function main(): Promise<void> {
       if (!metaSyncTimer && targetGuilds.length > 0) {
         metaSyncTimer = setInterval(() => {
           for (const g of targetGuilds) {
-            void syncWebPortalMetadata({ guildId: g, cloudflare, runtime, discord, observerRoleId });
+            void syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId });
           }
-        }, 60 * 60_000);
+        }, 10 * 60_000);
         metaSyncTimer.unref();
       }
     }

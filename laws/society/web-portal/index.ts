@@ -16,23 +16,37 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     isConfigured: () => Boolean(bridgeRef?.isConfigured()),
     proposalUrl: (guildId, proposalId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/polity/proposal/${encodeURIComponent(proposalId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/proposal/${encodeURIComponent(proposalId)}` : null;
     },
     contextUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/polity/context` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/context` : null;
     },
     chronicleUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/polity/chronicle` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/chronicle` : null;
     },
     auditUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/polity/audit` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/audit` : null;
+    },
+    rulesUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/rules` : null;
+    },
+    codeUrl: (guildId, relPath) => {
+      const base = basePublicUrl();
+      if (!base) return null;
+      const suffix = relPath ? `/${relPath.replace(/^\/+/, '')}` : '';
+      return `${base}/${encodeURIComponent(guildId)}/code${suffix}`;
     },
     async syncProposal(payload) {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/proposal', payload)).ok;
+    },
+    async syncProposalCitizenEvals(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/proposal-evals', payload)).ok;
     },
     async syncChronicle(payload) {
       if (!bridgeRef?.isConfigured()) return false;
@@ -53,8 +67,8 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       domain: 'society/web-portal',
       category: 'society',
       title: '公開Webポータル法',
-      version: '1.0.0',
-      statuteSummary: 'sakana.takos.jp へのパッチ差分・コンテキストC(u)・歴史白書・監査ハッシュ連鎖の同期を提供。',
+      version: '2.0.0',
+      statuteSummary: 'sakana.takos.jp ネイティブ国家コンソールへの2B法コード・サーバールール・改正PR・C(u)・歴史白書・監査ハッシュ連鎖の同期を提供。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

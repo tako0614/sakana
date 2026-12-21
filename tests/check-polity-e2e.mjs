@@ -12,7 +12,7 @@ import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { aggregateSocialScores } from '../laws/organs/context-democracy/index.ts';
-import { handlePolityRequest } from '../worker/src/polity.js';
+import { handlePolityNativeRequest } from '../worker/src/polity/router.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'e2e-physical-signing-key-0123456789abcdef';
@@ -437,11 +437,11 @@ async function runE2E() {
     assert.equal(verifyAuditChain(blocks).ok, true);
     console.log(`[PASS] 5. Full autonomous loop (Chronicle -> Code Patch -> Court -> Slot B Enactment -> Post-Veto Rollback -> ${blocks.length}-block SHA-256 Audit Chain)`);
 
-    // 6. Cloudflare Worker Polity Portal rendering & API sync
-    const mockEnv = { LAWS: makeMockD1(), POLITY_SIGNING_KEY: SIGNING_KEY };
+    // 6. Cloudflare Worker Native Polity Console rendering & API sync
+    const mockEnv = { LAWS: makeMockD1(), POLITY_SIGNING_KEY: SIGNING_KEY, GOVERNANCE_LAW_API_TOKEN: 'e2e-api-token' };
     const putReq = new Request('https://sakana.takos.jp/api/polity/proposal', {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: 'Bearer e2e-api-token' },
       body: JSON.stringify({
         guildId: GUILD_ID,
         proposalId: proposed.proposalId,
@@ -458,16 +458,16 @@ async function runE2E() {
         courtNotes: proposed.courtNotes,
       }),
     });
-    const putRes = await handlePolityRequest(putReq, mockEnv, new URL(putReq.url), { guildId: GUILD_ID, isAuthorized: true });
+    const putRes = await handlePolityNativeRequest(putReq, mockEnv, new URL(putReq.url));
     assert.equal(putRes.status, 200);
 
-    const viewUrl = new URL(`https://sakana.takos.jp/polity/proposal/${encodeURIComponent(proposed.proposalId)}?guild=${GUILD_ID}`);
-    const viewRes = await handlePolityRequest(new Request(viewUrl), mockEnv, viewUrl, { guildId: GUILD_ID, isAuthorized: false });
+    const viewUrl = new URL(`https://sakana.takos.jp/${GUILD_ID}/proposal/${encodeURIComponent(proposed.proposalId)}`);
+    const viewRes = await handlePolityNativeRequest(new Request(viewUrl), mockEnv, viewUrl);
     assert.equal(viewRes.status, 200);
     const html = await viewRes.text();
     assert.match(html, /v2-friendly/);
     assert.match(html, /diff-add/);
-    console.log('[PASS] 6. Cloudflare Worker Polity Portal API sync & Git diff HTML rendering');
+    console.log('[PASS] 6. Cloudflare Worker Native Polity Console API sync & Git diff HTML rendering');
 
     setPhysicsAiRequesterForTests(null);
     await runtime.shutdown();

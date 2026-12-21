@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { classifyAmendmentTier } from '../../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../../constitution/charter.js';
 import type { LawExecutionContext, LawModule } from '../../../constitution/types.js';
+import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
 import type { AiMessage, AiResponse, AiToolDefinition } from '../../../host/physics/types.js';
 import {
@@ -343,21 +344,44 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
     });
 
     try {
+      const wrappedGap = wrapUntrustedData(
+        'GAP_REPORT',
+        `種類: ${gap.kind}\n題名: ${gap.title}\n課題: ${gap.problemStatement}\n根拠: ${gap.evidenceSummary}\n対象ドメイン: ${gap.targetDomains.join(', ')}`,
+        2600,
+      );
+      const wrappedCitizenDir = wrapUntrustedData(
+        'CITIZEN_DIRECTION',
+        activeContexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 260)}`).join('\n') || '（なし）',
+        6000,
+      );
+      if (wrappedGap.analysis.flagged || wrappedCitizenDir.analysis.flagged) {
+        ctxRef.host.auditAppend?.({
+          eventType: 'prompt_injection_flagged',
+          guildId,
+          payload: {
+            source: 'parliament_draft',
+            gapPatterns: wrappedGap.analysis.matchedPatterns,
+            citizenPatterns: wrappedCitizenDir.analysis.matchedPatterns,
+          },
+        });
+      }
+
       const messages: AiMessage[] = [
         {
           role: 'system',
           content: [
+            UNTRUSTED_DATA_SYSTEM_RULE,
             'あなたは自己改変・法治国家OSのツール駆動・立法コード起草機関です。',
-            '市民コンテキスト方向性 {C(u)} と現実のギャップを解消する最小限・クリーンな実コードパッチ（laws/** または tests/** のみ。host/** は物理禁止）をサンドボックス上で作成してください。',
+            '市民コンテキスト方向性 {C(u)} と現実のギャップを解消する最小限・クリーンな実コードパッチ（laws/** または tests/** のみ。host/** は物理禁止、child_process/eval/秘密鍵参照は静的検査で即拒否）をサンドボックス上で作成してください。',
             '必ずツール（list_files / read_file / search_code / edit_file / write_file / run_verify / submit_proposal / abort_proposal）を使い、run_verify で型エラーやテスト失敗が出た場合はエラー出力を読んで自ら修正し、全検査が通ってから submit_proposal を呼んでください。',
           ].join('\n'),
         },
         {
           role: 'user',
           content: [
-            `【課題ギャップ】\n種類: ${gap.kind}\n題名: ${gap.title}\n課題: ${gap.problemStatement}\n根拠: ${gap.evidenceSummary}\n対象ドメイン: ${gap.targetDomains.join(', ')}`,
+            `【課題ギャップ】\n${wrappedGap.block}`,
             options.strategyHint ? `【今回設計するアプローチ方針】\n${options.strategyHint}` : '',
-            `【市民コンテキスト方向性 (${activeContexts.length}枠)】\n${activeContexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 260)}`).join('\n') || '（なし）'}`,
+            `【市民コンテキスト方向性 (${activeContexts.length}枠)】\n${wrappedCitizenDir.block}`,
             `【初期参照スナップショット】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
           ]
             .filter(Boolean)
