@@ -246,7 +246,7 @@ function renderUnifiedTreeHtml(
       .map((f) => {
         const short = f.path.startsWith(stripPrefix) ? f.path.slice(stripPrefix.length) : f.path;
         const isActive = active.kind === 'blob' && active.path === f.path;
-        return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/blob/${esc(f.path)}">${esc(short)}</a>`;
+        return `<a class="tree-link tree-file${isActive ? ' active' : ''}" href="${base}/blob/${esc(f.path)}" title="${esc(f.path)}">${esc(short)}</a>`;
       })
       .join('');
 

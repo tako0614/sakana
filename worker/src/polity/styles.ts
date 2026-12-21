@@ -931,10 +931,17 @@ p { margin: 0.5rem 0; }
   display: block;
   padding: 5px 8px;
   border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.tree-file {
   font-family: var(--mono);
   font-size: 12px;
-  color: var(--ink-2);
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .tree-link:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
 .tree-link.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }

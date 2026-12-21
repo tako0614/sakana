@@ -64,7 +64,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/assets/polity.css?v=6">
+  <link rel="stylesheet" href="/assets/polity.css?v=7">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
@@ -94,7 +94,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     </div>
   </footer>
 
-  <script src="/assets/polity.js?v=6" defer></script>
+  <script src="/assets/polity.js?v=7" defer></script>
 </body>
 </html>`;
 }
