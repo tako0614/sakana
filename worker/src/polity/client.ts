@@ -1,41 +1,35 @@
 /**
  * Minimal, zero-dependency, CSP-strict client-side script served at `/assets/polity.js`.
- * Powers:
- *  - Dark / Light theme persistence
- *  - Cmd+K / `/` instant search across Constitution, Rules, 2B Code, Proposals & Chronicle
- *  - Safe DOM-based TypeScript syntax highlighting (zero innerHTML injection)
- *  - Dual View tabs (Code / LAW.md / Split)
- *  - Live Context C(u) char counter & auto-draft adopt button
- *  - Live deadline countdown badges
- *  - Client-side Zero-Trust Web Crypto SHA-256 Audit Chain verification!
  */
 export const POLITY_CLIENT_JS = `(() => {
   'use strict';
 
-  // 1. Theme Switcher
+  // 1. Quiet Light / Dark theme toggle
   const root = document.documentElement;
   const savedTheme = localStorage.getItem('polity-theme');
+  const systemDark = () => Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   if (savedTheme === 'light' || savedTheme === 'dark') {
     root.setAttribute('data-theme', savedTheme);
-  } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
-    root.setAttribute('data-theme', 'light');
   }
+  const isDarkNow = () => {
+    const attr = root.getAttribute('data-theme');
+    return attr ? attr === 'dark' : systemDark();
+  };
   const themeBtn = document.getElementById('theme-toggle');
   if (themeBtn) {
     const syncLabel = () => {
-      const isLight = root.getAttribute('data-theme') === 'light';
-      themeBtn.textContent = isLight ? '🌙 Dark' : '☀️ Light';
+      themeBtn.textContent = isDarkNow() ? 'Light' : 'Dark';
     };
     syncLabel();
     themeBtn.addEventListener('click', () => {
-      const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      const next = isDarkNow() ? 'light' : 'dark';
       root.setAttribute('data-theme', next);
       localStorage.setItem('polity-theme', next);
       syncLabel();
     });
   }
 
-  // 2. Cmd+K / '/' Instant Search Modal
+  // 2. Cmd+K / '/' Search Modal
   const modal = document.getElementById('search-modal');
   const openSearchBtn = document.getElementById('open-search');
   const searchInput = document.getElementById('search-input');
@@ -53,9 +47,7 @@ export const POLITY_CLIENT_JS = `(() => {
     }
   };
   if (openSearchBtn) openSearchBtn.addEventListener('click', openModal);
-  if (modal) {
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
-  }
+  if (modal) modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -74,8 +66,8 @@ export const POLITY_CLIENT_JS = `(() => {
     if (!hits || hits.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'muted';
-      empty.style.padding = '14px';
-      empty.textContent = '該当する憲法・ルール・法コード・議案・歴史文書はありません。';
+      empty.style.padding = '12px 10px';
+      empty.textContent = '一致する項目はありません。';
       searchResults.appendChild(empty);
       return;
     }
@@ -85,12 +77,12 @@ export const POLITY_CLIENT_JS = `(() => {
       a.href = hit.url;
       const t = document.createElement('div');
       t.className = 'search-hit-title';
-      const badge = document.createElement('span');
-      badge.className = 'badge';
-      badge.textContent = hit.kind;
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = hit.kind;
       const titleSpan = document.createElement('span');
       titleSpan.textContent = hit.title;
-      t.appendChild(badge);
+      t.appendChild(tag);
       t.appendChild(titleSpan);
       const sn = document.createElement('div');
       sn.className = 'search-hit-snip';
@@ -116,9 +108,9 @@ export const POLITY_CLIENT_JS = `(() => {
           const data = await res.json();
           renderSearchHits(data.hits || []);
         } catch {
-          // ignore network hiccup
+          // ignore
         }
-      }, 160);
+      }, 150);
     });
   }
 
@@ -158,7 +150,7 @@ export const POLITY_CLIENT_JS = `(() => {
     }
   });
 
-  // 4. Dual View Switcher (Code / LAW.md / Split)
+  // 4. Dual View Switcher
   const dualPane = document.getElementById('dual-pane');
   const dualMd = document.getElementById('dual-md');
   const dualCode = document.getElementById('dual-code');
@@ -183,13 +175,13 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   });
 
-  // 5. Context C(u) Live Character Counter & Adopt Auto-Draft
+  // 5. Context C(u) Counter & Adopt Auto-Draft
   const ctxTextarea = document.getElementById('citizen-context-input');
   const ctxCounter = document.getElementById('citizen-context-counter');
   if (ctxTextarea && ctxCounter) {
     const maxLen = Number(ctxTextarea.getAttribute('maxlength') || 2000);
     const updateCount = () => {
-      ctxCounter.textContent = ctxTextarea.value.length + ' / ' + maxLen + ' 文字';
+      ctxCounter.textContent = ctxTextarea.value.length + ' / ' + maxLen;
     };
     updateCount();
     ctxTextarea.addEventListener('input', updateCount);
@@ -204,30 +196,7 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // 6. Live Deadline Countdown Timers
-  const tickCountdowns = () => {
-    const now = Date.now();
-    document.querySelectorAll('[data-deadline-ms]').forEach((el) => {
-      const target = Number(el.getAttribute('data-deadline-ms') || 0);
-      if (!target) return;
-      const diff = target - now;
-      if (diff <= 0) {
-        el.textContent = '投票窓終了（集計待機）';
-        return;
-      }
-      const totalSec = Math.floor(diff / 1000);
-      const h = Math.floor(totalSec / 3600);
-      const m = Math.floor((totalSec % 3600) / 60);
-      const s = totalSec % 60;
-      el.textContent = '残り ' + h + '時間 ' + String(m).padStart(2, '0') + '分 ' + String(s).padStart(2, '0') + '秒';
-    });
-  };
-  tickCountdowns();
-  if (document.querySelector('[data-deadline-ms]')) {
-    setInterval(tickCountdowns, 1000);
-  }
-
-  // 7. Client-Side Zero-Trust Web Crypto SHA-256 Audit Chain Verifier
+  // 6. Client-Side Web Crypto SHA-256 Audit Chain Verifier
   const verifyBtn = document.getElementById('verify-chain-btn');
   const verifyBanner = document.getElementById('verify-banner');
   const verifyStatusText = document.getElementById('verify-status-text');
@@ -246,15 +215,15 @@ export const POLITY_CLIENT_JS = `(() => {
 
   const runClientVerify = async () => {
     if (!guildId || !verifyStatusText || !verifyBanner) return;
-    verifyStatusText.textContent = 'Web Crypto API (SHA-256) でハッシュ連鎖を再計算中...';
-    verifyBanner.className = 'verify-banner';
+    verifyStatusText.textContent = 'SHA-256 を検証中...';
+    verifyBanner.className = 'verify-bar';
     try {
       const res = await fetch('/' + encodeURIComponent(guildId) + '/api/audit-chain');
       const data = await res.json();
       const blocks = data.blocks || [];
       if (blocks.length === 0) {
-        verifyBanner.className = 'verify-banner ok';
-        verifyStatusText.textContent = '監査チェーンは空です（初期状態）。';
+        verifyBanner.className = 'verify-bar ok';
+        verifyStatusText.textContent = '監査チェーンは空です（異常なし）。';
         return;
       }
       const GENESIS = '0'.repeat(64);
@@ -276,25 +245,23 @@ export const POLITY_CLIENT_JS = `(() => {
         });
         const computed = await sha256Hex(preimage);
         if (computed !== b.entryHash) {
-          brokenAt = { seq: b.seq, reason: 'entryHash 再計算不一致' };
+          brokenAt = { seq: b.seq, reason: 'entryHash 不一致' };
           break;
         }
         expectedPrev = b.entryHash;
       }
       if (brokenAt) {
-        verifyBanner.className = 'verify-banner fail';
-        verifyStatusText.textContent = '⚠️ 整合性エラー検出: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
+        verifyBanner.className = 'verify-bar fail';
+        verifyStatusText.textContent = '整合性エラー: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
       } else {
-        verifyBanner.className = 'verify-banner ok';
-        verifyStatusText.textContent = '✓ クライアント側 SHA-256 検証完了：全 ' + blocks.length + ' ブロック改ざんゼロを確認（最新ハッシュ ' + expectedPrev.slice(0, 14) + '…）';
+        verifyBanner.className = 'verify-bar ok';
+        verifyStatusText.textContent = '検証一致: 全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
       }
     } catch (err) {
-      verifyBanner.className = 'verify-banner fail';
+      verifyBanner.className = 'verify-bar fail';
       verifyStatusText.textContent = '検証エラー: ' + String(err);
     }
   };
-  if (verifyBtn) {
-    verifyBtn.addEventListener('click', runClientVerify);
-  }
+  if (verifyBtn) verifyBtn.addEventListener('click', runClientVerify);
 })();
 `;

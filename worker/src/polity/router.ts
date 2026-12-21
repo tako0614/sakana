@@ -640,9 +640,9 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       const normalized = normalizeAllowedCodePath(requestedRaw);
       if (!normalized) {
         return page(
-          'アクセス制限 (2B)',
+          '閲覧制限',
           'code',
-          `<div class="card"><h2>アクセス制限（2B公開ポリシー）</h2><p>公開閲覧できるのは <code>constitution/**</code> および <code>laws/**</code> のみです。物理層（<code>host/**</code>）や非公開内部ファイルは閲覧できません。</p><a class="btn btn-secondary" href="/${guildId}/code">コードブラウザへ戻る</a></div>`,
+          `<div class="narrow"><div class="page-head"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code> および <code>laws/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p></div><a class="btn btn-secondary" href="/${guildId}/code">コード一覧へ戻る</a></div>`,
           403,
         );
       }
@@ -658,7 +658,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const targetPath = requestedRaw ? normalizeAllowedCodePath(requestedRaw) : 'constitution/charter.ts';
     const selectedFile = files.find((f) => f.path === targetPath) ?? (requestedRaw ? null : files[0] ?? null);
     if (requestedRaw && !selectedFile) {
-      return page('ファイルが見つかりません', 'code', `<div class="card"><h2>404 Not Found</h2><p>該当の法ファイルは現在のスナップショットに存在しません。</p></div>`, 404);
+      return page('見つかりません', 'code', `<div class="narrow"><div class="page-head"><h1>404</h1><p class="page-lead">該当のファイルは現在のスナップショットに存在しません。</p></div><a class="btn btn-secondary" href="/${guildId}/code">コード一覧へ戻る</a></div>`, 404);
     }
 
     let moduleMeta: LawModuleMeta | null = null;
@@ -687,7 +687,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     )
       .bind(guildId)
       .all<ProposalRow>();
-    return page('改正PR', 'proposals', renderProposalsListView({ guildId, proposals: results ?? [] }));
+    return page('改正', 'proposals', renderProposalsListView({ guildId, proposals: results ?? [] }));
   }
 
   // Proposal Detail (`/<guildId>/proposal/<id>`)
@@ -698,7 +698,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       .bind(guildId, proposalId)
       .first<ProposalRow>();
     if (!proposal) {
-      return page('改正PRが見つかりません', 'proposals', '<div class="card"><h2>404 Not Found</h2><p>指定された改正PRは存在しません。</p></div>', 404);
+      return page('見つかりません', 'proposals', '<div class="narrow"><div class="page-head"><h1>404</h1><p class="page-lead">指定された改正案は存在しません。</p></div></div>', 404);
     }
     const [obsMeta, myEval] = await Promise.all([
       loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
@@ -738,7 +738,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         ])
       : [null, { results: [] }];
     return page(
-      '自分の枠 C(u)',
+      'コンテキスト',
       'context',
       renderContextConsoleView({
         guildId,
@@ -760,7 +760,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     )
       .bind(guildId)
       .all<ChronicleRow>();
-    return page('歴史・観測', 'chronicle', renderChronicleView({ guildId, docs: results ?? [] }));
+    return page('歴史', 'chronicle', renderChronicleView({ guildId, docs: results ?? [] }));
   }
 
   // Cryptographic Audit Chain (`/<guildId>/audit`)
@@ -769,8 +769,8 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
        FROM polity_audit_chain ORDER BY seq DESC LIMIT 100`,
     ).all<AuditRow>();
-    return page('監査検証', 'audit', renderAuditView({ guildId, blocks: results ?? [] }));
+    return page('監査', 'audit', renderAuditView({ guildId, blocks: results ?? [] }));
   }
 
-  return page('ページが見つかりません', 'overview', '<div class="card"><h2>404 Not Found</h2><p>指定されたページは存在しません。</p></div>', 404);
+  return page('見つかりません', 'overview', '<div class="narrow"><div class="page-head"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p></div></div>', 404);
 }

@@ -25,13 +25,13 @@ export interface PageShellOptions {
 export function renderPageShell(opts: PageShellOptions): string {
   const base = `/${esc(opts.guildId)}`;
   const tabs: Array<{ id: ActiveTab; label: string; href: string }> = [
-    { id: 'overview', label: '国家概要', href: `${base}` },
-    { id: 'rules', label: 'サーバールール', href: `${base}/rules` },
-    { id: 'code', label: '憲法・法コード', href: `${base}/code` },
-    { id: 'proposals', label: '改正PR', href: `${base}/proposals` },
-    { id: 'context', label: '自分の枠 C(u)', href: `${base}/context` },
-    { id: 'chronicle', label: '歴史・観測', href: `${base}/chronicle` },
-    { id: 'audit', label: '監査検証', href: `${base}/audit` },
+    { id: 'overview', label: '概要', href: `${base}` },
+    { id: 'rules', label: 'ルール', href: `${base}/rules` },
+    { id: 'code', label: 'コード', href: `${base}/code` },
+    { id: 'proposals', label: '改正', href: `${base}/proposals` },
+    { id: 'context', label: 'コンテキスト', href: `${base}/context` },
+    { id: 'chronicle', label: '歴史', href: `${base}/chronicle` },
+    { id: 'audit', label: '監査', href: `${base}/audit` },
   ];
 
   const navHtml = tabs
@@ -43,67 +43,52 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   const loginUrl = `/auth/login?g=${encodeURIComponent(opts.guildId)}&next=${encodeURIComponent(opts.returnTo)}`;
   const authHtml = opts.session
-    ? `<span class="badge badge-ok" title="Discord ID: ${esc(opts.session.uid)}">👤 ${esc(opts.session.name)}</span>`
-    : `<a class="icon-btn" href="${esc(loginUrl)}">Discordログイン</a>`;
+    ? `<span class="user-name" title="Discord ID: ${esc(opts.session.uid)}">${esc(opts.session.name)}</span>`
+    : `<a href="${esc(loginUrl)}">ログイン</a>`;
 
-  const commitShort = opts.kernel.activeCommit ? opts.kernel.activeCommit.slice(0, 8) : 'genesis';
-  const dotClass = opts.kernel.trippedCount > 0 ? 'pulse-dot warn' : 'pulse-dot';
+  const commitShort = opts.kernel.activeCommit ? opts.kernel.activeCommit.slice(0, 7) : 'genesis';
 
   return `<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${esc(opts.title)} — Sakana Polity OS</title>
+  <meta name="color-scheme" content="light dark">
+  <title>${esc(opts.title)} — Sakana</title>
   <link rel="stylesheet" href="/assets/polity.css">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="${base}">
-        <span class="brand-mark">法</span>
-        <span>Sakana Polity OS</span>
-      </a>
-      <nav class="nav-tabs" aria-label="Primary">${navHtml}</nav>
+      <a class="brand" href="${base}">Sakana</a>
+      <nav class="nav-tabs" aria-label="主要メニュー">${navHtml}</nav>
       <div class="topbar-actions">
-        <button type="button" id="open-search" class="icon-btn" aria-label="検索を開く">
-          <span>🔍 検索</span><span class="kbd">⌘K</span>
-        </button>
-        <button type="button" id="theme-toggle" class="icon-btn" aria-label="テーマ切替">☀️ Light</button>
+        <button type="button" id="open-search" class="text-btn" aria-label="検索">検索 <span class="kbd">/</span></button>
+        <button type="button" id="theme-toggle" class="text-btn" aria-label="テーマ切替">Dark</button>
         ${authHtml}
       </div>
     </div>
   </header>
-
-  <div class="kernel-strip">
-    <div class="kernel-strip-inner">
-      <span class="kernel-pill"><span class="${dotClass}"></span><strong>LIVE</strong> commit <code>${esc(commitShort)}</code></span>
-      <span class="kernel-pill">憲法 <code>${esc(opts.kernel.constitutionVersion)}</code></span>
-      <span class="kernel-pill">正本AI重み <code>${esc(opts.kernel.canonicalModel)}</code></span>
-      <span class="kernel-pill">稼働モジュール <code>${opts.kernel.healthyCount}/${opts.kernel.totalModules}</code></span>
-      <span class="kernel-pill">コード公開範囲 <code>2B: constitution/** + laws/**</code></span>
-    </div>
-  </div>
 
   <main class="container">
     ${opts.bodyHtml}
   </main>
 
   <footer class="footer">
-    <div>Sakana Polity OS — 法 = 決定論的コード × 単一の正本AI重み W</div>
+    <div class="mono">commit ${esc(commitShort)} · constitution ${esc(opts.kernel.constitutionVersion)} · ${esc(opts.kernel.canonicalModel)}</div>
     <div>
-      <a href="${base}/rules">サーバールール</a> ·
-      <a href="${base}/code">コードブラウザ</a> ·
-      <a href="${base}/audit">SHA-256検証</a> ·
+      <a href="${base}/rules">ルール</a> ·
+      <a href="${base}/code">コード</a> ·
+      <a href="${base}/audit">監査</a> ·
       <a href="${base}/wiki">記憶Wiki</a>
     </div>
   </footer>
 
-  <div id="search-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Polity OS 横断検索">
+  <div id="search-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="横断検索">
     <div class="modal-box">
-      <input id="search-input" class="modal-input" type="text" placeholder="憲法・サーバールール・法コード・改正PR・歴史白書を横断検索... (Escで閉じる)" autocomplete="off">
+      <input id="search-input" class="modal-input" type="text" placeholder="憲法・ルール・コード・改正・歴史を検索 (Escで閉じる)" autocomplete="off">
       <div id="search-results" class="modal-results">
-        <div class="muted" style="padding:14px">キーワードを入力すると現行憲法・ルール・実コード・改正PR・歴史白書を即座に検索します。</div>
+        <div class="muted" style="padding:12px 10px">語句を入力すると現行の憲法・ルール・コード・改正・歴史を横断検索します。</div>
       </div>
     </div>
   </div>
@@ -121,23 +106,15 @@ export interface ModuleGraphNode {
   readonly health: string;
 }
 
-/**
- * Renders a crisp, zero-JS-library layered SVG Dependency DAG:
- * Layer 0: constitution/ (Kernel)
- * Layer 1: laws/organs/*
- * Layer 2: laws/rules/*
- * Layer 3: laws/society/*
- */
 export function renderDependencyGraphSvg(guildId: string, modules: readonly ModuleGraphNode[]): string {
   const organs = modules.filter((m) => m.category === 'organ');
   const rules = modules.filter((m) => m.category === 'rule');
   const societies = modules.filter((m) => m.category === 'society');
 
-  const cols: Array<{ label: string; cat: string; x: number; items: Array<{ id: string; label: string; href: string }> }> = [
+  const cols: Array<{ label: string; x: number; items: Array<{ id: string; label: string; href: string }> }> = [
     {
-      label: 'Constitution (Tier 3)',
-      cat: 'constitution',
-      x: 20,
+      label: 'Constitution',
+      x: 16,
       items: [
         { id: 'constitution/charter', label: 'constitution/charter', href: `/${guildId}/code/constitution/charter.ts` },
         { id: 'constitution/amendment', label: 'constitution/amendment', href: `/${guildId}/code/constitution/amendment.ts` },
@@ -145,32 +122,29 @@ export function renderDependencyGraphSvg(guildId: string, modules: readonly Modu
       ],
     },
     {
-      label: 'Organs (統治機関)',
-      cat: 'organ',
-      x: 245,
+      label: 'Organs',
+      x: 244,
       items: organs.map((m) => ({ id: m.domain, label: m.domain, href: `/${guildId}/code/laws/${m.domain}/index.ts` })),
     },
     {
-      label: 'Rules (サーバールール Tier 2)',
-      cat: 'rule',
-      x: 475,
+      label: 'Rules',
+      x: 472,
       items: rules.map((m) => ({ id: m.domain, label: m.domain, href: `/${guildId}/code/laws/${m.domain}/index.ts` })),
     },
     {
-      label: 'Society (社会実装)',
-      cat: 'society',
-      x: 705,
+      label: 'Society',
+      x: 700,
       items: societies.map((m) => ({ id: m.domain, label: m.domain, href: `/${guildId}/code/laws/${m.domain}/index.ts` })),
     },
   ];
 
-  const boxW = 195;
-  const boxH = 30;
-  const rowGap = 42;
-  const topPad = 36;
+  const boxW = 196;
+  const boxH = 28;
+  const rowGap = 38;
+  const topPad = 32;
   const maxRows = Math.max(3, ...cols.map((c) => c.items.length));
-  const svgH = topPad + maxRows * rowGap + 18;
-  const svgW = 920;
+  const svgH = topPad + maxRows * rowGap + 14;
+  const svgW = 912;
 
   const pos = new Map<string, { x: number; y: number }>();
   for (const col of cols) {
@@ -196,17 +170,17 @@ export function renderDependencyGraphSvg(guildId: string, modules: readonly Modu
   }
 
   const colHeaders = cols
-    .map((c) => `<text x="${c.x}" y="20" fill="var(--text-muted)" font-size="11" font-weight="700">${esc(c.label)}</text>`)
+    .map((c) => `<text x="${c.x}" y="18" fill="var(--muted)" font-size="11" font-weight="600">${esc(c.label)}</text>`)
     .join('');
 
   const nodes = cols
     .flatMap((col) =>
       col.items.map((item) => {
         const p = pos.get(item.id)!;
-        return `<a href="${esc(item.href)}"><g class="dag-node cat-${col.cat}" transform="translate(${p.x},${p.y})"><rect width="${boxW}" height="${boxH}" /><text x="10" y="19">${esc(item.label)}</text></g></a>`;
+        return `<a href="${esc(item.href)}"><g class="dag-node" transform="translate(${p.x},${p.y})"><rect width="${boxW}" height="${boxH}" /><text x="10" y="18">${esc(item.label)}</text></g></a>`;
       }),
     )
     .join('');
 
-  return `<div class="dag-wrap"><svg class="dag-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="法モジュール依存関係グラフ">${colHeaders}${edges.join('')}${nodes}</svg></div>`;
+  return `<div class="dag-wrap"><svg class="dag-svg" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="法モジュール依存関係">${colHeaders}${edges.join('')}${nodes}</svg></div>`;
 }
