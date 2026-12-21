@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { Client, Message } from 'discord.js';
+import type { Client, GuildMember, Message } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
 import type { ContextDemocracyLawApi, DeterministicSocialScore } from '../context-democracy/api.js';
-import type { CourtLawApi, ProposalReviewVerdict, RuleViolationCase } from './api.js';
+import type { CourtLawApi, ProposalReviewVerdict, RuleViolationCase, SanctionRecord } from './api.js';
 
 const NEUTRAL_SOCIAL_SCORE: DeterministicSocialScore = {
   totalActiveCitizens: 0,
@@ -17,6 +17,8 @@ const NEUTRAL_SOCIAL_SCORE: DeterministicSocialScore = {
   entries: [],
 };
 
+const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000;
+
 export function createCourtLaw(): LawModule<CourtLawApi> {
   let ctxRef: LawExecutionContext | null = null;
 
@@ -24,6 +26,11 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
     if (!s) throw new Error('PolityStorage not bound to court');
     return s;
+  };
+
+  const getDiscordClient = (): Client | null => {
+    const c = (ctxRef?.host.discord as { client?: Client } | null)?.client;
+    return c?.isReady() ? c : null;
   };
 
   const api: CourtLawApi = {
@@ -43,7 +50,6 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
           })
         : NEUTRAL_SOCIAL_SCORE;
 
-      // Hard deterministic Context Democracy safety rule: severe landmine (-2) blocks enactment!
       if (!socialScore.recommended) {
         return {
           approved: false,
@@ -141,14 +147,14 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
           now,
         );
 
-      // Private DM notice only — NEVER publicly shame a user for a pending rule case.
-      const client = (ctxRef.host.discord as { client?: Client } | null)?.client;
-      if (client?.isReady()) {
+      // Strictly private DM notification (never publicly shame a user).
+      const client = getDiscordClient();
+      if (client) {
         const user = await client.users.fetch(record.targetUserId).catch(() => null);
         if (user) {
           await user
             .send(
-              `【非公開通知】ルール法 \`${record.ruleId}\` に関する確認案件（ID: \`${record.caseId}\`）が受理されました。\n理由概要: ${record.evidenceSummary}\n誤検知や事情がある場合はこのDMへそのまま弁明を返信してください（非公開で審査されます）。`,
+              `【非公開通知】ルール法 \`${record.ruleId}\` に関する確認案件（ID: \`${record.caseId}\`）が受理されました。\n理由概要: ${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま弁明を返信してください（非公開で審査されます）。`,
             )
             .catch(() => {});
         }
@@ -162,6 +168,151 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
       return record;
     },
 
+    async applySanction(input): Promise<SanctionRecord> {
+      if (!ctxRef) throw new Error('Court not initialized');
+      const storage = getStorage();
+      const now = ctxRef.now();
+      const clampedDuration = Math.max(60_000, Math.min(MAX_TIMEOUT_MS, input.durationMs));
+      const sanctionId = `sanc-${now}-${randomUUID().slice(0, 6)}`;
+      const record: SanctionRecord = {
+        sanctionId,
+        guildId: input.guildId,
+        caseId: input.caseId,
+        targetUserId: input.targetUserId,
+        kind: input.kind,
+        roleId: input.roleId ?? null,
+        reason: input.reason.slice(0, 300),
+        expiresAtMs: now + clampedDuration,
+        status: 'active',
+      };
+
+      storage.polityDb
+        .prepare(
+          `INSERT INTO law_sanctions (
+            sanction_id, guild_id, case_id, target_user_id, kind, role_id, reason, expires_at_ms, status, created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        )
+        .run(
+          record.sanctionId,
+          record.guildId,
+          record.caseId,
+          record.targetUserId,
+          record.kind,
+          record.roleId,
+          record.reason,
+          record.expiresAtMs,
+          now,
+          now,
+        );
+
+      const client = getDiscordClient();
+      if (client) {
+        const guild = await client.guilds.fetch(record.guildId).catch(() => null);
+        const member = guild ? await guild.members.fetch(record.targetUserId).catch(() => null) : null;
+        if (member) {
+          if (record.kind === 'timeout') {
+            await member.timeout(clampedDuration, `Polity OS (${record.caseId}): ${record.reason}`).catch(() => {});
+          } else if (record.kind === 'role' && record.roleId) {
+            await member.roles.add(record.roleId, `Polity OS (${record.caseId}): ${record.reason}`).catch(() => {});
+          }
+        }
+      }
+
+      ctxRef.host.auditAppend?.({
+        eventType: 'sanction_applied',
+        guildId: record.guildId,
+        payload: { sanctionId: record.sanctionId, caseId: record.caseId, kind: record.kind, expiresAtMs: record.expiresAtMs },
+      });
+      return record;
+    },
+
+    async revokeSanction(sanctionId, reason = '再審・取消により解除'): Promise<boolean> {
+      const storage = getStorage();
+      const row = storage.polityDb
+        .prepare(`SELECT * FROM law_sanctions WHERE sanction_id = ? AND status = 'active'`)
+        .get(sanctionId) as Record<string, unknown> | undefined;
+      if (!row) return false;
+
+      const now = ctxRef?.now() ?? Date.now();
+      storage.polityDb
+        .prepare(`UPDATE law_sanctions SET status = 'revoked', updated_at_ms = ? WHERE sanction_id = ?`)
+        .run(now, sanctionId);
+
+      const client = getDiscordClient();
+      if (client) {
+        const guild = await client.guilds.fetch(String(row.guild_id)).catch(() => null);
+        const member = guild ? await guild.members.fetch(String(row.target_user_id)).catch(() => null) : null;
+        if (member) {
+          if (row.kind === 'timeout') {
+            await member.timeout(null, reason).catch(() => {});
+          } else if (row.kind === 'role' && row.role_id) {
+            await member.roles.remove(String(row.role_id), reason).catch(() => {});
+          }
+        }
+      }
+
+      ctxRef?.host.auditAppend?.({
+        eventType: 'sanction_revoked',
+        guildId: String(row.guild_id),
+        payload: { sanctionId, reason },
+      });
+      return true;
+    },
+
+    async expireDueSanctions(): Promise<number> {
+      const storage = getStorage();
+      const now = ctxRef?.now() ?? Date.now();
+      const rows = storage.polityDb
+        .prepare(`SELECT * FROM law_sanctions WHERE status = 'active' AND expires_at_ms <= ?`)
+        .all(now) as Array<Record<string, unknown>>;
+      let expiredCount = 0;
+      const client = getDiscordClient();
+      for (const row of rows) {
+        storage.polityDb
+          .prepare(`UPDATE law_sanctions SET status = 'expired', updated_at_ms = ? WHERE sanction_id = ?`)
+          .run(now, String(row.sanction_id));
+        if (client) {
+          const guild = await client.guilds.fetch(String(row.guild_id)).catch(() => null);
+          const member = guild ? await guild.members.fetch(String(row.target_user_id)).catch(() => null) : null;
+          if (member) {
+            if (row.kind === 'role' && row.role_id) {
+              await member.roles.remove(String(row.role_id), 'Polity OS sanction expired').catch(() => {});
+            } else if (row.kind === 'timeout') {
+              await member.timeout(null, 'Polity OS sanction expired').catch(() => {});
+            }
+          }
+        }
+        expiredCount += 1;
+      }
+      return expiredCount;
+    },
+
+    async restoreSanctionsOnJoin(guildId, userId): Promise<number> {
+      const storage = getStorage();
+      const now = ctxRef?.now() ?? Date.now();
+      const rows = storage.polityDb
+        .prepare(`SELECT * FROM law_sanctions WHERE guild_id = ? AND target_user_id = ? AND status = 'active' AND expires_at_ms > ?`)
+        .all(guildId, userId, now) as Array<Record<string, unknown>>;
+      const client = getDiscordClient();
+      let restored = 0;
+      for (const row of rows) {
+        if (client) {
+          const guild = await client.guilds.fetch(guildId).catch(() => null);
+          const member = guild ? await guild.members.fetch(userId).catch(() => null) : null;
+          if (member) {
+            if (row.kind === 'role' && row.role_id) {
+              await member.roles.add(String(row.role_id), 'Restore active sanction on rejoin').catch(() => {});
+            } else if (row.kind === 'timeout') {
+              const rem = Math.max(60_000, Number(row.expires_at_ms) - now);
+              await member.timeout(rem, 'Restore active timeout on rejoin').catch(() => {});
+            }
+          }
+        }
+        restored += 1;
+      }
+      return restored;
+    },
+
     async submitPrivateDefense(caseId, userId, defenseText): Promise<RuleViolationCase | null> {
       const storage = getStorage();
       const row = storage.polityDb
@@ -170,7 +321,9 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
       if (!row) return null;
 
       let status: RuleViolationCase['status'] = 'acquitted';
-      let reason = '弁明を受理し最小制約原則により再審査完了。';
+      let reason = '弁明を受理し最小制約原則により無罪・解除としました。';
+      let recommendedTimeoutMinutes = 0;
+
       if (ctxRef?.host.canonicalAi) {
         try {
           const res = await ctxRef.host.canonicalAi({
@@ -185,16 +338,23 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
               {
                 role: 'system',
                 content:
-                  'あなたは独立司法審査機関です。ルール違反容疑と対象者の非公開弁明を公平に審査し、疑わしきは罰せずの原則で JSON {"guilty": boolean, "reason": string} を返してください。',
+                  'あなたは独立司法審査機関です。ルール違反容疑と対象者の非公開弁明を公平に審査し、疑わしきは罰せず・最小制約の原則で JSON {"guilty": boolean, "timeoutMinutes": int(0..1440), "reason": string} を返してください。',
               },
               {
                 role: 'user',
-                content: `ルール: ${String(row.rule_id)}\n容疑概要: ${String(row.evidence_summary)}\n対象者弁明: ${defenseText.slice(0, 1500)}`,
+                content: `ルール: ${String(row.rule_id)}\n重大度: ${String(row.severity)}\n容疑概要: ${String(row.evidence_summary)}\n対象者弁明: ${defenseText.slice(0, 1500)}`,
               },
             ],
           });
-          const parsed = JSON.parse(String(res.text ?? '{}')) as { guilty?: boolean; reason?: string };
+          const parsed = JSON.parse(String(res.text ?? '{}')) as {
+            guilty?: boolean;
+            timeoutMinutes?: number;
+            reason?: string;
+          };
           status = parsed.guilty === true ? 'sanctioned' : 'acquitted';
+          if (typeof parsed.timeoutMinutes === 'number' && Number.isFinite(parsed.timeoutMinutes)) {
+            recommendedTimeoutMinutes = Math.max(0, Math.min(1440, Math.round(parsed.timeoutMinutes)));
+          }
           if (parsed.reason) reason = parsed.reason.slice(0, 400);
         } catch {
           status = 'acquitted';
@@ -204,7 +364,31 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
       const now = ctxRef?.now() ?? Date.now();
       storage.polityDb
         .prepare(`UPDATE law_cases SET status = ?, defense_text = ?, verdict_json = ?, updated_at_ms = ? WHERE case_id = ?`)
-        .run(status, defenseText.slice(0, 2000), JSON.stringify({ status, reason }), now, caseId);
+        .run(status, defenseText.slice(0, 2000), JSON.stringify({ status, reason, recommendedTimeoutMinutes }), now, caseId);
+
+      if (status === 'acquitted') {
+        const activeSanctions = storage.polityDb
+          .prepare(`SELECT sanction_id FROM law_sanctions WHERE case_id = ? AND status = 'active'`)
+          .all(caseId) as Array<{ sanction_id: string }>;
+        for (const s of activeSanctions) {
+          await api.revokeSanction(s.sanction_id, `Case ${caseId} acquitted on private defense`);
+        }
+      } else if (status === 'sanctioned' && recommendedTimeoutMinutes > 0) {
+        await api.applySanction({
+          guildId: String(row.guild_id),
+          caseId,
+          targetUserId: userId,
+          kind: 'timeout',
+          durationMs: recommendedTimeoutMinutes * 60_000,
+          reason,
+        });
+      }
+
+      ctxRef?.host.auditAppend?.({
+        eventType: 'rule_case_adjudicated',
+        guildId: String(row.guild_id),
+        payload: { caseId, status, recommendedTimeoutMinutes },
+      });
 
       return {
         caseId,
@@ -217,6 +401,7 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
         severity: String(row.severity) as RuleViolationCase['severity'],
         evidenceSummary: String(row.evidence_summary),
         defenseText: defenseText.slice(0, 2000),
+        verdictReason: reason,
       };
     },
   };
@@ -226,10 +411,11 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
       domain: 'organs/court',
       category: 'organ',
       title: '独立司法・審査機関',
-      version: '1.0.0',
-      statuteSummary: '改正パッチの憲法・C(u)独立審査、およびルール違反の非公開DM通知・弁明審理を担う。',
+      version: '1.1.0',
+      statuteSummary: '改正パッチの憲法・C(u)独立審査、非公開DM弁明受信・審理、および最小制約の制裁執行・自動解除を担う。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'discord.send', 'discord.moderate', 'discord.roles', 'audit.append'],
       dependsOn: ['organs/context-democracy'],
+      schedules: [{ id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 }],
       eventTimeoutMs: 15_000,
     },
     api,
@@ -238,6 +424,44 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
+
+      // Private DM defense reception (never leaked into public channels or archive).
+      if (event.type === 'directMessage') {
+        const userId = String(event.userId ?? '');
+        const content = String(event.content ?? '').trim();
+        if (!userId || !content) return;
+        const storage = getStorage();
+
+        const explicitMatch = content.match(/\b(case-\d+-[a-z0-9]+)\b/i);
+        const targetRow = explicitMatch
+          ? (storage.polityDb
+              .prepare(`SELECT case_id FROM law_cases WHERE case_id = ? AND target_user_id = ? AND status = 'awaiting_defense'`)
+              .get(explicitMatch[1], userId) as { case_id?: string } | undefined)
+          : (storage.polityDb
+              .prepare(`SELECT case_id FROM law_cases WHERE target_user_id = ? AND status = 'awaiting_defense' ORDER BY created_at_ms DESC LIMIT 1`)
+              .get(userId) as { case_id?: string } | undefined);
+
+        if (!targetRow?.case_id) return;
+        const verdict = await api.submitPrivateDefense(targetRow.case_id, userId, content);
+        const rawMsg = event.raw as Message | undefined;
+        if (verdict && rawMsg && typeof rawMsg.reply === 'function') {
+          await rawMsg
+            .reply(
+              `【非公開審理結果】案件 \`${verdict.caseId}\`：\`${verdict.status === 'acquitted' ? '無罪・解除' : '違反認定'}\`\n理由: ${verdict.verdictReason ?? ''}`,
+            )
+            .catch(() => {});
+        }
+        return;
+      }
+
+      if (event.type === 'guildMemberAdd') {
+        const guildId = String(event.guildId ?? '');
+        const userId = String(event.userId ?? '');
+        if (!guildId || !userId || Boolean(event.isBot)) return;
+        await api.restoreSanctionsOnJoin(guildId, userId);
+        return;
+      }
+
       if (event.type === 'messageCreate') {
         const snap = event.message as {
           guildId: string;
@@ -268,9 +492,15 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
           severity: 'medium',
           evidenceSummary: `市民通報を受理: ${trimmed.slice(0, 300)}`,
         });
-        if (rawMsg) {
+        if (rawMsg && typeof rawMsg.react === 'function') {
           await rawMsg.react('⚖️').catch(() => {});
         }
+      }
+    },
+    async onSchedule(scheduleId, ctx) {
+      ctxRef = ctx;
+      if (scheduleId === 'expire-sanctions') {
+        await api.expireDueSanctions();
       }
     },
   };

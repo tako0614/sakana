@@ -8,7 +8,7 @@ import type { CapabilityPermission, LawModuleManifest, SubPolityGrant } from './
  */
 export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly CapabilityPermission[]>> = {
   // Governance organs (separation of powers)
-  'organs/context-democracy': ['db.polity.read', 'db.polity.write', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
+  'organs/context-democracy': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
   'organs/chronicle': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'web.sync'],
   'organs/parliament': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'git.sandbox', 'watchdog.propose', 'audit.append'],
   'organs/court': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'discord.send', 'discord.moderate', 'discord.roles', 'audit.append'],

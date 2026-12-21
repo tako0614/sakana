@@ -32,6 +32,7 @@ export interface ContextDemocracyLawApi {
   setHumanContext(guildId: string, userId: string, text: string): CitizenContextSlot;
   deleteHumanContext(guildId: string, userId: string): CitizenContextSlot;
   updateAutoDraftHelper(guildId: string, userId: string, draft: string): void;
+  runAutoDraftBatch(guildId: string, maxUsers?: number): Promise<number>;
   listActiveContexts(guildId: string, limit?: number): CitizenContextSlot[];
   setHumanProposalOverride(guildId: string, proposalId: string, userId: string, score: -2 | -1 | 0 | 1 | 2, reason?: string): void;
   evaluateProposal(

@@ -16,6 +16,7 @@ function main(): void {
     runtimeRootDir,
     signingKey,
     entryRelPath: 'host/boot.ts',
+    publicMirrorRemote: process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() || undefined,
   });
 
   if (!watchdog.readState()) {
@@ -26,18 +27,22 @@ function main(): void {
     console.log(`[watchdog:runner] Resuming active slot=${state.activeSlot} commit=${state.activeCommit}`);
   }
 
-  watchdog.startActiveProcess({
+  watchdog.watchAndRunActiveProcess({
+    pollIntervalMs: Number(process.env.POLITY_WATCHDOG_POLL_MS ?? 2000),
+    crashGraceMs: Number(process.env.POLITY_WATCHDOG_CRASH_GRACE_MS ?? 15_000),
     env: {
       POLITY_REPO_DIR: repoDir,
       POLITY_RUNTIME_ROOT: runtimeRootDir,
       POLITY_SIGNING_KEY: signingKey,
     },
+    onTransition: (ev) => {
+      console.log(`[watchdog:runner] Slot transition kind=${ev.kind} slot=${ev.slot} commit=${ev.commit}${ev.reason ? ` reason=${ev.reason}` : ''}`);
+    },
   });
 
   const stop = (sig: string) => {
-    console.log(`[watchdog:runner] ${sig} received; stopping active slot.`);
-    watchdog.stopActiveProcess();
-    process.exit(0);
+    console.log(`[watchdog:runner] ${sig} received; stopping active slot gracefully.`);
+    void watchdog.stopAll(10_000).finally(() => process.exit(0));
   };
   process.once('SIGTERM', () => stop('SIGTERM'));
   process.once('SIGINT', () => stop('SIGINT'));

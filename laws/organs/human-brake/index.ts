@@ -322,6 +322,17 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
           content: `物理署名付きで記録しました（状態: \`${outcome.status}\` / ${outcome.reason}）。`,
           flags: MessageFlags.Ephemeral,
         });
+        return;
+      }
+
+      if (event.type === 'webAction') {
+        const action = event.action as { kind?: string; targetId?: string } | undefined;
+        if (
+          action?.targetId &&
+          (action.kind === 'observer_vote_approve' || action.kind === 'observer_vote_reject' || action.kind === 'observer_rollback')
+        ) {
+          await api.publishAndAdvanceProposal(action.targetId);
+        }
       }
     },
     async onSchedule(scheduleId, ctx) {

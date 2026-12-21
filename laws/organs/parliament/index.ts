@@ -3,10 +3,13 @@ import { classifyAmendmentTier } from '../../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../../constitution/charter.js';
 import type { LawExecutionContext, LawModule } from '../../../constitution/types.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
+import type { AiMessage, AiResponse, AiToolDefinition } from '../../../host/physics/types.js';
 import {
   createAndVerifyProposalPatch,
+  ProposalSandboxSession,
   readFileAtCommit,
   type SandboxFileEdit,
+  type SandboxPatchResult,
 } from '../../../host/watchdog/sandbox.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
 import type { ChronicleLawApi, DirectionRealityGap } from '../chronicle/api.js';
@@ -14,6 +17,128 @@ import type { ContextDemocracyLawApi } from '../context-democracy/api.js';
 import type { CourtLawApi } from '../court/api.js';
 import type { HumanBrakeLawApi } from '../human-brake/api.js';
 import type { ParliamentLawApi, ProposedPatchRecord } from './api.js';
+
+const PARLIAMENT_CODING_TOOLS: readonly AiToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'List files inside a directory in the isolated worktree sandbox (e.g. "laws", "laws/society").',
+      parameters: {
+        type: 'object',
+        properties: { dir: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a file with line numbers from the sandbox worktree.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          startLine: { type: 'integer' },
+          endLine: { type: 'integer' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_code',
+      description: 'Search literal text across files inside a directory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          dir: { type: 'string' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Replace an exact target snippet in an existing file under laws/ or tests/.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          target: { type: 'string' },
+          replacement: { type: 'string' },
+        },
+        required: ['path', 'target', 'replacement'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create or overwrite a file under laws/ or tests/ (host/** forbidden).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_file',
+      description: 'Delete an obsolete file under laws/ or tests/.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' } },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_verify',
+      description: 'Run TypeScript typecheck and tests inside the sandbox. If errors occur, inspect them and fix the code.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'submit_proposal',
+      description: 'Finalize and submit the verified sandbox changes as an atomic law patch proposal.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          summary: { type: 'string' },
+        },
+        required: ['title', 'summary'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'abort_proposal',
+      description: 'Stop without proposing when no safe or necessary code change is needed.',
+      parameters: {
+        type: 'object',
+        properties: { reason: { type: 'string' } },
+      },
+    },
+  },
+];
 
 export function createParliamentLaw(): LawModule<ParliamentLawApi> {
   let ctxRef: LawExecutionContext | null = null;
@@ -90,6 +215,89 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
     }
   };
 
+  const finalizeSandboxResult = async (input: {
+    readonly proposalId: string;
+    readonly guildId: string;
+    readonly title: string;
+    readonly summary: string;
+    readonly baseCommit: string;
+    readonly sandbox: SandboxPatchResult;
+  }): Promise<ProposedPatchRecord> => {
+    if (!ctxRef) throw new Error('Parliament not initialized');
+    const now = ctxRef.now();
+    const { sandbox } = input;
+    const tier = classifyAmendmentTier(sandbox.changedFiles, INITIAL_CONSTITUTION);
+    let status = !sandbox.ok || !sandbox.candidateCommit ? 'sandbox_failed' : tier === 'forbidden' ? 'forbidden' : 'pending_review';
+    let courtApproved = false;
+    let courtNotes = sandbox.error ?? '';
+    let socialScore: unknown = {};
+
+    if (status === 'pending_review' && sandbox.candidateCommit) {
+      const court = ctxRef.services.get<CourtLawApi>('organs/court');
+      if (court) {
+        const review = await court.reviewProposal({
+          proposalId: input.proposalId,
+          guildId: input.guildId,
+          tier,
+          title: input.title,
+          summary: input.summary,
+          changedFiles: sandbox.changedFiles,
+          diffText: sandbox.diffText,
+          testPassed: sandbox.testPassed,
+          testSummary: sandbox.testSummary,
+        });
+        courtApproved = review.approved;
+        courtNotes = review.notes;
+        socialScore = review.socialScore;
+        status = review.approved ? 'reviewed_approved' : 'court_rejected';
+      }
+    }
+
+    const record: ProposedPatchRecord = {
+      proposalId: input.proposalId,
+      guildId: input.guildId,
+      tier,
+      status,
+      title: input.title,
+      summary: input.summary,
+      baseCommit: input.baseCommit,
+      candidateCommit: sandbox.candidateCommit,
+      branchName: sandbox.branchName,
+      diffText: sandbox.diffText,
+      changedFiles: sandbox.changedFiles,
+      testPassed: sandbox.testPassed,
+      testSummary: sandbox.testSummary,
+      courtApproved,
+      courtNotes,
+      createdAtMs: now,
+    };
+    persistProposal(record, socialScore);
+
+    ctxRef.host.auditAppend?.({
+      eventType: 'proposal_created',
+      guildId: input.guildId,
+      oldCommit: input.baseCommit,
+      newCommit: sandbox.candidateCommit,
+      payload: {
+        proposalId: input.proposalId,
+        tier,
+        status,
+        changedFiles: sandbox.changedFiles,
+        testPassed: sandbox.testPassed,
+        courtApproved,
+      },
+    });
+
+    if (status === 'reviewed_approved') {
+      const brake = ctxRef.services.get<HumanBrakeLawApi>('organs/human-brake');
+      if (brake) {
+        await brake.publishAndAdvanceProposal(input.proposalId);
+      }
+    }
+
+    return record;
+  };
+
   const api: ParliamentLawApi = {
     async proposePatchFromEdits(input) {
       if (!ctxRef) throw new Error('Parliament not initialized');
@@ -104,74 +312,21 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
         edits: input.edits,
         verifyCommand: input.verifyCommand,
       });
-
-      const tier = classifyAmendmentTier(sandbox.changedFiles, INITIAL_CONSTITUTION);
-      let status = !sandbox.ok || !sandbox.candidateCommit ? 'sandbox_failed' : tier === 'forbidden' ? 'forbidden' : 'pending_review';
-      let courtApproved = false;
-      let courtNotes = sandbox.error ?? '';
-      let socialScore: unknown = {};
-
-      if (status === 'pending_review' && sandbox.candidateCommit) {
-        const court = ctxRef.services.get<CourtLawApi>('organs/court');
-        if (court) {
-          const review = await court.reviewProposal({
-            proposalId,
-            guildId: input.guildId,
-            tier,
-            title: input.title,
-            summary: input.summary,
-            changedFiles: sandbox.changedFiles,
-            diffText: sandbox.diffText,
-            testPassed: sandbox.testPassed,
-            testSummary: sandbox.testSummary,
-          });
-          courtApproved = review.approved;
-          courtNotes = review.notes;
-          socialScore = review.socialScore;
-          status = review.approved ? 'reviewed_approved' : 'court_rejected';
-        }
-      }
-
-      const record: ProposedPatchRecord = {
+      return finalizeSandboxResult({
         proposalId,
         guildId: input.guildId,
-        tier,
-        status,
         title: input.title,
         summary: input.summary,
         baseCommit,
-        candidateCommit: sandbox.candidateCommit,
-        branchName: sandbox.branchName,
-        diffText: sandbox.diffText,
-        changedFiles: sandbox.changedFiles,
-        testPassed: sandbox.testPassed,
-        testSummary: sandbox.testSummary,
-        courtApproved,
-        courtNotes,
-        createdAtMs: now,
-      };
-      persistProposal(record, socialScore);
-
-      ctxRef.host.auditAppend?.({
-        eventType: 'proposal_created',
-        guildId: input.guildId,
-        oldCommit: baseCommit,
-        newCommit: sandbox.candidateCommit,
-        payload: { proposalId, tier, status, changedFiles: sandbox.changedFiles, testPassed: sandbox.testPassed, courtApproved },
+        sandbox,
       });
-
-      if (status === 'reviewed_approved') {
-        const brake = ctxRef.services.get<HumanBrakeLawApi>('organs/human-brake');
-        if (brake) {
-          await brake.publishAndAdvanceProposal(proposalId);
-        }
-      }
-
-      return record;
     },
 
     async draftProposalForGap(guildId, gap, options = {}) {
       if (!ctxRef) throw new Error('Parliament not initialized');
+      const now = ctxRef.now();
+      const proposalId = `p-${now}-${randomUUID().slice(0, 6)}`;
+      const baseCommit = ctxRef.host.activeCommit;
       const contextDem = ctxRef.services.get<ContextDemocracyLawApi>('organs/context-democracy');
       const activeContexts = contextDem?.listActiveContexts(guildId, 30) ?? [];
       const readablePaths =
@@ -180,66 +335,180 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
 
       const snapshots: string[] = [];
       for (const rel of readablePaths.slice(0, 8)) {
-        const text = readFileAtCommit(ctxRef.host.repoDir, ctxRef.host.activeCommit, rel);
+        const text = readFileAtCommit(ctxRef.host.repoDir, baseCommit, rel);
         if (text !== null) {
-          snapshots.push(`=== FILE: ${rel} ===\n${text.slice(0, 6000)}`);
+          snapshots.push(`=== FILE: ${rel} ===\n${text.slice(0, 5000)}`);
         }
       }
 
-      const aiRes = await ctxRef.host.canonicalAi({
-        spec: INITIAL_CONSTITUTION.canonicalLawModel,
-        jsonOnly: true,
-        strictCanonical: true,
-        guildId,
-        domain: 'organs/parliament',
-        role: 'draft_code_patch',
-        maxOutputTokens: 3500,
-        messages: [
+      const session = new ProposalSandboxSession({
+        repoDir: ctxRef.host.repoDir,
+        baseCommit,
+        proposalId,
+      });
+
+      try {
+        const messages: AiMessage[] = [
           {
             role: 'system',
             content: [
-              'あなたは自己改変・法治国家OSの立法コード起草機関です。',
-              '市民コンテキスト方向性 {C(u)} と現実のギャップを埋めるため、最小限かつクリーンな法律コードパッチ（laws/** または tests/** のみ。host/** は絶対禁止）をJSONで起草してください。',
-              '出力形式: {"shouldPropose": boolean, "title": string, "summary": string, "edits": [{"path": string, "op": "write"|"delete", "content": string}]}',
+              'あなたは自己改変・法治国家OSのツール駆動・立法コード起草機関です。',
+              '市民コンテキスト方向性 {C(u)} と現実のギャップを解消する最小限・クリーンな実コードパッチ（laws/** または tests/** のみ。host/** は物理禁止）をサンドボックス上で作成してください。',
+              '必ずツール（list_files / read_file / search_code / edit_file / write_file / run_verify / submit_proposal / abort_proposal）を使い、run_verify で型エラーやテスト失敗が出た場合はエラー出力を読んで自ら修正し、全検査が通ってから submit_proposal を呼んでください。',
+              '（ツールが使えない環境の場合のみ、JSON {"shouldPropose": boolean, "title": string, "summary": string, "edits": [...]} を返してください。）',
             ].join('\n'),
           },
           {
             role: 'user',
             content: [
-              `【課題ギャップ】\n種類: ${gap.kind}\n題名: ${gap.title}\n課題: ${gap.problemStatement}\n根拠: ${gap.evidenceSummary}`,
+              `【課題ギャップ】\n種類: ${gap.kind}\n題名: ${gap.title}\n課題: ${gap.problemStatement}\n根拠: ${gap.evidenceSummary}\n対象ドメイン: ${gap.targetDomains.join(', ')}`,
               `【市民コンテキスト方向性 (${activeContexts.length}枠)】\n${activeContexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 260)}`).join('\n') || '（なし）'}`,
-              `【対象ファイル現状】\n${snapshots.join('\n\n') || '（新規法モジュール作成可）'}`,
+              `【初期参照スナップショット】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
             ].join('\n\n'),
           },
-        ],
-      });
+        ];
 
-      const parsed = JSON.parse(String(aiRes.text ?? '{}')) as {
-        shouldPropose?: boolean;
-        title?: string;
-        summary?: string;
-        edits?: unknown[];
-      };
-      if (!parsed.shouldPropose || !Array.isArray(parsed.edits) || parsed.edits.length === 0) {
-        return null;
+        const maxSteps = 10;
+        let submittedMeta: { title: string; summary: string } | null = null;
+        let aborted = false;
+
+        for (let step = 0; step < maxSteps; step++) {
+          const aiRes = (await ctxRef.host.canonicalAi({
+            spec: INITIAL_CONSTITUTION.canonicalLawModel,
+            tools: PARLIAMENT_CODING_TOOLS,
+            strictCanonical: true,
+            guildId,
+            domain: 'organs/parliament',
+            role: 'draft_code_patch',
+            maxOutputTokens: 3500,
+            messages,
+          })) as unknown as AiResponse;
+
+          const toolCalls = aiRes.toolCalls ?? [];
+          if (toolCalls.length === 0) {
+            // Compatibility path: single-turn JSON response when model returns direct edits JSON.
+            try {
+              const parsed = JSON.parse(String(aiRes.text ?? '{}')) as {
+                shouldPropose?: boolean;
+                title?: string;
+                summary?: string;
+                edits?: unknown[];
+              };
+              if (parsed.shouldPropose && Array.isArray(parsed.edits) && parsed.edits.length > 0) {
+                for (const rawEdit of parsed.edits) {
+                  if (!rawEdit || typeof rawEdit !== 'object') continue;
+                  const e = rawEdit as Record<string, unknown>;
+                  if (typeof e.path !== 'string') continue;
+                  if (e.op === 'delete') session.deleteFile(e.path);
+                  else session.writeFile(e.path, typeof e.content === 'string' ? e.content : '');
+                }
+                submittedMeta = {
+                  title: String(parsed.title ?? gap.title).slice(0, 120),
+                  summary: String(parsed.summary ?? gap.problemStatement).slice(0, 600),
+                };
+              }
+            } catch {
+              // Non-JSON text -> abort cleanly.
+            }
+            break;
+          }
+
+          messages.push({
+            role: 'assistant',
+            content: aiRes.text || null,
+            tool_calls: toolCalls,
+            ...(aiRes.reasoningDetails ? { reasoning_details: aiRes.reasoningDetails } : {}),
+          });
+
+          for (const call of toolCalls) {
+            let args: Record<string, unknown> = {};
+            try {
+              args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
+            } catch {
+              args = {};
+            }
+
+            let toolOut: unknown;
+            switch (call.function.name) {
+              case 'list_files':
+                toolOut = { files: session.listFiles(typeof args.dir === 'string' ? args.dir : 'laws') };
+                break;
+              case 'read_file':
+                toolOut = session.readFile(
+                  String(args.path ?? ''),
+                  typeof args.startLine === 'number' ? args.startLine : 1,
+                  typeof args.endLine === 'number' ? args.endLine : 250,
+                );
+                break;
+              case 'search_code':
+                toolOut = session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : 'laws');
+                break;
+              case 'write_file':
+                toolOut = session.writeFile(String(args.path ?? ''), String(args.content ?? ''));
+                break;
+              case 'edit_file':
+                toolOut = session.editFile(String(args.path ?? ''), String(args.target ?? ''), String(args.replacement ?? ''));
+                break;
+              case 'delete_file':
+                toolOut = session.deleteFile(String(args.path ?? ''));
+                break;
+              case 'run_verify':
+                toolOut = session.runVerify(options.verifyCommand);
+                break;
+              case 'submit_proposal': {
+                if (session.needsVerification()) {
+                  const check = session.runVerify(options.verifyCommand);
+                  if (!check.ok) {
+                    toolOut = {
+                      ok: false,
+                      error: 'Verification failed! Fix these errors before submitting.',
+                      summary: check.summary,
+                    };
+                    break;
+                  }
+                }
+                submittedMeta = {
+                  title: String(args.title ?? gap.title).slice(0, 120),
+                  summary: String(args.summary ?? gap.problemStatement).slice(0, 600),
+                };
+                toolOut = { ok: true, submitted: true };
+                break;
+              }
+              case 'abort_proposal':
+                aborted = true;
+                toolOut = { ok: true, aborted: true, reason: String(args.reason ?? '') };
+                break;
+              default:
+                toolOut = { ok: false, error: `Unknown tool: ${call.function.name}` };
+            }
+
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify(toolOut),
+            });
+          }
+
+          if (submittedMeta || aborted) break;
+        }
+
+        if (!submittedMeta || aborted) return null;
+
+        const sandbox = session.commitAndFinalize({
+          commitMessage: `law(${proposalId}): ${submittedMeta.title}`,
+          verifyCommand: options.verifyCommand,
+        });
+        return finalizeSandboxResult({
+          proposalId,
+          guildId,
+          title: submittedMeta.title,
+          summary: submittedMeta.summary,
+          baseCommit,
+          sandbox,
+        });
+      } finally {
+        session.close();
       }
-
-      const edits: SandboxFileEdit[] = parsed.edits
-        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object' && typeof (e as Record<string, unknown>).path === 'string'))
-        .map((e) => ({
-          path: String(e.path),
-          op: e.op === 'delete' ? 'delete' : 'write',
-          content: typeof e.content === 'string' ? e.content : '',
-        }));
-      if (edits.length === 0) return null;
-
-      return api.proposePatchFromEdits({
-        guildId,
-        title: String(parsed.title ?? gap.title).slice(0, 120),
-        summary: String(parsed.summary ?? gap.problemStatement).slice(0, 600),
-        edits,
-        verifyCommand: options.verifyCommand,
-      });
     },
   };
 
@@ -248,8 +517,8 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
       domain: 'organs/parliament',
       category: 'organ',
       title: '自己改変コード議会',
-      version: '1.0.0',
-      statuteSummary: '{C(u)}方向性と歴史ギャップから実コードパッチをサンドボックス起草・検証し審査へ送る。',
+      version: '1.1.0',
+      statuteSummary: '{C(u)}方向性と歴史ギャップから複数ターン自己修正ツールループで実コードパッチを起草・検証し審査へ送る。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'git.sandbox', 'watchdog.propose', 'audit.append'],
       dependsOn: ['organs/context-democracy', 'organs/chronicle', 'organs/court', 'organs/human-brake'],
       schedules: [{ id: 'autonomous-legislation-cycle', intervalMs: 4 * 60 * 60_000, timeoutMs: 240_000 }],

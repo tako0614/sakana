@@ -166,6 +166,21 @@ export class PolityStorage {
         updated_at_ms INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS law_sanctions (
+        sanction_id TEXT PRIMARY KEY,
+        guild_id TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        target_user_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        role_id TEXT,
+        reason TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_law_sanctions_active ON law_sanctions(guild_id, status, expires_at_ms);
+
       CREATE TABLE IF NOT EXISTS law_kv (
         domain TEXT NOT NULL,
         key TEXT NOT NULL,

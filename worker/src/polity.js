@@ -199,6 +199,22 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
       return json({ ok: true });
     }
 
+    if (request.method === 'PUT' && url.pathname === '/api/polity/meta') {
+      const body = await request.json();
+      await env.LAWS.prepare(`
+        INSERT INTO polity_meta (guild_id, meta_key, value_json, updated_at_ms)
+        VALUES (?1,?2,?3,?4)
+        ON CONFLICT(guild_id, meta_key) DO UPDATE SET
+          value_json=excluded.value_json, updated_at_ms=excluded.updated_at_ms
+      `).bind(
+        String(body.guildId),
+        String(body.key),
+        JSON.stringify(body.value ?? {}),
+        Number(body.updatedAtMs ?? Date.now()),
+      ).run();
+      return json({ ok: true });
+    }
+
     if (request.method === 'GET' && url.pathname === '/api/polity/actions') {
       const targetGuild = url.searchParams.get('guildId') || guildId;
       const since = Number(url.searchParams.get('since') || 0);
@@ -229,20 +245,29 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
   if (!guildId) return htmlPage('Guild Required', '<p>guild パラメータを指定してください。</p>', '');
 
   if (request.method === 'GET' && url.pathname === '/polity') {
-    const [{ results: proposals }, { results: docs }] = await Promise.all([
+    const [{ results: proposals }, { results: docs }, charterRow, lawsRow] = await Promise.all([
       env.LAWS.prepare(`SELECT proposal_id, tier, status, title, created_at_ms FROM polity_proposals WHERE guild_id=?1 ORDER BY created_at_ms DESC LIMIT 10`).bind(guildId).all(),
       env.LAWS.prepare(`SELECT doc_key, title, version, updated_at_ms FROM polity_chronicles WHERE guild_id=?1 ORDER BY updated_at_ms DESC LIMIT 5`).bind(guildId).all(),
+      env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id=?1 AND meta_key='charter'`).bind(guildId).first().catch(() => null),
+      env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id=?1 AND meta_key='laws'`).bind(guildId).first().catch(() => null),
     ]);
+    const charterData = charterRow?.value_json ? JSON.parse(charterRow.value_json) : null;
+    const lawsData = lawsRow?.value_json ? JSON.parse(lawsRow.value_json) : null;
     const propHtml = (proposals ?? []).length
       ? proposals.map((p) => `<div class="card"><span class="badge tier-${esc(p.tier)}">${esc(p.tier)}</span><span class="badge">${esc(p.status)}</span> <a href="/polity/proposal/${encodeURIComponent(p.proposal_id)}?guild=${esc(guildId)}"><strong>${esc(p.title)}</strong></a></div>`).join('')
       : '<p class="muted">まだ改正パッチはありません。</p>';
     const docHtml = (docs ?? []).length
       ? docs.map((d) => `<li><a href="/polity/chronicle?guild=${esc(guildId)}#${esc(d.doc_key)}">${esc(d.title)}</a> <span class="muted">(v${esc(d.version)})</span></li>`).join('')
       : '<li class="muted">歴史文書はまだありません。</li>';
+    const lawsHtml = Array.isArray(lawsData?.modules) && lawsData.modules.length
+      ? lawsData.modules.map((m) => `<li><code>${esc(m.domain)}</code> (${esc(m.category)}) — ${esc(m.title)} <span class="muted">v${esc(m.version)}</span></li>`).join('')
+      : '<li class="muted">起動同期待ち</li>';
     return htmlPage(
       'Polity OS 概要',
       `<h1>Sakana Polity OS</h1>
       <p class="muted">法 ＝ 決定論的コード × 正本AIの重み W。方向性は全市民の1人1枠コンテキスト <code>C(u)</code>、ブレーキは Observer 多数決（無投票可決）で運用されます。</p>
+      ${charterData?.markdown ? `<div class="card"><h2>現行憲法 (${esc(charterData.version ?? '')})</h2><pre class="diff" style="white-space:pre-wrap">${esc(charterData.markdown)}</pre></div>` : ''}
+      <h2>有効な法モジュール群</h2><div class="card"><ul>${lawsHtml}</ul></div>
       <h2>最新の改正パッチ (Git diff)</h2>${propHtml}
       <h2>全ログ歴史・白書</h2><ul>${docHtml}</ul>`,
       guildId,
@@ -323,9 +348,13 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
             : null;
     if (!kind) return json({ error: 'invalid choice' }, 400);
 
-    const observerIds = String(env.POLITY_OBSERVER_USER_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-    const observerRoleId = env.POLITY_OBSERVER_ROLE_ID || '';
-    const actorRoleIds = observerIds.includes(session.uid) && observerRoleId ? [observerRoleId] : [];
+    const obsMeta = await env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id=?1 AND meta_key='observers'`).bind(guildId).first().catch(() => null);
+    const syncedObs = obsMeta?.value_json ? JSON.parse(obsMeta.value_json) : null;
+    const syncedUserIds = Array.isArray(syncedObs?.userIds) ? syncedObs.userIds.map(String) : [];
+    const envObserverIds = String(env.POLITY_OBSERVER_USER_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    const observerIds = new Set([...syncedUserIds, ...envObserverIds]);
+    const observerRoleId = String(syncedObs?.roleId || env.POLITY_OBSERVER_ROLE_ID || '');
+    const actorRoleIds = observerIds.has(session.uid) && observerRoleId ? [observerRoleId] : [];
     const signed = await signWebAction(
       {
         actionId: `web:${crypto.randomUUID()}`,

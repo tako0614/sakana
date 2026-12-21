@@ -3,16 +3,16 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
-import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
+import { INITIAL_CONSTITUTION, renderCharterMarkdown } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
-import { loadOrCreateSigningKey } from './physics/signing.js';
+import { loadOrCreateSigningKey, signHumanAction } from './physics/signing.js';
 import { PolityStorage } from './physics/storage.js';
-import type { AiRequest } from './physics/types.js';
+import type { AiRequest, SignedHumanAction } from './physics/types.js';
 import { PolityWatchdog } from './watchdog/index.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -77,6 +77,123 @@ export function appendAuditToStorage(
   return block;
 }
 
+/**
+ * Pulls signed Web OAuth actions from Cloudflare Worker, re-verifies live Discord
+ * Observer role membership when applicable, re-seals into the host physical ledger,
+ * and dispatches `{ type: 'webAction', action }` to ALL Law Modules (context-democracy,
+ * human-brake, etc.).
+ */
+export async function pollAndDispatchWebActions(options: {
+  readonly guildId: string;
+  readonly sinceMs: number;
+  readonly cloudflare: CloudflarePhysicsBridge;
+  readonly storage: PolityStorage;
+  readonly runtime: ConstitutionalRuntime;
+  readonly signingKey: string;
+  readonly discord?: DiscordPhysicsGateway | null;
+  readonly observerRoleId?: string | null;
+}): Promise<number> {
+  const pulled = await options.cloudflare.pullPendingWebActions(options.guildId, options.sinceMs).catch(() => []);
+  let maxTs = options.sinceMs;
+  const obsRoleId = options.observerRoleId?.trim() || null;
+
+  for (const rawAction of pulled) {
+    maxTs = Math.max(maxTs, rawAction.timestampMs);
+    let finalAction: SignedHumanAction = rawAction;
+
+    // Defense-in-depth: for Observer votes/rollbacks originating from Web OAuth,
+    // verify real-time Discord Guild role membership directly on the host!
+    const isObserverAction =
+      rawAction.kind === 'observer_vote_approve' ||
+      rawAction.kind === 'observer_vote_reject' ||
+      rawAction.kind === 'observer_rollback';
+
+    if (isObserverAction && obsRoleId && options.discord?.client?.isReady()) {
+      const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
+      const member = guild ? await guild.members.fetch(rawAction.actorUserId).catch(() => null) : null;
+      const liveRoleIds = member ? [...member.roles.cache.keys()] : [];
+      finalAction = signHumanAction(
+        {
+          actionId: `${rawAction.actionId}:verified`,
+          kind: rawAction.kind,
+          guildId: rawAction.guildId,
+          actorUserId: rawAction.actorUserId,
+          actorRoleIds: liveRoleIds,
+          targetId: rawAction.targetId,
+          source: 'web_oauth',
+          timestampMs: rawAction.timestampMs,
+          data: { ...rawAction.data, liveDiscordRoleVerified: true },
+        },
+        options.signingKey,
+      );
+      options.storage.appendSignedHumanAction(finalAction);
+    }
+
+    await options.runtime.dispatchEvent({ type: 'webAction', action: finalAction });
+  }
+  return maxTs;
+}
+
+export async function syncWebPortalMetadata(options: {
+  readonly guildId: string;
+  readonly cloudflare: CloudflarePhysicsBridge;
+  readonly runtime: ConstitutionalRuntime;
+  readonly discord?: DiscordPhysicsGateway | null;
+  readonly observerRoleId?: string | null;
+}): Promise<void> {
+  if (!options.cloudflare.isConfigured()) return;
+  const now = Date.now();
+  await options.cloudflare
+    .pushJson('/api/polity/meta', {
+      guildId: options.guildId,
+      key: 'charter',
+      value: {
+        version: INITIAL_CONSTITUTION.version,
+        canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
+        markdown: renderCharterMarkdown(),
+      },
+      updatedAtMs: now,
+    })
+    .catch(() => {});
+
+  await options.cloudflare
+    .pushJson('/api/polity/meta', {
+      guildId: options.guildId,
+      key: 'laws',
+      value: {
+        activeCommit: options.runtime.host.activeCommit,
+        modules: options.runtime.listManifests().map((m) => ({
+          domain: m.domain,
+          category: m.category,
+          title: m.title,
+          version: m.version,
+          statuteSummary: m.statuteSummary,
+          capabilities: m.capabilities,
+        })),
+      },
+      updatedAtMs: now,
+    })
+    .catch(() => {});
+
+  const obsRoleId = options.observerRoleId?.trim();
+  if (obsRoleId && options.discord?.client?.isReady()) {
+    const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
+    if (guild) {
+      await guild.members.fetch().catch(() => {});
+      const role = guild.roles.cache.get(obsRoleId) ?? (await guild.roles.fetch(obsRoleId).catch(() => null));
+      const userIds = role ? [...role.members.keys()] : [];
+      await options.cloudflare
+        .pushJson('/api/polity/meta', {
+          guildId: options.guildId,
+          key: 'observers',
+          value: { roleId: obsRoleId, userIds },
+          updatedAtMs: now,
+        })
+        .catch(() => {});
+    }
+  }
+}
+
 export function createHostPolityStack(options: {
   readonly repoDir?: string;
   readonly runtimeRootDir?: string;
@@ -90,6 +207,7 @@ export function createHostPolityStack(options: {
   readonly runtime: ConstitutionalRuntime;
   readonly storage: PolityStorage;
   readonly ai: PhysicsAiClient;
+  readonly cloudflare: CloudflarePhysicsBridge | null;
   readonly signingKey: string;
 } {
   const repoDir = options.repoDir ?? REPO_ROOT;
@@ -112,7 +230,7 @@ export function createHostPolityStack(options: {
     options.watchdog !== undefined
       ? options.watchdog
       : options.runtimeRootDir
-        ? new PolityWatchdog({ repoDir, runtimeRootDir: options.runtimeRootDir, signingKey })
+        ? new PolityWatchdog({ repoDir, runtimeRootDir: options.runtimeRootDir, signingKey, entryRelPath: 'host/boot.ts' })
         : null;
 
   const host: HostRuntimeBridge = {
@@ -140,7 +258,7 @@ export function createHostPolityStack(options: {
     now: options.now,
   });
 
-  return { runtime, storage, ai, signingKey };
+  return { runtime, storage, ai, cloudflare, signingKey };
 }
 
 async function main(): Promise<void> {
@@ -182,11 +300,51 @@ async function main(): Promise<void> {
   });
 
   const runtimeRootDir = process.env.POLITY_RUNTIME_ROOT?.trim();
-  const { runtime } = createHostPolityStack({ storage, discord, signingKey, runtimeRootDir });
+  const { runtime, cloudflare } = createHostPolityStack({ storage, discord, signingKey, runtimeRootDir });
 
   await runtime.reconcileAll();
+  const primaryGuildId = process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || '';
+  const observerRoleId = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+
+  let webPollTimer: ReturnType<typeof setInterval> | null = null;
+  let metaSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let lastWebActionTs = 0;
+
   discord.onEvent(async (event) => {
     await runtime.dispatchEvent(event);
+    if (event.type === 'ready' && cloudflare?.isConfigured()) {
+      const targetGuilds = primaryGuildId ? [primaryGuildId] : [...event.guildIds];
+      for (const g of targetGuilds) {
+        await syncWebPortalMetadata({ guildId: g, cloudflare, runtime, discord, observerRoleId });
+      }
+      if (!webPollTimer && targetGuilds.length > 0) {
+        webPollTimer = setInterval(() => {
+          for (const g of targetGuilds) {
+            void pollAndDispatchWebActions({
+              guildId: g,
+              sinceMs: lastWebActionTs,
+              cloudflare,
+              storage,
+              runtime,
+              signingKey,
+              discord,
+              observerRoleId,
+            }).then((ts) => {
+              lastWebActionTs = Math.max(lastWebActionTs, ts);
+            });
+          }
+        }, 15_000);
+        webPollTimer.unref();
+      }
+      if (!metaSyncTimer && targetGuilds.length > 0) {
+        metaSyncTimer = setInterval(() => {
+          for (const g of targetGuilds) {
+            void syncWebPortalMetadata({ guildId: g, cloudflare, runtime, discord, observerRoleId });
+          }
+        }, 60 * 60_000);
+        metaSyncTimer.unref();
+      }
+    }
   });
 
   let shuttingDown = false;
@@ -194,6 +352,8 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[host:boot] ${signal} received; shutting down gracefully.`);
+    if (webPollTimer) clearInterval(webPollTimer);
+    if (metaSyncTimer) clearInterval(metaSyncTimer);
     await runtime.shutdown().catch(() => {});
     await discord.disconnect().catch(() => {});
     storage.close();
@@ -204,7 +364,9 @@ async function main(): Promise<void> {
 
   await discord.connect();
   runtime.startSchedules();
-  console.log(`[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length})`);
+  console.log(
+    `[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length})`,
+  );
 }
 
 const isDirectMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];

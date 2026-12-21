@@ -4,6 +4,7 @@ import { agentCommands } from '../../../src/agent/commands.js';
 import { agentEnabled } from '../../../src/agent/config.js';
 import { handleAgentRequest, isAgentRequest } from '../../../src/agent/index.js';
 import { sweepStaleIndicators } from '../../../src/agent/indicators.js';
+import { setVexLawPolicyProvider } from '../../../src/agent/prompt.js';
 import { isAgentBanned, pruneCalls } from '../../../src/agent/ratelimit.js';
 import { canBotSpeak } from '../../../src/archive/permissions.js';
 import { mimicCommands } from '../../../src/mimic/command.js';
@@ -77,6 +78,12 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
       getPolicy: () => VEX_BOT_LAW_POLICY,
     },
     commands: [...wrapCommands(agentCommands), ...wrapCommands(vexCommands), ...wrapCommands(mimicCommands)],
+    onReconcile() {
+      setVexLawPolicyProvider(() => VEX_BOT_LAW_POLICY);
+    },
+    onShutdown() {
+      setVexLawPolicyProvider(null);
+    },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       if (!VEX_BOT_LAW_POLICY.enabled) return;
 

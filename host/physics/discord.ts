@@ -133,6 +133,7 @@ export class DiscordPhysicsGateway {
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.DirectMessages,
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildVoiceStates,
         GatewayIntentBits.GuildMembers,
@@ -196,7 +197,20 @@ export class DiscordPhysicsGateway {
     });
 
     this.client.on(Events.MessageCreate, (message) => {
-      if (!message.inGuild() || !this.isAllowedGuild(message.guildId)) return;
+      if (!message.inGuild()) {
+        if (message.author.bot) return;
+        this.emit({
+          type: 'directMessage',
+          messageId: message.id,
+          userId: message.author.id,
+          username: message.author.username,
+          content: message.content,
+          createdAtMs: message.createdTimestamp,
+          raw: message,
+        });
+        return;
+      }
+      if (!this.isAllowedGuild(message.guildId)) return;
       const snap = toSnapshot(message);
       if (snap) this.emit({ type: 'messageCreate', message: snap });
     });

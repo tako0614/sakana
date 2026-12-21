@@ -12,6 +12,7 @@ import { INITIAL_CONSTITUTION } from '../../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../../host/physics/types.js';
+import type { ArchiveLawApi } from '../../society/archive/api.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
 import type {
   CitizenContextSlot,
@@ -199,6 +200,67 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
         .run(guildId, userId, bounded, now);
     },
 
+    async runAutoDraftBatch(guildId, maxUsers = 10) {
+      if (!ctxRef?.host.canonicalAi) return 0;
+      const archive = ctxRef.services.get<ArchiveLawApi>('society/archive');
+      if (!archive) return 0;
+      const now = ctxRef.now();
+      const recent = archive.getRecentPublicMessages(guildId, {
+        sinceMs: Math.max(0, now - 7 * 24 * 60 * 60 * 1000),
+        limit: 300,
+        excludeBots: true,
+      });
+      const byAuthor = new Map<string, string[]>();
+      for (const msg of recent) {
+        if (!msg.content.trim()) continue;
+        const list = byAuthor.get(msg.authorId) ?? [];
+        list.push(msg.content.trim().slice(0, 180));
+        byAuthor.set(msg.authorId, list);
+      }
+
+      const storage = getStorage();
+      let updated = 0;
+      for (const [userId, snippets] of byAuthor.entries()) {
+        if (updated >= maxUsers) break;
+        if (snippets.length < 3) continue;
+        const row = storage.polityDb
+          .prepare(`SELECT human_text, deleted_at_ms FROM citizen_contexts WHERE guild_id = ? AND user_id = ?`)
+          .get(guildId, userId) as { human_text?: string; deleted_at_ms?: number | null } | undefined;
+        // Never touch citizens who edited manually OR explicitly deleted their slot.
+        if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
+
+        try {
+          const res = await ctxRef.host.canonicalAi({
+            spec: INITIAL_CONSTITUTION.canonicalLawModel,
+            strictCanonical: true,
+            guildId,
+            domain: 'organs/context-democracy',
+            role: 'optional_auto_draft',
+            maxOutputTokens: 250,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'これは本人が未記入の市民に対する任意の下書き補助（おまけ機能）です。発言サンプルから「この市民がコミュニティに望みそうな価値観・好み」を中立かつ控えめに200文字以内で要約してください。推測できないことは書かないでください。',
+              },
+              {
+                role: 'user',
+                content: snippets.slice(-15).map((s, i) => `${i + 1}. ${s}`).join('\n'),
+              },
+            ],
+          });
+          const draft = String(res.text ?? '').trim();
+          if (draft) {
+            api.updateAutoDraftHelper(guildId, userId, draft);
+            updated += 1;
+          }
+        } catch (error) {
+          ctxRef.log('warn', 'Optional auto-draft helper skipped user', { userId, error: String(error) });
+        }
+      }
+      return updated;
+    },
+
     listActiveContexts(guildId, limit = 200) {
       const storage = getStorage();
       const rows = storage.polityDb
@@ -305,7 +367,9 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
       title: 'コンテキスト民主主義機関',
       version: '1.0.0',
       statuteSummary: '統一1人1枠コンテキスト C(u) の本人編集・削除および決定論的社会選択関数を提供。',
-      capabilities: ['db.polity.read', 'db.polity.write', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
+      capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
+      dependsOn: ['society/archive'],
+      schedules: [{ id: 'auto-draft-citizen-contexts', intervalMs: 6 * 60 * 60_000, timeoutMs: 120_000 }],
       eventTimeoutMs: 15_000,
     },
     api,
@@ -402,6 +466,13 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
           );
         }
       }
+    },
+    async onSchedule(scheduleId, ctx) {
+      ctxRef = ctx;
+      if (scheduleId !== 'auto-draft-citizen-contexts') return;
+      const guildId = process.env.POLITY_PRIMARY_GUILD_ID ?? process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim();
+      if (!guildId) return;
+      await api.runAutoDraftBatch(guildId, 10);
     },
   };
 }

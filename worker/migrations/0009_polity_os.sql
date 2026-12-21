@@ -68,3 +68,11 @@ CREATE TABLE IF NOT EXISTS polity_signed_web_actions (
   signature TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_polity_web_actions_guild_ts ON polity_signed_web_actions(guild_id, timestamp_ms);
+
+CREATE TABLE IF NOT EXISTS polity_meta (
+  guild_id TEXT NOT NULL,
+  meta_key TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, meta_key)
+);

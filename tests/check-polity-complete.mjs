@@ -1,0 +1,580 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
+import { createRecursiveSubPolity } from '../constitution/subpolity.ts';
+import { createHostPolityStack, pollAndDispatchWebActions, syncWebPortalMetadata } from '../host/boot.ts';
+import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
+import { signHumanAction } from '../host/physics/signing.ts';
+import { PolityStorage } from '../host/physics/storage.ts';
+import { PolityWatchdog } from '../host/watchdog/index.ts';
+import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
+import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
+import { buildSystemPrompt } from '../src/agent/prompt.ts';
+import { handlePolityRequest } from '../worker/src/polity.js';
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const SIGNING_KEY = 'complete-suite-signing-key-0123456789abcdef';
+const GUILD_ID = '1255359848644608035';
+const OBSERVER_ROLE = 'role-observer-complete';
+
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+async function waitFor(predicate, timeoutMs = 8000, stepMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  return false;
+}
+
+async function testLiveWatchdogHotReloadAndMirror() {
+  const repoDir = mkdtempSync(join(tmpdir(), 'polity-hotreload-repo-'));
+  const bareMirrorDir = mkdtempSync(join(tmpdir(), 'polity-mirror-bare-'));
+  const runtimeRootDir = mkdtempSync(join(tmpdir(), 'polity-hotreload-slots-'));
+  const heartbeatFile = join(runtimeRootDir, 'heartbeat.txt');
+
+  try {
+    git(bareMirrorDir, ['init', '--bare']);
+    git(repoDir, ['init']);
+    git(repoDir, ['config', 'user.name', 'Polity Test']);
+    git(repoDir, ['config', 'user.email', 'test@sakana.local']);
+    git(repoDir, ['remote', 'add', 'mirror', bareMirrorDir]);
+
+    cpSync(join(REPO_ROOT, 'constitution'), join(repoDir, 'constitution'), { recursive: true });
+    mkdirSync(join(repoDir, 'laws', 'society', 'daemon'), { recursive: true });
+    writeFileSync(join(repoDir, 'package.json'), JSON.stringify({ name: 'hotreload-test', type: 'module' }));
+    writeFileSync(
+      join(repoDir, 'laws', 'society', 'daemon', 'entry.ts'),
+      `import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
+const hb = process.env.HEARTBEAT_FILE!;
+writeFileSync(hb, 'v1:' + (process.env.POLITY_ACTIVE_SLOT ?? ''), 'utf8');
+setInterval(() => {}, 1000);
+process.on('SIGTERM', () => process.exit(0));
+`,
+    );
+    execFileSync('ln', ['-s', join(REPO_ROOT, 'node_modules'), join(repoDir, 'node_modules')]);
+    git(repoDir, ['add', 'constitution', 'laws', 'package.json']);
+    git(repoDir, ['commit', '-m', 'genesis daemon v1']);
+    const genesis = git(repoDir, ['rev-parse', 'HEAD']);
+
+    const watchdog = new PolityWatchdog({
+      repoDir,
+      runtimeRootDir,
+      signingKey: SIGNING_KEY,
+      entryRelPath: 'laws/society/daemon/entry.ts',
+      publicMirrorRemote: 'mirror',
+    });
+    watchdog.initializeGenesis(genesis);
+
+    const transitions = [];
+    watchdog.watchAndRunActiveProcess({
+      pollIntervalMs: 250,
+      crashGraceMs: 5000,
+      gracefulStopMs: 2000,
+      env: { HEARTBEAT_FILE: heartbeatFile },
+      onTransition: (ev) => transitions.push(ev),
+    });
+
+    try {
+      assert.equal(await waitFor(() => existsSync(heartbeatFile) && readFileSync(heartbeatFile, 'utf8') === 'v1:slot-a'), true);
+      assert.equal(git(bareMirrorDir, ['rev-parse', 'refs/heads/polity-active']), genesis);
+
+      // Enact v2 -> Watchdog MUST hot-reload live child process onto slot-b automatically!
+      const v2Patch = createAndVerifyProposalPatch({
+        repoDir,
+        baseCommit: genesis,
+        proposalId: 'prop-v2',
+        commitMessage: 'upgrade daemon to v2',
+        edits: [
+          {
+            path: 'laws/society/daemon/entry.ts',
+            op: 'write',
+            content: `import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
+const hb = process.env.HEARTBEAT_FILE!;
+writeFileSync(hb, 'v2:' + (process.env.POLITY_ACTIVE_SLOT ?? ''), 'utf8');
+setInterval(() => {}, 1000);
+process.on('SIGTERM', () => process.exit(0));
+`,
+          },
+        ],
+      });
+      const v2Res = watchdog.activateProposal(v2Patch.candidateCommit, {
+        proposalId: 'prop-v2',
+        guildId: GUILD_ID,
+        proposerDomain: 'organs/parliament',
+        title: 'Daemon v2',
+        summary: 'Live hot-reload test',
+        proposedAtMs: Date.now(),
+        evaluatedAtMs: Date.now(),
+        testsPassed: true,
+        testSummary: 'ok',
+        courtApproved: true,
+        courtNotes: 'ok',
+        observerRoleId: OBSERVER_ROLE,
+        signedActions: [],
+        mode: 'enact',
+      });
+      assert.equal(v2Res.ok, true);
+      assert.equal(v2Res.mirrorPushed, true);
+      assert.equal(await waitFor(() => readFileSync(heartbeatFile, 'utf8') === 'v2:slot-b'), true);
+      assert.equal(git(bareMirrorDir, ['rev-parse', 'refs/heads/polity-active']), v2Patch.candidateCommit);
+
+      // Enact v3-crash (passes --health-check, crashes 200ms after live boot) -> automatic live crash rollback to v2!
+      const v3Patch = createAndVerifyProposalPatch({
+        repoDir,
+        baseCommit: v2Patch.candidateCommit,
+        proposalId: 'prop-v3-crash',
+        commitMessage: 'crashing daemon v3',
+        edits: [
+          {
+            path: 'laws/society/daemon/entry.ts',
+            op: 'write',
+            content: `import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
+const hb = process.env.HEARTBEAT_FILE!;
+writeFileSync(hb, 'v3-crashing', 'utf8');
+setTimeout(() => process.exit(1), 200);
+`,
+          },
+        ],
+      });
+      const v3Res = watchdog.activateProposal(v3Patch.candidateCommit, {
+        proposalId: 'prop-v3-crash',
+        guildId: GUILD_ID,
+        proposerDomain: 'organs/parliament',
+        title: 'Daemon v3 crash',
+        summary: 'Crash test',
+        proposedAtMs: Date.now(),
+        evaluatedAtMs: Date.now(),
+        testsPassed: true,
+        testSummary: 'ok',
+        courtApproved: true,
+        courtNotes: 'ok',
+        observerRoleId: OBSERVER_ROLE,
+        signedActions: [],
+        mode: 'enact',
+      });
+      assert.equal(v3Res.ok, true);
+      assert.equal(
+        await waitFor(() => watchdog.readState()?.activeCommit === v2Patch.candidateCommit && readFileSync(heartbeatFile, 'utf8').startsWith('v2:')),
+        true,
+      );
+      assert.ok(transitions.some((t) => t.kind === 'reload'));
+      assert.ok(transitions.some((t) => t.kind === 'crash_rollback'));
+      assert.equal(git(bareMirrorDir, ['rev-parse', 'refs/heads/polity-active']), v2Patch.candidateCommit);
+    } finally {
+      await watchdog.stopAll(2000);
+    }
+    console.log('[PASS] 1. Watchdog live hot-reload, startup crash auto-rollback & public Git mirror push');
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(bareMirrorDir, { recursive: true, force: true });
+    rmSync(runtimeRootDir, { recursive: true, force: true });
+  }
+}
+
+async function testSelfHealingParliamentAndSocietyFeatures() {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'polity-complete-db-'));
+  const repoDir = mkdtempSync(join(tmpdir(), 'polity-complete-repo-'));
+  const runtimeRootDir = mkdtempSync(join(tmpdir(), 'polity-complete-slots-'));
+  process.env.POLITY_OBSERVER_ROLE_ID = OBSERVER_ROLE;
+
+  try {
+    git(repoDir, ['init']);
+    git(repoDir, ['config', 'user.name', 'Polity Complete']);
+    git(repoDir, ['config', 'user.email', 'complete@sakana.local']);
+    cpSync(join(REPO_ROOT, 'constitution'), join(repoDir, 'constitution'), { recursive: true });
+    mkdirSync(join(repoDir, 'laws', 'society', 'feature'), { recursive: true });
+    writeFileSync(join(repoDir, 'package.json'), JSON.stringify({ name: 'complete-polity', type: 'module' }));
+    writeFileSync(join(repoDir, 'laws', 'society', 'feature', 'index.mjs'), 'export const value = 1;\n');
+    writeFileSync(
+      join(repoDir, 'verify.mjs'),
+      `import { value } from './laws/society/feature/index.mjs';\nif (value !== 2) { console.error('Expected value===2, got ' + value); process.exit(1); }\nconsole.log('verify ok');\n`,
+    );
+    execFileSync('ln', ['-s', join(REPO_ROOT, 'node_modules'), join(repoDir, 'node_modules')]);
+    git(repoDir, ['add', 'constitution', 'laws', 'package.json', 'verify.mjs']);
+    git(repoDir, ['commit', '-m', 'genesis']);
+    const genesis = git(repoDir, ['rev-parse', 'HEAD']);
+    process.env.POLITY_ACTIVE_COMMIT = genesis;
+
+    const storage = new PolityStorage({
+      polityDbPath: join(tmpDir, 'polity.sqlite'),
+      databaseDbPath: join(tmpDir, 'database.sqlite'),
+      archiveDbPath: join(tmpDir, 'archive.sqlite'),
+      memoryDbPath: join(tmpDir, 'memory.sqlite'),
+    });
+
+    // Seed archive messages for auto-draft helper test
+    const arch = storage.getArchiveDb(false);
+    arch.exec(`CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT, author_id TEXT, author_bot INTEGER DEFAULT 0, content TEXT, created_at INTEGER, deleted INTEGER DEFAULT 0);`);
+    const now = Date.now();
+    for (let i = 0; i < 4; i++) {
+      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-auto', 0, ?, ?, 0)`).run(`ma-${i}`, GUILD_ID, `Rustと型安全の雑談をしたい ${i}`, now - 1000 * i);
+      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-human', 0, ?, ?, 0)`).run(`mh-${i}`, GUILD_ID, `雑談 ${i}`, now - 1000 * i);
+    }
+
+    const watchdog = new PolityWatchdog({ repoDir, runtimeRootDir, signingKey: SIGNING_KEY });
+    watchdog.initializeGenesis(genesis);
+
+    let mockNow = now;
+    const { runtime } = createHostPolityStack({
+      repoDir,
+      storage,
+      signingKey: SIGNING_KEY,
+      discord: null,
+      cloudflare: null,
+      watchdog,
+      now: () => mockNow,
+    });
+    await runtime.reconcileAll();
+
+    // 2. Vexちゃん Live Law Policy injection check
+    const prompt = buildSystemPrompt({ browserFull: false }, { governanceAvailable: true });
+    assert.ok(prompt.includes(VEX_BOT_LAW_POLICY.personaAddendum));
+    assert.ok(prompt.includes('/mycontext'));
+    console.log('[PASS] 2. Vexちゃん system prompt dynamically injects live society/vex-bot Law Policy');
+
+    // 3. Multi-turn tool-assisted self-healing Parliament (fails verify on turn 2, self-heals on turn 3, submits on turn 4)
+    let parliamentTurn = 0;
+    setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'draft_code_patch') {
+        parliamentTurn += 1;
+        if (parliamentTurn === 1) {
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              { id: 't1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'laws/society/feature/index.mjs' }) } },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+          };
+        }
+        if (parliamentTurn === 2) {
+          // Deliberate buggy edit (value = 999) + run_verify -> verify.mjs will fail!
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              { id: 't2', type: 'function', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'laws/society/feature/index.mjs', target: 'value = 1', replacement: 'value = 999' }) } },
+              { id: 't3', type: 'function', function: { name: 'run_verify', arguments: '{}' } },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 150, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0002 },
+          };
+        }
+        if (parliamentTurn === 3) {
+          // Verify error feedback was actually handed back to AI!
+          const lastToolMsg = req.messages.at(-1)?.content ?? '';
+          assert.match(lastToolMsg, /Expected value===2, got 999/);
+          // Self-heal edit (value = 2) + run_verify
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              { id: 't4', type: 'function', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'laws/society/feature/index.mjs', target: 'value = 999', replacement: 'value = 2' }) } },
+              { id: 't5', type: 'function', function: { name: 'run_verify', arguments: '{}' } },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 200, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0002 },
+          };
+        }
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: '',
+          toolCalls: [
+            { id: 't6', type: 'function', function: { name: 'submit_proposal', arguments: JSON.stringify({ title: 'Self-healed feature v2', summary: 'Updated value to 2 after verifying failure' }) } },
+          ],
+          finishReason: 'tool_calls',
+          usage: { promptTokens: 200, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0002 },
+        };
+      }
+      if (req.role === 'optional_auto_draft') {
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: 'Rustや型安全な技術雑談を好む傾向。',
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'constitutional_patch_review') {
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({ approved: true, notes: 'ok' }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'case_adjudication') {
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: '正当な事情を認め無罪・制裁解除。' }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      return {
+        provider: 'openai',
+        model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+        text: JSON.stringify({ score: 1, reason: 'good' }),
+        toolCalls: [],
+        finishReason: 'stop',
+        usage: { promptTokens: 50, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0.0001 },
+      };
+    });
+
+    const parliamentApi = runtime.getService('organs/parliament');
+    const prop = await parliamentApi.draftProposalForGap(
+      GUILD_ID,
+      {
+        gapId: 'g-heal',
+        kind: 'build',
+        title: 'Set value to 2',
+        problemStatement: 'Update feature value to 2',
+        evidenceSummary: 'test',
+        targetDomains: ['society/feature'],
+      },
+      { verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 } },
+    );
+    assert.ok(prop);
+    assert.equal(parliamentTurn, 4);
+    assert.equal(prop.testPassed, true);
+    assert.equal(prop.courtApproved, true);
+    assert.equal(watchdog.readState().activeCommit, prop.candidateCommit);
+    console.log('[PASS] 3. Multi-turn tool-assisted Parliament self-healed verify failure and enacted patch');
+
+    // 4. Optional auto-draft C(u) helper respects human edits & deletions
+    const contextApi = runtime.getService('organs/context-democracy');
+    contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（絶対優先）');
+    const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 10);
+    assert.equal(draftedCount, 1);
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-auto').source, 'auto_draft');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').source, 'human');
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容/);
+    console.log('[PASS] 4. Optional C(u) auto-draft helper respects human sovereignty');
+
+    // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry + Channel Boundary Rule
+    const courtApi = runtime.getService('organs/court');
+    const kase = await courtApi.fileViolationCase({
+      guildId: GUILD_ID,
+      ruleId: 'rules/channel-boundary',
+      targetUserId: 'u-accused',
+      severity: 'low',
+      evidenceSummary: '外部招待リンク連続投稿の疑い',
+    });
+    const sanc = await courtApi.applySanction({
+      guildId: GUILD_ID,
+      caseId: kase.caseId,
+      targetUserId: 'u-accused',
+      kind: 'timeout',
+      durationMs: 10 * 60_000,
+      reason: '仮制裁',
+    });
+    assert.equal(sanc.status, 'active');
+
+    let dmReply = '';
+    await runtime.dispatchEvent({
+      type: 'directMessage',
+      messageId: 'dm-1',
+      userId: 'u-accused',
+      username: 'accused',
+      content: 'OSSプロジェクトの開発用リンクを共有しただけです',
+      createdAtMs: mockNow + 1000,
+      raw: { reply: async (txt) => { dmReply = txt; } },
+    });
+    assert.match(dmReply, /無罪・解除/);
+    const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
+    assert.equal(sancRow.status, 'revoked');
+
+    // Expiry check
+    const sancExp = await courtApi.applySanction({
+      guildId: GUILD_ID,
+      caseId: kase.caseId,
+      targetUserId: 'u-exp',
+      kind: 'role',
+      roleId: 'role-muted',
+      durationMs: 60_000,
+      reason: '期限テスト',
+    });
+    mockNow += 120_000;
+    const expiredCount = await courtApi.expireDueSanctions();
+    assert.equal(expiredCount, 1);
+    assert.equal(storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sancExp.sanctionId).status, 'expired');
+
+    // Channel boundary rule check (3rd external invite deletes)
+    const deletedInvites = [];
+    for (let i = 0; i < 3; i++) {
+      await runtime.dispatchEvent({
+        type: 'messageCreate',
+        message: {
+          id: `inv-${i}`,
+          guildId: GUILD_ID,
+          channelId: 'ch-general',
+          authorId: 'u-promo',
+          authorUsername: 'promo',
+          authorIsBot: false,
+          content: '来てね https://discord.gg/abcdef123',
+          createdAtMs: mockNow + i * 1000,
+          referenceMessageId: null,
+          isThreadStarter: false,
+          raw: { delete: async () => deletedInvites.push(`inv-${i}`) },
+        },
+      });
+    }
+    assert.deepEqual(deletedInvites, ['inv-2']);
+    console.log('[PASS] 5. Private DM defense reception, sanction revocation/expiry & channel-boundary rule');
+
+    // 6. Two-way Web OAuth sync (context edit + charter/laws meta sync + observer rollback via Web)
+    const metaStore = new Map();
+    const mockBridge = {
+      isConfigured: () => true,
+      async pushJson(path, payload) {
+        if (path === '/api/polity/meta') metaStore.set(payload.key, payload.value);
+        return { ok: true, status: 200, text: '{}' };
+      },
+      async pullPendingWebActions() {
+        return [
+          signHumanAction(
+            {
+              actionId: 'web-ctx-1',
+              kind: 'citizen_context_edit',
+              guildId: GUILD_ID,
+              actorUserId: 'u-web-citizen',
+              actorRoleIds: [],
+              targetId: 'u-web-citizen',
+              source: 'web_oauth',
+              timestampMs: mockNow + 500,
+              data: { text: 'Webから登録した市民の方向性！' },
+            },
+            SIGNING_KEY,
+          ),
+        ];
+      },
+    };
+    await syncWebPortalMetadata({ guildId: GUILD_ID, cloudflare: mockBridge, runtime });
+    assert.ok(metaStore.has('charter'));
+    assert.equal(metaStore.get('laws').modules.length, 14);
+    await pollAndDispatchWebActions({
+      guildId: GUILD_ID,
+      sinceMs: 0,
+      cloudflare: mockBridge,
+      storage,
+      runtime,
+      signingKey: SIGNING_KEY,
+      discord: null,
+      observerRoleId: OBSERVER_ROLE,
+    });
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
+    console.log('[PASS] 6. Two-way Web OAuth action dispatch & live Charter/Laws metadata sync');
+
+    // 7. Recursive Sub-Polity Dynamic Loader (spatial scope + capability ceiling enforcement)
+    const parentCaps = new Set(['discord.read', 'discord.send', 'db.polity.read']);
+    assert.throws(() => {
+      createRecursiveSubPolity({
+        grant: {
+          subPolityId: 'sub-bad',
+          title: 'Bad Sub',
+          scopeGuildId: GUILD_ID,
+          scopeChannelIds: ['ch-gaming'],
+          grantedCapabilities: ['discord.read'],
+          parentCharterVersion: INITIAL_CONSTITUTION.version,
+        },
+        parentCapabilities: parentCaps,
+        host: runtime.host,
+        childModules: [
+          {
+            manifest: {
+              domain: 'rules/escalate',
+              category: 'rule',
+              title: 'Escalation attempt',
+              version: '1.0.0',
+              statuteSummary: 'Tries undelegated moderate cap',
+              capabilities: ['discord.moderate'],
+            },
+          },
+        ],
+      });
+    }, /undelegated capability/);
+
+    const subHits = [];
+    const subPolity = createRecursiveSubPolity({
+      grant: {
+        subPolityId: 'sub-gaming',
+        title: 'ゲーム部自治政府',
+        scopeGuildId: GUILD_ID,
+        scopeChannelIds: ['ch-gaming'],
+        grantedCapabilities: ['discord.read'],
+        parentCharterVersion: INITIAL_CONSTITUTION.version,
+      },
+      parentCapabilities: parentCaps,
+      host: runtime.host,
+      childModules: [
+        {
+          manifest: {
+            domain: 'society/archive',
+            category: 'society',
+            title: 'ゲーム部ローカル法',
+            version: '1.0.0',
+            statuteSummary: 'ゲーム部チャンネル専用フック',
+            capabilities: ['discord.read'],
+          },
+          onEvent(ev) {
+            if (ev.type === 'messageCreate') subHits.push(ev.message.channelId);
+          },
+        },
+      ],
+    });
+    runtime.mountSubPolity(subPolity);
+    await runtime.dispatchEvent({
+      type: 'messageCreate',
+      message: { id: 's1', guildId: GUILD_ID, channelId: 'ch-general', authorId: 'u1', authorUsername: 'a', authorIsBot: false, content: 'hi', createdAtMs: mockNow, referenceMessageId: null, isThreadStarter: false, raw: null },
+    });
+    await runtime.dispatchEvent({
+      type: 'messageCreate',
+      message: { id: 's2', guildId: GUILD_ID, channelId: 'ch-gaming', authorId: 'u1', authorUsername: 'a', authorIsBot: false, content: 'gg', createdAtMs: mockNow, referenceMessageId: null, isThreadStarter: false, raw: null },
+    });
+    assert.deepEqual(subHits, ['ch-gaming']);
+    console.log('[PASS] 7. Recursive Sub-Polity spatial isolation & capability ceiling enforced');
+
+    setPhysicsAiRequesterForTests(null);
+    await runtime.shutdown();
+    storage.close();
+  } finally {
+    delete process.env.POLITY_ACTIVE_COMMIT;
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(runtimeRootDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  console.log('=== Sakana Polity OS Complete Feature Verification ===');
+  await testLiveWatchdogHotReloadAndMirror();
+  await testSelfHealingParliamentAndSocietyFeatures();
+  console.log('ALL COMPLETE POLITY OS TESTS PASSED!');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

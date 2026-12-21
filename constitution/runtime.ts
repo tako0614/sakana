@@ -7,9 +7,16 @@ import type {
   LawCommandSpec,
   LawExecutionContext,
   LawModule,
+  LawModuleManifest,
   LawServiceRegistry,
   RuntimeEvent,
 } from './types.js';
+
+export interface MountedSubPolity {
+  readonly grant: { readonly subPolityId: string; readonly title: string; readonly scopeGuildId: string };
+  readonly runtime: ConstitutionalRuntime;
+  dispatchScopedEvent(event: RuntimeEvent): Promise<boolean>;
+}
 
 interface ModuleCircuitState {
   consecutiveFailures: number;
@@ -55,6 +62,7 @@ export class ConstitutionalRuntime {
   private readonly apiByDomain = new Map<string, unknown>();
   private readonly circuits = new Map<string, ModuleCircuitState>();
   private readonly commands = new Map<string, { readonly domain: string; readonly spec: LawCommandSpec }>();
+  private readonly subPolities: MountedSubPolity[] = [];
   private readonly timers: ReturnType<typeof setInterval>[] = [];
   private readonly nowFn: () => number;
 
@@ -167,6 +175,21 @@ export class ConstitutionalRuntime {
     return this.services.get<T>(domain);
   }
 
+  listManifests(): readonly LawModuleManifest[] {
+    return this.modules.map((m) => m.manifest);
+  }
+
+  mountSubPolity(sub: MountedSubPolity): void {
+    if (this.subPolities.some((s) => s.grant.subPolityId === sub.grant.subPolityId)) {
+      throw new Error(`Duplicate sub-polity mounted: ${sub.grant.subPolityId}`);
+    }
+    this.subPolities.push(sub);
+  }
+
+  listSubPolities(): readonly MountedSubPolity[] {
+    return this.subPolities;
+  }
+
   getStatus(): RuntimeStatusSnapshot {
     const now = this.nowFn();
     const tripped: { domain: string; lastError: string | null; trippedUntilMs: number }[] = [];
@@ -198,6 +221,9 @@ export class ConstitutionalRuntime {
       } catch (error) {
         this.recordFailure(domain, error);
       }
+    }
+    for (const sub of this.subPolities) {
+      await sub.runtime.reconcileAll();
     }
   }
 
@@ -238,6 +264,12 @@ export class ConstitutionalRuntime {
         this.recordFailure(domain, error);
       }
     }
+
+    for (const sub of this.subPolities) {
+      await sub.dispatchScopedEvent(event).catch((err) => {
+        console.error(`[constitution:runtime] Sub-polity "${sub.grant.subPolityId}" dispatch failed:`, err);
+      });
+    }
   }
 
   async runSchedule(domain: string, scheduleId: string): Promise<void> {
@@ -273,15 +305,24 @@ export class ConstitutionalRuntime {
         this.timers.push(handle);
       }
     }
+    for (const sub of this.subPolities) {
+      sub.runtime.startSchedules();
+    }
   }
 
   stopSchedules(): void {
     for (const timer of this.timers) clearInterval(timer);
     this.timers.length = 0;
+    for (const sub of this.subPolities) {
+      sub.runtime.stopSchedules();
+    }
   }
 
   async shutdown(): Promise<void> {
     this.stopSchedules();
+    for (const sub of this.subPolities) {
+      await sub.runtime.shutdown();
+    }
     for (const mod of this.modules) {
       if (!mod.onShutdown) continue;
       const domain = mod.manifest.domain;

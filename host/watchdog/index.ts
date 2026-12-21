@@ -10,6 +10,7 @@ export interface WatchdogConfig {
   readonly signingKey: string;
   readonly healthCheckTimeoutMs?: number;
   readonly entryRelPath?: string;
+  readonly publicMirrorRemote?: string;
 }
 
 export interface SlotActivationResult {
@@ -17,7 +18,21 @@ export interface SlotActivationResult {
   readonly verdict: GateVerdict;
   readonly state: WatchdogSlotState;
   readonly rolledBack: boolean;
+  readonly mirrorPushed?: boolean;
   readonly error?: string;
+}
+
+export interface LiveWatchOptions {
+  readonly pollIntervalMs?: number;
+  readonly crashGraceMs?: number;
+  readonly gracefulStopMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly onTransition?: (event: {
+    readonly kind: 'boot' | 'reload' | 'crash_rollback';
+    readonly slot: 'slot-a' | 'slot-b';
+    readonly commit: string;
+    readonly reason?: string;
+  }) => void;
 }
 
 function runGit(cwd: string, args: readonly string[]): string {
@@ -49,8 +64,12 @@ function atomicSymlink(target: string, linkPath: string): void {
  * Minimal, ideology-free A/B Watchdog.
  * - Maintains `slot-a` and `slot-b` checkouts plus an `active` symlink and `state.json`.
  * - NEVER activates a new commit unless `H_old`'s isolated `constitution/amendment.ts` approves.
- * - Automatically stays on / rolls back to the previous healthy slot if Slot B fails boot health.
- * - Executes immediate atomic rollback when Observer majority triggers Post-Veto.
+ * - Automatically stays on / rolls back to the previous healthy slot if Slot B fails boot health
+ *   OR crashes within `crashGraceMs` after live reload.
+ * - Watches `state.json` to hot-reload the live child process whenever an amendment or post-veto
+ *   rollback flips `activeCommit`.
+ * - Optionally mirrors enacted commits to a public Git remote (`POLITY_PUBLIC_MIRROR_REMOTE`)
+ *   for external tamper-evident verification.
  */
 export class PolityWatchdog {
   readonly repoDir: string;
@@ -60,7 +79,12 @@ export class PolityWatchdog {
   private readonly signingKey: string;
   private readonly healthCheckTimeoutMs: number;
   private readonly entryRelPath: string;
+  private readonly publicMirrorRemote: string | null;
   private activeChild: ChildProcess | null = null;
+  private runningCommit: string | null = null;
+  private intentionalStop = false;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private transitionInFlight = false;
 
   constructor(config: WatchdogConfig) {
     this.repoDir = resolve(config.repoDir);
@@ -70,6 +94,8 @@ export class PolityWatchdog {
     this.signingKey = config.signingKey;
     this.healthCheckTimeoutMs = config.healthCheckTimeoutMs ?? 20_000;
     this.entryRelPath = config.entryRelPath ?? 'constitution/runtime.ts';
+    const remote = (config.publicMirrorRemote ?? process.env.POLITY_PUBLIC_MIRROR_REMOTE ?? '').trim();
+    this.publicMirrorRemote = remote || null;
     mkdirSync(this.runtimeRootDir, { recursive: true });
   }
 
@@ -87,9 +113,27 @@ export class PolityWatchdog {
   }
 
   private writeState(state: WatchdogSlotState): void {
-    const tmp = `${this.statePath}.tmp`;
+    const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
     execFileSync('mv', ['-f', tmp, this.statePath]);
+  }
+
+  private syncPublicGitMirror(commit: string, label: string): boolean {
+    try {
+      runGit(this.repoDir, ['update-ref', 'refs/heads/polity-active', commit]);
+    } catch {
+      // Non-fatal if repo is bare or ref locked.
+    }
+    if (!this.publicMirrorRemote) return false;
+    try {
+      const safeTag = `polity-${label.replace(/[^a-zA-Z0-9._-]/g, '-')}-${Date.now()}`;
+      runGit(this.repoDir, ['push', '--force', this.publicMirrorRemote, `${commit}:refs/heads/polity-active`]);
+      runGit(this.repoDir, ['push', this.publicMirrorRemote, `${commit}:refs/tags/${safeTag}`]);
+      return true;
+    } catch (error) {
+      console.warn(`[watchdog] Public mirror push failed (${this.publicMirrorRemote}): ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   private materializeCommit(slot: 'slot-a' | 'slot-b', commit: string): string {
@@ -105,7 +149,6 @@ export class PolityWatchdog {
     execFileSync('tar', ['-xf', tarPath, '-C', dir]);
     rmSync(tarPath, { force: true });
 
-    // Share read-only node_modules from host repo.
     const hostModules = join(this.repoDir, 'node_modules');
     const slotModules = join(dir, 'node_modules');
     if (existsSync(hostModules) && !existsSync(slotModules)) {
@@ -140,9 +183,6 @@ export class PolityWatchdog {
     }
   }
 
-  /**
-   * Initializes Genesis state on `slot-a` at `genesisCommit` (defaults to current HEAD).
-   */
   initializeGenesis(genesisCommit?: string): WatchdogSlotState {
     const commit = genesisCommit ?? runGit(this.repoDir, ['rev-parse', 'HEAD']);
     const dir = this.materializeCommit('slot-a', commit);
@@ -161,14 +201,10 @@ export class PolityWatchdog {
       lastRollbackReason: null,
     };
     this.writeState(state);
+    this.syncPublicGitMirror(commit, 'genesis');
     return state;
   }
 
-  /**
-   * Gates `H_old -> H_new` through H_old's isolated `constitution/amendment.ts`,
-   * materializes into the inactive slot, verifies boot health, and atomically flips.
-   * Automatically stays on Slot A if gate rejects OR boot health fails.
-   */
   activateProposal(newCommit: string, evidence: GateEvidence): SlotActivationResult {
     const current = this.readState();
     if (!current) {
@@ -193,7 +229,6 @@ export class PolityWatchdog {
     const nextDir = this.materializeCommit(nextSlot, newCommit);
     const health = this.verifySlotBootHealth(nextDir);
     if (!health.ok) {
-      // Automatic A/B boot rollback: never flip symlink, restore slot cleanliness.
       rmSync(nextDir, { recursive: true, force: true });
       const updated: WatchdogSlotState = {
         ...current,
@@ -221,14 +256,16 @@ export class PolityWatchdog {
       lastRollbackReason: null,
     };
     this.writeState(nextState);
-    return { ok: true, verdict, state: nextState, rolledBack: false };
+    const mirrorPushed = this.syncPublicGitMirror(newCommit, `enacted-${evidence.proposalId}`);
+    return { ok: true, verdict, state: nextState, rolledBack: false, mirrorPushed };
   }
 
-  /**
-   * Evaluates Observer post-veto votes via the active Constitution's isolated gate
-   * (or immediate crash-loop recovery) and rolls back atomically to `previousCommit`.
-   */
-  evaluatePostVetoAndMaybeRollback(evidence: GateEvidence): { rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState } {
+  evaluatePostVetoAndMaybeRollback(evidence: GateEvidence): {
+    rolledBack: boolean;
+    verdict: GateVerdict;
+    state: WatchdogSlotState;
+    mirrorPushed?: boolean;
+  } {
     const current = this.readState();
     if (!current) throw new Error('Watchdog is not initialized');
     const targetPrev = current.previousCommit;
@@ -264,7 +301,8 @@ export class PolityWatchdog {
     }
 
     const rolledState = this.forceRollback(verdict.reason);
-    return { rolledBack: true, verdict, state: rolledState };
+    const mirrorPushed = this.syncPublicGitMirror(rolledState.activeCommit, `rollback-${evidence.proposalId}`);
+    return { rolledBack: true, verdict, state: rolledState, mirrorPushed };
   }
 
   forceRollback(reason: string): WatchdogSlotState {
@@ -288,11 +326,43 @@ export class PolityWatchdog {
     return nextState;
   }
 
-  /**
-   * Spawns the currently active slot's live process and auto-rolls-back if it
-   * crashes immediately on startup (within `crashGraceMs`).
-   */
-  startActiveProcess(options: { crashGraceMs?: number; env?: NodeJS.ProcessEnv } = {}): ChildProcess {
+  private async gracefullyStopChild(gracefulStopMs: number): Promise<void> {
+    const child = this.activeChild;
+    if (!child) return;
+    this.intentionalStop = true;
+    this.activeChild = null;
+    if (child.exitCode !== null || child.killed) {
+      this.intentionalStop = false;
+      return;
+    }
+    await new Promise<void>((resolveStop) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(killTimer);
+        resolveStop();
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish();
+      }, Math.max(500, gracefulStopMs));
+      killTimer.unref?.();
+      child.once('exit', finish);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        finish();
+      }
+    });
+    this.intentionalStop = false;
+  }
+
+  startActiveProcess(options: LiveWatchOptions = {}): ChildProcess {
     const crashGraceMs = options.crashGraceMs ?? 15_000;
     const state = this.readState();
     if (!state) throw new Error('Watchdog not initialized');
@@ -303,22 +373,32 @@ export class PolityWatchdog {
       : 'tsx';
 
     const startedAt = Date.now();
+    this.runningCommit = state.activeCommit;
     const child = spawn(process.execPath, ['--import', tsxImport, entry], {
       cwd: slotDir,
       stdio: 'inherit',
-      env: { ...process.env, ...options.env, POLITY_ACTIVE_COMMIT: state.activeCommit },
+      env: {
+        ...process.env,
+        ...options.env,
+        POLITY_ACTIVE_COMMIT: state.activeCommit,
+        POLITY_ACTIVE_SLOT: state.activeSlot,
+      },
     });
     this.activeChild = child;
 
     child.once('exit', (code, signal) => {
-      if (this.activeChild !== child) return;
-      this.activeChild = null;
+      if (this.activeChild === child) {
+        this.activeChild = null;
+      }
+      if (this.intentionalStop) return;
       const aliveMs = Date.now() - startedAt;
-      if (code !== 0 && aliveMs < crashGraceMs && state.previousCommit) {
-        console.error(
-          `[watchdog] Active slot crashed after ${aliveMs}ms (code=${code}, signal=${signal}). Rolling back to ${state.previousCommit}.`,
-        );
-        this.forceRollback(`Runtime startup crash after ${aliveMs}ms (code=${code}, signal=${signal})`);
+      const latest = this.readState();
+      if (code !== 0 && aliveMs < crashGraceMs && latest?.previousCommit) {
+        const reason = `Runtime startup crash after ${aliveMs}ms (code=${code}, signal=${signal})`;
+        console.error(`[watchdog] ${reason}. Rolling back to ${latest.previousCommit}.`);
+        const rolled = this.forceRollback(reason);
+        this.syncPublicGitMirror(rolled.activeCommit, 'crash-rollback');
+        options.onTransition?.({ kind: 'crash_rollback', slot: rolled.activeSlot, commit: rolled.activeCommit, reason });
         this.startActiveProcess(options);
       }
     });
@@ -326,8 +406,59 @@ export class PolityWatchdog {
     return child;
   }
 
+  /**
+   * Production live daemon loop:
+   * Boots the active slot and continuously watches `state.json`. Whenever an approved
+   * amendment or post-veto rollback changes `activeCommit`, gracefully terminates the
+   * old slot process and spawns the new slot process automatically.
+   */
+  watchAndRunActiveProcess(options: LiveWatchOptions = {}): void {
+    const pollIntervalMs = Math.max(200, options.pollIntervalMs ?? 1500);
+    const gracefulStopMs = options.gracefulStopMs ?? 10_000;
+    const init = this.readState();
+    if (!init) throw new Error('Watchdog not initialized');
+
+    this.startActiveProcess(options);
+    options.onTransition?.({ kind: 'boot', slot: init.activeSlot, commit: init.activeCommit });
+
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = setInterval(() => {
+      if (this.transitionInFlight) return;
+      const latest = this.readState();
+      if (!latest) return;
+      if (latest.activeCommit !== this.runningCommit) {
+        this.transitionInFlight = true;
+        console.log(
+          `[watchdog] Detected activeCommit change ${this.runningCommit ?? 'none'} -> ${latest.activeCommit} (${latest.activeSlot}). Reloading slot process...`,
+        );
+        void this.gracefullyStopChild(gracefulStopMs)
+          .then(() => {
+            this.startActiveProcess(options);
+            options.onTransition?.({ kind: 'reload', slot: latest.activeSlot, commit: latest.activeCommit });
+          })
+          .finally(() => {
+            this.transitionInFlight = false;
+          });
+      }
+    }, pollIntervalMs);
+    this.pollTimer.unref?.();
+  }
+
+  async stopAll(gracefulStopMs = 10_000): Promise<void> {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    await this.gracefullyStopChild(gracefulStopMs);
+  }
+
   stopActiveProcess(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
     if (this.activeChild) {
+      this.intentionalStop = true;
       const child = this.activeChild;
       this.activeChild = null;
       child.kill('SIGTERM');
