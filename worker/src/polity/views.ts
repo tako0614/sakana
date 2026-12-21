@@ -91,6 +91,31 @@ export interface CitizenEvalRow {
   readonly proposal_title?: string;
 }
 
+export interface CommunityPollRow {
+  readonly poll_id: string;
+  readonly channel_id: string | null;
+  readonly message_id: string | null;
+  readonly question: string;
+  readonly options_json: string;
+  readonly tally_json: string;
+  readonly status: string;
+  readonly created_by: string;
+  readonly created_at_ms: number;
+  readonly closes_at_ms: number;
+}
+
+export interface ExecutiveRunRow {
+  readonly run_id: string;
+  readonly trigger_id: string;
+  readonly trigger_reason: string;
+  readonly status: string;
+  readonly summary: string;
+  readonly actions_json: string;
+  readonly initiated_proposal_id: string | null;
+  readonly started_at_ms: number;
+  readonly finished_at_ms: number | null;
+}
+
 export interface WorkspaceTreeData {
   readonly files: readonly CodeFileSummary[];
   readonly docs: readonly ChronicleSummary[];
@@ -745,15 +770,22 @@ export function renderAuditWorkspaceView(input: {
 }
 
 /**
- * Tab 2: 改正一覧 (`/<guildId>/changes`)
+ * Tab 2: 統治・改正 (`/<guildId>/changes`)
+ * Unified governance surface: Code Amendments, Interactive Community Polls, and Executive Agent Activity Log.
  */
 export function renderChangesView(input: {
   readonly guildId: string;
   readonly proposals: readonly ProposalRow[];
+  readonly polls: readonly CommunityPollRow[];
+  readonly myPollVotes: ReadonlyMap<string, number>;
+  readonly executiveRuns: readonly ExecutiveRunRow[];
+  readonly session: Session | null;
+  readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const active = input.proposals.filter((p) => isProposalActive(p.status));
   const history = input.proposals.filter((p) => !isProposalActive(p.status));
+  const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
 
   const renderRowMeta = (p: ProposalRow) => {
     const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
@@ -768,99 +800,209 @@ export function renderChangesView(input: {
     </div>`;
   };
 
-  if (input.proposals.length === 0) {
-    return `
-      <div class="wrap-home">
-        <div class="page-header">
-          <h1>改正</h1>
-          <p class="page-lead">稼働中コードへの改正提案（Git diff）と、自動テスト・憲法審査・確認の履歴です。</p>
-        </div>
+  const proposalsBlock =
+    input.proposals.length === 0
+      ? `<section class="block">
+          <div class="block-head">
+            <h2>コード改正案</h2>
+            <span class="muted num">0件</span>
+          </div>
+          <div class="surface surface-pad">
+            <div class="empty-title">まだ改正案は提出されていません</div>
+            <p class="empty-body">トリガー検知または自律統治エージェントの調査により法整備が必要と判断されると、即座に以下の手順でコード変更案が作られます。</p>
+            <div class="steps-grid">
+              <div class="step-box">
+                <div class="step-num">STEP 01</div>
+                <div class="step-title">即時調査と Git Diff 起草</div>
+                <div class="step-desc">自律行政と議会がサンドボックス上で実コードパッチを起草・検証します。</div>
+              </div>
+              <div class="step-box">
+                <div class="step-num">STEP 02</div>
+                <div class="step-title">自動テストと憲法審査</div>
+                <div class="step-desc">型検査・静的セキュリティ検査・憲法ゲート・市民枠評価を通します。</div>
+              </div>
+              <div class="step-box">
+                <div class="step-num">STEP 03</div>
+                <div class="step-title">差分公開と Observer 確認</div>
+                <div class="step-desc">全差分を公開し、本人の評価上書きや Observer 多数決ブレーキが働きます。</div>
+              </div>
+            </div>
+          </div>
+        </section>`
+      : `${
+          active.length > 0
+            ? `<section class="block">
+                <div class="block-head">
+                  <h2>進行中の改正案</h2>
+                  <span class="muted num">${active.length}件</span>
+                </div>
+                <div class="card-stack">
+                  ${active
+                    .map(
+                      (p) => `<a class="prop-card prop-card-active" href="${base}/changes/${esc(p.proposal_id)}">
+                        <div class="prop-top">
+                          <span class="prop-title">${esc(p.title)}</span>
+                          ${statusPill(p.status)}
+                        </div>
+                        <div class="prop-summary">${esc(p.summary)}</div>
+                        ${renderRowMeta(p)}
+                      </a>`,
+                    )
+                    .join('')}
+                </div>
+              </section>`
+            : ''
+        }${
+          history.length > 0
+            ? `<section class="block">
+                <div class="block-head">
+                  <h2>過去の改正履歴</h2>
+                  <span class="muted num">${history.length}件</span>
+                </div>
+                <div class="surface list-surface">
+                  ${history
+                    .map(
+                      (p) => `<a class="list-row" href="${base}/changes/${esc(p.proposal_id)}">
+                        <div class="prop-top">
+                          <span class="prop-title">${esc(p.title)}</span>
+                          ${statusPill(p.status)}
+                        </div>
+                        <div class="prop-summary">${esc(p.summary)}</div>
+                        ${renderRowMeta(p)}
+                      </a>`,
+                    )
+                    .join('')}
+                </div>
+              </section>`
+            : ''
+        }`;
 
-        <div class="surface surface-pad">
-          <div class="empty-title">まだ改正案は提出されていません</div>
-          <p class="empty-body">メンバーの「自分の枠」と公開ログから見直しが必要になったとき、以下の手順でコード変更案が提出されます。</p>
-          <div class="steps-grid">
-            <div class="step-box">
-              <div class="step-num">STEP 01</div>
-              <div class="step-title">起案と Git Diff 作成</div>
-              <div class="step-desc">白書とメンバーの枠をもとに、具体的なコード変更案をサンドボックスで作ります。</div>
-            </div>
-            <div class="step-box">
-              <div class="step-num">STEP 02</div>
-              <div class="step-title">自動テストと憲法審査</div>
-              <div class="step-desc">型検査・静的セキュリティ検査・憲法ゲート・市民影響評価を通します。</div>
-            </div>
-            <div class="step-box">
-              <div class="step-num">STEP 03</div>
-              <div class="step-title">差分公開と Observer 確認</div>
-              <div class="step-desc">全差分を公開し、本人の評価上書きや Observer 多数決ブレーキが働きます。</div>
-            </div>
+  const pollsBlock =
+    input.polls.length > 0
+      ? `<section class="block">
+          <div class="block-head">
+            <h2>住民投票・ポール</h2>
+            <span class="muted num">${input.polls.length}件</span>
           </div>
-          <div class="hero-cta-group mt-md">
-            <a class="btn btn-sm" href="${base}/context">自分の枠を書く</a>
-            <a class="btn btn-secondary btn-sm" href="${base}">稼働コードを見る</a>
+          <div class="card-stack">
+            ${input.polls
+              .map((poll) => {
+                const options = JSON.parse(poll.options_json || '[]') as string[];
+                const tally = JSON.parse(poll.tally_json || '[]') as number[];
+                const total = tally.reduce((a, b) => a + (Number(b) || 0), 0);
+                const myChoice = input.myPollVotes.get(poll.poll_id);
+                const isOpen = poll.status === 'open';
+                const optsHtml = options
+                  .map((opt, idx) => {
+                    const count = Number(tally[idx] ?? 0);
+                    const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+                    const chosen = myChoice === idx;
+                    if (isOpen && input.session) {
+                      return `<form method="POST" action="${base}/polls/${esc(poll.poll_id)}/vote" class="poll-opt-form">
+                        <input type="hidden" name="optionIndex" value="${idx}">
+                        <button type="submit" class="poll-opt-btn${chosen ? ' voted' : ''}">
+                          <div class="poll-opt-top">
+                            <span>${esc(opt)}${chosen ? '（投票済み）' : ''}</span>
+                            <span class="mono muted num">${count}票 · ${pct}%</span>
+                          </div>
+                          <progress class="poll-bar" max="100" value="${pct}"></progress>
+                        </button>
+                      </form>`;
+                    }
+                    return `<div class="poll-opt-static${chosen ? ' voted' : ''}">
+                      <div class="poll-opt-top">
+                        <span>${esc(opt)}</span>
+                        <span class="mono muted num">${count}票 · ${pct}%</span>
+                      </div>
+                      <progress class="poll-bar" max="100" value="${pct}"></progress>
+                    </div>`;
+                  })
+                  .join('');
+
+                return `<div class="surface surface-pad-sm">
+                  <div class="prop-top">
+                    <span class="prop-title">${esc(poll.question)}</span>
+                    ${isOpen ? '<span class="pill pill-accent">受付中</span>' : '<span class="pill">終了</span>'}
+                  </div>
+                  <div class="prop-meta">
+                    <span class="num">総投票数 ${total}票</span>
+                    <span>締切 ${formatJst(poll.closes_at_ms)}</span>
+                  </div>
+                  <div class="poll-options mt-sm">${optsHtml}</div>
+                  ${
+                    isOpen && !input.session
+                      ? `<p class="muted mt-sm"><a href="${esc(loginUrl)}">Discord でログイン</a>するとここから直接投票できます（Discord のボタンからも投票可能）。</p>`
+                      : ''
+                  }
+                </div>`;
+              })
+              .join('')}
           </div>
-        </div>
-      </div>
-    `;
-  }
+        </section>`
+      : `<section class="block">
+          <div class="block-head">
+            <h2>住民投票・ポール</h2>
+            <span class="muted num">0件</span>
+          </div>
+          <div class="status-strip">
+            <span>現在、開催中の住民投票はありません（Discord の <code>/poll</code> または自律統治エージェントから作成できます）。</span>
+          </div>
+        </section>`;
+
+  const execRunsBlock = `<section class="block">
+    <div class="block-head">
+      <h2>自律統治ログ</h2>
+      <span class="muted num">${input.executiveRuns.length}件</span>
+    </div>
+    ${
+      input.executiveRuns.length > 0
+        ? `<div class="surface list-surface">
+            ${input.executiveRuns
+              .map((run) => {
+                const actions = JSON.parse(run.actions_json || '[]') as Array<{
+                  tool?: string;
+                  ok?: boolean;
+                  detail?: string;
+                }>;
+                const actionsHtml =
+                  actions.length > 0
+                    ? `<ul class="exec-actions">${actions
+                        .slice(0, 6)
+                        .map((a) => `<li><code>${esc(a.tool)}</code> ${esc(a.detail ?? '')}</li>`)
+                        .join('')}</ul>`
+                    : '';
+                return `<div class="exec-run-row">
+                  <div class="prop-top">
+                    <div>
+                      <code class="mono">${esc(run.trigger_id)}</code>
+                      <span class="muted ml-xs">${esc(run.trigger_reason)}</span>
+                    </div>
+                    <span class="faint num">${formatJst(run.started_at_ms)}</span>
+                  </div>
+                  <div class="prop-summary">${esc(run.summary)}</div>
+                  ${actionsHtml}
+                  ${
+                    run.initiated_proposal_id
+                      ? `<div class="mt-xs"><a class="quiet-link" href="${base}/changes/${esc(run.initiated_proposal_id)}">起草された改正案を見る →</a></div>`
+                      : ''
+                  }
+                </div>`;
+              })
+              .join('')}
+          </div>`
+        : '<div class="status-strip"><span>トリガー検知・定期スイープによる自律統治ログがここに記録されます。</span></div>'
+    }
+  </section>`;
 
   return `
     <div class="wrap-home">
       <div class="page-header">
-        <h1>改正</h1>
-        <p class="page-lead">稼働中コードへの改正提案（Git diff）と、自動テスト・憲法審査・確認の履歴です。</p>
+        <h1>統治・改正</h1>
+        <p class="page-lead">コード改正案（Git diff・Observer 投票）、メンバー全員の住民投票、および自律統治エージェントの調査・実行ログです。</p>
       </div>
-
-      ${
-        active.length > 0
-          ? `<section class="block">
-              <div class="block-head">
-                <h2>進行中</h2>
-                <span class="muted num">${active.length}件</span>
-              </div>
-              <div class="card-stack">
-                ${active
-                  .map(
-                    (p) => `<a class="prop-card prop-card-active" href="${base}/changes/${esc(p.proposal_id)}">
-                      <div class="prop-top">
-                        <span class="prop-title">${esc(p.title)}</span>
-                        ${statusPill(p.status)}
-                      </div>
-                      <div class="prop-summary">${esc(p.summary)}</div>
-                      ${renderRowMeta(p)}
-                    </a>`,
-                  )
-                  .join('')}
-              </div>
-            </section>`
-          : ''
-      }
-
-      ${
-        history.length > 0
-          ? `<section class="block">
-              <div class="block-head">
-                <h2>過去の履歴</h2>
-                <span class="muted num">${history.length}件</span>
-              </div>
-              <div class="surface list-surface">
-                ${history
-                  .map(
-                    (p) => `<a class="list-row" href="${base}/changes/${esc(p.proposal_id)}">
-                      <div class="prop-top">
-                        <span class="prop-title">${esc(p.title)}</span>
-                        ${statusPill(p.status)}
-                      </div>
-                      <div class="prop-summary">${esc(p.summary)}</div>
-                      ${renderRowMeta(p)}
-                    </a>`,
-                  )
-                  .join('')}
-              </div>
-            </section>`
-          : ''
-      }
+      ${proposalsBlock}
+      ${pollsBlock}
+      ${execRunsBlock}
     </div>
   `;
 }

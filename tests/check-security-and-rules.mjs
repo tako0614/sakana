@@ -33,6 +33,7 @@ function createRealSqliteD1() {
   const db = new Database(':memory:');
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0009_polity_os.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0010_polity_native_console.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
   db.exec(`CREATE TABLE IF NOT EXISTS memory_site_access (guild_id TEXT PRIMARY KEY, access TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);`);
 
   const bindStmt = (sql, params = []) => {
@@ -198,8 +199,10 @@ async function runSecurityAndMinimalConsoleTests() {
     await runtime.reconcileAll();
 
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 11, 'Genesis starts cleanly with 11 modules (6 organs + 5 society + 0 pre-baked rules)');
-    assert.equal(status.loadedDomains.filter((d) => d.startsWith('rules/')).length, 0);
+    assert.equal(status.loadedDomains.length, 12, 'Unified Autonomous Polity has 12 clean modules (7 organs + 5 society, zero sub-polity)');
+    assert.equal(status.loadedDomains.includes('organs/sub-polity'), false);
+    assert.ok(status.loadedDomains.includes('organs/triggers'));
+    assert.ok(status.loadedDomains.includes('organs/executive'));
 
     // Attacker C(u) quarantine executes in isolated 1-citizen batch
     const contextApi = runtime.getService('organs/context-democracy');
@@ -248,7 +251,7 @@ async function runSecurityAndMinimalConsoleTests() {
 
     // 4. Vexちゃん Unified Law Guide (code-is-constitution, public allowlist, private case privacy)
     const lawsInfo = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'laws' }));
-    assert.equal(lawsInfo.modules.length, 11);
+    assert.equal(lawsInfo.modules.length, 12);
     assert.match(lawsInfo.note, /すべてが laws\/\*\* の実行可能コードモジュール/);
 
     const codeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/charter.ts' }));
@@ -423,6 +426,54 @@ async function runSecurityAndMinimalConsoleTests() {
       303,
     );
 
+    // Sync a live community poll & executive run to Worker and test Web OAuth Poll Voting
+    await localBridge.pushJson('/api/polity/poll', {
+      guildId: GUILD_ID,
+      pollId: 'poll-web-1',
+      question: '雑談チャンネルを増設しますか？',
+      options: ['増設する', '現状維持'],
+      tally: [0, 0],
+      status: 'open',
+      createdBy: 'organs/executive',
+      createdAtMs: Date.now(),
+      closesAtMs: Date.now() + 86_400_000,
+    });
+    await localBridge.pushJson('/api/polity/executive-run', {
+      guildId: GUILD_ID,
+      runId: 'exec-web-1',
+      triggerId: 'activity_surge',
+      triggerReason: '新着発言40件到達',
+      status: 'completed',
+      summary: '議論状況を調査し住民投票を作成しました。',
+      actions: [{ tool: 'create_community_poll', ok: true, detail: '住民投票作成' }],
+      startedAtMs: Date.now(),
+      finishedAtMs: Date.now(),
+    });
+
+    const pollForm = new FormData();
+    pollForm.set('optionIndex', '0');
+    assert.equal(
+      (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/polls/poll-web-1/vote`, {
+            method: 'POST',
+            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+            body: pollForm,
+          }),
+          env,
+        )
+      ).status,
+      303,
+    );
+
+    const changesWithPollHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
+      headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+    }), env)).text();
+    assert.equal(changesWithPollHtml.includes('style="'), false);
+    assert.match(changesWithPollHtml, /雑談チャンネルを増設しますか？/);
+    assert.match(changesWithPollHtml, /投票済み/);
+    assert.match(changesWithPollHtml, /activity_surge/);
+
     const actionsJson = await (
       await workerEntry.fetch(
         new Request(`https://sakana.takos.jp/api/polity/actions?guildId=${GUILD_ID}&since=0`, {
@@ -431,7 +482,7 @@ async function runSecurityAndMinimalConsoleTests() {
         env,
       )
     ).json();
-    assert.equal(actionsJson.actions.length, 2);
+    assert.equal(actionsJson.actions.length, 3);
     console.log('[PASS] 5. Minimal 3-screen Worker Console (法 / 改正 / 自分の枠, 2B enforced, strict CSP, zero inline styles, CSRF & OAuth)');
 
     await runtime.shutdown();

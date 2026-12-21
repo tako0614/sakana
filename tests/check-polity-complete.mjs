@@ -6,7 +6,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
-import { createRecursiveSubPolity } from '../constitution/subpolity.ts';
 import { createHostPolityStack, pollAndDispatchWebActions, syncWebPortalMetadata } from '../host/boot.ts';
 import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
@@ -450,7 +449,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     };
     await syncWebPortalMetadata({ guildId: GUILD_ID, cloudflare: mockBridge, runtime });
     assert.ok(metaStore.has('charter'));
-    assert.equal(metaStore.get('laws').modules.length, 11);
+    assert.equal(metaStore.get('laws').modules.length, 12);
     await pollAndDispatchWebActions({
       guildId: GUILD_ID,
       sinceMs: 0,
@@ -464,72 +463,125 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
     console.log('[PASS] 6. Two-way Web OAuth action dispatch & live Charter/Laws metadata sync');
 
-    // 7. Recursive Sub-Polity Dynamic Loader (spatial scope + capability ceiling enforcement)
-    const parentCaps = new Set(['discord.read', 'discord.send', 'db.polity.read']);
-    assert.throws(() => {
-      createRecursiveSubPolity({
-        grant: {
-          subPolityId: 'sub-bad',
-          title: 'Bad Sub',
-          scopeGuildId: GUILD_ID,
-          scopeChannelIds: ['ch-gaming'],
-          grantedCapabilities: ['discord.read'],
-          parentCharterVersion: INITIAL_CONSTITUTION.version,
-        },
-        parentCapabilities: parentCaps,
-        host: runtime.host,
-        childModules: [
-          {
-            manifest: {
-              domain: 'society/escalate',
-              title: 'Escalation attempt',
-              version: '1.0.0',
-              summary: 'Tries undelegated moderate cap',
-              capabilities: ['discord.moderate'],
+    // 7. Autonomous Code-Defined Triggers + Executive Governor Agent + Community Polls
+    let execTurn = 0;
+    setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'executive_governance') {
+        execTurn += 1;
+        if (execTurn === 1) {
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              { id: 'ex-1', type: 'function', function: { name: 'inspect_server_state', arguments: '{}' } },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+          };
+        }
+        if (execTurn === 2) {
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              {
+                id: 'ex-2',
+                type: 'function',
+                function: {
+                  name: 'create_community_poll',
+                  arguments: JSON.stringify({
+                    question: '技術雑談チャンネルを整理しますか？',
+                    options: ['整理する', '現状維持'],
+                    durationHours: 24,
+                  }),
+                },
+              },
+              {
+                id: 'ex-3',
+                type: 'function',
+                function: {
+                  name: 'refer_violation_to_court',
+                  arguments: JSON.stringify({
+                    userId: 'spammer-99',
+                    ruleId: 'executive/flood-detected',
+                    severity: 'medium',
+                    evidenceSummary: '10秒間に6連投をコードトリガーで検知',
+                  }),
+                },
+              },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0002 },
+          };
+        }
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: '',
+          toolCalls: [
+            {
+              id: 'ex-4',
+              type: 'function',
+              function: {
+                name: 'finish_cycle',
+                arguments: JSON.stringify({ summary: '連投を独立司法へ付託し、チャンネル整理の住民投票を開始しました。' }),
+              },
             },
-          },
-        ],
-      });
-    }, /undelegated capability/);
+          ],
+          finishReason: 'tool_calls',
+          usage: { promptTokens: 100, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      return {
+        provider: 'openai',
+        model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+        text: '{}',
+        toolCalls: [],
+        finishReason: 'stop',
+        usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0 },
+      };
+    });
 
-    const subHits = [];
-    const subPolity = createRecursiveSubPolity({
-      grant: {
-        subPolityId: 'sub-gaming',
-        title: 'ゲーム部自治政府',
-        scopeGuildId: GUILD_ID,
-        scopeChannelIds: ['ch-gaming'],
-        grantedCapabilities: ['discord.read'],
-        parentCharterVersion: INITIAL_CONSTITUTION.version,
-      },
-      parentCapabilities: parentCaps,
-      host: runtime.host,
-      childModules: [
-        {
-          manifest: {
-            domain: 'society/archive',
-            title: 'ゲーム部ローカル法',
-            version: '1.0.0',
-            summary: 'ゲーム部チャンネル専用フック',
-            capabilities: ['discord.read'],
-          },
-          onEvent(ev) {
-            if (ev.type === 'messageCreate') subHits.push(ev.message.channelId);
-          },
+    // Fire spam burst WITHOUT any @通報 -> code-defined trigger fires Executive Agent!
+    for (let i = 0; i < 6; i += 1) {
+      await runtime.dispatchEvent({
+        type: 'messageCreate',
+        message: {
+          id: `flood-${i}`,
+          guildId: GUILD_ID,
+          channelId: 'ch-general',
+          authorId: 'spammer-99',
+          authorUsername: 'spammer',
+          authorIsBot: false,
+          content: `spam msg ${i}`,
+          createdAtMs: mockNow + i * 500,
+          referenceMessageId: null,
+          isThreadStarter: false,
+          raw: null,
         },
-      ],
+      });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+
+    const execApi = runtime.getService('organs/executive');
+    const runs = execApi.listExecutiveRuns(GUILD_ID, 5);
+    assert.ok(runs.length >= 1, 'Code-defined flood trigger must launch Executive Governor without @通報');
+    assert.equal(runs[0].triggerId, 'flood_or_disruption');
+    assert.equal(runs[0].actions.length, 2);
+
+    const polls = execApi.listCommunityPolls(GUILD_ID, 5);
+    assert.equal(polls.length, 1);
+    const votedPoll = await execApi.castPollVote({
+      guildId: GUILD_ID,
+      pollId: polls[0].pollId,
+      userId: 'citizen-voter-1',
+      optionIndex: 0,
+      source: 'discord',
     });
-    runtime.mountSubPolity(subPolity);
-    await runtime.dispatchEvent({
-      type: 'messageCreate',
-      message: { id: 's1', guildId: GUILD_ID, channelId: 'ch-general', authorId: 'u1', authorUsername: 'a', authorIsBot: false, content: 'hi', createdAtMs: mockNow, referenceMessageId: null, isThreadStarter: false, raw: null },
-    });
-    await runtime.dispatchEvent({
-      type: 'messageCreate',
-      message: { id: 's2', guildId: GUILD_ID, channelId: 'ch-gaming', authorId: 'u1', authorUsername: 'a', authorIsBot: false, content: 'gg', createdAtMs: mockNow, referenceMessageId: null, isThreadStarter: false, raw: null },
-    });
-    assert.deepEqual(subHits, ['ch-gaming']);
-    console.log('[PASS] 7. Recursive Sub-Polity spatial isolation & capability ceiling enforced');
+    assert.deepEqual(votedPoll.tally, [1, 0]);
+    console.log('[PASS] 7. Code-defined flood trigger -> Autonomous Executive Governor -> Poll + Court referral verified');
 
     setPhysicsAiRequesterForTests(null);
     await runtime.shutdown();

@@ -69,7 +69,7 @@ function runGit(repoDir: string, args: readonly string[]): string {
 }
 
 const RESTRICTED_DIFF_PATTERN =
-  /^\+(?!\+\+).*(?:\bfileViolationCase\b|['"]discord\.moderate['"]|['"]discord\.roles['"])/m;
+  /^\+(?!\+\+).*(?:\bfileViolationCase\b|['"]discord\.moderate['"]|['"]discord\.roles['"]|['"]discord\.channels['"])/m;
 
 export function classifyAmendmentTier(
   changedFiles: readonly string[],

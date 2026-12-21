@@ -16,6 +16,7 @@ export interface CanonicalModelSpec {
 export type CapabilityPermission =
   | 'discord.read'
   | 'discord.send'
+  | 'discord.channels'
   | 'discord.moderate'
   | 'discord.roles'
   | 'discord.commands'
@@ -44,7 +45,8 @@ export interface ConstitutionalHumanAction {
     | 'citizen_context_edit'
     | 'citizen_context_delete'
     | 'citizen_proposal_override'
-    | 'citizen_case_defense';
+    | 'citizen_case_defense'
+    | 'community_poll_vote';
   readonly guildId: string;
   readonly actorUserId: string;
   readonly actorRoleIds: readonly string[];
@@ -172,13 +174,4 @@ export interface LawModule<TApi = unknown> {
   onEvent?(event: RuntimeEvent, ctx: LawExecutionContext): Promise<void> | void;
   onSchedule?(scheduleId: string, ctx: LawExecutionContext): Promise<void> | void;
   onShutdown?(ctx: LawExecutionContext): Promise<void> | void;
-}
-
-export interface SubPolityGrant {
-  readonly subPolityId: string;
-  readonly title: string;
-  readonly scopeGuildId: string;
-  readonly scopeChannelIds: readonly string[];
-  readonly grantedCapabilities: readonly CapabilityPermission[];
-  readonly parentCharterVersion: string;
 }

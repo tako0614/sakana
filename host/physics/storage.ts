@@ -122,17 +122,45 @@ export class PolityStorage {
         PRIMARY KEY (guild_id, proposal_key, user_id, context_hash)
       );
 
-      CREATE TABLE IF NOT EXISTS sub_polities (
-        sub_polity_id TEXT PRIMARY KEY,
+      CREATE TABLE IF NOT EXISTS executive_runs (
+        run_id TEXT PRIMARY KEY,
         guild_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        scope_channel_ids_json TEXT NOT NULL,
-        granted_capabilities_json TEXT NOT NULL,
-        charter_notes TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active',
-        created_at_ms INTEGER NOT NULL,
-        updated_at_ms INTEGER NOT NULL
+        trigger_id TEXT NOT NULL,
+        trigger_reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        initiated_proposal_id TEXT,
+        started_at_ms INTEGER NOT NULL,
+        finished_at_ms INTEGER
       );
+      CREATE INDEX IF NOT EXISTS idx_exec_runs_guild ON executive_runs(guild_id, started_at_ms);
+
+      CREATE TABLE IF NOT EXISTS community_polls (
+        poll_id TEXT PRIMARY KEY,
+        guild_id TEXT NOT NULL,
+        channel_id TEXT,
+        message_id TEXT,
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        closes_at_ms INTEGER NOT NULL,
+        closed_at_ms INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_polls_guild_status ON community_polls(guild_id, status, created_at_ms);
+
+      CREATE TABLE IF NOT EXISTS community_poll_votes (
+        poll_id TEXT NOT NULL,
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        option_index INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'discord',
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (poll_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON community_poll_votes(poll_id, option_index);
 
       CREATE TABLE IF NOT EXISTS chronicle_docs (
         doc_key TEXT PRIMARY KEY,

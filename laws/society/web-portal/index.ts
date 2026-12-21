@@ -24,11 +24,11 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     },
     chronicleUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/changes#chronicle` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/chronicle` : null;
     },
     auditUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/changes#audit` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/audit` : null;
     },
     rulesUrl: (guildId) => {
       const base = basePublicUrl();
@@ -37,8 +37,8 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     codeUrl: (guildId, relPath) => {
       const base = basePublicUrl();
       if (!base) return null;
-      const suffix = relPath ? `/${relPath.replace(/^\/+/, '')}` : '';
-      return `${base}/${encodeURIComponent(guildId)}/code${suffix}`;
+      const suffix = relPath ? `/blob/${relPath.replace(/^\/+/, '')}` : '';
+      return `${base}/${encodeURIComponent(guildId)}${suffix}`;
     },
     async syncProposal(payload) {
       if (!bridgeRef?.isConfigured()) return false;
@@ -60,14 +60,22 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/context', payload)).ok;
     },
+    async syncExecutiveRun(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/executive-run', payload)).ok;
+    },
+    async syncCommunityPoll(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/poll', payload)).ok;
+    },
   };
 
   return {
     manifest: {
       domain: 'society/web-portal',
       title: '公開Web同期法',
-      version: '2.2.0',
-      summary: 'sakana.takos.jp（稼働中コード・改正・自分の枠 C(u)）への現行スナップショット・改正差分・白書・監査の同期を提供。',
+      version: '3.0.0',
+      summary: 'sakana.takos.jp への現行コード・改正差分・住民投票・自律統治ログ・白書・監査の同期を提供。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

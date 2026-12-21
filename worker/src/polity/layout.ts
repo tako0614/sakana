@@ -27,7 +27,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
     { id: 'code', label: 'コード', href: `${base}` },
-    { id: 'changes', label: '改正', href: `${base}/changes`, count: activeCount },
+    { id: 'changes', label: '統治・改正', href: `${base}/changes`, count: activeCount },
     { id: 'context', label: '自分の枠', href: `${base}/context` },
   ];
 
@@ -64,7 +64,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/assets/polity.css?v=7">
+  <link rel="stylesheet" href="/assets/polity.css?v=8">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
@@ -94,7 +94,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     </div>
   </footer>
 
-  <script src="/assets/polity.js?v=7" defer></script>
+  <script src="/assets/polity.js?v=8" defer></script>
 </body>
 </html>`;
 }

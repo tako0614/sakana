@@ -80,7 +80,8 @@ export type HumanActionKind =
   | 'citizen_context_edit'
   | 'citizen_context_delete'
   | 'citizen_proposal_override'
-  | 'citizen_case_defense';
+  | 'citizen_case_defense'
+  | 'community_poll_vote';
 
 export interface HumanActionPayload {
   readonly actionId: string;

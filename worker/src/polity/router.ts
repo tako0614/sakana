@@ -34,6 +34,8 @@ import {
   type CitizenEvalRow,
   type CodeFileRow,
   type CodeFileSummary,
+  type CommunityPollRow,
+  type ExecutiveRunRow,
   type LawModuleMeta,
   type ProposalRow,
   type WorkspaceTreeData,
@@ -255,6 +257,62 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
         String(body.autoDraft ?? ''),
         Number(body.maxChars ?? 2000),
         Number(body.updatedAtMs ?? Date.now()),
+      )
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  if (request.method === 'PUT' && url.pathname === '/api/polity/executive-run') {
+    const body = (await request.json()) as Record<string, unknown>;
+    await env.LAWS.prepare(`
+      INSERT INTO polity_executive_runs (
+        guild_id, run_id, trigger_id, trigger_reason, status, summary,
+        actions_json, initiated_proposal_id, started_at_ms, finished_at_ms
+      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+      ON CONFLICT(guild_id, run_id) DO UPDATE SET
+        status=excluded.status, summary=excluded.summary, actions_json=excluded.actions_json,
+        initiated_proposal_id=excluded.initiated_proposal_id, finished_at_ms=excluded.finished_at_ms
+    `)
+      .bind(
+        String(body.guildId),
+        String(body.runId),
+        String(body.triggerId ?? ''),
+        String(body.triggerReason ?? ''),
+        String(body.status ?? 'completed'),
+        String(body.summary ?? ''),
+        JSON.stringify(body.actions ?? []),
+        body.initiatedProposalId ? String(body.initiatedProposalId) : null,
+        Number(body.startedAtMs ?? Date.now()),
+        body.finishedAtMs ? Number(body.finishedAtMs) : null,
+      )
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  if (request.method === 'PUT' && url.pathname === '/api/polity/poll') {
+    const body = (await request.json()) as Record<string, unknown>;
+    await env.LAWS.prepare(`
+      INSERT INTO polity_community_polls (
+        guild_id, poll_id, channel_id, message_id, question, options_json, tally_json,
+        status, created_by, created_at_ms, closes_at_ms, updated_at_ms
+      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+      ON CONFLICT(guild_id, poll_id) DO UPDATE SET
+        message_id=excluded.message_id, tally_json=excluded.tally_json,
+        status=excluded.status, updated_at_ms=excluded.updated_at_ms
+    `)
+      .bind(
+        String(body.guildId),
+        String(body.pollId),
+        body.channelId ? String(body.channelId) : null,
+        body.messageId ? String(body.messageId) : null,
+        String(body.question ?? ''),
+        JSON.stringify(body.options ?? []),
+        JSON.stringify(body.tally ?? []),
+        String(body.status ?? 'open'),
+        String(body.createdBy ?? ''),
+        Number(body.createdAtMs ?? Date.now()),
+        Number(body.closesAtMs ?? Date.now()),
+        Date.now(),
       )
       .run();
     return jsonResponse({ ok: true });
@@ -520,6 +578,85 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     return redirectResponse(`/${guildId}/changes/${encodeURIComponent(proposalId)}`, 303);
   }
 
+  const pollVoteMatch = subPath.match(/^\/polls\/([^/]+)\/vote$/);
+  if (request.method === 'POST' && pollVoteMatch) {
+    if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
+    const pollId = decodeURIComponent(pollVoteMatch[1]!);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes`)}`);
+    const signingKey = env.POLITY_SIGNING_KEY;
+    if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
+
+    const pollRow = await env.LAWS.prepare(
+      `SELECT options_json, status FROM polity_community_polls WHERE guild_id = ?1 AND poll_id = ?2`,
+    )
+      .bind(guildId, pollId)
+      .first<{ options_json: string; status: string }>();
+    if (!pollRow || pollRow.status !== 'open') return redirectResponse(`/${guildId}/changes`, 303);
+
+    const options = JSON.parse(pollRow.options_json || '[]') as string[];
+    const form = await request.formData();
+    const optionIndex = Number(form.get('optionIndex'));
+    if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= options.length) {
+      return jsonResponse({ error: 'invalid optionIndex' }, 400);
+    }
+
+    const now = Date.now();
+    const signed = await signWebAction(
+      {
+        actionId: `web-poll-${now}-${crypto.randomUUID().slice(0, 8)}`,
+        kind: 'community_poll_vote',
+        guildId,
+        actorUserId: session.uid,
+        actorRoleIds: [],
+        targetId: pollId,
+        source: 'web_oauth',
+        timestampMs: now,
+        data: { optionIndex },
+      },
+      signingKey,
+    );
+    await env.LAWS.batch([
+      env.LAWS.prepare(`
+        INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+      `).bind(
+        signed.actionId,
+        signed.kind,
+        signed.guildId,
+        signed.actorUserId,
+        JSON.stringify(signed.actorRoleIds),
+        signed.targetId,
+        signed.source,
+        signed.timestampMs,
+        JSON.stringify(signed.data),
+        signed.signature,
+      ),
+      env.LAWS.prepare(`
+        INSERT INTO polity_community_poll_votes (guild_id, poll_id, user_id, option_index, updated_at_ms)
+        VALUES (?1,?2,?3,?4,?5)
+        ON CONFLICT(guild_id, poll_id, user_id) DO UPDATE SET
+          option_index=excluded.option_index, updated_at_ms=excluded.updated_at_ms
+      `).bind(guildId, pollId, session.uid, optionIndex, now),
+    ]);
+
+    // Update immediate optimistic tally in D1
+    const voteCounts = await env.LAWS.prepare(
+      `SELECT option_index, COUNT(*) AS cnt FROM polity_community_poll_votes WHERE guild_id = ?1 AND poll_id = ?2 GROUP BY option_index`,
+    )
+      .bind(guildId, pollId)
+      .all<{ option_index: number; cnt: number }>();
+    const tally = options.map(() => 0);
+    for (const r of voteCounts.results ?? []) {
+      const i = Number(r.option_index);
+      if (i >= 0 && i < tally.length) tally[i] = Number(r.cnt);
+    }
+    await env.LAWS.prepare(`UPDATE polity_community_polls SET tally_json = ?1, updated_at_ms = ?2 WHERE guild_id = ?3 AND poll_id = ?4`)
+      .bind(JSON.stringify(tally), now, guildId, pollId)
+      .run();
+
+    return redirectResponse(`/${guildId}/changes`, 303);
+  }
+
   const overrideMatch = subPath.match(/^\/(?:changes|proposal)\/([^/]+)\/override$/);
   if (request.method === 'POST' && overrideMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
@@ -725,17 +862,41 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     );
   }
 
-  // Tab 2: 改正一覧 (`/<guildId>/changes`)
+  // Tab 2: 統治・改正一覧 (`/<guildId>/changes`)
   if (subPath === '/changes') {
-    const propRes = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
-      .bind(guildId)
-      .all<ProposalRow>();
+    const [propRes, pollRes, execRes, myVotesRes] = await Promise.all([
+      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
+        .bind(guildId)
+        .all<ProposalRow>(),
+      env.LAWS.prepare(`SELECT * FROM polity_community_polls WHERE guild_id = ?1 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at_ms DESC LIMIT 20`)
+        .bind(guildId)
+        .all<CommunityPollRow>()
+        .catch(() => ({ results: [] as CommunityPollRow[] })),
+      env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 20`)
+        .bind(guildId)
+        .all<ExecutiveRunRow>()
+        .catch(() => ({ results: [] as ExecutiveRunRow[] })),
+      session
+        ? env.LAWS.prepare(`SELECT poll_id, option_index FROM polity_community_poll_votes WHERE guild_id = ?1 AND user_id = ?2`)
+            .bind(guildId, session.uid)
+            .all<{ poll_id: string; option_index: number }>()
+            .catch(() => ({ results: [] as Array<{ poll_id: string; option_index: number }> }))
+        : Promise.resolve({ results: [] as Array<{ poll_id: string; option_index: number }> }),
+    ]);
+    const myPollVotes = new Map<string, number>();
+    for (const v of myVotesRes.results ?? []) myPollVotes.set(v.poll_id, Number(v.option_index));
+
     return page(
-      '改正',
+      '統治・改正',
       'changes',
       renderChangesView({
         guildId,
         proposals: propRes.results ?? [],
+        polls: pollRes.results ?? [],
+        myPollVotes,
+        executiveRuns: execRes.results ?? [],
+        session,
+        returnTo: url.pathname,
       }),
     );
   }

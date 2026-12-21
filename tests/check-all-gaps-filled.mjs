@@ -191,7 +191,7 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now,
     });
     await runtime.reconcileAll();
-    assert.equal(runtime.getStatus().loadedDomains.length, 11);
+    assert.equal(runtime.getStatus().loadedDomains.length, 12);
 
     // Gap 1: Stratified full-log Chronicle + Topic Dossiers + Post-Enactment Sunset Review
     let evalBatchCalls = 0;
@@ -398,42 +398,39 @@ process.on('SIGTERM', () => process.exit(0));
     assert.deepEqual(unifiedAiProvidersSeen, ['openai/gpt-6-luna', 'deepseek/deepseek-chat']);
     console.log('[PASS] Gap 4: Vexちゃん unified AI bridge (OpenAI + DeepSeek) & deep law policy injection');
 
-    // Gap 5: Persistent Recursive Sub-Polity Organ (persist -> reboot fresh runtime -> auto-mount -> channel-scoped isolation -> revoke)
-    const subOrgan = runtime.getService('organs/sub-polity');
-    subOrgan.createSubPolity({
-      subPolityId: 'sub-dev-room',
-      guildId: GUILD_ID,
-      title: '開発部自治政府',
-      scopeChannelIds: ['ch-dev'],
-      charterNotes: '開発チャンネルの自治',
-    });
+    // Gap 5: Persistent Trigger Watermarks across Reboot & Extensible Code Trigger Registration
+    const triggersOrgan = runtime.getService('organs/triggers');
+    triggersOrgan.setPersistedTimestamp(`last_fired:${GUILD_ID}:persisted_governance_sweep`, now);
     await runtime.shutdown();
 
-    // Reboot fresh runtime against same polity.sqlite -> must auto-mount `sub-dev-room`!
+    // Reboot fresh runtime against same polity.sqlite -> persisted watermark MUST survive reboot!
     const { runtime: rebooted } = createHostPolityStack({
       repoDir,
       storage,
       ipcClient,
       discord: null,
       cloudflare: null,
-      now: () => now,
+      now: () => now + 60_000,
     });
     await rebooted.reconcileAll();
-    assert.equal(rebooted.listSubPolities().length, 1);
-    assert.equal(rebooted.listSubPolities()[0].grant.subPolityId, 'sub-dev-room');
-    await rebooted.dispatchEvent({
-      type: 'messageCreate',
-      message: { id: 'm-out', guildId: GUILD_ID, channelId: 'ch-general', authorId: 'u1', authorUsername: 'a', authorIsBot: false, content: 'out', createdAtMs: now, referenceMessageId: null, isThreadStarter: false, raw: null },
+    const rebootedTriggers = rebooted.getService('organs/triggers');
+    assert.equal(rebootedTriggers.getPersistedTimestamp(`last_fired:${GUILD_ID}:persisted_governance_sweep`), now);
+    let customTriggerChecked = false;
+    rebootedTriggers.registerTrigger({
+      id: 'custom_test_sensor',
+      title: 'テスト拡張トリガー',
+      kind: 'heartbeat',
+      priority: 'normal',
+      cooldownMs: 60_000,
+      evaluateHeartbeat() {
+        customTriggerChecked = true;
+        return null;
+      },
     });
-    await rebooted.dispatchEvent({
-      type: 'messageCreate',
-      message: { id: 'm-in', guildId: GUILD_ID, channelId: 'ch-dev', authorId: 'u1', authorUsername: 'a', authorIsBot: false, content: 'in', createdAtMs: now, referenceMessageId: null, isThreadStarter: false, raw: null },
-    });
-    const kvRow = storage.polityDb.prepare(`SELECT value_json FROM law_kv WHERE domain = 'organs/sub-polity' AND key = 'activity_count:sub-dev-room'`).get();
-    assert.equal(JSON.parse(kvRow.value_json), 1); // ONLY ch-dev counted, ch-general ignored!
-    assert.equal(rebooted.getService('organs/sub-polity').revokeSubPolity(GUILD_ID, 'sub-dev-room'), true);
+    await rebootedTriggers.runHeartbeat(GUILD_ID);
+    assert.equal(customTriggerChecked, true);
     await rebooted.shutdown();
-    console.log('[PASS] Gap 5: Persistent recursive Sub-Polity auto-mount on reboot, channel scope & revoke');
+    console.log('[PASS] Gap 5: Persistent trigger watermarks survive reboot & extensible code trigger registry verified');
 
     setPhysicsAiRequesterForTests(null);
     await ipcServer.close();

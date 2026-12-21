@@ -416,6 +416,7 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
                 '【方向性（目的）】＝全市民のコンテキスト枠 {C(u)}、',
                 '【現実（全期間歴史＋直近ログ）】＝全期間時代史(epoch)・トピック別資料(dossier)・全履歴統計・新着公開ログ、の全体を俯瞰照合してください。',
                 '個人名や生引用は晒さず、(1) 包括的な歴史・現況白書 (whitepaperMd)、(2) 更新すべきトピック別資料 (dossiers配列 最大4件)、(3) 方向性と現実の具体的なズレ (gaps配列 最大5件) をJSONで返してください。',
+                `targetDomains には必ず実在する法ドメイン名（${ctxRef.services.listDomains().join(', ')}）から選んで指定してください（日本語の造語は不可）。`,
                 '出力形式: {"whitepaperMd": string, "dossiers": [{"topic": string, "title": string, "contentMd": string}], "gaps": [{"gapId": string, "kind": "build"|"coordinate"|"protect"|"sunset", "title": string, "problemStatement": string, "evidenceSummary": string, "targetDomains": string[]}]}',
               ].join('\n'),
             },

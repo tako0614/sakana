@@ -21,6 +21,7 @@ import type { PolityStorage } from '../../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../../host/physics/types.js';
 import type { ArchiveLawApi } from '../../society/archive/api.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
+import type { TriggerEngineApi } from '../triggers/api.js';
 import type {
   CandidateComparisonInput,
   CandidateComparisonResult,
@@ -632,6 +633,11 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
 
           if (sub === 'delete') {
             api.deleteHumanContext(interaction.guildId, interaction.user.id);
+            void ctx.services
+              .get<TriggerEngineApi>('organs/triggers')
+              ?.notifySignal(interaction.guildId, 'citizen_context_updated', 'メンバーが /mycontext で市民枠を削除', {
+                userId: interaction.user.id,
+              });
             await interaction.reply({
               content: 'あなたのコンテキスト枠を削除（未知状態）にしました。自動抽出も無効化されます。',
               flags: MessageFlags.Ephemeral,
@@ -669,6 +675,11 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
         const slot = text.trim()
           ? api.setHumanContext(modal.guildId, modal.user.id, text)
           : api.deleteHumanContext(modal.guildId, modal.user.id);
+        void ctx.services
+          .get<TriggerEngineApi>('organs/triggers')
+          ?.notifySignal(modal.guildId, 'citizen_context_updated', 'メンバーが Discord から市民枠 C(u) を更新', {
+            userId: modal.user.id,
+          });
         await modal.reply({
           content: slot.effectiveText
             ? `コンテキスト枠を更新しました（${slot.effectiveText.length}/${slot.maxChars}文字）。`
@@ -681,10 +692,17 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
       if (event.type === 'webAction') {
         const action = event.action as SignedHumanAction | undefined;
         if (!action) return;
+        const triggers = ctx.services.get<TriggerEngineApi>('organs/triggers');
         if (action.kind === 'citizen_context_edit') {
           api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''));
+          void triggers?.notifySignal(action.guildId, 'citizen_context_updated', 'メンバーが Web から市民枠 C(u) を更新', {
+            userId: action.actorUserId,
+          });
         } else if (action.kind === 'citizen_context_delete') {
           api.deleteHumanContext(action.guildId, action.actorUserId);
+          void triggers?.notifySignal(action.guildId, 'citizen_context_updated', 'メンバーが Web から市民枠 C(u) を削除', {
+            userId: action.actorUserId,
+          });
         } else if (action.kind === 'citizen_proposal_override') {
           const score = clampScore(Number(action.data.score ?? 0));
           api.setHumanProposalOverride(

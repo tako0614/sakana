@@ -177,10 +177,15 @@ async function runE2E() {
     });
     await runtime.reconcileAll();
 
-    // 1. Verify all 15 Law Modules loaded cleanly
+    // 1. Verify all 12 Law Modules loaded cleanly (no sub-polity bloat; triggers + executive active)
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 11);
+    assert.equal(status.loadedDomains.length, 12);
+    assert.ok(status.loadedDomains.includes('organs/triggers'));
+    assert.ok(status.loadedDomains.includes('organs/executive'));
+    assert.equal(status.loadedDomains.includes('organs/sub-polity'), false);
     assert.ok(status.commandNames.includes('mycontext'));
+    assert.ok(status.commandNames.includes('poll'));
+    assert.ok(status.commandNames.includes('govern'));
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 

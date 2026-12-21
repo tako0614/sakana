@@ -11,7 +11,7 @@ import type { CanonicalModelSpec } from './types.js';
  * gatekeeper (closure check + static security gate + tests + 24h window
  * + explicit Observer majority `approve > reject`).
  */
-export const CONSTITUTION_VERSION = '2.0.0-unified-code';
+export const CONSTITUTION_VERSION = '3.0.0-autonomous-polity';
 
 export interface ConstitutionalPolicy {
   readonly version: string;

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
-import { ConstitutionalRuntime, type MountedSubPolity } from '../constitution/runtime.js';
+import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
 import { listAllowedPublicLawFiles, registerLivePolityInspector } from '../src/agent/boundary.js';
@@ -252,19 +252,12 @@ export async function syncWebPortalMetadata(options: {
           `SELECT role, provider, model, COUNT(*) AS calls,
                   SUM(prompt_tokens) AS promptTokens, SUM(completion_tokens) AS completionTokens,
                   ROUND(SUM(estimated_usd), 6) AS estimatedUsd
-           FROM ai_usage_ledger
+           FROM ai_spend_ledger
            WHERE guild_id = ? OR guild_id IS NULL
            GROUP BY role, provider, model
            ORDER BY calls DESC LIMIT 20`,
         )
         .all(options.guildId);
-      const subPolities = storage.polityDb
-        .prepare(
-          `SELECT sub_polity_id AS subPolityId, title, scope_channel_ids_json AS scopeChannelsJson,
-                  granted_capabilities_json AS capabilitiesJson, status, created_at_ms AS createdAtMs
-           FROM sub_polities WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 30`,
-        )
-        .all(options.guildId) as Array<Record<string, unknown>>;
 
       await options.cloudflare
         .pushJson('/api/polity/meta', {
@@ -281,18 +274,61 @@ export async function syncWebPortalMetadata(options: {
               deletedUnknownCount: Number(contextStats?.deletedUnknownCount ?? 0),
             },
             aiLedger,
-            subPolities: subPolities.map((s) => ({
-              subPolityId: String(s.subPolityId),
-              title: String(s.title),
-              scopeChannelIds: JSON.parse(String(s.scopeChannelsJson || '[]')),
-              grantedCapabilities: JSON.parse(String(s.capabilitiesJson || '[]')),
-              status: String(s.status),
-              createdAtMs: Number(s.createdAtMs ?? 0),
-            })),
           },
           updatedAtMs: now,
         })
         .catch(() => {});
+
+      // Sync recent Executive Runs & Community Polls to Web console
+      const execRuns = storage.polityDb
+        .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT 20`)
+        .all(options.guildId) as Array<Record<string, unknown>>;
+      for (const r of execRuns) {
+        await options.cloudflare
+          .pushJson('/api/polity/executive-run', {
+            guildId: String(r.guild_id),
+            runId: String(r.run_id),
+            triggerId: String(r.trigger_id),
+            triggerReason: String(r.trigger_reason),
+            status: String(r.status),
+            summary: String(r.summary ?? ''),
+            actions: JSON.parse(String(r.actions_json || '[]')),
+            initiatedProposalId: r.initiated_proposal_id ? String(r.initiated_proposal_id) : null,
+            startedAtMs: Number(r.started_at_ms),
+            finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
+          })
+          .catch(() => {});
+      }
+
+      const polls = storage.polityDb
+        .prepare(`SELECT * FROM community_polls WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 20`)
+        .all(options.guildId) as Array<Record<string, unknown>>;
+      for (const p of polls) {
+        const pollId = String(p.poll_id);
+        const opts = JSON.parse(String(p.options_json || '[]')) as string[];
+        const tally = opts.map(() => 0);
+        const voteRows = storage.polityDb
+          .prepare(`SELECT option_index, COUNT(*) AS cnt FROM community_poll_votes WHERE poll_id = ? GROUP BY option_index`)
+          .all(pollId) as Array<{ option_index: number; cnt: number }>;
+        for (const v of voteRows) {
+          if (v.option_index >= 0 && v.option_index < tally.length) tally[v.option_index] = Number(v.cnt);
+        }
+        await options.cloudflare
+          .pushJson('/api/polity/poll', {
+            guildId: String(p.guild_id),
+            pollId,
+            channelId: p.channel_id ? String(p.channel_id) : null,
+            messageId: p.message_id ? String(p.message_id) : null,
+            question: String(p.question),
+            options: opts,
+            tally,
+            status: String(p.status),
+            createdBy: String(p.created_by),
+            createdAtMs: Number(p.created_at_ms),
+            closesAtMs: Number(p.closes_at_ms),
+          })
+          .catch(() => {});
+      }
     } catch {
       // Non-fatal telemetry sync error.
     }
@@ -363,13 +399,7 @@ export function createHostPolityStack(options: {
           ? new PolityWatchdog({ repoDir, runtimeRootDir: options.runtimeRootDir, signingKey, entryRelPath: 'host/boot.ts' })
           : null;
 
-  let runtimeRef: ConstitutionalRuntime | null = null;
-  const subPolityBridge = {
-    mount: (sub: MountedSubPolity) => runtimeRef?.mountSubPolity(sub),
-    hasMounted: (id: string) => Boolean(runtimeRef?.listSubPolities().some((s) => s.grant.subPolityId === id)),
-  };
-
-  const host: HostRuntimeBridge & { subPolityBridge: typeof subPolityBridge } = {
+  const host: HostRuntimeBridge = {
     repoDir,
     activeCommit: detectActiveCommit(repoDir),
     canonicalAi: async (req) => {
@@ -385,7 +415,6 @@ export function createHostPolityStack(options: {
     cloudflare,
     watchdog,
     auditAppend: (entry) => appendAuditToStorage(storage, entry, cloudflare),
-    subPolityBridge,
   };
 
   const runtime = new ConstitutionalRuntime({
@@ -394,7 +423,6 @@ export function createHostPolityStack(options: {
     policy: INITIAL_CONSTITUTION,
     now: options.now,
   });
-  runtimeRef = runtime;
 
   // Bind live read-only inspector so Vexちゃん's `governance` tool directly reads
   // active manifests and 2B code files (`constitution/**`, `laws/**`).
