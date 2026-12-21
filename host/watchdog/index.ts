@@ -140,12 +140,11 @@ export class PolityWatchdog {
     const dir = this.slotDir(slot);
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
-    const archive = execFileSync('git', ['archive', '--format=tar', commit], {
-      cwd: this.repoDir,
-      maxBuffer: 64 * 1024 * 1024,
-    });
     const tarPath = join(this.runtimeRootDir, `${slot}.tar`);
-    writeFileSync(tarPath, archive);
+    execFileSync('git', ['archive', '--format=tar', `--output=${tarPath}`, commit], {
+      cwd: this.repoDir,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
     execFileSync('tar', ['-xf', tarPath, '-C', dir]);
     rmSync(tarPath, { force: true });
 

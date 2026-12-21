@@ -40,14 +40,13 @@ export function runIsolatedConstitutionalGate(options: IsolatedGateOptions): Gat
   const isolateDir = mkdtempSync(join(tmpdir(), 'polity-constitution-gate-'));
 
   try {
-    // 1. Extract ONLY `constitution/` from H_old via git archive.
+    // 1. Extract ONLY `constitution/` from H_old via git archive directly to disk (zero RAM buffer cap).
     //    No `laws/`, no `H_new`, no working tree files ever enter `isolateDir`.
-    const archive = execFileSync('git', ['archive', '--format=tar', request.oldCommit, 'constitution'], {
-      cwd: repoDir,
-      maxBuffer: 16 * 1024 * 1024,
-    });
     const tarPath = join(isolateDir, 'constitution.tar');
-    writeFileSync(tarPath, archive);
+    execFileSync('git', ['archive', '--format=tar', `--output=${tarPath}`, request.oldCommit, 'constitution'], {
+      cwd: repoDir,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
     execFileSync('tar', ['-xf', tarPath, '-C', isolateDir]);
     rmSync(tarPath, { force: true });
 
