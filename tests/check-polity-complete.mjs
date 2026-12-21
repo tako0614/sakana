@@ -463,7 +463,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
     console.log('[PASS] 6. Two-way Web OAuth action dispatch & live Charter/Laws metadata sync');
 
-    // 7. Autonomous Code-Defined Triggers + Executive Governor Agent + Community Polls
+    // 7. Autonomous Code-Defined Triggers + Executive Governor Agent + Observer Veto/Undo (zero polls)
     let execTurn = 0;
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'executive_governance') {
@@ -486,18 +486,6 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
             model: INITIAL_CONSTITUTION.canonicalLawModel.model,
             text: '',
             toolCalls: [
-              {
-                id: 'ex-2',
-                type: 'function',
-                function: {
-                  name: 'create_community_poll',
-                  arguments: JSON.stringify({
-                    question: '技術雑談チャンネルを整理しますか？',
-                    options: ['整理する', '現状維持'],
-                    durationHours: 24,
-                  }),
-                },
-              },
               {
                 id: 'ex-3',
                 type: 'function',
@@ -526,7 +514,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
               type: 'function',
               function: {
                 name: 'finish_cycle',
-                arguments: JSON.stringify({ summary: '連投を独立司法へ付託し、チャンネル整理の住民投票を開始しました。' }),
+                arguments: JSON.stringify({ summary: '連投を独立司法へ付託しました。' }),
               },
             },
           ],
@@ -569,19 +557,21 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const runs = execApi.listExecutiveRuns(GUILD_ID, 5);
     assert.ok(runs.length >= 1, 'Code-defined flood trigger must launch Executive Governor without @通報');
     assert.equal(runs[0].triggerId, 'flood_or_disruption');
-    assert.equal(runs[0].actions.length, 2);
+    assert.equal(runs[0].actions.length, 1);
 
-    const polls = execApi.listCommunityPolls(GUILD_ID, 5);
-    assert.equal(polls.length, 1);
-    const votedPoll = await execApi.castPollVote({
+    // Observer Veto reverts executive run on majority reject > approve!
+    const vetoRes = await execApi.recordObserverVetoVote({
       guildId: GUILD_ID,
-      pollId: polls[0].pollId,
-      userId: 'citizen-voter-1',
-      optionIndex: 0,
+      runId: runs[0].runId,
+      actorUserId: 'obs-1',
+      actorRoleIds: [OBSERVER_ROLE],
+      choice: 'veto',
       source: 'discord',
     });
-    assert.deepEqual(votedPoll.tally, [1, 0]);
-    console.log('[PASS] 7. Code-defined flood trigger -> Autonomous Executive Governor -> Poll + Court referral verified');
+    assert.equal(vetoRes.ok, true);
+    assert.equal(vetoRes.reverted, true);
+    assert.equal(execApi.listExecutiveRuns(GUILD_ID, 5)[0].status, 'vetoed_reverted');
+    console.log('[PASS] 7. Code-defined flood trigger -> Autonomous Executive Governor -> Court referral & Observer Veto verified');
 
     setPhysicsAiRequesterForTests(null);
     await runtime.shutdown();

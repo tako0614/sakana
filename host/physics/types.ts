@@ -77,11 +77,12 @@ export type HumanActionKind =
   | 'observer_vote_approve'
   | 'observer_vote_reject'
   | 'observer_rollback'
+  | 'observer_executive_approve'
+  | 'observer_executive_veto'
   | 'citizen_context_edit'
   | 'citizen_context_delete'
   | 'citizen_proposal_override'
-  | 'citizen_case_defense'
-  | 'community_poll_vote';
+  | 'citizen_case_defense';
 
 export interface HumanActionPayload {
   readonly actionId: string;

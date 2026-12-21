@@ -131,36 +131,13 @@ export class PolityStorage {
         summary TEXT NOT NULL DEFAULT '',
         actions_json TEXT NOT NULL DEFAULT '[]',
         initiated_proposal_id TEXT,
+        discord_channel_id TEXT,
+        discord_message_id TEXT,
+        veto_tally_json TEXT NOT NULL DEFAULT '{"approve":0,"reject":0}',
         started_at_ms INTEGER NOT NULL,
         finished_at_ms INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_exec_runs_guild ON executive_runs(guild_id, started_at_ms);
-
-      CREATE TABLE IF NOT EXISTS community_polls (
-        poll_id TEXT PRIMARY KEY,
-        guild_id TEXT NOT NULL,
-        channel_id TEXT,
-        message_id TEXT,
-        question TEXT NOT NULL,
-        options_json TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'open',
-        created_by TEXT NOT NULL,
-        created_at_ms INTEGER NOT NULL,
-        closes_at_ms INTEGER NOT NULL,
-        closed_at_ms INTEGER
-      );
-      CREATE INDEX IF NOT EXISTS idx_polls_guild_status ON community_polls(guild_id, status, created_at_ms);
-
-      CREATE TABLE IF NOT EXISTS community_poll_votes (
-        poll_id TEXT NOT NULL,
-        guild_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        option_index INTEGER NOT NULL,
-        source TEXT NOT NULL DEFAULT 'discord',
-        updated_at_ms INTEGER NOT NULL,
-        PRIMARY KEY (poll_id, user_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON community_poll_votes(poll_id, option_index);
 
       CREATE TABLE IF NOT EXISTS chronicle_docs (
         doc_key TEXT PRIMARY KEY,
@@ -240,6 +217,20 @@ export class PolityStorage {
         PRIMARY KEY (domain, key)
       );
     `);
+
+    // Forward-compatible column additions for existing polity.sqlite files
+    const execCols = new Set(
+      (this.polityDb.prepare(`PRAGMA table_info(executive_runs)`).all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!execCols.has('discord_channel_id')) {
+      this.polityDb.exec(`ALTER TABLE executive_runs ADD COLUMN discord_channel_id TEXT`);
+    }
+    if (!execCols.has('discord_message_id')) {
+      this.polityDb.exec(`ALTER TABLE executive_runs ADD COLUMN discord_message_id TEXT`);
+    }
+    if (!execCols.has('veto_tally_json')) {
+      this.polityDb.exec(`ALTER TABLE executive_runs ADD COLUMN veto_tally_json TEXT NOT NULL DEFAULT '{"approve":0,"reject":0}'`);
+    }
   }
 
   appendSignedHumanAction(action: SignedHumanAction): void {

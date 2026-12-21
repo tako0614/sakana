@@ -34,6 +34,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0009_polity_os.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0010_polity_native_console.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
   db.exec(`CREATE TABLE IF NOT EXISTS memory_site_access (guild_id TEXT PRIMARY KEY, access TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);`);
 
   const bindStmt = (sql, params = []) => {
@@ -426,17 +427,12 @@ async function runSecurityAndMinimalConsoleTests() {
       303,
     );
 
-    // Sync a live community poll & executive run to Worker and test Web OAuth Poll Voting
-    await localBridge.pushJson('/api/polity/poll', {
+    // Sync a live executive run & verify Observer Veto endpoint (non-observer gets 403, observer gets 303)
+    await localBridge.pushJson('/api/polity/meta', {
       guildId: GUILD_ID,
-      pollId: 'poll-web-1',
-      question: '雑談チャンネルを増設しますか？',
-      options: ['増設する', '現状維持'],
-      tally: [0, 0],
-      status: 'open',
-      createdBy: 'organs/executive',
-      createdAtMs: Date.now(),
-      closesAtMs: Date.now() + 86_400_000,
+      key: 'observers',
+      value: { roleId: 'obs-role-1', userIds: ['u-web-1'] },
+      updatedAtMs: Date.now(),
     });
     await localBridge.pushJson('/api/polity/executive-run', {
       guildId: GUILD_ID,
@@ -444,21 +440,22 @@ async function runSecurityAndMinimalConsoleTests() {
       triggerId: 'activity_surge',
       triggerReason: '新着発言40件到達',
       status: 'completed',
-      summary: '議論状況を調査し住民投票を作成しました。',
-      actions: [{ tool: 'create_community_poll', ok: true, detail: '住民投票作成' }],
+      summary: '議論状況を調査しチャンネルトピックを更新しました。',
+      actions: [{ tool: 'manage_channel', ok: true, detail: 'トピック更新', undo: { kind: 'restore_topic', channelId: 'c1', previousTopic: '' } }],
+      vetoTally: { approve: 0, reject: 0 },
       startedAtMs: Date.now(),
       finishedAtMs: Date.now(),
     });
 
-    const pollForm = new FormData();
-    pollForm.set('optionIndex', '0');
+    const vetoForm = new FormData();
+    vetoForm.set('choice', 'veto');
     assert.equal(
       (
         await workerEntry.fetch(
-          new Request(`https://sakana.takos.jp/${GUILD_ID}/polls/poll-web-1/vote`, {
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/executive/exec-web-1/veto`, {
             method: 'POST',
             headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-            body: pollForm,
+            body: vetoForm,
           }),
           env,
         )
@@ -466,13 +463,13 @@ async function runSecurityAndMinimalConsoleTests() {
       303,
     );
 
-    const changesWithPollHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
+    const changesWithExecHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env)).text();
-    assert.equal(changesWithPollHtml.includes('style="'), false);
-    assert.match(changesWithPollHtml, /雑談チャンネルを増設しますか？/);
-    assert.match(changesWithPollHtml, /投票済み/);
-    assert.match(changesWithPollHtml, /activity_surge/);
+    assert.equal(changesWithExecHtml.includes('style="'), false);
+    assert.equal(changesWithExecHtml.includes('住民投票'), false, 'Community polls must be removed');
+    assert.match(changesWithExecHtml, /拒否・取消/);
+    assert.match(changesWithExecHtml, /activity_surge/);
 
     const actionsJson = await (
       await workerEntry.fetch(

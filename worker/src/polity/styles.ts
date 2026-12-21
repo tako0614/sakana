@@ -1197,48 +1197,7 @@ p { margin: 0.5rem 0; }
 .crumb-path a:hover { color: var(--ink); }
 .crumb-current { color: var(--ink); font-weight: 600; }
 
-/* ---------- Community Polls & Executive Activity Feed ---------- */
-.poll-options { display: flex; flex-direction: column; gap: 8px; }
-.poll-opt-form { margin: 0; }
-.poll-opt-btn, .poll-opt-static {
-  width: 100%;
-  display: block;
-  text-align: left;
-  padding: 10px 14px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--canvas);
-  color: var(--ink);
-  font: inherit;
-  font-size: 13.5px;
-}
-.poll-opt-btn { cursor: pointer; transition: border-color 0.14s ease, background 0.14s ease; }
-.poll-opt-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
-.poll-opt-btn.voted, .poll-opt-static.voted {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-}
-.poll-opt-top {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-}
-.poll-bar {
-  display: block;
-  width: 100%;
-  height: 4px;
-  margin-top: 7px;
-  appearance: none;
-  border: 0;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--border-soft);
-}
-.poll-bar::-webkit-progress-bar { background: var(--border-soft); }
-.poll-bar::-webkit-progress-value { background: var(--accent); }
-.poll-bar::-moz-progress-bar { background: var(--accent); }
-
+/* ---------- Executive Activity Feed ---------- */
 .exec-run-row {
   padding: 16px 20px;
   border-bottom: 1px solid var(--border-soft);

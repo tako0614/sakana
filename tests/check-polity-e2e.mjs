@@ -184,8 +184,8 @@ async function runE2E() {
     assert.ok(status.loadedDomains.includes('organs/executive'));
     assert.equal(status.loadedDomains.includes('organs/sub-polity'), false);
     assert.ok(status.commandNames.includes('mycontext'));
-    assert.ok(status.commandNames.includes('poll'));
     assert.ok(status.commandNames.includes('govern'));
+    assert.equal(status.commandNames.includes('poll'), false);
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 

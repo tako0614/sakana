@@ -21,5 +21,4 @@ export interface WebPortalSyncApi {
   syncAuditBlock(payload: Record<string, unknown>): Promise<boolean>;
   syncCitizenContext(payload: Record<string, unknown>): Promise<boolean>;
   syncExecutiveRun(payload: Record<string, unknown>): Promise<boolean>;
-  syncCommunityPoll(payload: Record<string, unknown>): Promise<boolean>;
 }

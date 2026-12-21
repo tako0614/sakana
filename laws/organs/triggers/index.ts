@@ -227,20 +227,13 @@ export function createTriggersLaw(): LawModule<TriggerEngineApi> {
       },
     });
 
-    // 5. Signal-driven triggers (citizen C(u) edits, closed community polls, manual /govern)
+    // 5. Signal-driven triggers (citizen C(u) edits, manual /govern)
     rules.set('citizen_context_updated', {
       id: 'citizen_context_updated',
       title: '市民コンテキスト枠 C(u) の更新検知',
       kind: 'signal',
       priority: 'normal',
       cooldownMs: 2 * 60_000,
-    });
-    rules.set('poll_closed_followup', {
-      id: 'poll_closed_followup',
-      title: '住民投票・ポール終了後の結果反映',
-      kind: 'signal',
-      priority: 'normal',
-      cooldownMs: 60_000,
     });
     rules.set('manual_govern_request', {
       id: 'manual_govern_request',
@@ -294,23 +287,6 @@ export function createTriggersLaw(): LawModule<TriggerEngineApi> {
         if (ctxDem) {
           writeKvNumber(`last_autodraft:${guildId}`, nowMs);
           void ctxDem.runAutoDraftBatch(guildId, 5).catch(() => {});
-        }
-      }
-
-      // Close any expired community polls & trigger follow-up
-      const executive = ctxRef.services.get<ExecutiveLawApi>('organs/executive');
-      if (executive) {
-        const closedPolls = await executive.closeExpiredPolls(guildId).catch(() => []);
-        for (const poll of closedPolls) {
-          const ev: TriggerFiredEvent = {
-            triggerId: 'poll_closed_followup',
-            guildId,
-            priority: 'normal',
-            reason: `住民投票「${poll.question}」が終了（総投票数: ${poll.totalVotes}）`,
-            evidence: { pollId: poll.pollId, question: poll.question, tally: poll.tally, totalVotes: poll.totalVotes },
-            firedAtMs: nowMs,
-          };
-          if (await fireEvent(ev)) fired.push(ev);
         }
       }
 

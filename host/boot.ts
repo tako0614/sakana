@@ -108,7 +108,9 @@ export async function pollAndDispatchWebActions(options: {
     const isObserverAction =
       rawAction.kind === 'observer_vote_approve' ||
       rawAction.kind === 'observer_vote_reject' ||
-      rawAction.kind === 'observer_rollback';
+      rawAction.kind === 'observer_rollback' ||
+      rawAction.kind === 'observer_executive_approve' ||
+      rawAction.kind === 'observer_executive_veto';
 
     if (isObserverAction && obsRoleId && options.signingKey && options.discord?.client?.isReady() && !rawAction.data.liveDiscordRoleVerified) {
       const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
@@ -279,7 +281,7 @@ export async function syncWebPortalMetadata(options: {
         })
         .catch(() => {});
 
-      // Sync recent Executive Runs & Community Polls to Web console
+      // Sync recent Executive Runs (with Observer Veto tallies) to Web console
       const execRuns = storage.polityDb
         .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT 20`)
         .all(options.guildId) as Array<Record<string, unknown>>;
@@ -294,38 +296,9 @@ export async function syncWebPortalMetadata(options: {
             summary: String(r.summary ?? ''),
             actions: JSON.parse(String(r.actions_json || '[]')),
             initiatedProposalId: r.initiated_proposal_id ? String(r.initiated_proposal_id) : null,
+            vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')),
             startedAtMs: Number(r.started_at_ms),
             finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
-          })
-          .catch(() => {});
-      }
-
-      const polls = storage.polityDb
-        .prepare(`SELECT * FROM community_polls WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 20`)
-        .all(options.guildId) as Array<Record<string, unknown>>;
-      for (const p of polls) {
-        const pollId = String(p.poll_id);
-        const opts = JSON.parse(String(p.options_json || '[]')) as string[];
-        const tally = opts.map(() => 0);
-        const voteRows = storage.polityDb
-          .prepare(`SELECT option_index, COUNT(*) AS cnt FROM community_poll_votes WHERE poll_id = ? GROUP BY option_index`)
-          .all(pollId) as Array<{ option_index: number; cnt: number }>;
-        for (const v of voteRows) {
-          if (v.option_index >= 0 && v.option_index < tally.length) tally[v.option_index] = Number(v.cnt);
-        }
-        await options.cloudflare
-          .pushJson('/api/polity/poll', {
-            guildId: String(p.guild_id),
-            pollId,
-            channelId: p.channel_id ? String(p.channel_id) : null,
-            messageId: p.message_id ? String(p.message_id) : null,
-            question: String(p.question),
-            options: opts,
-            tally,
-            status: String(p.status),
-            createdBy: String(p.created_by),
-            createdAtMs: Number(p.created_at_ms),
-            closesAtMs: Number(p.closes_at_ms),
           })
           .catch(() => {});
       }
@@ -371,7 +344,7 @@ export function createHostPolityStack(options: {
   readonly cloudflare: CloudflarePhysicsBridge | null;
   readonly signingKey: string | null;
 } {
-  const repoDir = options.repoDir ?? REPO_ROOT;
+  const repoDir = options.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || REPO_ROOT);
   const ipcClient = options.ipcClient ?? null;
   // When running under OS-isolated Watchdog IPC, the child slot NEVER loads signing.key!
   const signingKey = ipcClient ? null : options.signingKey !== undefined ? options.signingKey : loadOrCreateSigningKey();

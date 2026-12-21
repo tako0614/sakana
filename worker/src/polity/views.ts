@@ -91,19 +91,6 @@ export interface CitizenEvalRow {
   readonly proposal_title?: string;
 }
 
-export interface CommunityPollRow {
-  readonly poll_id: string;
-  readonly channel_id: string | null;
-  readonly message_id: string | null;
-  readonly question: string;
-  readonly options_json: string;
-  readonly tally_json: string;
-  readonly status: string;
-  readonly created_by: string;
-  readonly created_at_ms: number;
-  readonly closes_at_ms: number;
-}
-
 export interface ExecutiveRunRow {
   readonly run_id: string;
   readonly trigger_id: string;
@@ -112,6 +99,7 @@ export interface ExecutiveRunRow {
   readonly summary: string;
   readonly actions_json: string;
   readonly initiated_proposal_id: string | null;
+  readonly veto_tally_json?: string;
   readonly started_at_ms: number;
   readonly finished_at_ms: number | null;
 }
@@ -771,21 +759,19 @@ export function renderAuditWorkspaceView(input: {
 
 /**
  * Tab 2: 統治・改正 (`/<guildId>/changes`)
- * Unified governance surface: Code Amendments, Interactive Community Polls, and Executive Agent Activity Log.
+ * Pure Context Democracy + Observer Veto Brake:
+ *   1. Code Amendments (Git diff & Observer veto/majority)
+ *   2. Autonomous Executive Governance Log (with Observer Veto / Revert button)
  */
 export function renderChangesView(input: {
   readonly guildId: string;
   readonly proposals: readonly ProposalRow[];
-  readonly polls: readonly CommunityPollRow[];
-  readonly myPollVotes: ReadonlyMap<string, number>;
   readonly executiveRuns: readonly ExecutiveRunRow[];
-  readonly session: Session | null;
-  readonly returnTo: string;
+  readonly isObserver: boolean;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const active = input.proposals.filter((p) => isProposalActive(p.status));
   const history = input.proposals.filter((p) => !isProposalActive(p.status));
-  const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
 
   const renderRowMeta = (p: ProposalRow) => {
     const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
@@ -794,7 +780,7 @@ export function renderChangesView(input: {
       <span>${esc(tierLabel(p.tier))}</span>
       <span>テスト ${p.test_passed ? '通過' : '失敗'}</span>
       <span>憲法審査 ${p.court_approved ? '適合' : '却下'}</span>
-      <span>Observer +${tally.approve ?? 0} / -${tally.reject ?? 0}</span>
+      <span>Observer拒否権 +${tally.approve ?? 0} / -${tally.reject ?? 0}</span>
       ${files.length > 0 ? `<span class="num">変更 ${files.length} ファイル</span>` : ''}
       <span>${formatJst(p.created_at_ms)}</span>
     </div>`;
@@ -823,8 +809,8 @@ export function renderChangesView(input: {
               </div>
               <div class="step-box">
                 <div class="step-num">STEP 03</div>
-                <div class="step-title">差分公開と Observer 確認</div>
-                <div class="step-desc">全差分を公開し、本人の評価上書きや Observer 多数決ブレーキが働きます。</div>
+                <div class="step-title">差分公開と Observer 拒否権</div>
+                <div class="step-desc">全差分を公開し、反対 > 賛成 で却下・ロールバック、無投票は可決されます。</div>
               </div>
             </div>
           </div>
@@ -877,78 +863,6 @@ export function renderChangesView(input: {
             : ''
         }`;
 
-  const pollsBlock =
-    input.polls.length > 0
-      ? `<section class="block">
-          <div class="block-head">
-            <h2>住民投票・ポール</h2>
-            <span class="muted num">${input.polls.length}件</span>
-          </div>
-          <div class="card-stack">
-            ${input.polls
-              .map((poll) => {
-                const options = JSON.parse(poll.options_json || '[]') as string[];
-                const tally = JSON.parse(poll.tally_json || '[]') as number[];
-                const total = tally.reduce((a, b) => a + (Number(b) || 0), 0);
-                const myChoice = input.myPollVotes.get(poll.poll_id);
-                const isOpen = poll.status === 'open';
-                const optsHtml = options
-                  .map((opt, idx) => {
-                    const count = Number(tally[idx] ?? 0);
-                    const pct = total > 0 ? Math.round((count / total) * 100) : 0;
-                    const chosen = myChoice === idx;
-                    if (isOpen && input.session) {
-                      return `<form method="POST" action="${base}/polls/${esc(poll.poll_id)}/vote" class="poll-opt-form">
-                        <input type="hidden" name="optionIndex" value="${idx}">
-                        <button type="submit" class="poll-opt-btn${chosen ? ' voted' : ''}">
-                          <div class="poll-opt-top">
-                            <span>${esc(opt)}${chosen ? '（投票済み）' : ''}</span>
-                            <span class="mono muted num">${count}票 · ${pct}%</span>
-                          </div>
-                          <progress class="poll-bar" max="100" value="${pct}"></progress>
-                        </button>
-                      </form>`;
-                    }
-                    return `<div class="poll-opt-static${chosen ? ' voted' : ''}">
-                      <div class="poll-opt-top">
-                        <span>${esc(opt)}</span>
-                        <span class="mono muted num">${count}票 · ${pct}%</span>
-                      </div>
-                      <progress class="poll-bar" max="100" value="${pct}"></progress>
-                    </div>`;
-                  })
-                  .join('');
-
-                return `<div class="surface surface-pad-sm">
-                  <div class="prop-top">
-                    <span class="prop-title">${esc(poll.question)}</span>
-                    ${isOpen ? '<span class="pill pill-accent">受付中</span>' : '<span class="pill">終了</span>'}
-                  </div>
-                  <div class="prop-meta">
-                    <span class="num">総投票数 ${total}票</span>
-                    <span>締切 ${formatJst(poll.closes_at_ms)}</span>
-                  </div>
-                  <div class="poll-options mt-sm">${optsHtml}</div>
-                  ${
-                    isOpen && !input.session
-                      ? `<p class="muted mt-sm"><a href="${esc(loginUrl)}">Discord でログイン</a>するとここから直接投票できます（Discord のボタンからも投票可能）。</p>`
-                      : ''
-                  }
-                </div>`;
-              })
-              .join('')}
-          </div>
-        </section>`
-      : `<section class="block">
-          <div class="block-head">
-            <h2>住民投票・ポール</h2>
-            <span class="muted num">0件</span>
-          </div>
-          <div class="status-strip">
-            <span>現在、開催中の住民投票はありません（Discord の <code>/poll</code> または自律統治エージェントから作成できます）。</span>
-          </div>
-        </section>`;
-
   const execRunsBlock = `<section class="block">
     <div class="block-head">
       <h2>自律統治ログ</h2>
@@ -963,21 +877,52 @@ export function renderChangesView(input: {
                   tool?: string;
                   ok?: boolean;
                   detail?: string;
+                  undo?: unknown;
+                  reverted?: boolean;
                 }>;
+                const vetoTally = JSON.parse(run.veto_tally_json || '{"approve":0,"reject":0}') as {
+                  approve?: number;
+                  reject?: number;
+                };
+                const hasReversible = actions.some((a) => Boolean(a.undo));
+                const isReverted = run.status === 'vetoed_reverted';
+                const statusBadge = isReverted
+                  ? '<span class="pill pill-warn">拒否・取消済み</span>'
+                  : run.status === 'failed'
+                    ? '<span class="pill pill-danger">エラー</span>'
+                    : run.status === 'running'
+                      ? '<span class="pill pill-accent">実行中</span>'
+                      : '<span class="pill pill-ok">完了</span>';
                 const actionsHtml =
                   actions.length > 0
                     ? `<ul class="exec-actions">${actions
                         .slice(0, 6)
-                        .map((a) => `<li><code>${esc(a.tool)}</code> ${esc(a.detail ?? '')}</li>`)
+                        .map(
+                          (a) =>
+                            `<li><code>${esc(a.tool)}</code> ${a.reverted ? '<span class="muted">[取消済]</span> ' : ''}${esc(a.detail ?? '')}</li>`,
+                        )
                         .join('')}</ul>`
                     : '';
+                const vetoFormHtml =
+                  input.isObserver && hasReversible && !isReverted
+                    ? `<form method="POST" action="${base}/executive/${esc(run.run_id)}/veto" class="btn-row mt-sm">
+                        <button type="submit" name="choice" value="approve" class="btn btn-secondary btn-sm">維持 (+${vetoTally.approve ?? 0})</button>
+                        <button type="submit" name="choice" value="veto" class="btn btn-danger btn-sm">拒否・取消 (-${vetoTally.reject ?? 0})</button>
+                      </form>`
+                    : hasReversible
+                      ? `<div class="faint mt-xs num">Observer拒否権: 維持 ${vetoTally.approve ?? 0} / 拒否 ${vetoTally.reject ?? 0}（反対 &gt; 賛成で自動取消）</div>`
+                      : '';
+
                 return `<div class="exec-run-row">
                   <div class="prop-top">
                     <div>
                       <code class="mono">${esc(run.trigger_id)}</code>
                       <span class="muted ml-xs">${esc(run.trigger_reason)}</span>
                     </div>
-                    <span class="faint num">${formatJst(run.started_at_ms)}</span>
+                    <div class="repo-meta">
+                      ${statusBadge}
+                      <span class="faint num">${formatJst(run.started_at_ms)}</span>
+                    </div>
                   </div>
                   <div class="prop-summary">${esc(run.summary)}</div>
                   ${actionsHtml}
@@ -986,6 +931,7 @@ export function renderChangesView(input: {
                       ? `<div class="mt-xs"><a class="quiet-link" href="${base}/changes/${esc(run.initiated_proposal_id)}">起草された改正案を見る →</a></div>`
                       : ''
                   }
+                  ${vetoFormHtml}
                 </div>`;
               })
               .join('')}
@@ -998,10 +944,9 @@ export function renderChangesView(input: {
     <div class="wrap-home">
       <div class="page-header">
         <h1>統治・改正</h1>
-        <p class="page-lead">コード改正案（Git diff・Observer 投票）、メンバー全員の住民投票、および自律統治エージェントの調査・実行ログです。</p>
+        <p class="page-lead">コード改正案（Git diff・Observer 拒否権）と、自律統治エージェントの調査・実行ログ（Observer 拒否権による自動取消対応）です。</p>
       </div>
       ${proposalsBlock}
-      ${pollsBlock}
       ${execRunsBlock}
     </div>
   `;

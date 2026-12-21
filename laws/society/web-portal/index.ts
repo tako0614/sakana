@@ -64,18 +64,14 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/executive-run', payload)).ok;
     },
-    async syncCommunityPoll(payload) {
-      if (!bridgeRef?.isConfigured()) return false;
-      return (await bridgeRef.pushJson('/api/polity/poll', payload)).ok;
-    },
   };
 
   return {
     manifest: {
       domain: 'society/web-portal',
       title: '公開Web同期法',
-      version: '3.0.0',
-      summary: 'sakana.takos.jp への現行コード・改正差分・住民投票・自律統治ログ・白書・監査の同期を提供。',
+      version: '3.1.0',
+      summary: 'sakana.takos.jp への現行コード・改正差分・自律統治ログ・白書・監査の同期を提供。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,
