@@ -286,7 +286,7 @@ async function main(): Promise<void> {
 
   const signingKey = loadOrCreateSigningKey();
   const storage = new PolityStorage();
-  const allowedGuildIds = (process.env.ALLOWED_GUILD_IDS ?? process.env.DISCORD_GUILD_ID ?? '')
+  const allowedGuildIds = (process.env.ALLOWED_GUILD_IDS ?? process.env.ALLOWED_GUILDS ?? process.env.DISCORD_GUILD_ID ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);

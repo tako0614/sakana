@@ -333,14 +333,28 @@ async function readNames(env, guildId) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const scopedPolity = url.pathname.match(/^\/(\d{16,22})(\/polity(?:\/.*)?)$/);
+    if (scopedPolity) {
+      const polity = await handlePolityRequest(request, env, url, {
+        guildId: scopedPolity[1],
+        polityPath: scopedPolity[2],
+        isAuthorized: authorized(request, env),
+      });
+      if (polity) return polity;
+    }
+
     // 記憶 (/wiki・/e・/t・/s・/auth・/v1/memory)。該当しなければ null で、法令集の処理へ進む
     const wiki = await handleWiki(request, env);
     if (wiki) return wiki;
-    const url = new URL(request.url);
     const guildId = url.searchParams.get('guild') ?? env.DEFAULT_GUILD_ID ?? '';
 
     if (url.pathname.startsWith('/polity') || url.pathname.startsWith('/api/polity/')) {
-      const polity = await handlePolityRequest(request, env, url, { guildId, isAuthorized: authorized(request, env) });
+      const polity = await handlePolityRequest(request, env, url, {
+        guildId,
+        polityPath: url.pathname,
+        isAuthorized: authorized(request, env),
+      });
       if (polity) return polity;
     }
 

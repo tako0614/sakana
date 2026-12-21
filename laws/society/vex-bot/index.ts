@@ -124,7 +124,11 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
 
         // Yield explicit report mentions to Court / Rule organs.
         const trimmed = snap.content.trim();
-        if (VEX_BOT_LAW_POLICY.reportMentionPrefixes.some((p) => trimmed.startsWith(p))) {
+        const reportRoleId = process.env.POLITY_REPORT_ROLE_ID?.trim();
+        if (
+          VEX_BOT_LAW_POLICY.reportMentionPrefixes.some((p) => trimmed.startsWith(p)) ||
+          (Boolean(reportRoleId) && trimmed.includes(`<@&${reportRoleId}>`))
+        ) {
           return;
         }
 

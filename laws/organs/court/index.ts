@@ -475,7 +475,12 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
         };
         if (!snap || snap.authorIsBot) return;
         const trimmed = snap.content.trim();
-        if (!trimmed.startsWith('@通報') && !trimmed.startsWith('通報:')) return;
+        const reportRoleId = process.env.POLITY_REPORT_ROLE_ID?.trim();
+        const isReport =
+          trimmed.startsWith('@通報') ||
+          trimmed.startsWith('通報:') ||
+          (Boolean(reportRoleId) && trimmed.includes(`<@&${reportRoleId}>`));
+        if (!isReport) return;
 
         const rawMsg = snap.raw as Message | undefined;
         let targetUserId = snap.authorId;

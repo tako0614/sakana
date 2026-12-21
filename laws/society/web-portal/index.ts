@@ -6,7 +6,9 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
   let bridgeRef: CloudflarePhysicsBridge | null = null;
 
   const basePublicUrl = (): string | null => {
-    const raw = (process.env.GOVERNANCE_LAW_PUBLIC_URL ?? bridgeRef?.baseUrl ?? '').trim().replace(/\/$/, '');
+    const raw = (process.env.GOVERNANCE_LAW_PUBLIC_URL ?? process.env.GOVERNANCE_LAW_SITE_URL ?? bridgeRef?.baseUrl ?? '')
+      .trim()
+      .replace(/\/$/, '');
     return raw || null;
   };
 
@@ -14,19 +16,19 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     isConfigured: () => Boolean(bridgeRef?.isConfigured()),
     proposalUrl: (guildId, proposalId) => {
       const base = basePublicUrl();
-      return base ? `${base}/polity/proposal/${encodeURIComponent(proposalId)}?guild=${encodeURIComponent(guildId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/polity/proposal/${encodeURIComponent(proposalId)}` : null;
     },
     contextUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/polity/context?guild=${encodeURIComponent(guildId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/polity/context` : null;
     },
     chronicleUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/polity/chronicle?guild=${encodeURIComponent(guildId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/polity/chronicle` : null;
     },
     auditUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/polity/audit?guild=${encodeURIComponent(guildId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/polity/audit` : null;
     },
     async syncProposal(payload) {
       if (!bridgeRef?.isConfigured()) return false;

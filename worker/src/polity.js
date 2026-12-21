@@ -17,13 +17,14 @@ function json(value, status = 200) {
 }
 
 function htmlPage(title, body, guildId) {
+  const base = guildId ? `/${esc(guildId)}/polity` : '/polity';
   const nav = guildId
     ? `<nav class="nav">
-        <a href="/polity?guild=${esc(guildId)}">憲法・概要</a>
-        <a href="/polity/proposals?guild=${esc(guildId)}">改正パッチ (Git diff)</a>
-        <a href="/polity/context?guild=${esc(guildId)}">自分のコンテキスト枠 C(u)</a>
-        <a href="/polity/chronicle?guild=${esc(guildId)}">全ログ歴史・白書</a>
-        <a href="/polity/audit?guild=${esc(guildId)}">監査ハッシュ連鎖</a>
+        <a href="${base}">憲法・概要</a>
+        <a href="${base}/proposals">改正パッチ (Git diff)</a>
+        <a href="${base}/context">自分のコンテキスト枠 C(u)</a>
+        <a href="${base}/chronicle">全ログ歴史・白書</a>
+        <a href="${base}/audit">監査ハッシュ連鎖</a>
         <a href="/?guild=${esc(guildId)}">法令集</a>
       </nav>`
     : '';
@@ -90,16 +91,17 @@ async function signWebAction(payload, signingKey) {
 }
 
 async function getAuthenticatedSession(request, env, guildId) {
-  const secret = env.MEMORY_SESSION_SECRET || env.POLITY_SIGNING_KEY;
+  const secret = env.SESSION_SECRET || env.MEMORY_SESSION_SECRET || env.POLITY_SIGNING_KEY;
   if (!secret || !guildId) return null;
   const cookie = readCookie(request, `sk_session_${guildId}`);
   if (!cookie) return null;
   return verifySession(cookie, secret, Date.now());
 }
 
-export async function handlePolityRequest(request, env, url, { guildId, isAuthorized }) {
+export async function handlePolityRequest(request, env, url, { guildId, polityPath, isAuthorized }) {
+  const path = polityPath || url.pathname;
   // --- Host Sync APIs (/api/polity/*) ---
-  if (url.pathname.startsWith('/api/polity/')) {
+  if (path.startsWith('/api/polity/')) {
     if (!isAuthorized) return json({ error: 'unauthorized' }, 401);
 
     if (request.method === 'PUT' && url.pathname === '/api/polity/proposal') {
@@ -240,11 +242,12 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     return json({ error: 'unknown polity api endpoint' }, 404);
   }
 
-  // --- Public & Authenticated Human UI (/polity*) ---
-  if (!url.pathname.startsWith('/polity')) return null;
+  // --- Public & Authenticated Human UI (/polity* or /<guildId>/polity*) ---
+  if (!path.startsWith('/polity')) return null;
   if (!guildId) return htmlPage('Guild Required', '<p>guild パラメータを指定してください。</p>', '');
+  const basePath = `/${guildId}/polity`;
 
-  if (request.method === 'GET' && url.pathname === '/polity') {
+  if (request.method === 'GET' && path === '/polity') {
     const [{ results: proposals }, { results: docs }, charterRow, lawsRow] = await Promise.all([
       env.LAWS.prepare(`SELECT proposal_id, tier, status, title, created_at_ms FROM polity_proposals WHERE guild_id=?1 ORDER BY created_at_ms DESC LIMIT 10`).bind(guildId).all(),
       env.LAWS.prepare(`SELECT doc_key, title, version, updated_at_ms FROM polity_chronicles WHERE guild_id=?1 ORDER BY updated_at_ms DESC LIMIT 5`).bind(guildId).all(),
@@ -254,10 +257,10 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     const charterData = charterRow?.value_json ? JSON.parse(charterRow.value_json) : null;
     const lawsData = lawsRow?.value_json ? JSON.parse(lawsRow.value_json) : null;
     const propHtml = (proposals ?? []).length
-      ? proposals.map((p) => `<div class="card"><span class="badge tier-${esc(p.tier)}">${esc(p.tier)}</span><span class="badge">${esc(p.status)}</span> <a href="/polity/proposal/${encodeURIComponent(p.proposal_id)}?guild=${esc(guildId)}"><strong>${esc(p.title)}</strong></a></div>`).join('')
+      ? proposals.map((p) => `<div class="card"><span class="badge tier-${esc(p.tier)}">${esc(p.tier)}</span><span class="badge">${esc(p.status)}</span> <a href="${basePath}/proposal/${encodeURIComponent(p.proposal_id)}"><strong>${esc(p.title)}</strong></a></div>`).join('')
       : '<p class="muted">まだ改正パッチはありません。</p>';
     const docHtml = (docs ?? []).length
-      ? docs.map((d) => `<li><a href="/polity/chronicle?guild=${esc(guildId)}#${esc(d.doc_key)}">${esc(d.title)}</a> <span class="muted">(v${esc(d.version)})</span></li>`).join('')
+      ? docs.map((d) => `<li><a href="${basePath}/chronicle#${esc(d.doc_key)}">${esc(d.title)}</a> <span class="muted">(v${esc(d.version)})</span></li>`).join('')
       : '<li class="muted">歴史文書はまだありません。</li>';
     const lawsHtml = Array.isArray(lawsData?.modules) && lawsData.modules.length
       ? lawsData.modules.map((m) => `<li><code>${esc(m.domain)}</code> (${esc(m.category)}) — ${esc(m.title)} <span class="muted">v${esc(m.version)}</span></li>`).join('')
@@ -274,7 +277,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     );
   }
 
-  if (request.method === 'GET' && url.pathname === '/polity/proposals') {
+  if (request.method === 'GET' && path === '/polity/proposals') {
     const { results } = await env.LAWS.prepare(
       `SELECT * FROM polity_proposals WHERE guild_id=?1 ORDER BY created_at_ms DESC LIMIT 50`,
     ).bind(guildId).all();
@@ -284,7 +287,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
       return `<div class="card">
         <div><span class="badge tier-${esc(p.tier)}">${esc(p.tier)}</span><span class="badge">${esc(p.status)}</span>
         <span class="muted">賛成 ${esc(tally.approve ?? 0)} / 反対 ${esc(tally.reject ?? 0)}</span></div>
-        <h3><a href="/polity/proposal/${encodeURIComponent(p.proposal_id)}?guild=${esc(guildId)}">${esc(p.title)}</a></h3>
+        <h3><a href="${basePath}/proposal/${encodeURIComponent(p.proposal_id)}">${esc(p.title)}</a></h3>
         <p>${esc(p.summary)}</p>
         <p class="muted">変更ファイル (${files.length}): ${files.slice(0, 6).map((f) => `<code>${esc(f)}</code>`).join(' ')}</p>
       </div>`;
@@ -292,7 +295,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     return htmlPage('改正パッチ一覧', `<h1>改正パッチ一覧 (Git diff)</h1>${cards || '<p class="muted">該当なし</p>'}`, guildId);
   }
 
-  const propMatch = url.pathname.match(/^\/polity\/proposal\/([^/]+)$/);
+  const propMatch = path.match(/^\/polity\/proposal\/([^/]+)$/);
   if (propMatch && request.method === 'GET') {
     const proposalId = decodeURIComponent(propMatch[1]);
     const p = await env.LAWS.prepare(
@@ -302,15 +305,16 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     const tally = JSON.parse(p.tally_json || '{}');
     const social = JSON.parse(p.social_score_json || '{}');
     const session = await getAuthenticatedSession(request, env, guildId);
+    const loginHref = `/auth/login?guild=${encodeURIComponent(guildId)}&next=${encodeURIComponent(`${basePath}/proposal/${encodeURIComponent(proposalId)}`)}`;
     const voteForm = session
-      ? `<form method="POST" action="/polity/proposal/${encodeURIComponent(proposalId)}/vote?guild=${esc(guildId)}" class="card">
+      ? `<form method="POST" action="${basePath}/proposal/${encodeURIComponent(proposalId)}/vote" class="card">
           <strong>Observer 投票（ログイン中: ${esc(session.name)}）</strong>
           <p class="muted">単純多数決（反対 &gt; 賛成 で不成立／事後ロールバック。誰も投票しなければ可決）</p>
           <button name="choice" value="approve">賛成 / 維持</button>
           <button name="choice" value="reject" class="danger">反対 / 拒否</button>
           <button name="choice" value="rollback" class="danger">事後ロールバック要求</button>
         </form>`
-      : `<div class="card muted">Observer 投票・ロールバックは Discord 上のボタン、または <a href="/wiki/${esc(guildId)}/login">Discord OAuth ログイン</a> 後にここからも実行できます。</div>`;
+      : `<div class="card muted">Observer 投票・ロールバックは Discord 上のボタン、または <a href="${loginHref}">Discord OAuth ログイン</a> 後にここからも実行できます。</div>`;
 
     return htmlPage(
       p.title,
@@ -329,7 +333,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     );
   }
 
-  const voteMatch = url.pathname.match(/^\/polity\/proposal\/([^/]+)\/vote$/);
+  const voteMatch = path.match(/^\/polity\/proposal\/([^/]+)\/vote$/);
   if (voteMatch && request.method === 'POST') {
     const proposalId = decodeURIComponent(voteMatch[1]);
     const session = await getAuthenticatedSession(request, env, guildId);
@@ -385,17 +389,18 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
       JSON.stringify(signed.data),
       signed.signature,
     ).run();
-    return Response.redirect(`${url.origin}/polity/proposal/${encodeURIComponent(proposalId)}?guild=${encodeURIComponent(guildId)}`, 303);
+    return Response.redirect(`${url.origin}${basePath}/proposal/${encodeURIComponent(proposalId)}`, 303);
   }
 
-  if (url.pathname === '/polity/context' && request.method === 'GET') {
+  if (path === '/polity/context' && request.method === 'GET') {
     const session = await getAuthenticatedSession(request, env, guildId);
     if (!session) {
+      const loginHref = `/auth/login?guild=${encodeURIComponent(guildId)}&next=${encodeURIComponent(`${basePath}/context`)}`;
       return htmlPage(
         '自分のコンテキスト枠 C(u)',
         `<h1>自分のコンテキスト枠 C(u)</h1>
         <p>すべての市民は全員同じ容量上限（2000文字）のコンテキスト枠を持ち、いつでも自分で編集・削除できます。</p>
-        <p><a href="/wiki/${esc(guildId)}/login">Discord でログインして編集する</a>（Discord の <code>/mycontext</code> コマンドからも編集できます）</p>`,
+        <p><a href="${loginHref}">Discord でログインして編集する</a>（Discord の <code>/mycontext</code> コマンドからも編集できます）</p>`,
         guildId,
       );
     }
@@ -409,7 +414,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
       '自分のコンテキスト枠 C(u)',
       `<h1>自分のコンテキスト枠 C(u)</h1>
       <p class="muted">ログイン中: ${esc(session.name)} ／ 容量上限: ${maxChars} 文字（現在 ${humanText.length} 文字）。あなたの編集・削除が常に絶対優先されます。</p>
-      <form method="POST" action="/polity/context?guild=${esc(guildId)}" class="card">
+      <form method="POST" action="${basePath}/context" class="card">
         <label><strong>このコミュニティに望む方向性・守りたい価値・嫌なこと</strong></label><br><br>
         <textarea name="text" maxlength="${maxChars}" placeholder="例：技術雑談の活気を保ちつつ、初参加の人にも優しい雰囲気にしたい。過剰な自動削除は嫌。">${esc(humanText)}</textarea>
         <div style="margin-top:12px">
@@ -422,7 +427,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     );
   }
 
-  if (url.pathname === '/polity/context' && request.method === 'POST') {
+  if (path === '/polity/context' && request.method === 'POST') {
     const session = await getAuthenticatedSession(request, env, guildId);
     if (!session) return json({ error: 'login required' }, 401);
     const form = await request.formData();
@@ -467,10 +472,10 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
         signed.signature,
       ).run();
     }
-    return Response.redirect(`${url.origin}/polity/context?guild=${encodeURIComponent(guildId)}`, 303);
+    return Response.redirect(`${url.origin}${basePath}/context`, 303);
   }
 
-  if (url.pathname === '/polity/chronicle' && request.method === 'GET') {
+  if (path === '/polity/chronicle' && request.method === 'GET') {
     const { results } = await env.LAWS.prepare(
       `SELECT * FROM polity_chronicles WHERE guild_id=?1 ORDER BY updated_at_ms DESC LIMIT 30`,
     ).bind(guildId).all();
@@ -480,7 +485,7 @@ export async function handlePolityRequest(request, env, url, { guildId, isAuthor
     return htmlPage('全ログ歴史・白書', `<h1>全ログ歴史・白書</h1>${body}`, guildId);
   }
 
-  if (url.pathname === '/polity/audit' && request.method === 'GET') {
+  if (path === '/polity/audit' && request.method === 'GET') {
     const { results } = await env.LAWS.prepare(
       `SELECT * FROM polity_audit_chain WHERE guild_id=?1 OR guild_id IS NULL ORDER BY seq DESC LIMIT 100`,
     ).bind(guildId).all();
