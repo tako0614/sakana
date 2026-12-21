@@ -282,12 +282,12 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
 
 export async function handlePolityNativeRequest(request: Request, env: PolityEnv, url: URL): Promise<Response> {
   // 1. Static CSP-strict assets
-  if (request.method === 'GET' && url.pathname === '/assets/polity.css') {
+  if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/assets/polity.css') {
     return new Response(POLITY_CSS, {
       headers: { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' },
     });
   }
-  if (request.method === 'GET' && url.pathname === '/assets/polity.js') {
+  if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/assets/polity.js') {
     return new Response(POLITY_CLIENT_JS, {
       headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' },
     });
@@ -300,7 +300,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   // 3. Root `/` -> native default guild console (replacing old v3.5 法令集 completely!)
   const defaultGuildId = resolveDefaultGuildId(env);
-  if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/polity')) {
+  if ((request.method === 'GET' || request.method === 'HEAD') && (url.pathname === '/' || url.pathname === '/polity')) {
     const qGuild = url.searchParams.get('guild');
     const target = qGuild && /^\d{16,22}$/.test(qGuild) ? qGuild : defaultGuildId;
     return redirectResponse(`/${target}`, 302);
@@ -585,7 +585,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   }
 
   // 5. Render Native HTML Views
-  if (request.method !== 'GET') {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
     return jsonResponse({ error: 'method not allowed' }, 405);
   }
 

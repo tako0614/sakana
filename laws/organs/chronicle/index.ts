@@ -406,7 +406,7 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
           guildId,
           domain: 'organs/chronicle',
           role: 'compile_chronicle_and_gaps',
-          maxOutputTokens: 2600,
+          maxOutputTokens: 6000,
           messages: [
             {
               role: 'system',

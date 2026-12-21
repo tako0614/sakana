@@ -401,7 +401,7 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
           guildId,
           domain: 'organs/parliament',
           role: 'draft_code_patch',
-          maxOutputTokens: 3500,
+          maxOutputTokens: 6000,
           messages,
         })) as unknown as AiResponse;
 
