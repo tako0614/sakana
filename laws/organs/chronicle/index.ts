@@ -517,10 +517,9 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
   return {
     manifest: {
       domain: 'organs/chronicle',
-      category: 'organ',
       title: '全ログ歴史編纂機関',
       version: '2.0.0',
-      statuteSummary: '全期間層化サンプリングによる時代史・トピック別資料・現況白書編纂と、施行後効果検証・サンセット勧告を行う。',
+      summary: '全期間層化サンプリングによる時代史・トピック別資料・現況白書編纂と、施行後効果検証・サンセット勧告を行う。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'web.sync'],
       dependsOn: ['society/archive', 'organs/context-democracy'],
       schedules: [{ id: 'compile-chronicle', intervalMs: 60 * 60_000, timeoutMs: 180_000 }],

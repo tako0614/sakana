@@ -594,10 +594,9 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
   return {
     manifest: {
       domain: 'organs/context-democracy',
-      category: 'organ',
       title: 'コンテキスト民主主義機関',
       version: '2.0.0',
-      statuteSummary: '統一1人1枠コンテキスト C(u) の本人編集・削除、等帯域バッチ評価・キャッシュ、および複数候補の決定論的比較選択を提供。',
+      summary: '統一1人1枠コンテキスト C(u) の本人編集・削除、等帯域バッチ評価・キャッシュ、および複数候補の決定論的比較選択を提供。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'auto-draft-citizen-contexts', intervalMs: 6 * 60 * 60_000, timeoutMs: 120_000 }],

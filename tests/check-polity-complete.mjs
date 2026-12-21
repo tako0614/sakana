@@ -481,11 +481,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         childModules: [
           {
             manifest: {
-              domain: 'rules/escalate',
-              category: 'rule',
+              domain: 'society/escalate',
               title: 'Escalation attempt',
               version: '1.0.0',
-              statuteSummary: 'Tries undelegated moderate cap',
+              summary: 'Tries undelegated moderate cap',
               capabilities: ['discord.moderate'],
             },
           },
@@ -509,10 +508,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         {
           manifest: {
             domain: 'society/archive',
-            category: 'society',
             title: 'ゲーム部ローカル法',
             version: '1.0.0',
-            statuteSummary: 'ゲーム部チャンネル専用フック',
+            summary: 'ゲーム部チャンネル専用フック',
             capabilities: ['discord.read'],
           },
           onEvent(ev) {

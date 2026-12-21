@@ -36,10 +36,9 @@ export function createMemoryWikiLaw(): LawModule<MemoryWikiLawApi> {
   return {
     manifest: {
       domain: 'society/memory-wiki',
-      category: 'society',
       title: '記憶・知識Wiki法',
       version: '1.0.0',
-      statuteSummary: '記憶記事ツリー（ArticleTree / /memory）の閲覧・検索・ベクトル更新を定義。',
+      summary: '記憶記事ツリー（ArticleTree / /memory）の閲覧・検索・ベクトル更新を定義。',
       capabilities: ['discord.read', 'discord.commands', 'discord.send', 'db.memory', 'db.archive.read', 'web.sync'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'nightly-memory-vectors', intervalMs: 30 * 60_000, timeoutMs: 120_000 }],

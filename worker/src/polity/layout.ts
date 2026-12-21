@@ -1,7 +1,7 @@
 import type { Session } from '../wiki/types.ts';
 import { esc } from './security.ts';
 
-export type ActiveTab = 'home' | 'changes' | 'context' | 'chronicle' | 'transparency';
+export type ActiveTab = 'code' | 'changes' | 'context';
 
 export interface KernelMeta {
   readonly activeCommit: string;
@@ -26,10 +26,9 @@ export function renderPageShell(opts: PageShellOptions): string {
   const activeCount = opts.activeProposalCount ?? 0;
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
-    { id: 'home', label: 'ホーム', href: `${base}` },
+    { id: 'code', label: 'コード', href: `${base}` },
     { id: 'changes', label: '改正', href: `${base}/changes`, count: activeCount },
     { id: 'context', label: '自分の枠', href: `${base}/context` },
-    { id: 'chronicle', label: '白書', href: `${base}/chronicle` },
   ];
 
   const navHtml = tabs
@@ -65,7 +64,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/assets/polity.css?v=5">
+  <link rel="stylesheet" href="/assets/polity.css?v=6">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
@@ -86,18 +85,16 @@ export function renderPageShell(opts: PageShellOptions): string {
   <footer class="footer">
     <div class="footer-inner">
       <div class="footer-links">
-        <a href="${base}/code">憲法・公開コード</a>
-        <a href="${base}/audit">監査ログ</a>
+        <span class="mono">${esc(opts.kernel.constitutionVersion)} · ${esc(commitShort)} · ${esc(opts.kernel.canonicalModel)}</span>
         ${wikiFootHtml}
       </div>
       <div class="footer-right">
         <button type="button" id="theme-toggle" class="text-btn">ダーク表示</button>
-        <span class="faint mono">${esc(opts.kernel.constitutionVersion)} · ${esc(commitShort)}</span>
       </div>
     </div>
   </footer>
 
-  <script src="/assets/polity.js?v=5" defer></script>
+  <script src="/assets/polity.js?v=6" defer></script>
 </body>
 </html>`;
 }

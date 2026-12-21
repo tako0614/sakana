@@ -21,7 +21,7 @@ export default {
       const next = url.searchParams.get('next') ?? '';
       const isPolityNext =
         /^\d{5,25}$/.test(g) &&
-        (next === `/${g}` || /^\/\d{5,25}\/(?:changes|context|chronicle|code|audit)(?:\/|$|\?)/.test(next));
+        (next === `/${g}` || /^\/\d{5,25}\/(?:changes|context|chronicle|code|blob|audit)(?:\/|$|\?)/.test(next));
       if (isPolityNext) {
         return new Response(null, {
           status: 302,

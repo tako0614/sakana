@@ -383,10 +383,9 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
   return {
     manifest: {
       domain: 'organs/human-brake',
-      category: 'organ',
       title: '人間ブレーキ・Observer拒否権機関',
       version: '1.1.0',
-      statuteSummary: '実Git diff公開、Observer単純多数決（無投票可決）、Discordカード票数ライブ更新、およびIPC経由72h事後ロールバックを実行。',
+      summary: '実Git diff公開、Observer単純多数決（無投票可決）、Discordカード票数ライブ更新、およびIPC経由72h事後ロールバックを実行。',
       capabilities: ['db.polity.read', 'db.polity.write', 'discord.send', 'discord.commands', 'web.sync', 'watchdog.propose', 'watchdog.rollback', 'audit.append'],
       schedules: [{ id: 'advance-proposals', intervalMs: 60_000, timeoutMs: 60_000 }],
       eventTimeoutMs: 15_000,

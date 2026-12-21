@@ -1,10 +1,11 @@
 import type { CapabilityPermission, LawModuleManifest, SubPolityGrant } from './types.js';
 
 /**
- * Constitutional Capability Table.
- * Any expansion of a law domain's capabilities requires updating this table
- * inside `constitution/capabilities.ts`, which automatically triggers a
- * Tier 3 Constitutional Amendment check in the isolated gatekeeper.
+ * Constitutional Capability Table (権限分離と最小権限の実行規範).
+ *
+ * Every law module declares the capabilities it requires.
+ * Expanding a domain's granted capabilities requires editing this file
+ * inside `constitution/`, which triggers a Tier 3 Constitutional Amendment.
  */
 export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly CapabilityPermission[]>> = {
   // Governance organs (separation of powers)
@@ -23,10 +24,15 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
   'society/web-portal': ['db.polity.read', 'web.sync'],
 };
 
-/** Default bounded capabilities granted to all `rules/*` Code-as-Statute modules. */
-export const DEFAULT_RULE_CAPABILITIES: readonly CapabilityPermission[] = [
+/**
+ * Bounded safe capabilities available to newly legislated `laws/**` modules
+ * without editing `constitution/capabilities.ts`.
+ * Enforcement/moderation (`discord.moderate`, `discord.roles`) remains strictly
+ * held by `organs/court` under separation of powers (invoked via private review)
+ * unless explicitly granted by a Tier 3 Constitutional Amendment.
+ */
+export const DEFAULT_NEW_LAW_CAPABILITIES: readonly CapabilityPermission[] = [
   'discord.read',
-  'discord.moderate',
   'discord.send',
   'discord.commands',
   'ai.canonical',
@@ -37,9 +43,8 @@ export const DEFAULT_RULE_CAPABILITIES: readonly CapabilityPermission[] = [
 
 export function resolveGrantedCapabilities(manifest: LawModuleManifest): ReadonlySet<CapabilityPermission> {
   const allowedList =
-    manifest.category === 'rule' && manifest.domain.startsWith('rules/')
-      ? DEFAULT_RULE_CAPABILITIES
-      : CONSTITUTIONAL_CAPABILITY_GRANTS[manifest.domain] ?? [];
+    CONSTITUTIONAL_CAPABILITY_GRANTS[manifest.domain] ??
+    (manifest.domain && !manifest.domain.startsWith('organs/') ? DEFAULT_NEW_LAW_CAPABILITIES : []);
 
   const allowed = new Set<CapabilityPermission>(allowedList);
   const granted = new Set<CapabilityPermission>();

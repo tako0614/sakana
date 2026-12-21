@@ -1,12 +1,12 @@
-// Vexちゃんエージェントから Polity OS（憲法・法モジュール・公開法コード[2B限定]・改正・歴史・監査）を読む読取専用境界。
-//  - `host/**`, `src/**`, `.env`, 秘密鍵は閲覧不可（2Bポリシー: `constitution/**` と `laws/**` のみ）
+// Vexちゃんエージェントから Polity OS（稼働中コード [constitution/**, laws/**, worker/src/polity/**]・改正・白書・監査）を読む読取専用境界。
+//  - `host/**`, `src/**`, `.env`, 秘密鍵は閲覧不可
 //  - 個別の違反事件の当事者ID・非公開DM弁明・他人の未公開 C(u) 原文は返さない
 
 import Database from 'better-sqlite3';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
-import { CHARTER_ARTICLES, INITIAL_CONSTITUTION, renderCharterMarkdown } from '../../constitution/charter.js';
+import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawModuleManifest } from '../../constitution/types.js';
 import { sanitizeUntrustedText, stripInvisibleAndBidi } from '../../host/physics/prompt-guard.js';
 
@@ -35,8 +35,8 @@ export function registerLivePolityInspector(inspector: LivePolityInspector | nul
 export const historyProperties = {
   kind: { type: 'string', description: 'chronicle | epochs | dossiers | sunset | audit' },
   id: { type: 'string', description: '対象のID・ドメイン名・改正ID' },
-  path: { type: 'string', description: '閲覧するコードパス（constitution/** または laws/** のみ許可）' },
-  query: { type: 'string', description: '憲法・法・改正・歴史を横断検索する語句' },
+  path: { type: 'string', description: '閲覧するコードパス（constitution/**, laws/**, worker/src/polity/** のみ許可）' },
+  query: { type: 'string', description: '憲法・法コード・改正・白書を横断検索する語句' },
 } as const;
 
 export class GovernanceHistoryReader {
@@ -76,24 +76,26 @@ function getRepoDir(): string {
   return liveInspector?.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || process.cwd());
 }
 
-/** Strictly validates 2B code-read scope: ONLY `constitution/**` and `laws/**` are ever readable. */
+const PUBLIC_CODE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/'] as const;
+
+/** Strictly validates public code-read scope: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**` or `src/**`. */
 export function resolveAllowedPublicLawPath(
   repoDir: string,
   requestedPath: string,
 ): { readonly ok: boolean; readonly relPath?: string; readonly absPath?: string; readonly error?: string } {
   const raw = String(requestedPath ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
   if (!raw || raw.includes('\0') || isAbsolute(raw)) {
-    return { ok: false, error: '無効なパスです。constitution/** または laws/** を指定してください。' };
+    return { ok: false, error: '無効なパスです。constitution/**, laws/**, または worker/src/polity/** を指定してください。' };
   }
   const abs = resolve(repoDir, raw);
   const rel = relative(repoDir, abs).replace(/\\/g, '/');
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
     return { ok: false, error: 'リポジトリ外へのアクセスは禁止されています。' };
   }
-  if (!rel.startsWith('constitution/') && !rel.startsWith('laws/')) {
+  if (!PUBLIC_CODE_PREFIXES.some((p) => rel.startsWith(p))) {
     return {
       ok: false,
-      error: `公開法コード閲覧範囲外です（2Bポリシー: constitution/** と laws/** のみ閲覧可能、host/** や内部実装は非公開）: ${rel}`,
+      error: `公開コード閲覧範囲外です（2Bポリシー: constitution/**, laws/**, worker/src/polity/** のみ公開、host/** や src/** は非公開）: ${rel}`,
     };
   }
   if (!/\.(ts|js|mjs|md)$/.test(rel)) {
@@ -107,7 +109,7 @@ export function resolveAllowedPublicLawPath(
 
 export function listAllowedPublicLawFiles(repoDir: string): string[] {
   const out: string[] = [];
-  for (const root of ['constitution', 'laws']) {
+  for (const root of ['constitution', 'laws', 'worker/src/polity']) {
     const start = join(repoDir, root);
     if (!existsSync(start)) continue;
     const walk = (dir: string) => {
@@ -148,48 +150,20 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
   const action = String(args.action ?? 'status');
   const repoDir = getRepoDir();
   const manifests = getLiveManifests();
-  const ruleModules = manifests.filter((m) => m.category === 'rule');
   const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0 ? Math.floor(args.offset) : 0;
 
   if (action === 'constitution') {
+    const constitutionFiles = listAllowedPublicLawFiles(repoDir).filter((p) => p.startsWith('constitution/'));
+    const charterPath = resolveAllowedPublicLawPath(repoDir, 'constitution/charter.ts');
+    const charterCode = charterPath.ok && charterPath.absPath ? readFileSync(charterPath.absPath, 'utf8') : '';
     return JSON.stringify(
       {
-        version: INITIAL_CONSTITUTION.version,
+        note: '憲法は別個の自然言語文書ではなく、constitution/** の実行可能コードそのものです。',
+        policy: INITIAL_CONSTITUTION,
         activeCommit: liveInspector?.activeCommit ?? null,
-        canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
-        maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
-        articles: CHARTER_ARTICLES,
-        markdown: renderCharterMarkdown(),
-        webUrl: guildUrl(guildId, '/code/constitution/charter.ts'),
-      },
-      null,
-      2,
-    );
-  }
-
-  if (action === 'rules' || action === 'rule') {
-    if (ruleModules.length === 0) {
-      return JSON.stringify(
-        {
-          ruleCount: 0,
-          note: '現在、行為規範（サーバールール）はまだ制定されていません。建国時はゼロから始まり、市民のコンテキスト枠 C(u) とログから本当に必要なルールだけを議会AIが Tier 2（24時間Observer事前拒否窓）の手続きでコードとして制定します。',
-          webUrl: guildUrl(guildId),
-        },
-        null,
-        2,
-      );
-    }
-    return JSON.stringify(
-      {
-        ruleCount: ruleModules.length,
-        rules: ruleModules.map((m) => ({
-          domain: m.domain,
-          title: m.title,
-          version: m.version,
-          summary: m.statuteSummary,
-          codeUrl: guildUrl(guildId, `/code/laws/${m.domain}/index.ts`),
-        })),
-        webUrl: guildUrl(guildId),
+        files: constitutionFiles,
+        charterCode,
+        webUrl: guildUrl(guildId, '/blob/constitution/charter.ts'),
       },
       null,
       2,
@@ -202,10 +176,10 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       const files = listAllowedPublicLawFiles(repoDir);
       return JSON.stringify(
         {
-          scope: '2B（constitution/** と laws/** のみ公開）',
+          scope: 'constitution/**, laws/**, worker/src/polity/**（host/**・src/** は非公開）',
           fileCount: files.length,
           files,
-          webUrl: guildUrl(guildId, '/code'),
+          webUrl: guildUrl(guildId),
         },
         null,
         2,
@@ -225,7 +199,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         offset,
         hasMore: offset + slice.length < fullText.length,
         content: slice,
-        webUrl: guildUrl(guildId, `/code/${resolved.relPath}`),
+        webUrl: guildUrl(guildId, `/blob/${resolved.relPath}`),
       },
       null,
       2,
@@ -243,20 +217,20 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         : 0;
       return JSON.stringify(
         {
-          system: 'Sakana Polity OS',
+          system: 'Sakana Polity OS (Unified Code-is-Constitution / Code-is-Law)',
           activeCommit: liveInspector?.activeCommit ?? null,
           constitutionVersion: INITIAL_CONSTITUTION.version,
           canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
           maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
           activeModulesCount: manifests.length,
-          activeRulesCount: ruleModules.length,
           proposalCount,
           chronicleDocCount: docCount,
           urls: {
-            laws: guildUrl(guildId),
+            code: guildUrl(guildId),
             changes: guildUrl(guildId, '/changes'),
             context: guildUrl(guildId, '/context'),
-            code: guildUrl(guildId, '/code'),
+            chronicle: guildUrl(guildId, '/chronicle'),
+            audit: guildUrl(guildId, '/audit'),
           },
         },
         null,
@@ -264,9 +238,9 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       );
     }
 
-    if (action === 'laws' || action === 'law') {
+    if (action === 'laws' || action === 'law' || action === 'rules' || action === 'rule') {
       const domainQuery = String(args.id ?? args.title ?? '').trim().toLowerCase();
-      if (action === 'law' && domainQuery) {
+      if ((action === 'law' || action === 'rule') && domainQuery) {
         const m = manifests.find(
           (item) => item.domain.toLowerCase() === domainQuery || item.title.toLowerCase().includes(domainQuery),
         );
@@ -283,7 +257,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             ...m,
             tier: classifyAmendmentTier([`laws/${m.domain}/index.ts`], INITIAL_CONSTITUTION),
             lawMd,
-            codeUrl: guildUrl(guildId, `/code/laws/${m.domain}/index.ts`),
+            codeUrl: guildUrl(guildId, `/blob/laws/${m.domain}/index.ts`),
           },
           null,
           2,
@@ -291,16 +265,17 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       }
       return JSON.stringify(
         {
+          note: 'ルールとシステムの区別はなく、すべてが laws/** の実行可能コードモジュールとして一元定義されています。',
           constitutionVersion: INITIAL_CONSTITUTION.version,
           activeCommit: liveInspector?.activeCommit ?? null,
           modules: manifests.map((m) => ({
             domain: m.domain,
-            category: m.category,
             title: m.title,
             version: m.version,
             tier: classifyAmendmentTier([`laws/${m.domain}/index.ts`], INITIAL_CONSTITUTION),
-            statuteSummary: m.statuteSummary,
-            codeUrl: guildUrl(guildId, `/code/laws/${m.domain}/index.ts`),
+            summary: m.summary,
+            capabilities: m.capabilities,
+            codeUrl: guildUrl(guildId, `/blob/laws/${m.domain}/index.ts`),
           })),
           webUrl: guildUrl(guildId),
         },
@@ -314,27 +289,21 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       if (!q) return JSON.stringify({ error: 'query を指定してください。' });
       const hits: Array<{ kind: string; id: string; title: string; snippet: string; webUrl: string }> = [];
 
-      for (const a of CHARTER_ARTICLES) {
-        if (`第${a.article}条 ${a.title} ${a.text}`.toLowerCase().includes(q)) {
+      for (const relPath of listAllowedPublicLawFiles(repoDir)) {
+        const abs = join(repoDir, relPath);
+        const content = readFileSync(abs, 'utf8');
+        const idx = content.toLowerCase().indexOf(q);
+        if (idx >= 0 || relPath.toLowerCase().includes(q)) {
+          const start = Math.max(0, idx - 60);
           hits.push({
-            kind: '憲法',
-            id: `article-${a.article}`,
-            title: `憲法 第${a.article}条（${a.title}）`,
-            snippet: a.text.slice(0, 220),
-            webUrl: guildUrl(guildId, '/code/constitution/charter.ts'),
+            kind: relPath.startsWith('constitution/') ? '憲法コード' : '法コード',
+            id: relPath,
+            title: relPath,
+            snippet: idx >= 0 ? content.slice(start, start + 220).replace(/\s+/g, ' ') : relPath,
+            webUrl: guildUrl(guildId, `/blob/${relPath}`),
           });
         }
-      }
-      for (const m of manifests) {
-        if (`${m.domain} ${m.title} ${m.statuteSummary}`.toLowerCase().includes(q)) {
-          hits.push({
-            kind: '法',
-            id: m.domain,
-            title: `${m.title} (${m.domain})`,
-            snippet: m.statuteSummary,
-            webUrl: guildUrl(guildId, `/code/laws/${m.domain}/index.ts`),
-          });
-        }
+        if (hits.length >= 10) break;
       }
       if (db) {
         const props = db
@@ -357,11 +326,11 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         for (const d of docs) {
           if (`${d.title} ${d.content_md}`.toLowerCase().includes(q)) {
             hits.push({
-              kind: '歴史',
+              kind: '白書',
               id: String(d.doc_key),
               title: safeClean(d.title, 120),
               snippet: safeClean(d.content_md, 220),
-              webUrl: guildUrl(guildId, '/changes#chronicle'),
+              webUrl: guildUrl(guildId, `/chronicle/${encodeURIComponent(String(d.doc_key))}`),
             });
           }
         }
@@ -428,7 +397,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         .all(guildId);
       return JSON.stringify(
         {
-          privacyNotice: '憲法第6条により、個別の違反事件の当事者ID・非公開DM弁明内容は一般公開・照会できません。匿名件数のみ返します。',
+          privacyNotice: '個別の違反事件の当事者ID・非公開DM弁明内容は非公開保護されます。匿名件数のみ返します。',
           anonymizedStats: stats,
         },
         null,
@@ -442,7 +411,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         const rows = db
           .prepare(`SELECT seq, event_type, old_commit, new_commit, entry_hash, created_at_ms FROM audit_chain ORDER BY seq DESC LIMIT 25`)
           .all();
-        return JSON.stringify({ auditChain: rows, webUrl: guildUrl(guildId, '/changes#audit') }, null, 2);
+        return JSON.stringify({ auditChain: rows, webUrl: guildUrl(guildId, '/audit') }, null, 2);
       }
       const docs = db
         .prepare(`SELECT doc_key, kind, title, version, content_md, updated_at_ms FROM chronicle_docs WHERE guild_id = ? ORDER BY updated_at_ms DESC LIMIT 6`)
@@ -457,7 +426,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             contentMd: safeClean(d.content_md, 1600),
             updatedAtMs: d.updated_at_ms,
           })),
-          webUrl: guildUrl(guildId, '/changes#chronicle'),
+          webUrl: guildUrl(guildId, '/chronicle'),
         },
         null,
         2,

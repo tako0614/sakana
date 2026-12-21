@@ -424,10 +424,9 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
   return {
     manifest: {
       domain: 'organs/court',
-      category: 'organ',
       title: '独立司法・審査機関',
       version: '1.1.0',
-      statuteSummary: '改正パッチの憲法・C(u)独立審査、非公開DM弁明受信・審理、および最小制約の制裁執行・自動解除を担う。',
+      summary: '改正パッチの憲法・C(u)独立審査、非公開DM弁明受信・審理、および最小制約の制裁執行・自動解除を担う。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'discord.send', 'discord.moderate', 'discord.roles', 'audit.append'],
       dependsOn: ['organs/context-democracy'],
       schedules: [{ id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 }],

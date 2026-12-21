@@ -86,11 +86,17 @@ export function isHostApiAuthorized(request: Request, env: PolityEnv): boolean {
   return Boolean(env.GOVERNANCE_LAW_API_TOKEN) && secretEquals(token, env.GOVERNANCE_LAW_API_TOKEN ?? '');
 }
 
-/** Strict 2B public code scope allowlist: ONLY `constitution/**` and `laws/**`. NEVER `host/**` or `src/**`. */
+/** Strict public code scope allowlist: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**`, `src/**`, or config/secrets. */
 export function normalizeAllowedCodePath(raw: string): string | null {
   const cleaned = String(raw ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
   if (!cleaned || cleaned.includes('\0') || cleaned.includes('..') || cleaned.includes('//')) return null;
-  if (!cleaned.startsWith('constitution/') && !cleaned.startsWith('laws/')) return null;
+  if (
+    !cleaned.startsWith('constitution/') &&
+    !cleaned.startsWith('laws/') &&
+    !cleaned.startsWith('worker/src/polity/')
+  ) {
+    return null;
+  }
   if (!/^[a-zA-Z0-9._/-]+\.(?:ts|js|mjs|md)$/.test(cleaned)) return null;
   return cleaned;
 }

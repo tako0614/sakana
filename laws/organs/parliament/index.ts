@@ -226,7 +226,7 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
     if (!ctxRef) throw new Error('Parliament not initialized');
     const now = ctxRef.now();
     const { sandbox } = input;
-    const tier = classifyAmendmentTier(sandbox.changedFiles, INITIAL_CONSTITUTION);
+    const tier = classifyAmendmentTier(sandbox.changedFiles, INITIAL_CONSTITUTION, sandbox.diffText);
     let status = !sandbox.ok || !sandbox.candidateCommit ? 'sandbox_failed' : tier === 'forbidden' ? 'forbidden' : 'pending_review';
     let courtApproved = false;
     let courtNotes = sandbox.error ?? '';
@@ -371,8 +371,8 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
           role: 'system',
           content: [
             UNTRUSTED_DATA_SYSTEM_RULE,
-            'あなたは自己改変・法治国家OSのツール駆動・立法コード起草機関です。',
-            '市民コンテキスト方向性 {C(u)} と現実のギャップを解消する最小限・クリーンな実コードパッチ（laws/** または tests/** のみ。host/** は物理禁止、child_process/eval/秘密鍵参照は静的検査で即拒否）をサンドボックス上で作成してください。',
+            'あなたは自己改変・法治国家OSのツール駆動・立法コード起草機関です。憲法も法もすべて実行可能コード（constitution/**・laws/**・worker/src/polity/**）として一元定義されています。',
+            '市民コンテキスト方向性 {C(u)} と現実のギャップを解消する最小限・クリーンな実コードパッチ（laws/**、worker/src/polity/**、または tests/** のみ。host/** は物理禁止、child_process/eval/秘密鍵参照は静的検査で即拒否）をサンドボックス上で作成してください。',
             '必ずツール（list_files / read_file / search_code / edit_file / write_file / run_verify / submit_proposal / abort_proposal）を使い、run_verify で型エラーやテスト失敗が出た場合はエラー出力を読んで自ら修正し、全検査が通ってから submit_proposal を呼んでください。',
           ].join('\n'),
         },
@@ -660,10 +660,9 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
   return {
     manifest: {
       domain: 'organs/parliament',
-      category: 'organ',
       title: '自己改変コード議会',
       version: '2.0.0',
-      statuteSummary: '{C(u)}方向性と歴史/サンセットギャップから複数アプローチを起草・全テスト検証し、コンテキスト民主主義で最良案を選定して提出する。',
+      summary: '{C(u)}方向性と歴史/サンセットギャップから複数アプローチを起草・全テスト検証し、コンテキスト民主主義で最良案を選定して提出する。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'git.sandbox', 'watchdog.propose', 'audit.append'],
       dependsOn: ['organs/context-democracy', 'organs/chronicle', 'organs/court', 'organs/human-brake'],
       schedules: [{ id: 'autonomous-legislation-cycle', intervalMs: 4 * 60 * 60_000, timeoutMs: 300_000 }],

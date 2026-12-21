@@ -71,10 +71,9 @@ export function createSubPolityOrgan(mountBridge?: SubPolityMountBridge): LawMod
     const childMod: LawModule = {
       manifest: {
         domain: 'society/archive',
-        category: 'society',
         title: `${rec.title} ローカル観測法`,
         version: '1.0.0',
-        statuteSummary: rec.charterNotes || `${rec.title} の委譲チャンネル内ローカル観測・自治法`,
+        summary: rec.charterNotes || `${rec.title} の委譲チャンネル内ローカル観測・自治法`,
         capabilities: rec.grantedCapabilities.includes('discord.read') ? ['discord.read'] : [],
       },
       onEvent(ev, childCtx) {
@@ -211,10 +210,9 @@ export function createSubPolityOrgan(mountBridge?: SubPolityMountBridge): LawMod
   return {
     manifest: {
       domain: 'organs/sub-polity',
-      category: 'organ',
       title: '地方分権・サブ政府管理機関',
       version: '1.0.0',
-      statuteSummary: '特定チャンネル群に権限委譲された再帰的サブ政府の設立・永続化・起動時自動マウント・廃止を担う。',
+      summary: '特定チャンネル群に権限委譲された再帰的サブ政府の設立・永続化・起動時自動マウント・廃止を担う。',
       capabilities: ['db.polity.read', 'db.polity.write', 'discord.commands', 'discord.send', 'audit.append'],
       eventTimeoutMs: 10_000,
     },

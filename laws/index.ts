@@ -5,7 +5,6 @@ import { createCourtLaw } from './organs/court/index.js';
 import { createHumanBrakeLaw } from './organs/human-brake/index.js';
 import { createParliamentLaw } from './organs/parliament/index.js';
 import { createSubPolityOrgan } from './organs/sub-polity/index.js';
-import { createRuleLawModules } from './rules/index.js';
 import { createArchiveLaw } from './society/archive/index.js';
 import { createCommunityLifeLaw } from './society/community-life/index.js';
 import { createMemoryWikiLaw } from './society/memory-wiki/index.js';
@@ -13,29 +12,23 @@ import { createVexBotLaw } from './society/vex-bot/index.js';
 import { createWebPortalLaw } from './society/web-portal/index.js';
 
 /**
- * Canonical Genesis Law Module Registry.
- * - Society implementation (`laws/society/*`)
- * - Governance organs (`laws/organs/*`)
- * - Behavioral rules (`laws/rules/*` — starts empty at Genesis; enacted organically via Tier 2 patches)
+ * Unified Law Module Registry (`laws/**`).
+ * Everything in the polity — governance organs, society systems, and any
+ * future behavioral modules enacted by Parliament — is registered here as
+ * executable `LawModule` code with zero artificial separation.
  */
 export function createAllLawModules(): LawModule[] {
   return [
-    // Society implementation
     createArchiveLaw(),
     createCommunityLifeLaw(),
     createMemoryWikiLaw(),
     createWebPortalLaw(),
     createVexBotLaw(),
-
-    // Governance organs (separation of powers)
     createContextDemocracyLaw(),
     createChronicleLaw(),
     createCourtLaw(),
     createHumanBrakeLaw(),
     createParliamentLaw(),
     createSubPolityOrgan(),
-
-    // Code-as-Statute behavioral rules (empty at Genesis)
-    ...createRuleLawModules(),
   ];
 }

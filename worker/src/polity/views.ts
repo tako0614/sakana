@@ -6,26 +6,32 @@ export interface CharterMeta {
   readonly activeCommit?: string;
   readonly canonicalLawModel?: { readonly provider: string; readonly model: string };
   readonly maxCitizenContextChars?: number;
-  readonly articles?: readonly { readonly article: number; readonly title: string; readonly text: string }[];
-  readonly markdown?: string;
+  readonly ordinaryPostVetoWindowMs?: number;
+  readonly restrictedPreVetoWindowMs?: number;
+  readonly constitutionalApprovalWindowMs?: number;
+  readonly constitutionalProtectedPaths?: readonly string[];
+  readonly forbiddenPatchPrefixes?: readonly string[];
 }
 
 export interface LawModuleMeta {
   readonly domain: string;
-  readonly category: 'organ' | 'society' | 'rule';
   readonly title: string;
   readonly version: string;
   readonly tier?: string;
-  readonly statuteSummary: string;
+  readonly summary?: string;
+  readonly statuteSummary?: string;
   readonly capabilities: readonly string[];
   readonly dependsOn?: readonly string[];
   readonly lawMd?: string;
 }
 
-export interface CodeFileRow {
+export interface CodeFileSummary {
   readonly path: string;
-  readonly commit_sha: string;
   readonly tier: string;
+}
+
+export interface CodeFileRow extends CodeFileSummary {
+  readonly commit_sha: string;
   readonly sha256: string;
   readonly size_bytes: number;
   readonly content: string;
@@ -52,10 +58,13 @@ export interface ProposalRow {
   readonly updated_at_ms: number;
 }
 
-export interface ChronicleRow {
+export interface ChronicleSummary {
   readonly doc_key: string;
   readonly kind: string;
   readonly title: string;
+}
+
+export interface ChronicleRow extends ChronicleSummary {
   readonly content_md: string;
   readonly version: number;
   readonly updated_at_ms: number;
@@ -82,6 +91,11 @@ export interface CitizenEvalRow {
   readonly proposal_title?: string;
 }
 
+export interface WorkspaceTreeData {
+  readonly files: readonly CodeFileSummary[];
+  readonly docs: readonly ChronicleSummary[];
+}
+
 const CLOSED_STATUSES = new Set(['enacted', 'rejected', 'rolled_back', 'expired', 'failed']);
 
 export function isProposalActive(status: string): boolean {
@@ -89,10 +103,17 @@ export function isProposalActive(status: string): boolean {
 }
 
 function tierLabel(tier: string): string {
-  if (tier === 'constitutional') return '憲法改正';
-  if (tier === 'restricted') return '制限法 (事前24h)';
+  if (tier === 'constitutional') return 'Tier 3 · 憲法';
+  if (tier === 'restricted') return 'Tier 2 · 制限法 (事前24h)';
   if (tier === 'forbidden') return '改変不可';
-  return '通常法 (事後72h)';
+  return 'Tier 1 · 通常法 (事後72h)';
+}
+
+function tierPill(tier: string): string {
+  if (tier === 'constitutional') return '<span class="pill pill-accent">Tier 3 憲法</span>';
+  if (tier === 'restricted') return '<span class="pill pill-warn">Tier 2 制限法</span>';
+  if (tier === 'forbidden') return '<span class="pill pill-danger">物理層</span>';
+  return '<span class="pill">Tier 1 通常法</span>';
 }
 
 function statusPill(status: string): string {
@@ -119,6 +140,11 @@ function docKindLabel(kind: string): string {
   if (kind === 'topic') return 'トピック資料';
   if (kind === 'sunset') return 'サンセット検証';
   return '記録';
+}
+
+function hoursLabel(ms: number | undefined, fallbackHours: number): string {
+  if (!ms || !Number.isFinite(ms)) return `${fallbackHours}h`;
+  return `${Math.round(ms / 3_600_000)}h`;
 }
 
 interface ParsedDiffFile {
@@ -164,9 +190,10 @@ function renderDiffBlocks(base: string, diffText: string): string {
   }
   return files
     .map((f) => {
-      const canLink = f.path.startsWith('constitution/') || f.path.startsWith('laws/');
+      const canLink =
+        f.path.startsWith('constitution/') || f.path.startsWith('laws/') || f.path.startsWith('worker/src/polity/');
       const titleEl = canLink
-        ? `<a class="mono" href="${base}/code/${esc(f.path)}">${esc(f.path)}</a>`
+        ? `<a class="mono" href="${base}/blob/${esc(f.path)}">${esc(f.path)}</a>`
         : `<span class="mono">${esc(f.path)}</span>`;
       const bodyHtml = f.lines
         .map((line) => {
@@ -192,52 +219,185 @@ function renderDiffBlocks(base: string, diffText: string): string {
 }
 
 /**
- * Screen 1: ホーム (`/<guildId>`)
- * Optimized for member orientation & immediate primary action.
- * Technical metadata and internal system modules stay cleanly out of the way.
+ * Unified Persistent Codebase Tree (`constitution/`, `laws/`, `worker/src/polity/`, `chronicle/`, `audit`).
+ * Zero artificial separation between "Constitution prose", "Rules", and "Code".
  */
-export function renderHomeView(input: {
+function renderUnifiedTreeHtml(
+  guildId: string,
+  tree: WorkspaceTreeData,
+  active:
+    | { kind: 'overview' }
+    | { kind: 'blob'; path: string }
+    | { kind: 'chronicle'; docKey: string }
+    | { kind: 'audit' },
+): string {
+  const base = `/${esc(guildId)}`;
+  const constitutionFiles = tree.files.filter((f) => f.path.startsWith('constitution/'));
+  const lawFiles = tree.files.filter((f) => f.path.startsWith('laws/'));
+  const webFiles = tree.files.filter((f) => f.path.startsWith('worker/src/polity/'));
+
+  const openConstitution = active.kind === 'overview' || (active.kind === 'blob' && active.path.startsWith('constitution/'));
+  const openLaws = active.kind === 'overview' || (active.kind === 'blob' && active.path.startsWith('laws/'));
+  const openWeb = active.kind === 'blob' && active.path.startsWith('worker/src/polity/');
+  const openChronicle = active.kind === 'chronicle';
+
+  const renderFileLinks = (items: readonly CodeFileSummary[], stripPrefix: string) =>
+    items
+      .map((f) => {
+        const short = f.path.startsWith(stripPrefix) ? f.path.slice(stripPrefix.length) : f.path;
+        const isActive = active.kind === 'blob' && active.path === f.path;
+        return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/blob/${esc(f.path)}">${esc(short)}</a>`;
+      })
+      .join('');
+
+  const renderDocLinks = (items: readonly ChronicleSummary[]) =>
+    items
+      .map((d) => {
+        const isActive = active.kind === 'chronicle' && active.docKey === d.doc_key;
+        return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/chronicle/${encodeURIComponent(d.doc_key)}">${esc(d.title)}</a>`;
+      })
+      .join('');
+
+  return `
+    <div class="tree-section">
+      <a class="tree-root-link${active.kind === 'overview' ? ' active' : ''}" href="${base}">
+        <span>概要</span>
+        <span class="faint mono num">${tree.files.length}</span>
+      </a>
+    </div>
+
+    <div class="tree-section">
+      <details class="tree-folder"${openConstitution ? ' open' : ''}>
+        <summary>
+          <span>constitution/</span>
+          <span class="faint num">${constitutionFiles.length}</span>
+        </summary>
+        <div class="tree-children">${renderFileLinks(constitutionFiles, 'constitution/') || '<span class="faint">同期待機中</span>'}</div>
+      </details>
+    </div>
+
+    <div class="tree-section">
+      <details class="tree-folder"${openLaws ? ' open' : ''}>
+        <summary>
+          <span>laws/</span>
+          <span class="faint num">${lawFiles.length}</span>
+        </summary>
+        <div class="tree-children">${renderFileLinks(lawFiles, 'laws/') || '<span class="faint">同期待機中</span>'}</div>
+      </details>
+    </div>
+
+    ${
+      webFiles.length > 0
+        ? `<div class="tree-section">
+            <details class="tree-folder"${openWeb ? ' open' : ''}>
+              <summary>
+                <span>worker/src/polity/</span>
+                <span class="faint num">${webFiles.length}</span>
+              </summary>
+              <div class="tree-children">${renderFileLinks(webFiles, 'worker/src/polity/')}</div>
+            </details>
+          </div>`
+        : ''
+    }
+
+    <div class="tree-section">
+      <details class="tree-folder"${openChronicle ? ' open' : ''}>
+        <summary>
+          <span>chronicle/</span>
+          <span class="faint num">${tree.docs.length}</span>
+        </summary>
+        <div class="tree-children">${renderDocLinks(tree.docs) || '<span class="faint">準備中</span>'}</div>
+      </details>
+    </div>
+
+    <div class="tree-section">
+      <a class="tree-root-link${active.kind === 'audit' ? ' active' : ''}" href="${base}/audit">
+        <span class="mono">audit</span>
+        <span class="faint">SHA-256</span>
+      </a>
+    </div>
+  `;
+}
+
+function wrapUnifiedWorkspace(input: {
+  readonly treeHtml: string;
+  readonly mainHtml: string;
+  readonly tocHtml?: string;
+}): string {
+  const hasToc = Boolean(input.tocHtml);
+  return `
+    <div class="wrap-code">
+      <details class="surface toc-mobile">
+        <summary>コード・白書・監査ツリーを開く</summary>
+        <div class="toc-mobile-body">
+          ${input.treeHtml}
+          ${input.tocHtml ?? ''}
+        </div>
+      </details>
+
+      <div class="workspace-grid${hasToc ? ' workspace-grid-toc' : ''}">
+        <aside class="surface workspace-tree" aria-label="稼働コードツリー">
+          ${input.treeHtml}
+        </aside>
+        <div>${input.mainHtml}</div>
+        ${hasToc ? `<aside class="reading-toc" aria-label="目次">${input.tocHtml}</aside>` : ''}
+      </div>
+    </div>
+  `;
+}
+
+/**
+ * Tab 1 (Root): コード概要 (`/<guildId>`)
+ * Single source of truth: the executable codebase IS the Constitution and Laws.
+ */
+export function renderCodeOverviewView(input: {
   readonly guildId: string;
   readonly charter: CharterMeta | null;
   readonly modules: readonly LawModuleMeta[];
   readonly proposals: readonly ProposalRow[];
+  readonly tree: WorkspaceTreeData;
   readonly session: Session | null;
   readonly myContextChars: number;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const maxChars = input.charter?.maxCitizenContextChars ?? 2000;
-  const ruleModules = input.modules.filter((m) => m.category === 'rule');
+  const modelLabel = input.charter?.canonicalLawModel
+    ? `${input.charter.canonicalLawModel.provider}/${input.charter.canonicalLawModel.model}`
+    : 'openai/gpt-6-luna';
   const activeProposals = input.proposals.filter((p) => isProposalActive(p.status));
 
-  let heroActionHtml = '';
+  const constitutionCount = input.tree.files.filter((f) => f.path.startsWith('constitution/')).length;
+  const lawsCount = input.tree.files.filter((f) => f.path.startsWith('laws/')).length;
+  const webCount = input.tree.files.filter((f) => f.path.startsWith('worker/src/polity/')).length;
+
+  let slotBarHtml = '';
   if (input.session && input.myContextChars > 0) {
-    heroActionHtml = `
+    slotBarHtml = `
       <div class="hero-slot-status">
         <strong>${esc(input.session.name)}</strong> さんの枠は記入済みです（<span class="num">${input.myContextChars}</span> / ${maxChars} 文字）
       </div>
       <div class="hero-cta-group">
-        <a class="btn" href="${base}/context">自分の枠を編集</a>
+        <a class="btn btn-sm" href="${base}/context">自分の枠を編集</a>
       </div>`;
   } else if (input.session) {
-    heroActionHtml = `
+    slotBarHtml = `
       <div class="hero-slot-status">
-        <strong>${esc(input.session.name)}</strong> さんの枠はまだ空です。未記入は賛成とみなされず、未知のまま残ります。
+        <strong>${esc(input.session.name)}</strong> さんの枠はまだ空です（未記入は未知のまま残ります）。
       </div>
       <div class="hero-cta-group">
-        <a class="btn" href="${base}/context">自分の枠を書く</a>
+        <a class="btn btn-sm" href="${base}/context">自分の枠を書く</a>
       </div>`;
   } else {
-    heroActionHtml = `
+    slotBarHtml = `
       <div class="hero-slot-status">
-        全員に等しく ${maxChars} 文字の枠が用意されています。
+        コード改正の方向性は、メンバー全員が等しく持つ ${maxChars} 文字の枠 <code>C(u)</code> が定めます。
       </div>
       <div class="hero-cta-group">
-        <a class="btn" href="${base}/context">自分の枠を書く</a>
-        <a class="btn btn-secondary" href="#constitution">憲法の原則を見る</a>
+        <a class="btn btn-sm" href="${base}/context">自分の枠を書く</a>
       </div>`;
   }
 
-  const activeProposalsSection =
+  const activeProposalHtml =
     activeProposals.length > 0
       ? `<section class="block">
           <div class="block-head">
@@ -246,7 +406,7 @@ export function renderHomeView(input: {
           </div>
           <div class="card-stack">
             ${activeProposals
-              .slice(0, 5)
+              .slice(0, 4)
               .map((p) => {
                 const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
                 return `<a class="prop-card prop-card-active" href="${base}/changes/${esc(p.proposal_id)}">
@@ -265,89 +425,327 @@ export function renderHomeView(input: {
               .join('')}
           </div>
         </section>`
-      : `<section class="block">
-          <div class="status-strip">
-            <span>現在、進行中の改正案はありません。</span>
-            <a class="quiet-link" href="${base}/changes">${input.proposals.length > 0 ? `過去の改正履歴 (${input.proposals.length}件) →` : '改正の仕組みを見る →'}</a>
-          </div>
-        </section>`;
-
-  const rulesSectionHtml =
-    ruleModules.length > 0
-      ? `<div class="surface list-surface">
-          ${ruleModules
-            .map(
-              (m) => `<a class="list-row" href="${base}/code/laws/${esc(m.domain)}/index.ts">
-                <div class="prop-top">
-                  <span class="prop-title">${esc(m.title)}</span>
-                  <span class="quiet-link">根拠コード →</span>
-                </div>
-                <div class="prop-summary">${esc(m.statuteSummary)}</div>
-              </a>`,
-            )
-            .join('')}
-        </div>`
-      : `<div class="surface empty-card">
-          <div class="empty-title">いま個別に制定されたルールはありません</div>
-          <p class="empty-body">まだ制定されていません。メンバーの「自分の枠」や日々の会話から本当に必要になったものだけが、透明な手続きを経てルールとして追加されます。</p>
+      : `<div class="status-strip mt-md">
+          <span>現在、審査・投票中の改正案はありません。</span>
+          <a class="quiet-link" href="${base}/changes">${input.proposals.length > 0 ? `改正履歴 (${input.proposals.length}件) →` : '改正の流れを見る →'}</a>
         </div>`;
 
-  const articles = input.charter?.articles ?? [];
-  const constitutionHtml =
-    articles.length > 0
-      ? `<div class="surface accordion">
-          ${articles
-            .map(
-              (a) => `<details class="article-row">
-                <summary>
-                  <span class="article-num">第${a.article}条</span>
-                  <span class="article-name">${esc(a.title)}</span>
-                  <span class="chevron" aria-hidden="true"></span>
-                </summary>
-                <div class="article-text">${esc(a.text)}</div>
-              </details>`,
-            )
-            .join('')}
-        </div>`
-      : `<div class="surface surface-pad prose">${renderSafeMarkdown(input.charter?.markdown ?? '')}</div>`;
+  const mainHtml = `
+    <section class="surface hero-card">
+      <h1>すべてがコードで動くサーバー</h1>
+      <p class="hero-lead">このサーバーの憲法・仕組み・公開 Web UI は、別々の文書ではなく、いま稼働している 1 つの実行可能コードベースと単一の正本 AI 重みで定義されています。</p>
+      <div class="hero-action">${slotBarHtml}</div>
+    </section>
 
-  return `
-    <div class="wrap-home">
-      <section class="surface hero-card">
-        <h1>みんなの意思で動くルール</h1>
-        <p class="hero-lead">このサーバーでは、メンバー全員が同じ大きさの「枠」に考えを書けます。ルールや仕組みは、その声と日々のやり取りをもとに少しずつ見直されます。</p>
-        <div class="hero-action">${heroActionHtml}</div>
-      </section>
+    ${activeProposalHtml}
 
-      ${activeProposalsSection}
-
-      <section id="rules" class="block">
-        <div class="block-head">
-          <h2>いまのルール</h2>
-          <span class="muted num">${ruleModules.length}件</span>
-        </div>
-        ${rulesSectionHtml}
-      </section>
-
-      <section id="constitution" class="block">
-        <div class="block-head">
-          <h2>憲法の基本原則</h2>
-          <a class="quiet-link" href="${base}/code/constitution/charter.ts">原文コードを読む →</a>
-        </div>
-        ${constitutionHtml}
-      </section>
-
-      <div class="help-strip">
-        <span>ルールや仕組みについて分からないことがあれば、Discord で <code>@Vexちゃん</code> にそのまま質問できます。</span>
-        <a class="quiet-link" href="${base}/chronicle">白書を読む →</a>
+    <section class="block">
+      <div class="block-head">
+        <h2>稼働中の憲法パラメータ</h2>
+        <a class="quiet-link mono" href="${base}/blob/constitution/charter.ts">constitution/charter.ts →</a>
       </div>
+      <div class="param-grid">
+        <a class="param-box" href="${base}/blob/constitution/charter.ts">
+          <div class="param-k">正本AI重み W</div>
+          <div class="param-v">${esc(modelLabel)}</div>
+        </a>
+        <a class="param-box" href="${base}/blob/constitution/charter.ts">
+          <div class="param-k">市民枠上限 B</div>
+          <div class="param-v">${maxChars} 文字</div>
+        </a>
+        <a class="param-box" href="${base}/blob/constitution/amendment.ts">
+          <div class="param-k">通常法 / 制限法</div>
+          <div class="param-v">事後${hoursLabel(input.charter?.ordinaryPostVetoWindowMs, 72)} / 事前${hoursLabel(input.charter?.restrictedPreVetoWindowMs, 24)}</div>
+        </a>
+        <a class="param-box" href="${base}/blob/constitution/amendment.ts">
+          <div class="param-k">憲法改正ゲート</div>
+          <div class="param-v">事前${hoursLabel(input.charter?.constitutionalApprovalWindowMs, 24)}・明示多数決</div>
+        </a>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>リポジトリ構成</h2>
+        <span class="faint mono">host/** は物理層のため非公開</span>
+      </div>
+      <div class="surface list-surface">
+        <a class="repo-row" href="${base}/blob/constitution/charter.ts">
+          <span class="repo-path">constitution/</span>
+          <span class="repo-desc">憲法カーネル本体（改正ゲート・実行カーネル・権限境界・定数）</span>
+          <span class="repo-meta">${tierPill('constitutional')}<span class="faint mono num">${constitutionCount}</span></span>
+        </a>
+        <a class="repo-row" href="${base}/blob/laws/index.ts">
+          <span class="repo-path">laws/</span>
+          <span class="repo-desc">稼働中の全法モジュール（議会・司法・コンテキスト民主主義・社会機能）</span>
+          <span class="repo-meta">${tierPill('ordinary')}<span class="faint mono num">${lawsCount}</span></span>
+        </a>
+        ${
+          webCount > 0
+            ? `<a class="repo-row" href="${base}/blob/worker/src/polity/router.ts">
+                <span class="repo-path">worker/src/polity/</span>
+                <span class="repo-desc">この公開 Web インターフェース自体の実行コード</span>
+                <span class="repo-meta">${tierPill('restricted')}<span class="faint mono num">${webCount}</span></span>
+              </a>`
+            : ''
+        }
+        <a class="repo-row" href="${base}/chronicle">
+          <span class="repo-path">chronicle/</span>
+          <span class="repo-desc">公開ログから編纂された現況白書・時代史・トピック資料</span>
+          <span class="repo-meta"><span class="pill">記録</span><span class="faint mono num">${input.tree.docs.length}</span></span>
+        </a>
+        <a class="repo-row" href="${base}/audit">
+          <span class="repo-path">audit</span>
+          <span class="repo-desc">憲法・法の全変更イベントの SHA-256 監査ハッシュ連鎖</span>
+          <span class="repo-meta"><span class="pill">検証</span></span>
+        </a>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>稼働中の法モジュール</h2>
+        <span class="muted num">${input.modules.length} モジュール</span>
+      </div>
+      <div class="surface list-surface">
+        ${
+          input.modules.length > 0
+            ? input.modules
+                .map((m) => {
+                  const desc = m.summary ?? m.statuteSummary ?? '';
+                  return `<a class="module-row" href="${base}/blob/laws/${esc(m.domain)}/index.ts">
+                    <div>
+                      <span class="prop-title">${esc(m.title)}</span>
+                      <span class="faint mono ml-xs">laws/${esc(m.domain)}</span>
+                      <div class="prop-summary">${esc(desc)}</div>
+                    </div>
+                    <span class="quiet-link mono">index.ts →</span>
+                  </a>`;
+                })
+                .join('')
+            : '<div class="surface-pad-sm muted">モジュールの同期待機中です。</div>'
+        }
+      </div>
+    </section>
+
+    <div class="help-strip">
+      <span>コードや仕組みについて疑問があれば、Discord で <code>@Vexちゃん</code> にそのまま質問できます。</span>
+      <a class="quiet-link" href="${base}/chronicle">白書を読む →</a>
     </div>
   `;
+
+  return wrapUnifiedWorkspace({
+    treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'overview' }),
+    mainHtml,
+  });
 }
 
 /**
- * Screen 2: 改正一覧 (`/<guildId>/changes`)
- * Optimized solely for tracking proposals & governance decisions.
+ * Tab 1 (Blob): コード閲覧 (`/<guildId>/blob/<path>` & `/<guildId>/code/<path>`)
+ */
+export function renderCodeBlobView(input: {
+  readonly guildId: string;
+  readonly tree: WorkspaceTreeData;
+  readonly selectedFile: CodeFileRow;
+  readonly pairedLawMd: string | null;
+}): string {
+  const base = `/${esc(input.guildId)}`;
+  const f = input.selectedFile;
+  const isMd = f.path.endsWith('.md');
+  const lang = isMd ? 'md' : 'ts';
+  const lines = f.content.split('\n');
+  const codeRows = lines
+    .map((line, i) => `<tr><td class="ln" id="L${i + 1}">${i + 1}</td><td class="lc" data-lang="${lang}">${esc(line)}</td></tr>`)
+    .join('');
+
+  const hasDual = Boolean(input.pairedLawMd && !isMd);
+  const dualTabsHtml = hasDual
+    ? `<div class="dual-tabs" role="tablist">
+        <button type="button" class="dual-tab active" data-dual="code">コード</button>
+        <button type="button" class="dual-tab" data-dual="split">並列</button>
+        <button type="button" class="dual-tab" data-dual="md">解説</button>
+      </div>`
+    : '';
+
+  const segs = f.path.split('/');
+  const crumbHtml = segs
+    .map((seg, i) => (i === segs.length - 1 ? `<span class="crumb-current mono">${esc(seg)}</span>` : `<span class="mono">${esc(seg)}</span><span>/</span>`))
+    .join('');
+
+  const mainHtml = `
+    <div class="crumb-bar">
+      <div class="crumb-path">
+        <a href="${base}">Sakana</a>
+        <span>/</span>
+        ${crumbHtml}
+      </div>
+      <div class="repo-meta">
+        ${tierPill(f.tier)}
+        <span class="faint mono num">${lines.length}行</span>
+        <span class="faint mono" title="SHA-256">${esc(f.sha256.slice(0, 10))}</span>
+      </div>
+    </div>
+
+    <div class="surface code-shell">
+      <div class="code-bar">
+        <div class="mono">${esc(f.path)}</div>
+        ${dualTabsHtml}
+      </div>
+      <div id="dual-pane" class="dual-pane">
+        ${hasDual ? `<div id="dual-md" class="dual-md prose hidden">${renderSafeMarkdown(input.pairedLawMd!)}</div>` : ''}
+        <div id="dual-code" class="code-scroll">
+          ${
+            isMd
+              ? `<div class="prose md-pad">${renderSafeMarkdown(f.content)}</div>`
+              : `<table class="code-table"><tbody>${codeRows}</tbody></table>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
+
+  return wrapUnifiedWorkspace({
+    treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'blob', path: f.path }),
+    mainHtml,
+  });
+}
+
+/**
+ * Tab 1 (Chronicle): 白書・時代史 (`/<guildId>/chronicle` & `/<guildId>/chronicle/<docKey>`)
+ * Rendered inside the exact same unified workspace, with right sticky TOC.
+ */
+export function renderChronicleWorkspaceView(input: {
+  readonly guildId: string;
+  readonly tree: WorkspaceTreeData;
+  readonly selectedDoc: ChronicleRow | null;
+}): string {
+  const base = `/${esc(input.guildId)}`;
+
+  if (!input.selectedDoc) {
+    return wrapUnifiedWorkspace({
+      treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'chronicle', docKey: '' }),
+      mainHtml: `
+        <div class="surface empty-card">
+          <div class="empty-title">白書は現在準備中です</div>
+          <p class="empty-body">公開ログからの初回編纂が完了すると、ここに現況白書と時代史が掲載されます。</p>
+        </div>`,
+    });
+  }
+
+  const doc = input.selectedDoc;
+  const cleanedMd = doc.content_md.replace(/^\s*#\s+([^\n]+)\n+/, (full, h1) =>
+    String(h1).trim() === doc.title.trim() ? '' : full,
+  );
+  const rendered = renderSafeMarkdownWithToc(cleanedMd);
+
+  const tocHtml =
+    rendered.headings.length > 0
+      ? `<div class="side-group">
+          <div class="side-label">目次</div>
+          <ul class="toc-list">
+            ${rendered.headings
+              .map(
+                (h) => `<li><a class="toc-link${h.level === 3 ? ' toc-link-sub' : ''}" href="#${esc(h.id)}">${esc(h.text)}</a></li>`,
+              )
+              .join('')}
+          </ul>
+        </div>`
+      : undefined;
+
+  const mainHtml = `
+    <div class="crumb-bar">
+      <div class="crumb-path">
+        <a href="${base}">Sakana</a>
+        <span>/</span>
+        <span class="mono">chronicle</span>
+        <span>/</span>
+        <span class="crumb-current">${esc(doc.title)}</span>
+      </div>
+    </div>
+    <article class="surface article-paper">
+      <div class="article-meta">
+        <span class="pill">${esc(docKindLabel(doc.kind))}</span>
+        <span class="faint mono">v${doc.version}</span>
+        <span class="faint">${formatJst(doc.updated_at_ms)}</span>
+      </div>
+      <h1>${esc(doc.title)}</h1>
+      <div class="prose">${rendered.html}</div>
+    </article>
+  `;
+
+  return wrapUnifiedWorkspace({
+    treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'chronicle', docKey: doc.doc_key }),
+    mainHtml,
+    tocHtml,
+  });
+}
+
+/**
+ * Tab 1 (Audit): 監査ログ (`/<guildId>/audit`)
+ * Rendered inside the exact same unified workspace.
+ */
+export function renderAuditWorkspaceView(input: {
+  readonly guildId: string;
+  readonly tree: WorkspaceTreeData;
+  readonly auditBlocks: readonly AuditRow[];
+}): string {
+  const base = `/${esc(input.guildId)}`;
+  const rowsHtml =
+    input.auditBlocks.length > 0
+      ? input.auditBlocks
+          .map(
+            (b) => `<tr>
+              <td class="mono">#${b.seq}</td>
+              <td><code>${esc(b.event_type)}</code></td>
+              <td class="muted num">${formatJst(b.created_at_ms)}</td>
+              <td class="mono muted">${b.new_commit ? `${esc((b.old_commit || '—').slice(0, 7))} → ${esc(b.new_commit.slice(0, 7))}` : '—'}</td>
+              <td class="mono">${esc(b.entry_hash.slice(0, 16))}…</td>
+            </tr>`,
+          )
+          .join('')
+      : '<tr><td colspan="5" class="muted">監査記録はまだありません。</td></tr>';
+
+  const mainHtml = `
+    <div class="crumb-bar">
+      <div class="crumb-path">
+        <a href="${base}">Sakana</a>
+        <span>/</span>
+        <span class="crumb-current mono">audit</span>
+      </div>
+    </div>
+
+    <div id="verify-banner" class="surface verify-card">
+      <div>
+        <div id="verify-status-text" class="verify-title">SHA-256 監査ハッシュ連鎖をブラウザで検証できます</div>
+        <p class="muted mt-xs">Web Crypto API を使い、サーバーに依存せず全ブロックの整合性を再計算します。</p>
+      </div>
+      <button type="button" id="verify-chain-btn" class="btn btn-sm">SHA-256 を検証</button>
+    </div>
+
+    <div class="surface table-wrap mt-md">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Seq</th>
+            <th>イベント</th>
+            <th>日時</th>
+            <th>コミット</th>
+            <th>SHA-256</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `;
+
+  return wrapUnifiedWorkspace({
+    treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'audit' }),
+    mainHtml,
+  });
+}
+
+/**
+ * Tab 2: 改正一覧 (`/<guildId>/changes`)
  */
 export function renderChangesView(input: {
   readonly guildId: string;
@@ -375,32 +773,32 @@ export function renderChangesView(input: {
       <div class="wrap-home">
         <div class="page-header">
           <h1>改正</h1>
-          <p class="page-lead">ルールや仕組みの変更提案と、テスト・審査・確認の履歴です。</p>
+          <p class="page-lead">稼働中コードへの改正提案（Git diff）と、自動テスト・憲法審査・確認の履歴です。</p>
         </div>
 
         <div class="surface surface-pad">
           <div class="empty-title">まだ改正案は提出されていません</div>
-          <p class="empty-body">メンバーの「自分の枠」と日々のログから見直しが必要になったとき、以下の手順で変更案が作られます。</p>
+          <p class="empty-body">メンバーの「自分の枠」と公開ログから見直しが必要になったとき、以下の手順でコード変更案が提出されます。</p>
           <div class="steps-grid">
             <div class="step-box">
               <div class="step-num">STEP 01</div>
-              <div class="step-title">起案と差分作成</div>
-              <div class="step-desc">白書とメンバーの枠をもとに、具体的なコード変更案を作成します。</div>
+              <div class="step-title">起案と Git Diff 作成</div>
+              <div class="step-desc">白書とメンバーの枠をもとに、具体的なコード変更案をサンドボックスで作ります。</div>
             </div>
             <div class="step-box">
               <div class="step-num">STEP 02</div>
-              <div class="step-title">自動テストと審査</div>
-              <div class="step-desc">動作確認・セキュリティ検査・憲法審査・市民影響評価を通します。</div>
+              <div class="step-title">自動テストと憲法審査</div>
+              <div class="step-desc">型検査・静的セキュリティ検査・憲法ゲート・市民影響評価を通します。</div>
             </div>
             <div class="step-box">
               <div class="step-num">STEP 03</div>
-              <div class="step-title">公開と Observer 確認</div>
-              <div class="step-desc">差分をすべて公開し、必要に応じて本人上書きや拒否権が働きます。</div>
+              <div class="step-title">差分公開と Observer 確認</div>
+              <div class="step-desc">全差分を公開し、本人の評価上書きや Observer 多数決ブレーキが働きます。</div>
             </div>
           </div>
           <div class="hero-cta-group mt-md">
             <a class="btn btn-sm" href="${base}/context">自分の枠を書く</a>
-            <a class="btn btn-secondary btn-sm" href="${base}/chronicle">白書を読む</a>
+            <a class="btn btn-secondary btn-sm" href="${base}">稼働コードを見る</a>
           </div>
         </div>
       </div>
@@ -411,7 +809,7 @@ export function renderChangesView(input: {
     <div class="wrap-home">
       <div class="page-header">
         <h1>改正</h1>
-        <p class="page-lead">ルールや仕組みの変更提案と、テスト・審査・確認の履歴です。</p>
+        <p class="page-lead">稼働中コードへの改正提案（Git diff）と、自動テスト・憲法審査・確認の履歴です。</p>
       </div>
 
       ${
@@ -468,10 +866,7 @@ export function renderChangesView(input: {
 }
 
 /**
- * Screen 2b: 改正詳細 (`/<guildId>/changes/<id>`)
- * Optimized 2-column decision view:
- *   Left  = Summary, Court Notes & File-by-file Diff
- *   Right = Sticky Verification Steps, Personal Override & Observer Voting
+ * Tab 2b: 改正詳細 (`/<guildId>/changes/<id>`)
  */
 export function renderProposalDetailView(input: {
   readonly guildId: string;
@@ -620,8 +1015,7 @@ export function renderProposalDetailView(input: {
 }
 
 /**
- * Screen 3: 自分の枠 (`/<guildId>/context`)
- * Optimized calm, distraction-free personal writing space for C(u).
+ * Tab 3: 自分の枠 (`/<guildId>/context`)
  */
 export function renderContextView(input: {
   readonly guildId: string;
@@ -639,7 +1033,7 @@ export function renderContextView(input: {
       <div class="wrap-writing">
         <div class="page-header">
           <h1>自分の枠</h1>
-          <p class="page-lead">このサーバーに望む雰囲気やルールへの考えを、あなたの言葉でそのまま置いておける場所です。</p>
+          <p class="page-lead">このサーバーに望む雰囲気や仕組みへの考えを、あなたの言葉でそのまま置いておける場所です。</p>
         </div>
 
         <div class="surface login-preview">
@@ -695,7 +1089,7 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>自分の枠</h1>
-        <p class="page-lead">ここに書いた内容は、今後のルールづくりや改正案の評価に使われます。本人の編集・削除が常に最優先されます。</p>
+        <p class="page-lead">ここに書いた内容は、今後の法コード改正の方向性と評価に直接使われます。本人の編集・削除が常に最優先されます。</p>
       </div>
 
       ${input.saved ? '<div class="notice ok">保存しました。署名付きで本体へ反映されます。</div>' : ''}
@@ -717,14 +1111,14 @@ export function renderContextView(input: {
           name="humanText"
           rows="11"
           maxlength="${maxChars}"
-          placeholder="このサーバーに望む雰囲気、大事にしたい自由、避けてほしい振る舞いなどを自由に書いてください。"
+          placeholder="このサーバーに望む雰囲気、大事にしたい自由、避けてほしい振る舞いや欲しい仕組みを自由に書いてください。"
         >${esc(humanText)}</textarea>
 
         <div class="prompt-strip">
           <span class="prompt-label">書くヒント:</span>
           <button type="button" class="prompt-chip" data-insert="【雰囲気・居心地】\n">雰囲気・居心地</button>
           <button type="button" class="prompt-chip" data-insert="【避けてほしいこと】\n">避けてほしいこと</button>
-          <button type="button" class="prompt-chip" data-insert="【残したい自由・文化】\n">残したい自由・文化</button>
+          <button type="button" class="prompt-chip" data-insert="【残したい自由・仕組み】\n">残したい自由・仕組み</button>
         </div>
 
         <div class="editor-foot">
@@ -747,275 +1141,6 @@ export function renderContextView(input: {
       }
 
       ${evalsHtml}
-    </div>
-  `;
-}
-
-/**
- * Screen 4: 白書 (`/<guildId>/chronicle` & `/<guildId>/chronicle/<docKey>`)
- * Dedicated 2-column long-form reading experience with sticky document switcher & auto TOC.
- */
-export function renderChronicleView(input: {
-  readonly guildId: string;
-  readonly docs: readonly ChronicleRow[];
-  readonly selectedDoc: ChronicleRow | null;
-}): string {
-  const base = `/${esc(input.guildId)}`;
-
-  if (!input.selectedDoc || input.docs.length === 0) {
-    return `
-      <div class="wrap-home">
-        <div class="page-header">
-          <h1>白書</h1>
-          <p class="page-lead">公開ログから編纂されたコミュニティの現況と歴史の記録です。</p>
-        </div>
-        <div class="surface empty-card">
-          <div class="empty-title">白書は現在準備中です</div>
-          <p class="empty-body">初回の白書編纂が完了すると、ここに現況白書と時代史が掲載されます。</p>
-        </div>
-      </div>
-    `;
-  }
-
-  const doc = input.selectedDoc;
-  // Strip redundant leading `# <same title>` heading so the title does not duplicate the article header
-  const cleanedMd = doc.content_md.replace(/^\s*#\s+([^\n]+)\n+/, (full, h1) =>
-    String(h1).trim() === doc.title.trim() ? '' : full,
-  );
-  const rendered = renderSafeMarkdownWithToc(cleanedMd);
-  const whitepapers = input.docs.filter((d) => d.kind === 'whitepaper');
-  const otherDocs = input.docs.filter((d) => d.kind !== 'whitepaper');
-
-  const renderDocLinks = (items: readonly ChronicleRow[]) =>
-    items
-      .map((d) => {
-        const isActive = d.doc_key === doc.doc_key;
-        const href = `${base}/chronicle/${encodeURIComponent(d.doc_key)}`;
-        return `<li><a class="doc-link${isActive ? ' active' : ''}" href="${href}">${esc(d.title)}</a></li>`;
-      })
-      .join('');
-
-  const hasToc = rendered.headings.length > 0;
-  const tocHtml = hasToc
-    ? `<div class="side-group">
-        <div class="side-label">目次</div>
-        <ul class="toc-list">
-          ${rendered.headings
-            .map(
-              (h) => `<li><a class="toc-link${h.level === 3 ? ' toc-link-sub' : ''}" href="#${esc(h.id)}">${esc(h.text)}</a></li>`,
-            )
-            .join('')}
-        </ul>
-      </div>`
-    : '';
-
-  const docSwitcherHtml = `
-    ${
-      whitepapers.length > 0
-        ? `<div class="side-group">
-            <div class="side-label">現況白書</div>
-            <ul class="doc-list">${renderDocLinks(whitepapers)}</ul>
-          </div>`
-        : ''
-    }
-    ${
-      otherDocs.length > 0
-        ? `<div class="side-group">
-            <div class="side-label">時代史・資料 (${otherDocs.length})</div>
-            <ul class="doc-list">${renderDocLinks(otherDocs)}</ul>
-          </div>`
-        : ''
-    }
-  `;
-
-  return `
-    <div class="wrap-reading">
-      <details class="surface toc-mobile">
-        <summary>文書切替・目次を開く</summary>
-        <div class="toc-mobile-body">
-          ${docSwitcherHtml}
-          ${tocHtml}
-        </div>
-      </details>
-
-      <div class="reading-grid${hasToc ? ' reading-grid-toc' : ''}">
-        <aside class="reading-sidebar" aria-label="収録文書">
-          ${docSwitcherHtml}
-        </aside>
-
-        <article class="surface article-paper">
-          <div class="article-meta">
-            <span class="pill">${esc(docKindLabel(doc.kind))}</span>
-            <span class="faint mono">v${doc.version}</span>
-            <span class="faint">${formatJst(doc.updated_at_ms)}</span>
-          </div>
-          <h1>${esc(doc.title)}</h1>
-          <div class="prose">${rendered.html}</div>
-        </article>
-
-        ${
-          hasToc
-            ? `<aside class="reading-toc" aria-label="目次">
-                ${tocHtml}
-              </aside>`
-            : ''
-        }
-      </div>
-    </div>
-  `;
-}
-
-/**
- * Screen 5: 公開コード (`/<guildId>/code` & `/<guildId>/code/<path>`)
- * Wide transparency view enforcing strict 2B scope (`constitution/**` and `laws/**` ONLY).
- */
-export function renderCodeView(input: {
-  readonly guildId: string;
-  readonly files: readonly CodeFileRow[];
-  readonly selectedFile: CodeFileRow | null;
-  readonly pairedLawMd: string | null;
-}): string {
-  const base = `/${esc(input.guildId)}`;
-  const groups: Array<{ title: string; items: CodeFileRow[] }> = [
-    { title: '憲法 (constitution)', items: input.files.filter((f) => f.path.startsWith('constitution/')) },
-    { title: 'ルール (laws/rules)', items: input.files.filter((f) => f.path.startsWith('laws/rules/')) },
-    { title: '統治機構 (laws/organs)', items: input.files.filter((f) => f.path.startsWith('laws/organs/')) },
-    { title: '社会基盤 (laws/society)', items: input.files.filter((f) => f.path.startsWith('laws/society/')) },
-    {
-      title: 'その他 (laws)',
-      items: input.files.filter(
-        (f) =>
-          f.path.startsWith('laws/') &&
-          !f.path.startsWith('laws/rules/') &&
-          !f.path.startsWith('laws/organs/') &&
-          !f.path.startsWith('laws/society/'),
-      ),
-    },
-  ].filter((g) => g.items.length > 0);
-
-  const sidebarHtml = groups
-    .map(
-      (g) => `<div class="tree-group">${esc(g.title)}</div>${g.items
-        .map((f) => {
-          const short = f.path.replace(/^(?:constitution|laws\/(?:organs|rules|society))\//, '');
-          const isActive = input.selectedFile?.path === f.path;
-          return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/code/${esc(f.path)}">${esc(short)}</a>`;
-        })
-        .join('')}`,
-    )
-    .join('');
-
-  let mainHtml = '<div class="surface surface-pad muted">左のファイル一覧から選択してください。</div>';
-  if (input.selectedFile) {
-    const f = input.selectedFile;
-    const isMd = f.path.endsWith('.md');
-    const lang = isMd ? 'md' : 'ts';
-    const lines = f.content.split('\n');
-    const codeRows = lines
-      .map((line, i) => `<tr><td class="ln" id="L${i + 1}">${i + 1}</td><td class="lc" data-lang="${lang}">${esc(line)}</td></tr>`)
-      .join('');
-
-    const hasDual = Boolean(input.pairedLawMd && !isMd);
-    const dualTabsHtml = hasDual
-      ? `<div class="dual-tabs" role="tablist">
-          <button type="button" class="dual-tab active" data-dual="split">並列</button>
-          <button type="button" class="dual-tab" data-dual="code">コード</button>
-          <button type="button" class="dual-tab" data-dual="md">概要</button>
-        </div>`
-      : '';
-
-    mainHtml = `
-      <div class="surface code-shell">
-        <div class="code-bar">
-          <div class="mono">${esc(f.path)} <span class="muted ml-xs num">${lines.length}行 · ${esc(tierLabel(f.tier))}</span></div>
-          ${dualTabsHtml}
-        </div>
-        <div id="dual-pane" class="dual-pane${hasDual ? ' split' : ''}">
-          ${hasDual ? `<div id="dual-md" class="dual-md prose">${renderSafeMarkdown(input.pairedLawMd!)}</div>` : ''}
-          <div id="dual-code" class="code-scroll">
-            ${
-              isMd
-                ? `<div class="prose md-pad">${renderSafeMarkdown(f.content)}</div>`
-                : `<table class="code-table"><tbody>${codeRows}</tbody></table>`
-            }
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  return `
-    <div class="wrap-code">
-      <a class="back-link" href="${base}">← ホームへ戻る</a>
-      <div class="page-header">
-        <div class="page-header-top">
-          <h1>憲法・公開コード</h1>
-          <span class="pill num">${input.files.length} ファイル公開中</span>
-        </div>
-        <p class="page-lead">現在稼働している <code>constitution/**</code> および <code>laws/**</code> の全ソースコードをそのまま閲覧できます（<code>host/**</code> は非公開）。</p>
-      </div>
-      <div class="code-layout">
-        <aside class="surface file-tree" aria-label="公開ファイル">${sidebarHtml || '<p class="muted">同期待機中</p>'}</aside>
-        <section>${mainHtml}</section>
-      </div>
-    </div>
-  `;
-}
-
-/**
- * Screen 6: 監査ログ (`/<guildId>/audit`)
- * Dedicated cryptographic SHA-256 chain verification view.
- */
-export function renderAuditView(input: {
-  readonly guildId: string;
-  readonly auditBlocks: readonly AuditRow[];
-}): string {
-  const base = `/${esc(input.guildId)}`;
-  const rowsHtml =
-    input.auditBlocks.length > 0
-      ? input.auditBlocks
-          .map(
-            (b) => `<tr>
-              <td class="mono">#${b.seq}</td>
-              <td><code>${esc(b.event_type)}</code></td>
-              <td class="muted num">${formatJst(b.created_at_ms)}</td>
-              <td class="mono muted">${b.new_commit ? `${esc((b.old_commit || '—').slice(0, 7))} → ${esc(b.new_commit.slice(0, 7))}` : '—'}</td>
-              <td class="mono">${esc(b.entry_hash.slice(0, 16))}…</td>
-            </tr>`,
-          )
-          .join('')
-      : '<tr><td colspan="5" class="muted">監査記録はまだありません。</td></tr>';
-
-  return `
-    <div class="wrap-home">
-      <a class="back-link" href="${base}">← ホームへ戻る</a>
-      <div class="page-header">
-        <h1>監査ログ</h1>
-        <p class="page-lead">憲法・法の変更イベントを SHA-256 ハッシュ連鎖で記録しています。ブラウザ上で直接、改ざんがないか検証できます。</p>
-      </div>
-
-      <div id="verify-banner" class="surface verify-card">
-        <div>
-          <div id="verify-status-text" class="verify-title">ハッシュ連鎖の整合性をブラウザで検証できます</div>
-          <p class="muted mt-xs">Web Crypto API を使い、サーバーに依存せず全ブロックの SHA-256 を再計算します。</p>
-        </div>
-        <button type="button" id="verify-chain-btn" class="btn btn-sm">SHA-256 を検証</button>
-      </div>
-
-      <div class="surface table-wrap mt-md">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Seq</th>
-              <th>イベント</th>
-              <th>日時</th>
-              <th>コミット</th>
-              <th>SHA-256</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      </div>
     </div>
   `;
 }

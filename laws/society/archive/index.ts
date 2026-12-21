@@ -367,10 +367,9 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
   return {
     manifest: {
       domain: 'society/archive',
-      category: 'society',
       title: '公開ログアーカイブ法',
       version: '1.1.0',
-      statuteSummary: '公開メッセージの継続インデックス、欠損補完、削除反映、および全期間層化サンプリング・検索API提供。',
+      summary: '公開メッセージの継続インデックス、欠損補完、削除反映、および全期間層化サンプリング・検索API提供。',
       capabilities: ['discord.read', 'discord.commands', 'discord.send', 'db.archive.read', 'db.archive.write'],
       schedules: [{ id: 'nightly-embed-sweep', intervalMs: 15 * 60_000, timeoutMs: 120_000 }],
       eventTimeoutMs: 10_000,

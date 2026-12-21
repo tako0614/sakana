@@ -118,10 +118,9 @@ export interface LawCommandSpec {
 
 export interface LawModuleManifest {
   readonly domain: string;
-  readonly category: 'organ' | 'society' | 'rule';
   readonly title: string;
   readonly version: string;
-  readonly statuteSummary: string;
+  readonly summary: string;
   readonly capabilities: readonly CapabilityPermission[];
   readonly dependsOn?: readonly string[];
   readonly schedules?: readonly LawScheduleSpec[];

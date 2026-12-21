@@ -23,8 +23,9 @@ import type {
  *   1. `host/**` cannot be altered by AI patches (`forbidden`).
  *   2. `constitution/**` + root manifests require Tier 3 Constitutional Amendment
  *      (strict closure + tests + 24h window + explicit Observer majority `approve > reject`).
- *   3. `laws/rules/**` & public contracts (`api.ts`) require Tier 2 pre-veto window
- *      (Observer majority `reject > approve` vetoes; 0 votes = passes).
+ *   3. Citizen-restricting code (`discord.moderate` / `discord.roles` / `fileViolationCase`),
+ *      Web UI (`worker/**`), and public module contracts (`api.ts`) require Tier 2 pre-veto
+ *      window (Observer majority `reject > approve` vetoes; 0 votes = passes).
  *   4. Other `laws/**` patches enact immediately under Tier 1 with 72h post-veto window
  *      (Observer majority `reject > approve` triggers rollback; 0 votes = stays enacted).
  */
@@ -67,9 +68,13 @@ function runGit(repoDir: string, args: readonly string[]): string {
   }).trim();
 }
 
+const RESTRICTED_DIFF_PATTERN =
+  /^\+(?!\+\+).*(?:\bfileViolationCase\b|['"]discord\.moderate['"]|['"]discord\.roles['"])/m;
+
 export function classifyAmendmentTier(
   changedFiles: readonly string[],
   policy: ConstitutionalPolicy = INITIAL_CONSTITUTION,
+  diffText?: string,
 ): AmendmentTier {
   if (changedFiles.length === 0) return 'ordinary';
 
@@ -90,14 +95,13 @@ export function classifyAmendmentTier(
   }
 
   for (const file of changedFiles) {
-    if (
-      file.startsWith('laws/rules/') ||
-      file.startsWith('worker/') ||
-      file.endsWith('/api.ts') ||
-      file === 'laws/api.ts'
-    ) {
+    if (file.startsWith('worker/') || file.endsWith('/api.ts') || file === 'laws/api.ts') {
       return 'restricted';
     }
+  }
+
+  if (diffText && RESTRICTED_DIFF_PATTERN.test(diffText)) {
+    return 'restricted';
   }
 
   return 'ordinary';
@@ -339,7 +343,14 @@ export function evaluateGateRequest(
     };
   }
 
-  const tier = classifyAmendmentTier(changedFiles, policy);
+  let fullDiffText = '';
+  try {
+    fullDiffText = runGit(request.repoDir, ['diff', '--unified=0', `${request.oldCommit}..${request.newCommit}`]);
+  } catch {
+    fullDiffText = '';
+  }
+
+  const tier = classifyAmendmentTier(changedFiles, policy, fullDiffText);
 
   if (tier === 'forbidden') {
     const forbiddenHits = changedFiles.filter((f) =>

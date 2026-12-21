@@ -167,10 +167,9 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
   return {
     manifest: {
       domain: 'society/community-life',
-      category: 'society',
       title: '社会生活法（XP・歓迎・日常応答）',
       version: '1.0.0',
-      statuteSummary: 'Text/Voice XP、/topランキング、日次通知、新規歓迎、oss!・きもち・よっきゅう応答を定義。',
+      summary: 'Text/Voice XP、/topランキング、日次通知、新規歓迎、oss!・きもち・よっきゅう応答を定義。',
       capabilities: ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
       schedules: [{ id: 'daily-leaderboard-check', intervalMs: 60_000, timeoutMs: 30_000 }],
       eventTimeoutMs: 10_000,

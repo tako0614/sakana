@@ -246,22 +246,25 @@ async function runSecurityAndMinimalConsoleTests() {
     setPhysicsAiRequesterForTests(null);
     console.log('[PASS] 3. Zero-rule Genesis (11 modules) + Attacker C(u) batch quarantine');
 
-    // 4. Vexちゃん Native Law Guide (zero-rule honest response, 2B code allowlist, private case privacy)
-    const rulesInfo = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'rules' }));
-    assert.equal(rulesInfo.ruleCount, 0);
-    assert.match(rulesInfo.note, /まだ制定されていません/);
+    // 4. Vexちゃん Unified Law Guide (code-is-constitution, public allowlist, private case privacy)
+    const lawsInfo = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'laws' }));
+    assert.equal(lawsInfo.modules.length, 11);
+    assert.match(lawsInfo.note, /すべてが laws\/\*\* の実行可能コードモジュール/);
 
     const codeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/charter.ts' }));
     assert.equal(codeOk.tier, 'constitutional');
-    assert.match(codeOk.content, /CHARTER_ARTICLES/);
+    assert.match(codeOk.content, /INITIAL_CONSTITUTION/);
+
+    const webCodeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'worker/src/polity/router.ts' }));
+    assert.equal(webCodeOk.tier, 'restricted');
 
     const codeHostBlocked = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'host/watchdog/ipc.ts' }));
     assert.match(codeHostBlocked.error, /2Bポリシー/);
     assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'src/agent/llm.ts').ok, false);
 
     const casePrivacy = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'cases' }));
-    assert.match(casePrivacy.privacyNotice, /憲法第6条/);
-    console.log('[PASS] 4. Vexちゃん governance tool reads live Constitution/2B Code, reports 0 Genesis rules & blocks host/**');
+    assert.match(casePrivacy.privacyNotice, /非公開保護/);
+    console.log('[PASS] 4. Vexちゃん governance tool reads unified Constitution/Laws/Web code & blocks host/** and src/**');
 
     // 5. Minimal 3-Screen Cloudflare Worker Console (`法` / `改正` / `自分の枠`)
     const d1 = createRealSqliteD1();
@@ -302,7 +305,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/law/1'), env)).status, 404);
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/bills'), env)).status, 404);
 
-    // Screen 1: ホーム (`/<guildId>`) — member-first, strict CSP, zero inline styles, 0 Genesis rules, no internal module dump
+    // Tab 1 (Root): Unified Code Workspace (`/<guildId>`) — strict CSP, zero inline styles, unified constitution/laws/worker tree
     const homeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
     assert.equal(homeRes.status, 200);
     const csp = homeRes.headers.get('content-security-policy') ?? '';
@@ -310,11 +313,11 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(csp.includes('unsafe-inline'), false);
     const homeHtml = await homeRes.text();
     assert.equal(homeHtml.includes('style="'), false, 'HTML must contain zero inline style attributes');
-    assert.match(homeHtml, /まだ制定されていません/);
-    assert.equal(homeHtml.includes('organs/parliament'), false, 'Home must not clutter member view with internal module names');
+    assert.match(homeHtml, /constitution\/charter\.ts/);
+    assert.match(homeHtml, /worker\/src\/polity\//);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
 
-    // Screen 2: 改正 (`/<guildId>/changes`) — dedicated proposals view (separated from whitepaper & audit)
+    // Tab 2: 改正 (`/<guildId>/changes`) — dedicated proposals view
     const changesRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env);
     assert.equal(changesRes.status, 200);
     const changesHtml = await changesRes.text();
@@ -322,20 +325,25 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(changesHtml, /まだ改正案は提出されていません/);
     assert.equal(changesHtml.includes('verify-chain-btn'), false, 'Changes view must not mix in audit verifier');
 
-    // Screen 4: 白書 (`/<guildId>/chronicle`) — dedicated 2-column reading view with TOC
+    // Tab 1 (Chronicle): 白書 (`/<guildId>/chronicle`) inside unified workspace
     const chronicleRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/chronicle`), env);
     assert.equal(chronicleRes.status, 200);
     assert.equal((await chronicleRes.text()).includes('style="'), false);
 
-    // Screen 5: 2B Code Explorer serves constitution/charter.ts & Dual View laws/organs/parliament/index.ts, blocks host/** with 403!
-    const codeCharterRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code/constitution/charter.ts`), env);
+    // Tab 1 (Blob): Unified Code Explorer serves constitution/charter.ts, laws/*, worker/src/polity/*, blocks host/** & worker/.dev.vars with 403!
+    const codeCharterRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/blob/constitution/charter.ts`), env);
     assert.equal(codeCharterRes.status, 200);
-    assert.match(await codeCharterRes.text(), /CHARTER_ARTICLES/);
+    assert.match(await codeCharterRes.text(), /INITIAL_CONSTITUTION/);
 
-    const codeLawRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code/laws/organs/parliament/index.ts`), env);
+    const codeLawRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/blob/laws/organs/parliament/index.ts`), env);
     assert.equal(codeLawRes.status, 200);
-    assert.match(await codeLawRes.text(), /dual-pane split/);
+    assert.match(await codeLawRes.text(), /dual-pane/);
 
+    const codeWebRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/blob/worker/src/polity/router.ts`), env);
+    assert.equal(codeWebRes.status, 200);
+
+    assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/blob/host/watchdog/index.ts`), env)).status, 403);
+    assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/blob/worker/wrangler.jsonc`), env)).status, 403);
     assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code/host/watchdog/index.ts`), env)).status, 403);
 
     // Screen 6: Dedicated Audit Log (`/<guildId>/audit`) + Audit Chain JSON API

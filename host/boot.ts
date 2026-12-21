@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
-import { CHARTER_ARTICLES, INITIAL_CONSTITUTION, renderCharterMarkdown } from '../constitution/charter.js';
+import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime, type MountedSubPolity } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
@@ -150,7 +150,7 @@ export async function syncWebPortalMetadata(options: {
   const activeCommit = options.runtime.host.activeCommit;
   const runtimeStatus = options.runtime.getStatus();
 
-  // 1. Charter & Constitutional Parameters
+  // 1. Executable Constitution Kernel Parameters (pure code, zero prose duplication)
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
@@ -163,15 +163,17 @@ export async function syncWebPortalMetadata(options: {
         ordinaryPostVetoWindowMs: INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs,
         restrictedPreVetoWindowMs: INITIAL_CONSTITUTION.restrictedPreVetoWindowMs,
         constitutionalApprovalWindowMs: INITIAL_CONSTITUTION.constitutionalApprovalWindowMs,
+        circuitBreakerThreshold: INITIAL_CONSTITUTION.circuitBreakerThreshold,
+        circuitBreakerCooldownMs: INITIAL_CONSTITUTION.circuitBreakerCooldownMs,
+        defaultEventTimeoutMs: INITIAL_CONSTITUTION.defaultEventTimeoutMs,
         constitutionalProtectedPaths: INITIAL_CONSTITUTION.constitutionalProtectedPaths,
-        articles: CHARTER_ARTICLES,
-        markdown: renderCharterMarkdown(),
+        forbiddenPatchPrefixes: INITIAL_CONSTITUTION.forbiddenPatchPrefixes,
       },
       updatedAtMs: now,
     })
     .catch(() => {});
 
-  // 2. Active Law Modules, Dependency Graph, Rule Specs & LAW.md Summaries
+  // 2. Unified Active Law Modules
   const manifests = options.runtime.listManifests();
   const trippedSet = new Set(runtimeStatus.trippedDomains.map((t) => t.domain));
   const modulesPayload = manifests.map((m) => {
@@ -179,11 +181,10 @@ export async function syncWebPortalMetadata(options: {
     const lawMd = existsSync(lawMdPath) ? readFileSync(lawMdPath, 'utf8').slice(0, 6000) : '';
     return {
       domain: m.domain,
-      category: m.category,
       title: m.title,
       version: m.version,
       tier: classifyAmendmentTier([`laws/${m.domain}/index.ts`], INITIAL_CONSTITUTION),
-      statuteSummary: m.statuteSummary,
+      summary: m.summary,
       capabilities: m.capabilities,
       dependsOn: m.dependsOn ?? [],
       schedules: (m.schedules ?? []).map((s) => ({ id: s.id, intervalMs: s.intervalMs })),

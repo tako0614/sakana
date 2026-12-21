@@ -233,7 +233,7 @@ async function runTests() {
             path: 'constitution/charter.ts',
             op: 'write',
             content: execFileSync('git', ['show', `${genesisCommit}:constitution/charter.ts`], { cwd: repoDir, encoding: 'utf8' })
-              .replace('1.0.0-genesis', '1.0.1-stealth'),
+              .replace(/CONSTITUTION_VERSION = '[^']+'/, "CONSTITUTION_VERSION = '2.0.1-stealth'"),
           },
         ],
       });
@@ -356,14 +356,14 @@ async function runTests() {
       console.log('[PASS] 4d. Constitutional closure check blocks constitution -> laws import');
     }
 
-    // 4e. Tier 2 restricted rule patch: 0 votes after 24h -> PASSES (可決); majority reject -> REJECTED
+    // 4e. Tier 2 restricted patch (citizen-restricting code calling fileViolationCase): 0 votes after 24h -> PASSES; majority reject -> REJECTED
     {
       const patch = createAndVerifyProposalPatch({
         repoDir,
         baseCommit: genesisCommit,
         proposalId: 'prop-rule-1',
-        commitMessage: 'adjust demo rule burst limit',
-        edits: [{ path: 'laws/rules/demo-rule/index.ts', op: 'write', content: 'export const maxBurst = 7;\n' }],
+        commitMessage: 'add citizen moderation check via court',
+        edits: [{ path: 'laws/society/demo-guard/index.ts', op: 'write', content: 'export function check(court: any) { return court.fileViolationCase({}); }\n' }],
       });
       assert.ok(patch.candidateCommit);
       const noVotePass = runIsolatedConstitutionalGate({
@@ -510,7 +510,7 @@ async function runTests() {
             path: 'constitution/charter.ts',
             op: 'write',
             content: execFileSync('git', ['show', `${genesisCommit}:constitution/charter.ts`], { cwd: repoDir, encoding: 'utf8' })
-              .replace('1.0.0-genesis', '1.1.0-amended'),
+              .replace(/CONSTITUTION_VERSION = '[^']+'/, "CONSTITUTION_VERSION = '2.1.0-amended'"),
           },
         ],
       });
@@ -593,10 +593,9 @@ async function runTests() {
         {
           manifest: {
             domain: 'society/community-life',
-            category: 'society',
             title: 'Buggy Law',
             version: '1.0.0',
-            statuteSummary: 'Throws on events',
+            summary: 'Throws on events',
             capabilities: ['discord.read'],
           },
           onEvent() {
@@ -607,10 +606,9 @@ async function runTests() {
         {
           manifest: {
             domain: 'society/archive',
-            category: 'society',
             title: 'Healthy Law',
             version: '1.0.0',
-            statuteSummary: 'Counts events',
+            summary: 'Counts events',
             capabilities: ['discord.read'],
           },
           onEvent() {
