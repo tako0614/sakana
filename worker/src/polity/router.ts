@@ -24,7 +24,6 @@ import {
   renderChangesView,
   renderChronicleWorkspaceView,
   renderCodeBlobView,
-  renderCodeOverviewView,
   renderContextView,
   renderProposalDetailView,
   type AuditRow,
@@ -655,7 +654,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);
 
-  const [{ kernel, charter, modules, activeProposalCount }, wikiAccess] = await Promise.all([
+  const [{ kernel, activeProposalCount }, wikiAccess] = await Promise.all([
     loadKernelAndLaws(env, guildId),
     accessFor(env, guildId),
   ]);
@@ -676,48 +675,21 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       status,
     );
 
-  // Tab 1 (Root): コード概要 (`/<guildId>`)
-  if (subPath === '/') {
-    const [tree, propRes, myCtxRow] = await Promise.all([
-      loadWorkspaceTree(env, guildId),
-      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 20`)
-        .bind(guildId)
-        .all<ProposalRow>(),
-      session
-        ? env.LAWS.prepare(`SELECT human_text FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`)
-            .bind(guildId, session.uid)
-            .first<{ human_text: string }>()
-        : Promise.resolve(null),
-    ]);
-    return page(
-      'コード',
-      'code',
-      renderCodeOverviewView({
-        guildId,
-        charter,
-        modules,
-        proposals: propRes.results ?? [],
-        tree,
-        session,
-        myContextChars: (myCtxRow?.human_text ?? '').trim().length,
-      }),
-    );
-  }
-
-  // Tab 1 (Blob): 公開コード閲覧 (`/<guildId>/blob/<path>` and `/<guildId>/code/<path>`) — strict allowlist!
-  if (subPath.startsWith('/blob/') || subPath.startsWith('/code/')) {
-    const requestedRaw = decodeURIComponent(subPath.slice(6));
+  // Tab 1: コード (`/<guildId>`, `/<guildId>/blob/<path>`, `/<guildId>/code/<path>`) — straight to live code!
+  if (subPath === '/' || subPath.startsWith('/blob/') || subPath.startsWith('/code/')) {
+    const isRoot = subPath === '/';
+    const requestedRaw = isRoot ? 'constitution/charter.ts' : decodeURIComponent(subPath.slice(6));
     const normalized = normalizeAllowedCodePath(requestedRaw);
     if (!normalized) {
       return page(
         '閲覧制限',
         'code',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code>・<code>laws/**</code>・<code>worker/src/polity/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コード概要へ戻る</a></div></div></div>`,
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code>・<code>laws/**</code>・<code>worker/src/polity/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コードへ戻る</a></div></div></div>`,
         403,
       );
     }
 
-    const [tree, selectedFile] = await Promise.all([
+    const [tree, exactFile] = await Promise.all([
       loadWorkspaceTree(env, guildId),
       env.LAWS.prepare(
         `SELECT path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms
@@ -726,17 +698,26 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         .bind(guildId, normalized)
         .first<CodeFileRow>(),
     ]);
-    if (!selectedFile) {
+    let selectedFile = exactFile;
+    if (isRoot && !selectedFile && tree.files[0]) {
+      selectedFile = await env.LAWS.prepare(
+        `SELECT path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms
+         FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`,
+      )
+        .bind(guildId, tree.files[0].path)
+        .first<CodeFileRow>();
+    }
+    if (!isRoot && !selectedFile) {
       return page(
         '404',
         'code',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">該当ファイルは現在のスナップショットに存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コード概要へ戻る</a></div></div></div>`,
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">該当ファイルは現在のスナップショットに存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コードへ戻る</a></div></div></div>`,
         404,
       );
     }
 
     let pairedLawMd: string | null = null;
-    if (selectedFile.path.startsWith('laws/') && !selectedFile.path.endsWith('.md')) {
+    if (selectedFile && selectedFile.path.startsWith('laws/') && !selectedFile.path.endsWith('.md')) {
       const parts = selectedFile.path.split('/');
       const domain = parts.length >= 3 ? `${parts[1]}/${parts[2]}` : '';
       if (domain) {
@@ -748,7 +729,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     }
 
     return page(
-      selectedFile.path,
+      selectedFile ? selectedFile.path : 'コード',
       'code',
       renderCodeBlobView({ guildId, tree, selectedFile, pairedLawMd }),
     );
