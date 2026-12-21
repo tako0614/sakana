@@ -161,14 +161,26 @@ export function resolveDefaultGuildId(env: PolityEnv): string {
   return '1255359848644608035';
 }
 
+export interface MarkdownHeading {
+  readonly id: string;
+  readonly level: 2 | 3;
+  readonly text: string;
+}
+
 /**
- * XSS-safe Markdown subset renderer (no raw HTML allowed; links strictly `https://` or relative `/`).
+ * XSS-safe Markdown subset renderer that also extracts h2/h3 headings for sticky TOC navigation.
+ * No raw HTML allowed; links strictly `https://` or relative `/`.
  */
-export function renderSafeMarkdown(md: string): string {
+export function renderSafeMarkdownWithToc(md: string): {
+  readonly html: string;
+  readonly headings: readonly MarkdownHeading[];
+} {
   const lines = String(md ?? '').replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
+  const headings: MarkdownHeading[] = [];
   let inCode = false;
   let inList = false;
+  let headingSeq = 0;
 
   const formatInline = (text: string): string => {
     let s = esc(text);
@@ -206,10 +218,21 @@ export function renderSafeMarkdown(md: string): string {
       out.push(`<h4>${formatInline(line.replace(/^###\s+/, ''))}</h4>`);
     } else if (/^##\s+/.test(line)) {
       closeList();
-      out.push(`<h3>${formatInline(line.replace(/^##\s+/, ''))}</h3>`);
+      const rawText = line.replace(/^##\s+/, '').trim();
+      headingSeq += 1;
+      const id = `sec-${headingSeq}`;
+      headings.push({ id, level: 3, text: rawText.replace(/\*\*/g, '').replace(/`/g, '') });
+      out.push(`<h3 id="${id}">${formatInline(rawText)}</h3>`);
     } else if (/^#\s+/.test(line)) {
       closeList();
-      out.push(`<h2>${formatInline(line.replace(/^#\s+/, ''))}</h2>`);
+      const rawText = line.replace(/^#\s+/, '').trim();
+      headingSeq += 1;
+      const id = `sec-${headingSeq}`;
+      headings.push({ id, level: 2, text: rawText.replace(/\*\*/g, '').replace(/`/g, '') });
+      out.push(`<h2 id="${id}">${formatInline(rawText)}</h2>`);
+    } else if (/^>\s?/.test(line)) {
+      closeList();
+      out.push(`<blockquote>${formatInline(line.replace(/^>\s?/, ''))}</blockquote>`);
     } else if (/^\s*[-*]\s+/.test(line)) {
       if (!inList) {
         out.push('<ul>');
@@ -225,7 +248,14 @@ export function renderSafeMarkdown(md: string): string {
   }
   closeList();
   if (inCode) out.push('</code></pre>');
-  return out.join('\n');
+  return { html: out.join('\n'), headings };
+}
+
+/**
+ * XSS-safe Markdown subset renderer (no raw HTML allowed; links strictly `https://` or relative `/`).
+ */
+export function renderSafeMarkdown(md: string): string {
+  return renderSafeMarkdownWithToc(md).html;
 }
 
 export function formatJst(ms: number | null | undefined): string {

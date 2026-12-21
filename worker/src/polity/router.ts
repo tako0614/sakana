@@ -14,10 +14,13 @@ import {
 } from './security.ts';
 import { POLITY_CSS } from './styles.ts';
 import {
+  isProposalActive,
+  renderAuditView,
   renderChangesView,
+  renderChronicleView,
   renderCodeView,
   renderContextView,
-  renderLawsHomeView,
+  renderHomeView,
   renderProposalDetailView,
   type AuditRow,
   type CharterMeta,
@@ -47,10 +50,12 @@ async function loadKernelAndLaws(
   readonly kernel: KernelMeta;
   readonly charter: CharterMeta | null;
   readonly modules: LawModuleMeta[];
+  readonly activeProposalCount: number;
 }> {
-  const [charter, lawsMeta] = await Promise.all([
+  const [charter, lawsMeta, activePropRes] = await Promise.all([
     loadMeta<CharterMeta>(env, guildId, 'charter'),
     loadMeta<{ activeCommit?: string; modules?: LawModuleMeta[] }>(env, guildId, 'laws'),
+    env.LAWS.prepare(`SELECT status FROM polity_proposals WHERE guild_id = ?1`).bind(guildId).all<{ status: string }>(),
   ]);
   const kernel: KernelMeta = {
     activeCommit: charter?.activeCommit ?? lawsMeta?.activeCommit ?? 'genesis',
@@ -59,7 +64,8 @@ async function loadKernelAndLaws(
       ? `${charter.canonicalLawModel.provider}/${charter.canonicalLawModel.model}`
       : 'openai/gpt-6-luna',
   };
-  return { kernel, charter, modules: lawsMeta?.modules ?? [] };
+  const activeProposalCount = (activePropRes.results ?? []).filter((r) => isProposalActive(r.status)).length;
+  return { kernel, charter, modules: lawsMeta?.modules ?? [], activeProposalCount };
 }
 
 async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Promise<Response> {
@@ -271,9 +277,9 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
 export async function handlePolityNativeRequest(request: Request, env: PolityEnv, url: URL): Promise<Response> {
   const isRead = request.method === 'GET' || request.method === 'HEAD';
 
-  // 1. Static CSP-strict assets & minimal favicon
+  // 1. Static CSP-strict assets & crisp minimal favicon
   if (isRead && url.pathname === '/favicon.ico') {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#111315"/><text x="16" y="22" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="18" font-weight="700">S</text></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#111827"/><text x="16" y="22" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="18" font-weight="700">S</text></svg>`;
     return new Response(svg, {
       headers: { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' },
     });
@@ -309,8 +315,6 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const tail = oldPolity[2] || '';
     if (tail === '/proposals') return redirectResponse(`/${gid}/changes`, 302);
     if (tail.startsWith('/proposal/')) return redirectResponse(`/${gid}/changes/${tail.slice(10)}`, 302);
-    if (tail === '/chronicle') return redirectResponse(`/${gid}/changes#chronicle`, 302);
-    if (tail === '/audit') return redirectResponse(`/${gid}/changes#audit`, 302);
     return redirectResponse(`/${gid}${tail}`, 302);
   }
 
@@ -319,13 +323,11 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   const guildId = match[1]!;
   const subPath = (match[2] || '/').replace(/\/+$/, '') || '/';
 
-  // Clean redirects from older multi-tab URLs into the 3-screen structure
+  // Clean redirects for old aliases
   if (isRead) {
-    if (subPath === '/rules') return redirectResponse(`/${guildId}`, 302);
+    if (subPath === '/rules') return redirectResponse(`/${guildId}#rules`, 302);
     if (subPath === '/proposals') return redirectResponse(`/${guildId}/changes`, 302);
     if (subPath.startsWith('/proposal/')) return redirectResponse(`/${guildId}/changes/${subPath.slice(10)}`, 302);
-    if (subPath === '/chronicle') return redirectResponse(`/${guildId}/changes#chronicle`, 302);
-    if (subPath === '/audit') return redirectResponse(`/${guildId}/changes#audit`, 302);
   }
 
   // Public Audit Chain JSON API for client-side Web Crypto SHA-256 verification
@@ -513,7 +515,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);
 
-  const { kernel, charter, modules } = await loadKernelAndLaws(env, guildId);
+  const { kernel, charter, modules, activeProposalCount } = await loadKernelAndLaws(env, guildId);
   const page = (title: string, activeTab: ActiveTab, bodyHtml: string, status = 200) =>
     htmlResponse(
       renderPageShell({
@@ -524,86 +526,48 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         kernel,
         session,
         returnTo: url.pathname + url.search,
+        activeProposalCount,
       }),
       status,
     );
 
-  // Screen 1: 法 (`/<guildId>`)
+  // Screen 1: ホーム (`/<guildId>`)
   if (subPath === '/') {
-    const codeCntRow = await env.LAWS.prepare(`SELECT COUNT(*) AS c FROM polity_code_files WHERE guild_id = ?1`)
-      .bind(guildId)
-      .first<{ c: number }>();
+    const [propRes, myCtxRow] = await Promise.all([
+      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 20`)
+        .bind(guildId)
+        .all<ProposalRow>(),
+      session
+        ? env.LAWS.prepare(`SELECT human_text FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`)
+            .bind(guildId, session.uid)
+            .first<{ human_text: string }>()
+        : Promise.resolve(null),
+    ]);
     return page(
-      '法',
-      'laws',
-      renderLawsHomeView({
+      'ホーム',
+      'home',
+      renderHomeView({
         guildId,
         charter,
         modules,
-        codeFileCount: Number(codeCntRow?.c ?? 0),
+        proposals: propRes.results ?? [],
+        session,
+        myContextChars: (myCtxRow?.human_text ?? '').trim().length,
       }),
     );
   }
 
-  // Screen 1b: 公開コード (`/<guildId>/code` or `/<guildId>/code/<path>`) — 2B strictly enforced!
-  if (subPath === '/code' || subPath.startsWith('/code/')) {
-    const requestedRaw = subPath.startsWith('/code/') ? decodeURIComponent(subPath.slice(6)) : '';
-    if (requestedRaw && !normalizeAllowedCodePath(requestedRaw)) {
-      return page(
-        '閲覧制限',
-        'laws',
-        `<div class="col"><div class="page-head"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code> および <code>laws/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p></div><a class="btn btn-secondary" href="/${guildId}/code">公開コードへ戻る</a></div>`,
-        403,
-      );
-    }
-
-    const { results: allFiles } = await env.LAWS.prepare(
-      `SELECT path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms
-       FROM polity_code_files WHERE guild_id = ?1 ORDER BY path ASC`,
-    )
-      .bind(guildId)
-      .all<CodeFileRow>();
-    const files = allFiles ?? [];
-    const targetPath = requestedRaw ? normalizeAllowedCodePath(requestedRaw) : 'constitution/charter.ts';
-    const selectedFile = files.find((f) => f.path === targetPath) ?? (requestedRaw ? null : files[0] ?? null);
-    if (requestedRaw && !selectedFile) {
-      return page('404', 'laws', `<div class="col"><div class="page-head"><h1>404</h1><p class="page-lead">該当のファイルは現在のスナップショットに存在しません。</p></div></div>`, 404);
-    }
-
-    let pairedLawMd: string | null = null;
-    if (selectedFile?.path.startsWith('laws/')) {
-      const parts = selectedFile.path.split('/');
-      const domain = parts.length >= 3 ? `${parts[1]}/${parts[2]}` : '';
-      const mdFile = files.find((f) => f.path === `laws/${domain}/LAW.md`);
-      pairedLawMd = mdFile?.content ?? null;
-    }
-
-    return page(
-      selectedFile ? selectedFile.path : '公開コード',
-      'laws',
-      renderCodeView({ guildId, files, selectedFile, pairedLawMd }),
-    );
-  }
-
-  // Screen 2: 改正 (`/<guildId>/changes`)
+  // Screen 2: 改正一覧 (`/<guildId>/changes`)
   if (subPath === '/changes') {
-    const [propRes, docRes, auditRes] = await Promise.all([
-      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 40`)
-        .bind(guildId)
-        .all<ProposalRow>(),
-      env.LAWS.prepare(`SELECT doc_key, kind, title, content_md, version, updated_at_ms FROM polity_chronicles WHERE guild_id = ?1 ORDER BY updated_at_ms DESC LIMIT 30`)
-        .bind(guildId)
-        .all<ChronicleRow>(),
-      env.LAWS.prepare(`SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash FROM polity_audit_chain ORDER BY seq DESC LIMIT 25`).all<AuditRow>(),
-    ]);
+    const propRes = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
+      .bind(guildId)
+      .all<ProposalRow>();
     return page(
       '改正',
       'changes',
       renderChangesView({
         guildId,
         proposals: propRes.results ?? [],
-        docs: docRes.results ?? [],
-        auditBlocks: auditRes.results ?? [],
       }),
     );
   }
@@ -616,7 +580,12 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       .bind(guildId, proposalId)
       .first<ProposalRow>();
     if (!proposal) {
-      return page('404', 'changes', '<div class="col"><div class="page-head"><h1>404</h1><p class="page-lead">指定された改正案は存在しません。</p></div></div>', 404);
+      return page(
+        '404',
+        'changes',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された改正案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/changes">改正一覧に戻る</a></div></div></div>`,
+        404,
+      );
     }
     const [obsMeta, myEval] = await Promise.all([
       loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
@@ -669,5 +638,101 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     );
   }
 
-  return page('404', 'laws', '<div class="col"><div class="page-head"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p></div></div>', 404);
+  // Screen 4: 白書 (`/<guildId>/chronicle` or `/<guildId>/chronicle/<docKey>`)
+  if (subPath === '/chronicle' || subPath.startsWith('/chronicle/')) {
+    const requestedKey = subPath.startsWith('/chronicle/') ? decodeURIComponent(subPath.slice(11)) : '';
+    const docRes = await env.LAWS.prepare(
+      `SELECT doc_key, kind, title, content_md, version, updated_at_ms
+       FROM polity_chronicles WHERE guild_id = ?1 ORDER BY CASE WHEN kind = 'whitepaper' THEN 0 ELSE 1 END, updated_at_ms DESC LIMIT 40`,
+    )
+      .bind(guildId)
+      .all<ChronicleRow>();
+    const docs = docRes.results ?? [];
+    const selectedDoc = requestedKey
+      ? docs.find((d) => d.doc_key === requestedKey) ?? null
+      : docs.find((d) => d.kind === 'whitepaper') ?? docs[0] ?? null;
+
+    if (requestedKey && !selectedDoc) {
+      return page(
+        '404',
+        'chronicle',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された白書・資料は見つかりませんでした。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/chronicle">白書トップへ戻る</a></div></div></div>`,
+        404,
+      );
+    }
+
+    return page(
+      selectedDoc ? selectedDoc.title : '白書',
+      'chronicle',
+      renderChronicleView({ guildId, docs, selectedDoc }),
+    );
+  }
+
+  // Screen 5: 公開コード (`/<guildId>/code` or `/<guildId>/code/<path>`) — strict 2B enforced!
+  if (subPath === '/code' || subPath.startsWith('/code/')) {
+    const requestedRaw = subPath.startsWith('/code/') ? decodeURIComponent(subPath.slice(6)) : '';
+    if (requestedRaw && !normalizeAllowedCodePath(requestedRaw)) {
+      return page(
+        '閲覧制限',
+        'transparency',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code> および <code>laws/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/code">公開コードへ戻る</a></div></div></div>`,
+        403,
+      );
+    }
+
+    const { results: allFiles } = await env.LAWS.prepare(
+      `SELECT path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms
+       FROM polity_code_files WHERE guild_id = ?1 ORDER BY path ASC`,
+    )
+      .bind(guildId)
+      .all<CodeFileRow>();
+    const files = allFiles ?? [];
+    const targetPath = requestedRaw ? normalizeAllowedCodePath(requestedRaw) : 'constitution/charter.ts';
+    const selectedFile = files.find((f) => f.path === targetPath) ?? (requestedRaw ? null : files[0] ?? null);
+    if (requestedRaw && !selectedFile) {
+      return page(
+        '404',
+        'transparency',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">該当のファイルは現在のスナップショットに存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/code">公開コードへ戻る</a></div></div></div>`,
+        404,
+      );
+    }
+
+    let pairedLawMd: string | null = null;
+    if (selectedFile?.path.startsWith('laws/')) {
+      const parts = selectedFile.path.split('/');
+      const domain = parts.length >= 3 ? `${parts[1]}/${parts[2]}` : '';
+      const mdFile = files.find((f) => f.path === `laws/${domain}/LAW.md`);
+      pairedLawMd = mdFile?.content ?? null;
+    }
+
+    return page(
+      selectedFile ? selectedFile.path : '憲法・公開コード',
+      'transparency',
+      renderCodeView({ guildId, files, selectedFile, pairedLawMd }),
+    );
+  }
+
+  // Screen 6: 監査ログ (`/<guildId>/audit`)
+  if (subPath === '/audit') {
+    const auditRes = await env.LAWS.prepare(
+      `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
+       FROM polity_audit_chain ORDER BY seq DESC LIMIT 60`,
+    ).all<AuditRow>();
+    return page(
+      '監査ログ',
+      'transparency',
+      renderAuditView({
+        guildId,
+        auditBlocks: auditRes.results ?? [],
+      }),
+    );
+  }
+
+  return page(
+    '404',
+    'home',
+    `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">ホームへ戻る</a></div></div></div>`,
+    404,
+  );
 }

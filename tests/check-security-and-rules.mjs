@@ -296,7 +296,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/law/1'), env)).status, 404);
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/bills'), env)).status, 404);
 
-    // Screen 1: 法 (`/<guildId>`) — strict CSP, zero inline styles, clean 3-tab nav, 0 Genesis rules notice
+    // Screen 1: ホーム (`/<guildId>`) — member-first, strict CSP, zero inline styles, 0 Genesis rules, no internal module dump
     const homeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
     assert.equal(homeRes.status, 200);
     const csp = homeRes.headers.get('content-security-policy') ?? '';
@@ -305,9 +305,23 @@ async function runSecurityAndMinimalConsoleTests() {
     const homeHtml = await homeRes.text();
     assert.equal(homeHtml.includes('style="'), false, 'HTML must contain zero inline style attributes');
     assert.match(homeHtml, /まだ制定されていません/);
-    assert.match(homeHtml, /\/assets\/polity\.css/);
+    assert.equal(homeHtml.includes('organs/parliament'), false, 'Home must not clutter member view with internal module names');
+    assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
 
-    // Screen 1b: 2B Code Explorer serves constitution/charter.ts & Dual View laws/organs/parliament/index.ts, blocks host/** with 403!
+    // Screen 2: 改正 (`/<guildId>/changes`) — dedicated proposals view (separated from whitepaper & audit)
+    const changesRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env);
+    assert.equal(changesRes.status, 200);
+    const changesHtml = await changesRes.text();
+    assert.equal(changesHtml.includes('style="'), false);
+    assert.match(changesHtml, /まだ改正案は提出されていません/);
+    assert.equal(changesHtml.includes('verify-chain-btn'), false, 'Changes view must not mix in audit verifier');
+
+    // Screen 4: 白書 (`/<guildId>/chronicle`) — dedicated 2-column reading view with TOC
+    const chronicleRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/chronicle`), env);
+    assert.equal(chronicleRes.status, 200);
+    assert.equal((await chronicleRes.text()).includes('style="'), false);
+
+    // Screen 5: 2B Code Explorer serves constitution/charter.ts & Dual View laws/organs/parliament/index.ts, blocks host/** with 403!
     const codeCharterRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code/constitution/charter.ts`), env);
     assert.equal(codeCharterRes.status, 200);
     assert.match(await codeCharterRes.text(), /CHARTER_ARTICLES/);
@@ -318,11 +332,12 @@ async function runSecurityAndMinimalConsoleTests() {
 
     assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code/host/watchdog/index.ts`), env)).status, 403);
 
-    // Screen 2: 改正 (`/<guildId>/changes`) + Audit Chain JSON API
-    const changesRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env);
-    assert.equal(changesRes.status, 200);
-    const changesHtml = await changesRes.text();
-    assert.match(changesHtml, /監査ハッシュ連鎖/);
+    // Screen 6: Dedicated Audit Log (`/<guildId>/audit`) + Audit Chain JSON API
+    const auditRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/audit`), env);
+    assert.equal(auditRes.status, 200);
+    const auditHtml = await auditRes.text();
+    assert.equal(auditHtml.includes('style="'), false);
+    assert.match(auditHtml, /SHA-256 を検証/);
     const auditJson = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/audit-chain`), env)).json();
     assert.ok(auditJson.blocks.length >= 1);
 
