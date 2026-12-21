@@ -184,7 +184,7 @@ export function renderDashboardView(input: {
       const r = m.ruleSpec!;
       return `<li>
         <div class="row-top">
-          <a class="row-title" href="${base}/rules#${esc(r.ruleCode)}"><span class="mono" style="margin-right:8px;color:var(--muted)">${esc(r.ruleCode)}</span>${esc(r.title)}</a>
+          <a class="row-title" href="${base}/rules#${esc(r.ruleCode)}"><span class="rule-code-prefix">${esc(r.ruleCode)}</span>${esc(r.title)}</a>
           <span class="tag tag-${esc(r.severity)}">${esc(r.severity)}</span>
         </div>
         <div class="row-desc">${esc(r.summary)}</div>
@@ -212,7 +212,7 @@ export function renderDashboardView(input: {
               <div class="row-top">
                 <div>
                   ${tierTag(p.tier)}
-                  <a class="row-title" href="${base}/proposal/${esc(p.proposal_id)}" style="margin-left:6px">${esc(p.title)}</a>
+                  <a class="row-title ml-sm" href="${base}/proposal/${esc(p.proposal_id)}">${esc(p.title)}</a>
                 </div>
                 <span class="muted">${esc(p.status)} · ${formatJst(p.created_at_ms)}</span>
               </div>
@@ -228,7 +228,7 @@ export function renderDashboardView(input: {
           .map(
             (s) => `<li>
               <div class="row-top">
-                <span class="row-title">${esc(s.title)} <code style="margin-left:6px">${esc(s.subPolityId)}</code></span>
+                <span class="row-title">${esc(s.title)} <code class="ml-sm">${esc(s.subPolityId)}</code></span>
                 <span class="tag">${esc(s.status)}</span>
               </div>
               <div class="row-meta"><span>対象チャンネル ${s.scopeChannelIds.length}件</span><span>権限 ${esc(s.grantedCapabilities.join(', '))}</span></div>
@@ -255,7 +255,7 @@ export function renderDashboardView(input: {
       <div class="page-head">
         <div class="page-head-row">
           <h1>Sakana</h1>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div class="head-actions">
             <a class="btn btn-sm" href="${base}/context">自分のコンテキストを編集</a>
             <a class="btn btn-secondary btn-sm" href="${base}/code">コードを読む</a>
           </div>
@@ -351,7 +351,7 @@ export function renderRulesView(input: {
       return `<article id="${esc(r.ruleCode)}" class="rule-item">
         <div class="rule-head">
           <h2>
-            <span class="mono" style="color:var(--muted);font-size:14px">${esc(r.ruleCode)}</span>
+            <span class="rule-code-lg">${esc(r.ruleCode)}</span>
             <span>${esc(r.title)}</span>
             <span class="tag tag-${esc(r.severity)}">${esc(r.severity)}</span>
           </h2>
@@ -387,7 +387,7 @@ export function renderRulesView(input: {
         <p class="page-lead">実稼働コード（<code>laws/rules/*</code>）から直接生成されています。ルールの変更には Tier 2（24時間の Observer 事前拒否窓）が必要です。違反通知と弁明は憲法第6条によりすべて非公開DMで行われます。</p>
       </div>
       ${itemsHtml || '<p class="muted">ルールモジュールの同期待機中です。</p>'}
-      <p class="muted" style="margin-top:28px">個別の境界や運用の疑問は、Discord で <code>@Vexちゃん</code> に尋ねるか <code>/rules</code> を実行してください。</p>
+      <p class="muted mt-lg">個別の境界や運用の疑問は、Discord で <code>@Vexちゃん</code> に尋ねるか <code>/rules</code> を実行してください。</p>
     </div>
   `;
 }
@@ -436,7 +436,7 @@ export function renderCodeExplorerView(input: {
     const metaBanner = input.moduleMeta
       ? `<div class="module-summary-bar">
           <div class="row-top">
-            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+            <div class="inline-group">
               <strong>${esc(input.moduleMeta.title)}</strong>
               <code>${esc(input.moduleMeta.domain)}</code>
               <span class="muted">v${esc(input.moduleMeta.version)}</span>
@@ -473,9 +473,9 @@ export function renderCodeExplorerView(input: {
       ${metaBanner}
       <div class="code-shell">
         <div class="code-toolbar">
-          <div class="mono" style="font-size:12.5px">
+          <div class="mono">
             ${esc(f.path)}
-            <span class="muted" style="margin-left:10px">${lines.length}行 · ${(f.size_bytes / 1024).toFixed(1)} KB · ${esc(f.sha256.slice(0, 10))}</span>
+            <span class="muted ml-md">${lines.length}行 · ${(f.size_bytes / 1024).toFixed(1)} KB · ${esc(f.sha256.slice(0, 10))}</span>
           </div>
           ${dualTabsHtml}
         </div>
@@ -484,7 +484,7 @@ export function renderCodeExplorerView(input: {
           <div id="dual-code" class="code-scroll">
             ${
               isMd
-                ? `<div class="prose" style="padding:18px 22px;background:var(--bg)">${renderSafeMarkdown(f.content)}</div>`
+                ? `<div class="prose md-pad">${renderSafeMarkdown(f.content)}</div>`
                 : `<table class="code-table"><tbody>${codeRows}</tbody></table>`
             }
           </div>
@@ -518,7 +518,7 @@ export function renderProposalsListView(input: { readonly guildId: string; reado
               <div class="row-top">
                 <div>
                   ${tierTag(p.tier)}
-                  <a class="row-title" href="${base}/proposal/${esc(p.proposal_id)}" style="margin-left:6px">${esc(p.title)}</a>
+                  <a class="row-title ml-sm" href="${base}/proposal/${esc(p.proposal_id)}">${esc(p.title)}</a>
                 </div>
                 <span class="muted">${esc(p.status)} · ${formatJst(p.created_at_ms)}</span>
               </div>
@@ -581,14 +581,14 @@ export function renderProposalDetailView(input: {
             : '<p class="muted">この改正案に対する個別評価はまだ記録されていません。</p>'
         }
         <form method="POST" action="${base}/proposal/${esc(p.proposal_id)}/override" class="form-row">
-          <select name="score" style="max-width:220px">
+          <select name="score" class="select-score">
             <option value="2">+2 強く賛成</option>
             <option value="1">+1 賛成寄り</option>
             <option value="0" selected>0 中立</option>
             <option value="-1">-1 反対寄り</option>
             <option value="-2">-2 強い反対・不利益</option>
           </select>
-          <input type="text" name="reason" placeholder="理由（任意・300字以内）" maxlength="300" style="flex:1;min-width:200px">
+          <input type="text" name="reason" class="input-reason" placeholder="理由（任意・300字以内）" maxlength="300">
           <button type="submit" class="btn">スコアを上書き</button>
         </form>
       </section>`
@@ -611,7 +611,7 @@ export function renderProposalDetailView(input: {
     <div class="page-head">
       <div class="page-head-row">
         <div>
-          <div style="margin-bottom:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <div class="inline-group mb-sm">
             ${tierTag(p.tier)} <span class="tag">${esc(p.status)}</span> <code class="muted">${esc(p.proposal_id)}</code>
           </div>
           <h1>${esc(p.title)}</h1>
@@ -632,17 +632,17 @@ export function renderProposalDetailView(input: {
       <div>
         <div class="section-head"><h2>市民コンテキスト集計</h2></div>
         <div class="muted">平均 ${score.meanScore ?? '—'} · 対象 ${score.totalActiveCitizens ?? 0}枠（賛成 ${score.supportCount ?? 0} / 中立 ${score.neutralCount ?? 0} / 反対 ${score.opposeCount ?? 0} / 深刻不利益 ${score.severeHarmCount ?? 0}）</div>
-        <div class="score-bar">
-          <div class="score-pos" style="width:${posPct}%"></div>
-          <div class="score-neu" style="width:${neuPct}%"></div>
-          <div class="score-neg" style="width:${negPct}%"></div>
-        </div>
-        <div class="muted" style="margin-top:10px">変更ファイル: ${files.map((f) => `<a href="${base}/code/${esc(f)}"><code>${esc(f)}</code></a>`).join(' ') || '—'}</div>
+        <svg class="score-svg" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="賛否分布">
+          <rect class="score-svg-pos" x="0" y="0" width="${posPct}" height="6" />
+          <rect class="score-svg-neu" x="${posPct}" y="0" width="${neuPct}" height="6" />
+          <rect class="score-svg-neg" x="${posPct + neuPct}" y="0" width="${negPct}" height="6" />
+        </svg>
+        <div class="muted mt-sm">変更ファイル: ${files.map((f) => `<a href="${base}/code/${esc(f)}"><code>${esc(f)}</code></a>`).join(' ') || '—'}</div>
       </div>
       <div>
         <div class="section-head"><h2>審査所見</h2></div>
-        <p style="font-size:13.5px;color:var(--ink-2)">${esc(p.court_notes || '審査待機中')}</p>
-        ${p.test_summary ? `<div class="muted mono" style="margin-top:6px;word-break:break-word">${esc(p.test_summary.slice(0, 220))}</div>` : ''}
+        <p class="prose-body-sm">${esc(p.court_notes || '審査待機中')}</p>
+        ${p.test_summary ? `<div class="muted mono mt-sm break-word">${esc(p.test_summary.slice(0, 220))}</div>` : ''}
       </div>
     </div>
 
@@ -677,7 +677,7 @@ export function renderContextConsoleView(input: {
           <p class="page-lead">すべてのメンバーが等しく最大 2,000 文字の枠を持ち、サーバーの方向性を直接記述できます。未記載や削除済みの余白は賛成とみなさず未知のまま残ります。</p>
         </div>
         <p class="muted">現在の登録状況（匿名）: 本人記述 ${ctxStats.humanCount}件 · 補助下書き ${ctxStats.autoDraftCount}件 · 削除済 ${ctxStats.deletedUnknownCount}件</p>
-        <div style="margin-top:18px">
+        <div class="mt-md">
           <a class="btn" href="${esc(loginUrl)}">Discordでログインして編集する</a>
         </div>
       </div>
@@ -694,7 +694,7 @@ export function renderContextConsoleView(input: {
           .map(
             (e) => `<tr>
               <td><a href="${base}/proposal/${esc(e.proposal_id)}">${esc(e.proposal_title || e.proposal_id)}</a></td>
-              <td class="mono">${e.score > 0 ? '+' : ''}${e.score} <span class="tag" style="margin-left:4px">${e.overridden_by_human ? '本人上書き' : 'AI'}</span></td>
+              <td class="mono">${e.score > 0 ? '+' : ''}${e.score} <span class="tag ml-sm">${e.overridden_by_human ? '本人上書き' : 'AI'}</span></td>
               <td>${esc(e.reason)}</td>
             </tr>`,
           )
@@ -711,8 +711,8 @@ export function renderContextConsoleView(input: {
       ${input.saved ? '<div class="note-strip ok">保存しました。HMAC署名付きで本体へ同期されます。</div>' : ''}
 
       <form method="POST" action="${base}/context">
-        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
-          <label for="citizen-context-input" style="font-size:13.5px;font-weight:500">サーバーに望む方向性・価値観・避けたい制約</label>
+        <div class="label-row">
+          <label for="citizen-context-input" class="field-label">サーバーに望む方向性・価値観・避けたい制約</label>
           <span id="citizen-context-counter" class="muted mono">0 / ${maxChars}</span>
         </div>
         <textarea id="citizen-context-input" name="humanText" rows="10" maxlength="${maxChars}" placeholder="例：雑談や技術相談の自由さを保ってほしい。詐欺や連投荒らしだけ止め、細かい制約は最小限にしたい。">${esc(humanText)}</textarea>
@@ -731,7 +731,7 @@ export function renderContextConsoleView(input: {
                 <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm">入力欄へコピー</button>
               </div>
               <p class="muted">直近の公開発言から自動生成された参考下書きです。上の欄を保存または削除すると即座に置き換わります。</p>
-              <pre id="auto-draft-raw" class="md-code" style="white-space:pre-wrap;margin-top:8px">${esc(autoDraft)}</pre>
+              <pre id="auto-draft-raw" class="md-code pre-wrap">${esc(autoDraft)}</pre>
             </section>`
           : ''
       }
@@ -762,7 +762,7 @@ export function renderChronicleView(input: { readonly guildId: string; readonly 
           ? `<ul class="row-list">${items
               .map(
                 (d) => `<li>
-                  <div class="row-top" style="margin-bottom:6px">
+                  <div class="row-top mb-xs">
                     <span class="row-title">${esc(d.title)}</span>
                     <span class="muted">v${d.version} · ${formatJst(d.updated_at_ms)}</span>
                   </div>

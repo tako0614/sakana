@@ -281,7 +281,13 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
 }
 
 export async function handlePolityNativeRequest(request: Request, env: PolityEnv, url: URL): Promise<Response> {
-  // 1. Static CSP-strict assets
+  // 1. Static CSP-strict assets & minimal monochrome favicon
+  if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/favicon.ico') {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#111315"/><text x="16" y="22" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="18" font-weight="700">S</text></svg>`;
+    return new Response(svg, {
+      headers: { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' },
+    });
+  }
   if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname === '/assets/polity.css') {
     return new Response(POLITY_CSS, {
       headers: { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' },
@@ -614,7 +620,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       env.LAWS.prepare(`SELECT COUNT(*) AS c FROM polity_audit_chain`).first<{ c: number }>(),
     ]);
     return page(
-      '国家概要',
+      '概要',
       'overview',
       renderDashboardView({
         guildId,

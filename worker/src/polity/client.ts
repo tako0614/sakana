@@ -65,8 +65,7 @@ export const POLITY_CLIENT_JS = `(() => {
     searchResults.textContent = '';
     if (!hits || hits.length === 0) {
       const empty = document.createElement('div');
-      empty.className = 'muted';
-      empty.style.padding = '12px 10px';
+      empty.className = 'muted modal-hint';
       empty.textContent = '一致する項目はありません。';
       searchResults.appendChild(empty);
       return;

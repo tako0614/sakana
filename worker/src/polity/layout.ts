@@ -55,6 +55,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <link rel="stylesheet" href="/assets/polity.css">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
@@ -88,7 +89,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     <div class="modal-box">
       <input id="search-input" class="modal-input" type="text" placeholder="憲法・ルール・コード・改正・歴史を検索 (Escで閉じる)" autocomplete="off">
       <div id="search-results" class="modal-results">
-        <div class="muted" style="padding:12px 10px">語句を入力すると現行の憲法・ルール・コード・改正・歴史を横断検索します。</div>
+        <div class="muted modal-hint">語句を入力すると現行の憲法・ルール・コード・改正・歴史を横断検索します。</div>
       </div>
     </div>
   </div>
