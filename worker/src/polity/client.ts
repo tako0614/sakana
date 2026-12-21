@@ -1,10 +1,10 @@
 /**
- * Minimal, zero-dependency, CSP-strict client-side script served at `/assets/polity.js`.
+ * Minimal CSP-strict client script served at `/assets/polity.js`.
+ * Theme toggle, safe TS syntax highlighting, Dual View toggle, char counter, SHA-256 audit verifier.
  */
 export const POLITY_CLIENT_JS = `(() => {
   'use strict';
 
-  // 1. Quiet Light / Dark theme toggle
   const root = document.documentElement;
   const savedTheme = localStorage.getItem('polity-theme');
   const systemDark = () => Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -17,9 +17,7 @@ export const POLITY_CLIENT_JS = `(() => {
   };
   const themeBtn = document.getElementById('theme-toggle');
   if (themeBtn) {
-    const syncLabel = () => {
-      themeBtn.textContent = isDarkNow() ? 'Light' : 'Dark';
-    };
+    const syncLabel = () => { themeBtn.textContent = isDarkNow() ? 'Light' : 'Dark'; };
     syncLabel();
     themeBtn.addEventListener('click', () => {
       const next = isDarkNow() ? 'light' : 'dark';
@@ -29,91 +27,7 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // 2. Cmd+K / '/' Search Modal
-  const modal = document.getElementById('search-modal');
-  const openSearchBtn = document.getElementById('open-search');
-  const searchInput = document.getElementById('search-input');
-  const searchResults = document.getElementById('search-results');
-  const guildId = document.body.getAttribute('data-guild-id') || '';
-  let searchTimer = null;
-
-  const closeModal = () => modal && modal.classList.remove('open');
-  const openModal = () => {
-    if (!modal) return;
-    modal.classList.add('open');
-    if (searchInput) {
-      searchInput.focus();
-      searchInput.select();
-    }
-  };
-  if (openSearchBtn) openSearchBtn.addEventListener('click', openModal);
-  if (modal) modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
-  document.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      openModal();
-    } else if (e.key === '/' && document.activeElement && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {
-      e.preventDefault();
-      openModal();
-    } else if (e.key === 'Escape') {
-      closeModal();
-    }
-  });
-
-  const renderSearchHits = (hits) => {
-    if (!searchResults) return;
-    searchResults.textContent = '';
-    if (!hits || hits.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'muted modal-hint';
-      empty.textContent = '一致する項目はありません。';
-      searchResults.appendChild(empty);
-      return;
-    }
-    for (const hit of hits) {
-      const a = document.createElement('a');
-      a.className = 'search-hit';
-      a.href = hit.url;
-      const t = document.createElement('div');
-      t.className = 'search-hit-title';
-      const tag = document.createElement('span');
-      tag.className = 'tag';
-      tag.textContent = hit.kind;
-      const titleSpan = document.createElement('span');
-      titleSpan.textContent = hit.title;
-      t.appendChild(tag);
-      t.appendChild(titleSpan);
-      const sn = document.createElement('div');
-      sn.className = 'search-hit-snip';
-      sn.textContent = hit.snippet || '';
-      a.appendChild(t);
-      a.appendChild(sn);
-      searchResults.appendChild(a);
-    }
-  };
-
-  if (searchInput && guildId) {
-    searchInput.addEventListener('input', () => {
-      clearTimeout(searchTimer);
-      const q = searchInput.value.trim();
-      if (!q) {
-        if (searchResults) searchResults.textContent = '';
-        return;
-      }
-      searchTimer = setTimeout(async () => {
-        try {
-          const res = await fetch('/' + encodeURIComponent(guildId) + '/api/search?q=' + encodeURIComponent(q));
-          if (!res.ok) return;
-          const data = await res.json();
-          renderSearchHits(data.hits || []);
-        } catch {
-          // ignore
-        }
-      }, 150);
-    });
-  }
-
-  // 3. Safe DOM-based TypeScript Syntax Highlighter
+  // Safe DOM TypeScript syntax highlighting
   const KEYWORDS = new Set([
     'import', 'export', 'from', 'const', 'let', 'var', 'function', 'async', 'await',
     'return', 'if', 'else', 'for', 'of', 'in', 'while', 'switch', 'case', 'break',
@@ -130,9 +44,7 @@ export const POLITY_CLIENT_JS = `(() => {
     TOKEN_RE.lastIndex = 0;
     let m;
     while ((m = TOKEN_RE.exec(raw)) !== null) {
-      if (m.index > lastIdx) {
-        cell.appendChild(document.createTextNode(raw.slice(lastIdx, m.index)));
-      }
+      if (m.index > lastIdx) cell.appendChild(document.createTextNode(raw.slice(lastIdx, m.index)));
       const tok = m[0];
       const span = document.createElement('span');
       if (tok.startsWith('//')) span.className = 'tok-com';
@@ -144,12 +56,10 @@ export const POLITY_CLIENT_JS = `(() => {
       cell.appendChild(span);
       lastIdx = m.index + tok.length;
     }
-    if (lastIdx < raw.length) {
-      cell.appendChild(document.createTextNode(raw.slice(lastIdx)));
-    }
+    if (lastIdx < raw.length) cell.appendChild(document.createTextNode(raw.slice(lastIdx)));
   });
 
-  // 4. Dual View Switcher
+  // Dual View toggle
   const dualPane = document.getElementById('dual-pane');
   const dualMd = document.getElementById('dual-md');
   const dualCode = document.getElementById('dual-code');
@@ -174,14 +84,12 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   });
 
-  // 5. Context C(u) Counter & Adopt Auto-Draft
+  // Context C(u) char counter & auto-draft copy
   const ctxTextarea = document.getElementById('citizen-context-input');
   const ctxCounter = document.getElementById('citizen-context-counter');
   if (ctxTextarea && ctxCounter) {
     const maxLen = Number(ctxTextarea.getAttribute('maxlength') || 2000);
-    const updateCount = () => {
-      ctxCounter.textContent = ctxTextarea.value.length + ' / ' + maxLen;
-    };
+    const updateCount = () => { ctxCounter.textContent = ctxTextarea.value.length + ' / ' + maxLen; };
     updateCount();
     ctxTextarea.addEventListener('input', updateCount);
   }
@@ -195,7 +103,8 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // 6. Client-Side Web Crypto SHA-256 Audit Chain Verifier
+  // Client-side Web Crypto SHA-256 Audit Chain Verifier
+  const guildId = document.body.getAttribute('data-guild-id') || '';
   const verifyBtn = document.getElementById('verify-chain-btn');
   const verifyBanner = document.getElementById('verify-banner');
   const verifyStatusText = document.getElementById('verify-status-text');
@@ -206,61 +115,53 @@ export const POLITY_CLIENT_JS = `(() => {
     const keys = Object.keys(value).sort();
     return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
   };
-
   const sha256Hex = async (text) => {
     const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   };
 
-  const runClientVerify = async () => {
-    if (!guildId || !verifyStatusText || !verifyBanner) return;
-    verifyStatusText.textContent = 'SHA-256 を検証中...';
-    verifyBanner.className = 'verify-bar';
-    try {
-      const res = await fetch('/' + encodeURIComponent(guildId) + '/api/audit-chain');
-      const data = await res.json();
-      const blocks = data.blocks || [];
-      if (blocks.length === 0) {
-        verifyBanner.className = 'verify-bar ok';
-        verifyStatusText.textContent = '監査チェーンは空です（異常なし）。';
-        return;
-      }
-      const GENESIS = '0'.repeat(64);
-      let expectedPrev = blocks[0].seq === 1 ? GENESIS : blocks[0].prevHash;
-      let brokenAt = null;
-      for (const b of blocks) {
-        if (b.prevHash !== expectedPrev) {
-          brokenAt = { seq: b.seq, reason: 'prevHash 不一致' };
-          break;
+  if (verifyBtn && verifyBanner && verifyStatusText && guildId) {
+    verifyBtn.addEventListener('click', async () => {
+      verifyStatusText.textContent = 'SHA-256 を検証中...';
+      verifyBanner.className = 'verify-row';
+      try {
+        const res = await fetch('/' + encodeURIComponent(guildId) + '/api/audit-chain');
+        const data = await res.json();
+        const blocks = data.blocks || [];
+        if (blocks.length === 0) {
+          verifyBanner.className = 'verify-row ok';
+          verifyStatusText.textContent = '監査チェーンは空です（異常なし）。';
+          return;
         }
-        const preimage = canonicalJson({
-          createdAtMs: b.createdAtMs,
-          eventType: b.eventType,
-          guildId: b.guildId ?? null,
-          oldCommit: b.oldCommit ?? null,
-          newCommit: b.newCommit ?? null,
-          payload: b.payload ?? {},
-          prevHash: b.prevHash,
-        });
-        const computed = await sha256Hex(preimage);
-        if (computed !== b.entryHash) {
-          brokenAt = { seq: b.seq, reason: 'entryHash 不一致' };
-          break;
+        const GENESIS = '0'.repeat(64);
+        let expectedPrev = blocks[0].seq === 1 ? GENESIS : blocks[0].prevHash;
+        let brokenAt = null;
+        for (const b of blocks) {
+          if (b.prevHash !== expectedPrev) { brokenAt = { seq: b.seq, reason: 'prevHash 不一致' }; break; }
+          const preimage = canonicalJson({
+            createdAtMs: b.createdAtMs,
+            eventType: b.eventType,
+            guildId: b.guildId ?? null,
+            oldCommit: b.oldCommit ?? null,
+            newCommit: b.newCommit ?? null,
+            payload: b.payload ?? {},
+            prevHash: b.prevHash,
+          });
+          if ((await sha256Hex(preimage)) !== b.entryHash) { brokenAt = { seq: b.seq, reason: 'entryHash 不一致' }; break; }
+          expectedPrev = b.entryHash;
         }
-        expectedPrev = b.entryHash;
+        if (brokenAt) {
+          verifyBanner.className = 'verify-row fail';
+          verifyStatusText.textContent = '整合性エラー: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
+        } else {
+          verifyBanner.className = 'verify-row ok';
+          verifyStatusText.textContent = '検証一致: 全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
+        }
+      } catch (err) {
+        verifyBanner.className = 'verify-row fail';
+        verifyStatusText.textContent = '検証エラー: ' + String(err);
       }
-      if (brokenAt) {
-        verifyBanner.className = 'verify-bar fail';
-        verifyStatusText.textContent = '整合性エラー: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
-      } else {
-        verifyBanner.className = 'verify-bar ok';
-        verifyStatusText.textContent = '検証一致: 全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
-      }
-    } catch (err) {
-      verifyBanner.className = 'verify-bar fail';
-      verifyStatusText.textContent = '検証エラー: ' + String(err);
-    }
-  };
-  if (verifyBtn) verifyBtn.addEventListener('click', runClientVerify);
+    });
+  }
 })();
 `;

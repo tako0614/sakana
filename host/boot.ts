@@ -188,7 +188,6 @@ export async function syncWebPortalMetadata(options: {
       dependsOn: m.dependsOn ?? [],
       schedules: (m.schedules ?? []).map((s) => ({ id: s.id, intervalMs: s.intervalMs })),
       health: trippedSet.has(m.domain) ? 'tripped' : 'healthy',
-      ruleSpec: m.ruleSpec ?? null,
       lawMd,
     };
   });
@@ -397,7 +396,7 @@ export function createHostPolityStack(options: {
   runtimeRef = runtime;
 
   // Bind live read-only inspector so Vexちゃん's `governance` tool directly reads
-  // active manifests, live RuleStatuteSpecs, and 2B code files (`constitution/**`, `laws/**`).
+  // active manifests and 2B code files (`constitution/**`, `laws/**`).
   registerLivePolityInspector({
     repoDir,
     activeCommit: host.activeCommit,

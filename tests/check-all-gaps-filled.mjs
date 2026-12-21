@@ -191,7 +191,7 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now,
     });
     await runtime.reconcileAll();
-    assert.equal(runtime.getStatus().loadedDomains.length, 15);
+    assert.equal(runtime.getStatus().loadedDomains.length, 11);
 
     // Gap 1: Stratified full-log Chronicle + Topic Dossiers + Post-Enactment Sunset Review
     let evalBatchCalls = 0;

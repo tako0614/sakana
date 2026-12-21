@@ -5,10 +5,7 @@ import { createCourtLaw } from './organs/court/index.js';
 import { createHumanBrakeLaw } from './organs/human-brake/index.js';
 import { createParliamentLaw } from './organs/parliament/index.js';
 import { createSubPolityOrgan } from './organs/sub-polity/index.js';
-import { createChannelBoundaryRule } from './rules/channel-boundary/index.js';
-import { createCoreCivilityRule } from './rules/core-civility/index.js';
-import { createPrivacyDoxxingRule } from './rules/privacy-doxxing/index.js';
-import { createSpamFloodRule } from './rules/spam-flood/index.js';
+import { createRuleLawModules } from './rules/index.js';
 import { createArchiveLaw } from './society/archive/index.js';
 import { createCommunityLifeLaw } from './society/community-life/index.js';
 import { createMemoryWikiLaw } from './society/memory-wiki/index.js';
@@ -16,19 +13,21 @@ import { createVexBotLaw } from './society/vex-bot/index.js';
 import { createWebPortalLaw } from './society/web-portal/index.js';
 
 /**
- * Canonical Registry of all active Law Modules loaded by the Constitutional Runtime.
- * Adding, updating, or removing a Law Module is a standard atomic Git patch under `laws/`.
+ * Canonical Genesis Law Module Registry.
+ * - Society implementation (`laws/society/*`)
+ * - Governance organs (`laws/organs/*`)
+ * - Behavioral rules (`laws/rules/*` — starts empty at Genesis; enacted organically via Tier 2 patches)
  */
 export function createAllLawModules(): LawModule[] {
   return [
-    // 1. Society implementation laws (existing sakana features unified as Law Code)
+    // Society implementation
     createArchiveLaw(),
     createCommunityLifeLaw(),
     createMemoryWikiLaw(),
     createWebPortalLaw(),
     createVexBotLaw(),
 
-    // 2. Governance organs (separation of powers)
+    // Governance organs (separation of powers)
     createContextDemocracyLaw(),
     createChronicleLaw(),
     createCourtLaw(),
@@ -36,10 +35,7 @@ export function createAllLawModules(): LawModule[] {
     createParliamentLaw(),
     createSubPolityOrgan(),
 
-    // 3. Code-as-Statute protective rules
-    createSpamFloodRule(),
-    createPrivacyDoxxingRule(),
-    createCoreCivilityRule(),
-    createChannelBoundaryRule(),
+    // Code-as-Statute behavioral rules (empty at Genesis)
+    ...createRuleLawModules(),
   ];
 }

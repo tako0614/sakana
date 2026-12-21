@@ -179,7 +179,7 @@ async function runE2E() {
 
     // 1. Verify all 15 Law Modules loaded cleanly
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 15);
+    assert.equal(status.loadedDomains.length, 11);
     assert.ok(status.commandNames.includes('mycontext'));
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
@@ -233,69 +233,25 @@ async function runE2E() {
     assert.ok(top[0].xp >= 15 && top[0].xp <= 25);
     console.log('[PASS] 3. Society community-life XP recorded cleanly to database.sqlite');
 
-    // 4. Code-as-Statute Rules (privacy leak + phishing + spam burst) -> automatic deletion & private court cases
-    const deletedIds = [];
-    const fakeMsg = (id) => ({
-      delete: async () => {
-        deletedIds.push(id);
-      },
+    // 4. Zero-rule Genesis + Private Court Case Filing (rules start empty; Court still supports private DM cases)
+    assert.equal(
+      status.loadedDomains.filter((d) => d.startsWith('rules/')).length,
+      0,
+      'Genesis must start with zero pre-baked behavioral rules',
+    );
+    const courtApiForCase = runtime.getService('organs/court');
+    await courtApiForCase.fileViolationCase({
+      guildId: GUILD_ID,
+      ruleId: 'rules/member-report',
+      targetUserId: 'user-oops',
+      channelId: 'ch-general',
+      messageId: 'msg-report-1',
+      severity: 'low',
+      evidenceSummary: '非公開確認のテスト案件',
     });
-    await runtime.dispatchEvent({
-      type: 'messageCreate',
-      message: {
-        id: 'msg-leak',
-        guildId: GUILD_ID,
-        channelId: 'ch-general',
-        authorId: 'user-oops',
-        authorUsername: 'oops',
-        authorIsBot: false,
-        content: 'うっかり鍵貼った sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890',
-        createdAtMs: mockNow,
-        referenceMessageId: null,
-        isThreadStarter: false,
-        raw: fakeMsg('msg-leak'),
-      },
-    });
-    await runtime.dispatchEvent({
-      type: 'messageCreate',
-      message: {
-        id: 'msg-phish',
-        guildId: GUILD_ID,
-        channelId: 'ch-general',
-        authorId: 'user-scam',
-        authorUsername: 'scam',
-        authorIsBot: false,
-        content: 'Free gift https://dlscord.com/nitro-free',
-        createdAtMs: mockNow,
-        referenceMessageId: null,
-        isThreadStarter: false,
-        raw: fakeMsg('msg-phish'),
-      },
-    });
-    for (let i = 0; i < 6; i++) {
-      await runtime.dispatchEvent({
-        type: 'messageCreate',
-        message: {
-          id: `msg-spam-${i}`,
-          guildId: GUILD_ID,
-          channelId: 'ch-general',
-          authorId: 'user-flood',
-          authorUsername: 'flood',
-          authorIsBot: false,
-          content: '連投テスト',
-          createdAtMs: mockNow + i * 200,
-          referenceMessageId: null,
-          isThreadStarter: false,
-          raw: fakeMsg(`msg-spam-${i}`),
-        },
-      });
-    }
-    assert.ok(deletedIds.includes('msg-leak'));
-    assert.ok(deletedIds.includes('msg-phish'));
-    assert.ok(deletedIds.includes('msg-spam-5'));
     const cases = storage.polityDb.prepare(`SELECT * FROM law_cases WHERE guild_id = ?`).all(GUILD_ID);
-    assert.ok(cases.length >= 3);
-    console.log(`[PASS] 4. Code-as-Statute rules protected secret leak, phishing & flood (${cases.length} private cases)`);
+    assert.equal(cases.length, 1);
+    console.log(`[PASS] 4. Zero-rule Genesis verified & private court case recorded (${cases.length} private case)`);
 
     // 5. Full Autonomous Loop: Chronicle -> Parliament (real TS code patch) -> Court -> Watchdog A/B Enactment -> Post-Veto Rollback!
     setPhysicsAiRequesterForTests(async (req) => {
@@ -461,7 +417,7 @@ async function runE2E() {
     const putRes = await handlePolityNativeRequest(putReq, mockEnv, new URL(putReq.url));
     assert.equal(putRes.status, 200);
 
-    const viewUrl = new URL(`https://sakana.takos.jp/${GUILD_ID}/proposal/${encodeURIComponent(proposed.proposalId)}`);
+    const viewUrl = new URL(`https://sakana.takos.jp/${GUILD_ID}/changes/${encodeURIComponent(proposed.proposalId)}`);
     const viewRes = await handlePolityNativeRequest(new Request(viewUrl), mockEnv, viewUrl);
     assert.equal(viewRes.status, 200);
     const html = await viewRes.text();

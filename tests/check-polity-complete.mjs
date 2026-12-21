@@ -419,29 +419,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const expiredCount = await courtApi.expireDueSanctions();
     assert.equal(expiredCount, 1);
     assert.equal(storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sancExp.sanctionId).status, 'expired');
-
-    // Channel boundary rule check (3rd external invite deletes)
-    const deletedInvites = [];
-    for (let i = 0; i < 3; i++) {
-      await runtime.dispatchEvent({
-        type: 'messageCreate',
-        message: {
-          id: `inv-${i}`,
-          guildId: GUILD_ID,
-          channelId: 'ch-general',
-          authorId: 'u-promo',
-          authorUsername: 'promo',
-          authorIsBot: false,
-          content: '来てね https://discord.gg/abcdef123',
-          createdAtMs: mockNow + i * 1000,
-          referenceMessageId: null,
-          isThreadStarter: false,
-          raw: { delete: async () => deletedInvites.push(`inv-${i}`) },
-        },
-      });
-    }
-    assert.deepEqual(deletedInvites, ['inv-2']);
-    console.log('[PASS] 5. Private DM defense reception, sanction revocation/expiry & channel-boundary rule');
+    console.log('[PASS] 5. Private DM defense reception, sanction revocation & auto-expiry');
 
     // 6. Two-way Web OAuth sync (context edit + charter/laws meta sync + observer rollback via Web)
     const metaStore = new Map();
@@ -472,7 +450,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     };
     await syncWebPortalMetadata({ guildId: GUILD_ID, cloudflare: mockBridge, runtime });
     assert.ok(metaStore.has('charter'));
-    assert.equal(metaStore.get('laws').modules.length, 15);
+    assert.equal(metaStore.get('laws').modules.length, 11);
     await pollAndDispatchWebActions({
       guildId: GUILD_ID,
       sinceMs: 0,

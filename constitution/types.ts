@@ -116,19 +116,6 @@ export interface LawCommandSpec {
   readonly autocomplete?: (interaction: unknown, ctx: LawExecutionContext) => Promise<void>;
 }
 
-export interface RuleStatuteSpec {
-  readonly ruleCode: string;
-  readonly domain: string;
-  readonly title: string;
-  readonly summary: string;
-  readonly severity: 'low' | 'medium' | 'high';
-  readonly detectionMode: 'deterministic' | 'deterministic+court_ai';
-  readonly prohibitedBehaviors: readonly string[];
-  readonly protectedBoundaries: readonly string[];
-  readonly enforcementLadder: readonly string[];
-  readonly liveParameters: Record<string, string | number | boolean>;
-}
-
 export interface LawModuleManifest {
   readonly domain: string;
   readonly category: 'organ' | 'society' | 'rule';
@@ -139,7 +126,6 @@ export interface LawModuleManifest {
   readonly dependsOn?: readonly string[];
   readonly schedules?: readonly LawScheduleSpec[];
   readonly eventTimeoutMs?: number;
-  readonly ruleSpec?: RuleStatuteSpec;
 }
 
 export interface RuntimeEvent {

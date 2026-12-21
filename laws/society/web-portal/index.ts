@@ -16,7 +16,7 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     isConfigured: () => Boolean(bridgeRef?.isConfigured()),
     proposalUrl: (guildId, proposalId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/proposal/${encodeURIComponent(proposalId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/changes/${encodeURIComponent(proposalId)}` : null;
     },
     contextUrl: (guildId) => {
       const base = basePublicUrl();
@@ -24,15 +24,15 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     },
     chronicleUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/chronicle` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/changes#chronicle` : null;
     },
     auditUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/audit` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/changes#audit` : null;
     },
     rulesUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/rules` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}` : null;
     },
     codeUrl: (guildId, relPath) => {
       const base = basePublicUrl();
@@ -66,9 +66,9 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     manifest: {
       domain: 'society/web-portal',
       category: 'society',
-      title: '公開Webポータル法',
-      version: '2.0.0',
-      statuteSummary: 'sakana.takos.jp ネイティブ国家コンソールへの2B法コード・サーバールール・改正PR・C(u)・歴史白書・監査ハッシュ連鎖の同期を提供。',
+      title: '公開Web同期法',
+      version: '2.1.0',
+      statuteSummary: 'sakana.takos.jp（法・改正・自分の枠 C(u)）への現行コード・改正差分・歴史・監査の同期を提供。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

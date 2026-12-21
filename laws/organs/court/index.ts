@@ -505,7 +505,7 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
         }
         await api.fileViolationCase({
           guildId: snap.guildId,
-          ruleId: 'rules/core-civility',
+          ruleId: 'rules/member-report',
           targetUserId,
           channelId: snap.channelId,
           messageId: snap.referenceMessageId ?? snap.id,

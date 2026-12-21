@@ -1,15 +1,13 @@
-// Vexちゃんエージェントから Polity OS（憲法・サーバールール・法コード[2B限定]・改正PR・歴史白書・監査連鎖・サブ国家）を読む読取専用境界。
-// 厳格なセキュリティ制約:
-//  - `host/**`, `src/**`, `.env`, 秘密鍵は一切閲覧不可（2Bスコープ: `constitution/**` と `laws/**` のみ）
-//  - 個別の違反事件の当事者ID・非公開DM弁明・他市民の未公開 C(u) 原文は一切返さない
-//  - 返却する外部由来テキストは不可視・Bidi制御文字やタグ破壊文字を除去する
+// Vexちゃんエージェントから Polity OS（憲法・法モジュール・公開法コード[2B限定]・改正・歴史・監査）を読む読取専用境界。
+//  - `host/**`, `src/**`, `.env`, 秘密鍵は閲覧不可（2Bポリシー: `constitution/**` と `laws/**` のみ）
+//  - 個別の違反事件の当事者ID・非公開DM弁明・他人の未公開 C(u) 原文は返さない
 
 import Database from 'better-sqlite3';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { CHARTER_ARTICLES, INITIAL_CONSTITUTION, renderCharterMarkdown } from '../../constitution/charter.js';
-import type { LawModuleManifest, RuleStatuteSpec } from '../../constitution/types.js';
+import type { LawModuleManifest } from '../../constitution/types.js';
 import { sanitizeUntrustedText, stripInvisibleAndBidi } from '../../host/physics/prompt-guard.js';
 
 export interface GovernanceReservation {
@@ -36,9 +34,9 @@ export function registerLivePolityInspector(inspector: LivePolityInspector | nul
 
 export const historyProperties = {
   kind: { type: 'string', description: 'chronicle | epochs | dossiers | sunset | audit' },
-  id: { type: 'string', description: '対象のID・ドメイン名（例: rules/spam-flood）・提案ID' },
+  id: { type: 'string', description: '対象のID・ドメイン名・改正ID' },
   path: { type: 'string', description: '閲覧するコードパス（constitution/** または laws/** のみ許可）' },
-  query: { type: 'string', description: '憲法・ルール・法コード・議案・歴史白書を横断検索する語句' },
+  query: { type: 'string', description: '憲法・法・改正・歴史を横断検索する語句' },
 } as const;
 
 export class GovernanceHistoryReader {
@@ -79,7 +77,10 @@ function getRepoDir(): string {
 }
 
 /** Strictly validates 2B code-read scope: ONLY `constitution/**` and `laws/**` are ever readable. */
-export function resolveAllowedPublicLawPath(repoDir: string, requestedPath: string): { readonly ok: boolean; readonly relPath?: string; readonly absPath?: string; readonly error?: string } {
+export function resolveAllowedPublicLawPath(
+  repoDir: string,
+  requestedPath: string,
+): { readonly ok: boolean; readonly relPath?: string; readonly absPath?: string; readonly error?: string } {
   const raw = String(requestedPath ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
   if (!raw || raw.includes('\0') || isAbsolute(raw)) {
     return { ok: false, error: '無効なパスです。constitution/** または laws/** を指定してください。' };
@@ -139,13 +140,6 @@ function getLiveManifests(): readonly LawModuleManifest[] {
   return liveInspector?.listManifests() ?? [];
 }
 
-function getLiveRuleSpecs(): RuleStatuteSpec[] {
-  return getLiveManifests()
-    .map((m) => m.ruleSpec)
-    .filter((s): s is RuleStatuteSpec => Boolean(s))
-    .sort((a, b) => a.ruleCode.localeCompare(b.ruleCode));
-}
-
 function safeClean(text: unknown, maxChars = 600): string {
   return sanitizeUntrustedText(stripInvisibleAndBidi(String(text ?? '')).cleaned, maxChars);
 }
@@ -154,7 +148,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
   const action = String(args.action ?? 'status');
   const repoDir = getRepoDir();
   const manifests = getLiveManifests();
-  const ruleSpecs = getLiveRuleSpecs();
+  const ruleModules = manifests.filter((m) => m.category === 'rule');
   const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0 ? Math.floor(args.offset) : 0;
 
   if (action === 'constitution') {
@@ -164,11 +158,6 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         activeCommit: liveInspector?.activeCommit ?? null,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
         maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
-        amendmentTiers: {
-          tier1Ordinary: 'laws/**（rules/api/worker除く）: テスト＆裁判所審査後に即時発効 ＋ 72時間Observer事後拒否権（反対>賛成で自動ロールバック、無投票は可決維持）',
-          tier2Restricted: 'laws/rules/**・worker/**・*/api.ts: 24時間Observer事前拒否窓（反対>賛成で却下、無投票は可決）',
-          tier3Constitutional: 'constitution/**・package.json・tsconfig.json: 旧憲法H_old隔離ゲート＋24時間投票窓＋Observer明示多数決承認（賛成>反対必須、無投票は却下）',
-        },
         articles: CHARTER_ARTICLES,
         markdown: renderCharterMarkdown(),
         webUrl: guildUrl(guildId, '/code/constitution/charter.ts'),
@@ -179,29 +168,12 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
   }
 
   if (action === 'rules' || action === 'rule') {
-    const idQuery = String(args.id ?? args.title ?? '').trim().toLowerCase();
-    if (action === 'rule' && idQuery) {
-      const hit = ruleSpecs.find(
-        (r) =>
-          r.ruleCode.toLowerCase() === idQuery ||
-          r.domain.toLowerCase() === idQuery ||
-          r.domain.toLowerCase().endsWith(`/${idQuery}`) ||
-          r.title.toLowerCase().includes(idQuery),
-      );
-      if (!hit) {
-        return JSON.stringify({
-          error: `ルールが見つかりません: ${idQuery}`,
-          availableRules: ruleSpecs.map((r) => ({ ruleCode: r.ruleCode, domain: r.domain, title: r.title })),
-          webUrl: guildUrl(guildId, '/rules'),
-        });
-      }
+    if (ruleModules.length === 0) {
       return JSON.stringify(
         {
-          ...hit,
-          codePath: `laws/${hit.domain}/index.ts`,
-          webUrl: guildUrl(guildId, '/rules'),
-          codeUrl: guildUrl(guildId, `/code/laws/${hit.domain}/index.ts`),
-          note: '違反時の通知・弁明はすべて非公開DMで行われます。',
+          ruleCount: 0,
+          note: '現在、行為規範（サーバールール）はまだ制定されていません。建国時はゼロから始まり、市民のコンテキスト枠 C(u) とログから本当に必要なルールだけを議会AIが Tier 2（24時間Observer事前拒否窓）の手続きでコードとして制定します。',
+          webUrl: guildUrl(guildId),
         },
         null,
         2,
@@ -209,21 +181,15 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
     }
     return JSON.stringify(
       {
-        ruleCount: ruleSpecs.length,
-        principle: 'すべてのサーバールールは実稼働コード（laws/rules/*）として定義され、変更にはTier 2（24時間Observer事前拒否窓）が必要です。違反通知・弁明は常に非公開DMです。',
-        rules: ruleSpecs.map((r) => ({
-          ruleCode: r.ruleCode,
-          domain: r.domain,
-          title: r.title,
-          severity: r.severity,
-          summary: r.summary,
-          prohibitedBehaviors: r.prohibitedBehaviors,
-          protectedBoundaries: r.protectedBoundaries,
-          enforcementLadder: r.enforcementLadder,
-          liveParameters: r.liveParameters,
-          codeUrl: guildUrl(guildId, `/code/laws/${r.domain}/index.ts`),
+        ruleCount: ruleModules.length,
+        rules: ruleModules.map((m) => ({
+          domain: m.domain,
+          title: m.title,
+          version: m.version,
+          summary: m.statuteSummary,
+          codeUrl: guildUrl(guildId, `/code/laws/${m.domain}/index.ts`),
         })),
-        webUrl: guildUrl(guildId, '/rules'),
+        webUrl: guildUrl(guildId),
       },
       null,
       2,
@@ -275,16 +241,6 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       const docCount = db
         ? Number((db.prepare(`SELECT COUNT(*) AS c FROM chronicle_docs WHERE guild_id = ?`).get(guildId) as { c?: number } | undefined)?.c ?? 0)
         : 0;
-      const contextCount = db
-        ? Number(
-            (
-              db
-                .prepare(`SELECT COUNT(*) AS c FROM citizen_contexts WHERE guild_id = ? AND (LENGTH(TRIM(human_text)) > 0 OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0))`)
-                .get(guildId) as { c?: number } | undefined
-            )?.c ?? 0,
-          )
-        : 0;
-      const health = liveInspector?.getHealthStatus();
       return JSON.stringify(
         {
           system: 'Sakana Polity OS',
@@ -293,19 +249,14 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
           canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
           maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
           activeModulesCount: manifests.length,
-          activeRulesCount: ruleSpecs.length,
-          trippedDomains: health?.trippedDomains ?? [],
-          activeCitizenContextsCount: contextCount,
+          activeRulesCount: ruleModules.length,
           proposalCount,
           chronicleDocCount: docCount,
           urls: {
-            dashboard: guildUrl(guildId),
-            rules: guildUrl(guildId, '/rules'),
+            laws: guildUrl(guildId),
+            changes: guildUrl(guildId, '/changes'),
+            context: guildUrl(guildId, '/context'),
             code: guildUrl(guildId, '/code'),
-            proposals: guildUrl(guildId, '/proposals'),
-            myContext: guildUrl(guildId, '/context'),
-            chronicle: guildUrl(guildId, '/chronicle'),
-            audit: guildUrl(guildId, '/audit'),
           },
         },
         null,
@@ -349,11 +300,9 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             version: m.version,
             tier: classifyAmendmentTier([`laws/${m.domain}/index.ts`], INITIAL_CONSTITUTION),
             statuteSummary: m.statuteSummary,
-            dependsOn: m.dependsOn ?? [],
-            capabilities: m.capabilities,
             codeUrl: guildUrl(guildId, `/code/laws/${m.domain}/index.ts`),
           })),
-          webUrl: guildUrl(guildId, '/code'),
+          webUrl: guildUrl(guildId),
         },
         null,
         2,
@@ -368,7 +317,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       for (const a of CHARTER_ARTICLES) {
         if (`第${a.article}条 ${a.title} ${a.text}`.toLowerCase().includes(q)) {
           hits.push({
-            kind: 'constitution',
+            kind: '憲法',
             id: `article-${a.article}`,
             title: `憲法 第${a.article}条（${a.title}）`,
             snippet: a.text.slice(0, 220),
@@ -376,22 +325,10 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
           });
         }
       }
-      for (const r of ruleSpecs) {
-        const hay = [r.ruleCode, r.domain, r.title, r.summary, ...r.prohibitedBehaviors, ...r.protectedBoundaries].join(' ').toLowerCase();
-        if (hay.includes(q)) {
-          hits.push({
-            kind: 'rule',
-            id: r.domain,
-            title: `${r.ruleCode} ${r.title}`,
-            snippet: r.summary,
-            webUrl: guildUrl(guildId, '/rules'),
-          });
-        }
-      }
       for (const m of manifests) {
         if (`${m.domain} ${m.title} ${m.statuteSummary}`.toLowerCase().includes(q)) {
           hits.push({
-            kind: 'law_module',
+            kind: '法',
             id: m.domain,
             title: `${m.title} (${m.domain})`,
             snippet: m.statuteSummary,
@@ -406,11 +343,11 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         for (const p of props) {
           if (`${p.title} ${p.summary}`.toLowerCase().includes(q)) {
             hits.push({
-              kind: 'proposal',
+              kind: '改正',
               id: String(p.proposal_id),
               title: safeClean(p.title, 120),
               snippet: safeClean(p.summary, 220),
-              webUrl: guildUrl(guildId, `/proposal/${encodeURIComponent(String(p.proposal_id))}`),
+              webUrl: guildUrl(guildId, `/changes/${encodeURIComponent(String(p.proposal_id))}`),
             });
           }
         }
@@ -420,11 +357,11 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         for (const d of docs) {
           if (`${d.title} ${d.content_md}`.toLowerCase().includes(q)) {
             hits.push({
-              kind: `chronicle:${String(d.kind)}`,
+              kind: '歴史',
               id: String(d.doc_key),
               title: safeClean(d.title, 120),
               snippet: safeClean(d.content_md, 220),
-              webUrl: guildUrl(guildId, '/chronicle'),
+              webUrl: guildUrl(guildId, '/changes#chronicle'),
             });
           }
         }
@@ -441,7 +378,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       if (id) {
         const row = db
           .prepare(
-            `SELECT proposal_id, tier, status, title, summary, base_commit, candidate_commit, diff_text, changed_files_json, test_passed, court_approved, court_notes, created_at_ms, enacted_at_ms
+            `SELECT proposal_id, tier, status, title, summary, base_commit, candidate_commit, diff_text, changed_files_json, test_passed, court_approved, court_notes, created_at_ms
              FROM proposals WHERE guild_id = ? AND proposal_id = ?`,
           )
           .get(guildId, id) as Record<string, unknown> | undefined;
@@ -453,14 +390,12 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             status: row.status,
             title: safeClean(row.title, 140),
             summary: safeClean(row.summary, 600),
-            baseCommit: row.base_commit,
-            candidateCommit: row.candidate_commit,
             changedFiles: JSON.parse(String(row.changed_files_json || '[]')),
             testPassed: Number(row.test_passed) === 1,
             courtApproved: Number(row.court_approved) === 1,
             courtNotes: safeClean(row.court_notes, 400),
             diffPreview: safeClean(row.diff_text, 2200),
-            webUrl: guildUrl(guildId, `/proposal/${encodeURIComponent(id)}`),
+            webUrl: guildUrl(guildId, `/changes/${encodeURIComponent(id)}`),
           },
           null,
           2,
@@ -478,29 +413,9 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             title: safeClean(r.title, 120),
             summary: safeClean(r.summary, 200),
             createdAtMs: r.created_at_ms,
-            webUrl: guildUrl(guildId, `/proposal/${encodeURIComponent(String(r.proposal_id))}`),
+            webUrl: guildUrl(guildId, `/changes/${encodeURIComponent(String(r.proposal_id))}`),
           })),
-          webUrl: guildUrl(guildId, '/proposals'),
-        },
-        null,
-        2,
-      );
-    }
-
-    if (action === 'subpolities') {
-      const rows = db
-        .prepare(`SELECT sub_polity_id, title, scope_channel_ids_json, granted_capabilities_json, status, created_at_ms FROM sub_polities WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 20`)
-        .all(guildId) as Array<Record<string, unknown>>;
-      return JSON.stringify(
-        {
-          subPolities: rows.map((r) => ({
-            subPolityId: r.sub_polity_id,
-            title: safeClean(r.title, 100),
-            scopeChannelIds: JSON.parse(String(r.scope_channel_ids_json || '[]')),
-            grantedCapabilities: JSON.parse(String(r.granted_capabilities_json || '[]')),
-            status: r.status,
-          })),
-          webUrl: guildUrl(guildId),
+          webUrl: guildUrl(guildId, '/changes'),
         },
         null,
         2,
@@ -508,15 +423,13 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
     }
 
     if (action === 'cases' || action === 'case') {
-      // STRICT PRIVACY (Article 6): NEVER disclose accused user IDs or private DM defenses!
       const stats = db
         .prepare(`SELECT rule_id, status, COUNT(*) AS cnt FROM law_cases WHERE guild_id = ? GROUP BY rule_id, status ORDER BY cnt DESC`)
         .all(guildId);
       return JSON.stringify(
         {
-          privacyNotice: '憲法第6条により、個別の違反事件の当事者ID・非公開DM弁明内容は一般公開・照会できません。匿名統計のみ返します。',
+          privacyNotice: '憲法第6条により、個別の違反事件の当事者ID・非公開DM弁明内容は一般公開・照会できません。匿名件数のみ返します。',
           anonymizedStats: stats,
-          webUrl: guildUrl(guildId, '/rules'),
         },
         null,
         2,
@@ -529,16 +442,11 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         const rows = db
           .prepare(`SELECT seq, event_type, old_commit, new_commit, entry_hash, created_at_ms FROM audit_chain ORDER BY seq DESC LIMIT 25`)
           .all();
-        return JSON.stringify({ auditChain: rows, webUrl: guildUrl(guildId, '/audit') }, null, 2);
+        return JSON.stringify({ auditChain: rows, webUrl: guildUrl(guildId, '/changes#audit') }, null, 2);
       }
-      const kindFilter = kind === 'epochs' ? 'epoch' : kind === 'dossiers' ? 'dossier' : kind === 'sunset' ? 'sunset_review' : null;
-      const docs = kindFilter
-        ? (db
-            .prepare(`SELECT doc_key, kind, title, version, content_md, updated_at_ms FROM chronicle_docs WHERE guild_id = ? AND kind = ? ORDER BY updated_at_ms DESC LIMIT 8`)
-            .all(guildId, kindFilter) as Array<Record<string, unknown>>)
-        : (db
-            .prepare(`SELECT doc_key, kind, title, version, content_md, updated_at_ms FROM chronicle_docs WHERE guild_id = ? ORDER BY updated_at_ms DESC LIMIT 6`)
-            .all(guildId) as Array<Record<string, unknown>>);
+      const docs = db
+        .prepare(`SELECT doc_key, kind, title, version, content_md, updated_at_ms FROM chronicle_docs WHERE guild_id = ? ORDER BY updated_at_ms DESC LIMIT 6`)
+        .all(guildId) as Array<Record<string, unknown>>;
       return JSON.stringify(
         {
           chronicles: docs.map((d) => ({
@@ -549,7 +457,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             contentMd: safeClean(d.content_md, 1600),
             updatedAtMs: d.updated_at_ms,
           })),
-          webUrl: guildUrl(guildId, '/chronicle'),
+          webUrl: guildUrl(guildId, '/changes#chronicle'),
         },
         null,
         2,

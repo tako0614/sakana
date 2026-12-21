@@ -1,5 +1,4 @@
 import type { Session } from '../wiki/types.ts';
-import { renderDependencyGraphSvg, type ModuleGraphNode } from './layout.ts';
 import { esc, formatJst, renderSafeMarkdown } from './security.ts';
 
 export interface CharterMeta {
@@ -11,19 +10,6 @@ export interface CharterMeta {
   readonly markdown?: string;
 }
 
-export interface RuleSpecView {
-  readonly ruleCode: string;
-  readonly domain: string;
-  readonly title: string;
-  readonly summary: string;
-  readonly severity: 'low' | 'medium' | 'high';
-  readonly detectionMode: string;
-  readonly prohibitedBehaviors: readonly string[];
-  readonly protectedBoundaries: readonly string[];
-  readonly enforcementLadder: readonly string[];
-  readonly liveParameters: Record<string, string | number | boolean>;
-}
-
 export interface LawModuleMeta {
   readonly domain: string;
   readonly category: 'organ' | 'society' | 'rule';
@@ -33,35 +19,7 @@ export interface LawModuleMeta {
   readonly statuteSummary: string;
   readonly capabilities: readonly string[];
   readonly dependsOn?: readonly string[];
-  readonly schedules?: readonly { readonly id: string; readonly intervalMs: number }[];
-  readonly health?: string;
-  readonly ruleSpec?: RuleSpecView | null;
   readonly lawMd?: string;
-}
-
-export interface TelemetryMeta {
-  readonly activeCommit?: string;
-  readonly loadedDomains?: number;
-  readonly trippedDomains?: readonly string[];
-  readonly caseStats?: readonly { readonly ruleId: string; readonly status: string; readonly count: number }[];
-  readonly contextStats?: { readonly humanCount: number; readonly autoDraftCount: number; readonly deletedUnknownCount: number };
-  readonly aiLedger?: readonly {
-    readonly role: string;
-    readonly provider: string;
-    readonly model: string;
-    readonly calls: number;
-    readonly promptTokens: number;
-    readonly completionTokens: number;
-    readonly estimatedUsd: number;
-  }[];
-  readonly subPolities?: readonly {
-    readonly subPolityId: string;
-    readonly title: string;
-    readonly scopeChannelIds: readonly string[];
-    readonly grantedCapabilities: readonly string[];
-    readonly status: string;
-    readonly createdAtMs: number;
-  }[];
 }
 
 export interface CodeFileRow {
@@ -124,16 +82,11 @@ export interface CitizenEvalRow {
   readonly proposal_title?: string;
 }
 
-function tierTag(tier: string): string {
-  const label =
-    tier === 'constitutional'
-      ? 'Tier 3 憲法'
-      : tier === 'restricted'
-        ? 'Tier 2 制限'
-        : tier === 'forbidden'
-          ? '改変禁止'
-          : 'Tier 1 通常';
-  return `<span class="tag tag-${esc(tier)}">${label}</span>`;
+function tierLabel(tier: string): string {
+  if (tier === 'constitutional') return '憲法改正';
+  if (tier === 'restricted') return '制限法 (事前24h)';
+  if (tier === 'forbidden') return '改変不可';
+  return '通常法 (事後72h)';
 }
 
 function renderDiffLines(diffText: string): string {
@@ -149,48 +102,21 @@ function renderDiffLines(diffText: string): string {
     .join('')}</div>`;
 }
 
-export function renderDashboardView(input: {
+/** Screen 1: 法（憲法 ＋ いま動いている法コード） */
+export function renderLawsHomeView(input: {
   readonly guildId: string;
   readonly charter: CharterMeta | null;
   readonly modules: readonly LawModuleMeta[];
-  readonly telemetry: TelemetryMeta | null;
-  readonly recentProposals: readonly ProposalRow[];
   readonly codeFileCount: number;
-  readonly auditCount: number;
 }): string {
   const base = `/${esc(input.guildId)}`;
-  const activeCommit = input.charter?.activeCommit ?? input.telemetry?.activeCommit ?? 'genesis';
+  const activeCommit = input.charter?.activeCommit ?? 'genesis';
   const modelLabel = input.charter?.canonicalLawModel
     ? `${input.charter.canonicalLawModel.provider}/${input.charter.canonicalLawModel.model}`
     : 'openai/gpt-6-luna';
-  const rules = input.modules
-    .filter((m) => m.category === 'rule' && m.ruleSpec)
-    .sort((a, b) => (a.ruleSpec?.ruleCode ?? '').localeCompare(b.ruleSpec?.ruleCode ?? ''));
-  const ctxStats = input.telemetry?.contextStats ?? { humanCount: 0, autoDraftCount: 0, deletedUnknownCount: 0 };
-  const totalContexts = ctxStats.humanCount + ctxStats.autoDraftCount;
-  const subPolities = input.telemetry?.subPolities ?? [];
-  const aiLedger = input.telemetry?.aiLedger ?? [];
 
-  const graphNodes: ModuleGraphNode[] = input.modules.map((m) => ({
-    domain: m.domain,
-    category: m.category,
-    title: m.title,
-    dependsOn: m.dependsOn ?? [],
-    health: m.health ?? 'healthy',
-  }));
-
-  const rulesListHtml = rules
-    .map((m) => {
-      const r = m.ruleSpec!;
-      return `<li>
-        <div class="row-top">
-          <a class="row-title" href="${base}/rules#${esc(r.ruleCode)}"><span class="rule-code-prefix">${esc(r.ruleCode)}</span>${esc(r.title)}</a>
-          <span class="tag tag-${esc(r.severity)}">${esc(r.severity)}</span>
-        </div>
-        <div class="row-desc">${esc(r.summary)}</div>
-      </li>`;
-    })
-    .join('');
+  const ruleModules = input.modules.filter((m) => m.category === 'rule');
+  const systemModules = input.modules.filter((m) => m.category !== 'rule');
 
   const articlesHtml = (input.charter?.articles ?? [])
     .map(
@@ -204,218 +130,94 @@ export function renderDashboardView(input: {
     )
     .join('');
 
-  const proposalsHtml =
-    input.recentProposals.length > 0
-      ? `<ul class="row-list">${input.recentProposals
-          .map(
-            (p) => `<li>
-              <div class="row-top">
-                <div>
-                  ${tierTag(p.tier)}
-                  <a class="row-title ml-sm" href="${base}/proposal/${esc(p.proposal_id)}">${esc(p.title)}</a>
-                </div>
-                <span class="muted">${esc(p.status)} · ${formatJst(p.created_at_ms)}</span>
-              </div>
-              <div class="row-desc">${esc(p.summary)}</div>
-            </li>`,
-          )
-          .join('')}</ul>`
-      : '<p class="muted">まだ改正履歴はありません。</p>';
+  const renderModuleRow = (m: LawModuleMeta) => `<li>
+    <div class="item-top">
+      <div>
+        <a class="item-title" href="${base}/code/laws/${esc(m.domain)}/index.ts">${esc(m.title)}</a>
+        <span class="muted mono ml-sm">${esc(m.domain)}</span>
+      </div>
+      <a class="quiet-link" href="${base}/code/laws/${esc(m.domain)}/index.ts">コード →</a>
+    </div>
+    <div class="item-desc">${esc(m.statuteSummary)}</div>
+  </li>`;
 
-  const subPolityHtml =
-    subPolities.length > 0
-      ? `<ul class="row-list">${subPolities
-          .map(
-            (s) => `<li>
-              <div class="row-top">
-                <span class="row-title">${esc(s.title)} <code class="ml-sm">${esc(s.subPolityId)}</code></span>
-                <span class="tag">${esc(s.status)}</span>
-              </div>
-              <div class="row-meta"><span>対象チャンネル ${s.scopeChannelIds.length}件</span><span>権限 ${esc(s.grantedCapabilities.join(', '))}</span></div>
-            </li>`,
-          )
-          .join('')}</ul>`
-      : '<p class="muted">設置済みのサブ国家はありません（Discord の <code>/subpolity create</code> で作成可能）。</p>';
-
-  const ledgerRows = aiLedger
-    .slice(0, 10)
-    .map(
-      (r) => `<tr>
-        <td><code>${esc(r.role)}</code></td>
-        <td><code>${esc(r.provider)}/${esc(r.model)}</code></td>
-        <td>${r.calls}</td>
-        <td class="mono">${Number(r.promptTokens).toLocaleString()} / ${Number(r.completionTokens).toLocaleString()}</td>
-        <td class="mono">$${Number(r.estimatedUsd).toFixed(5)}</td>
-      </tr>`,
-    )
-    .join('');
+  const rulesSectionHtml =
+    ruleModules.length > 0
+      ? `<ul class="list">${ruleModules.map(renderModuleRow).join('')}</ul>`
+      : '<p class="muted">まだ制定されていません。市民のコンテキスト枠と公開ログから必要なものだけがコードとして制定されます。</p>';
 
   return `
-    <div class="narrow">
+    <div class="col">
       <div class="page-head">
-        <div class="page-head-row">
-          <h1>Sakana</h1>
-          <div class="head-actions">
-            <a class="btn btn-sm" href="${base}/context">自分のコンテキストを編集</a>
-            <a class="btn btn-secondary btn-sm" href="${base}/code">コードを読む</a>
-          </div>
-        </div>
-        <p class="page-lead">このサーバーの法は、現行コミットの実行コードと単一の正本AI重みの結合体として定義されています。ルールや仕組みについて知りたいときは、Discord で <code>@Vexちゃん</code> に直接尋ねるか <code>/rules</code> を実行してください。</p>
+        <h1>法</h1>
+        <p class="page-lead">このサーバーの法は、いま稼働しているコードと単一の正本AI重みで定義されています。法や仕組みについて疑問があれば、Discord で <code>@Vexちゃん</code> にそのまま尋ねてください。</p>
         <div class="meta-line">
           <span>commit <code>${esc(activeCommit.slice(0, 8))}</code></span>
-          <span>現行憲法 <code>${esc(input.charter?.version ?? '1.0.0-genesis')}</code></span>
+          <span>憲法 <code>${esc(input.charter?.version ?? '1.0.0-genesis')}</code></span>
           <span>正本AI <code>${esc(modelLabel)}</code></span>
-          <span>法モジュール ${input.modules.length}件</span>
           <span>公開コード ${input.codeFileCount} ファイル</span>
-          <span>市民枠 ${totalContexts}件</span>
-          <span><a href="${base}/audit">監査 ${input.auditCount}件</a></span>
         </div>
       </div>
 
       <section class="section">
         <div class="section-head">
-          <h2>サーバールール</h2>
-          <a class="section-link" href="${base}/rules">詳細と保護境界 →</a>
-        </div>
-        <ul class="row-list">${rulesListHtml || '<li class="muted">同期待機中</li>'}</ul>
-      </section>
-
-      <section class="section">
-        <div class="section-head">
-          <h2>現行憲法</h2>
-          <a class="section-link" href="${base}/code/constitution/charter.ts">constitution/charter.ts →</a>
+          <h2>憲法</h2>
+          <a class="quiet-link" href="${base}/code/constitution/charter.ts">constitution/charter.ts →</a>
         </div>
         ${articlesHtml ? `<ol class="articles">${articlesHtml}</ol>` : `<div class="prose">${renderSafeMarkdown(input.charter?.markdown ?? '')}</div>`}
       </section>
 
       <section class="section">
         <div class="section-head">
-          <h2>最近の改正</h2>
-          <a class="section-link" href="${base}/proposals">すべて見る →</a>
+          <h2>行為規範（ルール）</h2>
+          <span class="muted">${ruleModules.length}件</span>
         </div>
-        ${proposalsHtml}
+        ${rulesSectionHtml}
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>稼働中の法コード</h2>
+          <a class="quiet-link" href="${base}/code">全ファイル一覧 →</a>
+        </div>
+        <ul class="list">${systemModules.map(renderModuleRow).join('') || '<li class="muted">同期待機中</li>'}</ul>
       </section>
     </div>
-
-    <section class="section">
-      <details class="disclosure">
-        <summary>モジュール依存関係（${input.modules.length} モジュール）</summary>
-        <div class="disclosure-body">
-          ${renderDependencyGraphSvg(input.guildId, graphNodes)}
-        </div>
-      </details>
-
-      <details class="disclosure">
-        <summary>サブ国家（${subPolities.length}）</summary>
-        <div class="disclosure-body">${subPolityHtml}</div>
-      </details>
-
-      ${
-        ledgerRows
-          ? `<details class="disclosure">
-              <summary>AI 利用台帳</summary>
-              <div class="disclosure-body">
-                <table class="data-table">
-                  <thead><tr><th>役割</th><th>モデル</th><th>呼出</th><th>入力 / 出力 tokens</th><th>推定USD</th></tr></thead>
-                  <tbody>${ledgerRows}</tbody>
-                </table>
-              </div>
-            </details>`
-          : ''
-      }
-    </section>
   `;
 }
 
-export function renderRulesView(input: {
-  readonly guildId: string;
-  readonly modules: readonly LawModuleMeta[];
-  readonly telemetry: TelemetryMeta | null;
-}): string {
-  const base = `/${esc(input.guildId)}`;
-  const ruleModules = input.modules
-    .filter((m) => m.category === 'rule' && m.ruleSpec)
-    .sort((a, b) => (a.ruleSpec?.ruleCode ?? '').localeCompare(b.ruleSpec?.ruleCode ?? ''));
-  const caseStats = input.telemetry?.caseStats ?? [];
-
-  const itemsHtml = ruleModules
-    .map((m) => {
-      const r = m.ruleSpec!;
-      const statsForRule = caseStats.filter((c) => c.ruleId === r.domain);
-      const totalCases = statsForRule.reduce((acc, s) => acc + Number(s.count ?? 0), 0);
-      const acquitted = statsForRule.filter((s) => s.status === 'acquitted').reduce((acc, s) => acc + Number(s.count ?? 0), 0);
-      const paramsText = Object.entries(r.liveParameters)
-        .map(([k, v]) => `<code>${esc(k)}=${esc(String(v))}</code>`)
-        .join(' ');
-
-      return `<article id="${esc(r.ruleCode)}" class="rule-item">
-        <div class="rule-head">
-          <h2>
-            <span class="rule-code-lg">${esc(r.ruleCode)}</span>
-            <span>${esc(r.title)}</span>
-            <span class="tag tag-${esc(r.severity)}">${esc(r.severity)}</span>
-          </h2>
-          <a class="section-link" href="${base}/code/laws/${esc(r.domain)}/index.ts">コードを見る →</a>
-        </div>
-        <p class="rule-summary">${esc(r.summary)}</p>
-        <div class="rule-cols">
-          <div class="rule-col">
-            <h3>対象（禁止・即時保護）</h3>
-            <ul>${r.prohibitedBehaviors.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
-          </div>
-          <div class="rule-col">
-            <h3>明示的に保護される自由（対象外）</h3>
-            <ul>${r.protectedBoundaries.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
-          </div>
-        </div>
-        <div class="rule-ladder">
-          <strong>執行手続</strong>
-          <ul>${r.enforcementLadder.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>
-        </div>
-        <div class="rule-foot">
-          <div>パラメータ: ${paramsText}</div>
-          <div>匿名統計: 累計 ${totalCases}件（解除・無罪 ${acquitted}件）</div>
-        </div>
-      </article>`;
-    })
-    .join('');
-
-  return `
-    <div class="narrow">
-      <div class="page-head">
-        <h1>サーバールール</h1>
-        <p class="page-lead">実稼働コード（<code>laws/rules/*</code>）から直接生成されています。ルールの変更には Tier 2（24時間の Observer 事前拒否窓）が必要です。違反通知と弁明は憲法第6条によりすべて非公開DMで行われます。</p>
-      </div>
-      ${itemsHtml || '<p class="muted">ルールモジュールの同期待機中です。</p>'}
-      <p class="muted mt-lg">個別の境界や運用の疑問は、Discord で <code>@Vexちゃん</code> に尋ねるか <code>/rules</code> を実行してください。</p>
-    </div>
-  `;
-}
-
-export function renderCodeExplorerView(input: {
+/** Screen 1b: 公開コード閲覧（2B: constitution/** と laws/** のみ） */
+export function renderCodeView(input: {
   readonly guildId: string;
   readonly files: readonly CodeFileRow[];
   readonly selectedFile: CodeFileRow | null;
   readonly pairedLawMd: string | null;
-  readonly moduleMeta: LawModuleMeta | null;
-  readonly dependents: readonly string[];
 }): string {
   const base = `/${esc(input.guildId)}`;
   const groups: Array<{ title: string; items: CodeFileRow[] }> = [
     { title: 'constitution', items: input.files.filter((f) => f.path.startsWith('constitution/')) },
-    { title: 'laws / organs', items: input.files.filter((f) => f.path.startsWith('laws/organs/')) },
     { title: 'laws / rules', items: input.files.filter((f) => f.path.startsWith('laws/rules/')) },
+    { title: 'laws / organs', items: input.files.filter((f) => f.path.startsWith('laws/organs/')) },
     { title: 'laws / society', items: input.files.filter((f) => f.path.startsWith('laws/society/')) },
-    { title: 'laws', items: input.files.filter((f) => f.path.startsWith('laws/') && !f.path.startsWith('laws/organs/') && !f.path.startsWith('laws/rules/') && !f.path.startsWith('laws/society/')) },
+    {
+      title: 'laws',
+      items: input.files.filter(
+        (f) =>
+          f.path.startsWith('laws/') &&
+          !f.path.startsWith('laws/rules/') &&
+          !f.path.startsWith('laws/organs/') &&
+          !f.path.startsWith('laws/society/'),
+      ),
+    },
   ].filter((g) => g.items.length > 0);
 
   const sidebarHtml = groups
     .map(
-      (g) => `<div class="tree-group-title">${esc(g.title)}</div>${g.items
+      (g) => `<div class="tree-group">${esc(g.title)}</div>${g.items
         .map((f) => {
-          const shortName = f.path.replace(/^(?:constitution|laws\/(?:organs|rules|society))\//, '');
+          const short = f.path.replace(/^(?:constitution|laws\/(?:organs|rules|society))\//, '');
           const isActive = input.selectedFile?.path === f.path;
-          return `<a class="tree-item${isActive ? ' active' : ''}" href="${base}/code/${esc(f.path)}">${esc(shortName)}</a>`;
+          return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/code/${esc(f.path)}">${esc(short)}</a>`;
         })
         .join('')}`,
     )
@@ -428,37 +230,8 @@ export function renderCodeExplorerView(input: {
     const lang = isMd ? 'md' : 'ts';
     const lines = f.content.split('\n');
     const codeRows = lines
-      .map(
-        (line, i) => `<tr><td class="ln" id="L${i + 1}">${i + 1}</td><td class="lc" data-lang="${lang}">${esc(line)}</td></tr>`,
-      )
+      .map((line, i) => `<tr><td class="ln" id="L${i + 1}">${i + 1}</td><td class="lc" data-lang="${lang}">${esc(line)}</td></tr>`)
       .join('');
-
-    const metaBanner = input.moduleMeta
-      ? `<div class="module-summary-bar">
-          <div class="row-top">
-            <div class="inline-group">
-              <strong>${esc(input.moduleMeta.title)}</strong>
-              <code>${esc(input.moduleMeta.domain)}</code>
-              <span class="muted">v${esc(input.moduleMeta.version)}</span>
-            </div>
-            ${tierTag(f.tier)}
-          </div>
-          <div class="row-desc">${esc(input.moduleMeta.statuteSummary)}</div>
-          <div class="row-meta">
-            <span>権限: ${input.moduleMeta.capabilities.map((c) => `<code>${esc(c)}</code>`).join(' ')}</span>
-            ${
-              (input.moduleMeta.dependsOn?.length ?? 0) > 0
-                ? `<span>依存先: ${input.moduleMeta.dependsOn!.map((d) => `<a href="${base}/code/laws/${esc(d)}/index.ts">${esc(d)}</a>`).join(', ')}</span>`
-                : ''
-            }
-            ${
-              input.dependents.length > 0
-                ? `<span>参照元: ${input.dependents.map((d) => `<a href="${base}/code/laws/${esc(d)}/index.ts">${esc(d)}</a>`).join(', ')}</span>`
-                : ''
-            }
-          </div>
-        </div>`
-      : '';
 
     const hasDual = Boolean(input.pairedLawMd && !isMd);
     const dualTabsHtml = hasDual
@@ -470,13 +243,9 @@ export function renderCodeExplorerView(input: {
       : '';
 
     mainHtml = `
-      ${metaBanner}
       <div class="code-shell">
-        <div class="code-toolbar">
-          <div class="mono">
-            ${esc(f.path)}
-            <span class="muted ml-md">${lines.length}行 · ${(f.size_bytes / 1024).toFixed(1)} KB · ${esc(f.sha256.slice(0, 10))}</span>
-          </div>
+        <div class="code-bar">
+          <div class="mono">${esc(f.path)} <span class="muted ml-sm">${lines.length}行 · ${esc(tierLabel(f.tier))}</span></div>
           ${dualTabsHtml}
         </div>
         <div id="dual-pane" class="dual-pane${hasDual ? ' split' : ''}">
@@ -495,57 +264,133 @@ export function renderCodeExplorerView(input: {
 
   return `
     <div class="page-head">
-      <h1>憲法・法コード</h1>
-      <p class="page-lead">現行コミットにおける <code>constitution/**</code>（Tier 3）および <code>laws/**</code>（Tier 2 / Tier 1）の実コードです。物理層（<code>host/**</code>）は公開対象外です。</p>
+      <div class="page-head-row">
+        <h1>公開コード</h1>
+        <a class="quiet-link" href="${base}">← 法へ戻る</a>
+      </div>
+      <p class="page-lead">現行コミットの <code>constitution/**</code> および <code>laws/**</code> をそのまま公開しています（<code>host/**</code> は非公開）。</p>
     </div>
-    <div class="explorer-layout">
-      <aside class="tree-sidebar" aria-label="公開法ファイル">${sidebarHtml || '<p class="muted">同期待機中</p>'}</aside>
+    <div class="code-layout">
+      <aside class="file-tree" aria-label="公開ファイル">${sidebarHtml || '<p class="muted">同期待機中</p>'}</aside>
       <section>${mainHtml}</section>
     </div>
   `;
 }
 
-export function renderProposalsListView(input: { readonly guildId: string; readonly proposals: readonly ProposalRow[] }): string {
+/** Screen 2: 改正（提案一覧 ＋ 白書・歴史 ＋ 監査ハッシュ連鎖） */
+export function renderChangesView(input: {
+  readonly guildId: string;
+  readonly proposals: readonly ProposalRow[];
+  readonly docs: readonly ChronicleRow[];
+  readonly auditBlocks: readonly AuditRow[];
+}): string {
   const base = `/${esc(input.guildId)}`;
-  const rowsHtml =
+
+  const proposalsHtml =
     input.proposals.length > 0
-      ? `<ul class="row-list">${input.proposals
+      ? `<ul class="list">${input.proposals
           .map((p) => {
-            const files = JSON.parse(p.changed_files_json || '[]') as string[];
-            const score = JSON.parse(p.social_score_json || '{}') as { meanScore?: number; supportCount?: number; opposeCount?: number; severeHarmCount?: number };
             const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
+            const files = JSON.parse(p.changed_files_json || '[]') as string[];
             return `<li>
-              <div class="row-top">
-                <div>
-                  ${tierTag(p.tier)}
-                  <a class="row-title ml-sm" href="${base}/proposal/${esc(p.proposal_id)}">${esc(p.title)}</a>
-                </div>
+              <div class="item-top">
+                <a class="item-title" href="${base}/changes/${esc(p.proposal_id)}">${esc(p.title)}</a>
                 <span class="muted">${esc(p.status)} · ${formatJst(p.created_at_ms)}</span>
               </div>
-              <div class="row-desc">${esc(p.summary)}</div>
-              <div class="row-meta">
+              <div class="item-desc">${esc(p.summary)}</div>
+              <div class="item-meta">
+                <span>${esc(tierLabel(p.tier))}</span>
                 <span>テスト ${p.test_passed ? 'PASS' : 'FAIL'}</span>
                 <span>審査 ${p.court_approved ? '適合' : '却下'}</span>
-                <span>市民評価 ${score.meanScore ?? '—'} (+${score.supportCount ?? 0}/-${score.opposeCount ?? 0})</span>
                 <span>Observer +${tally.approve ?? 0}/-${tally.reject ?? 0}</span>
                 <span>${files.map((f) => `<code>${esc(f)}</code>`).join(' ')}</span>
               </div>
             </li>`;
           })
           .join('')}</ul>`
-      : '<p class="muted">まだ改正提案はありません。</p>';
+      : '<p class="muted">まだ改正案は提出されていません。</p>';
+
+  const whitepapers = input.docs.filter((d) => d.kind === 'whitepaper');
+  const otherDocs = input.docs.filter((d) => d.kind !== 'whitepaper');
+
+  const whitepaperHtml =
+    whitepapers.length > 0
+      ? whitepapers
+          .map(
+            (d) => `<div class="muted">${esc(d.title)} · v${d.version} · ${formatJst(d.updated_at_ms)}</div><div class="prose mt-sm">${renderSafeMarkdown(d.content_md)}</div>`,
+          )
+          .join('')
+      : '<p class="muted">初回の白書編纂待ちです。</p>';
+
+  const otherDocsHtml =
+    otherDocs.length > 0
+      ? `<details class="fold">
+          <summary>時代史・トピック資料・サンセット検証（${otherDocs.length}件）</summary>
+          <ul class="list mt-sm">${otherDocs
+            .map(
+              (d) => `<li>
+                <div class="item-top">
+                  <span class="item-title">${esc(d.title)}</span>
+                  <span class="muted">${esc(d.kind)} · ${formatJst(d.updated_at_ms)}</span>
+                </div>
+                <div class="prose mt-sm">${renderSafeMarkdown(d.content_md)}</div>
+              </li>`,
+            )
+            .join('')}</ul>
+        </details>`
+      : '';
+
+  const auditRowsHtml =
+    input.auditBlocks.length > 0
+      ? input.auditBlocks
+          .map(
+            (b) => `<tr>
+              <td class="mono">#${b.seq}</td>
+              <td><code>${esc(b.event_type)}</code></td>
+              <td class="muted">${formatJst(b.created_at_ms)}</td>
+              <td class="mono">${esc(b.entry_hash.slice(0, 14))}…</td>
+            </tr>`,
+          )
+          .join('')
+      : '<tr><td colspan="4" class="muted">監査記録はまだありません。</td></tr>';
 
   return `
-    <div class="narrow">
+    <div class="col">
       <div class="page-head">
         <h1>改正</h1>
-        <p class="page-lead">自動テスト・静的セキュリティ検査・市民コンテキスト評価・独立審査を経た法改正コミットの一覧です。</p>
+        <p class="page-lead">法コードの改正案（Git diff・審査・Observer 投票）と、その根拠となる白書・監査連鎖です。</p>
       </div>
-      ${rowsHtml}
+
+      <section class="section">
+        <div class="section-head">
+          <h2>改正案</h2>
+          <span class="muted">${input.proposals.length}件</span>
+        </div>
+        ${proposalsHtml}
+      </section>
+
+      <section id="chronicle" class="section">
+        <div class="section-head"><h2>白書・歴史</h2></div>
+        ${whitepaperHtml}
+        ${otherDocsHtml}
+      </section>
+
+      <section id="audit" class="section">
+        <div class="section-head"><h2>監査ハッシュ連鎖</h2></div>
+        <div id="verify-banner" class="verify-row">
+          <span id="verify-status-text" class="muted">ブラウザ内の Web Crypto API で SHA-256 連鎖整合性を直接検証できます。</span>
+          <button type="button" id="verify-chain-btn" class="btn btn-secondary btn-sm">SHA-256 を検証</button>
+        </div>
+        <table class="data-table">
+          <thead><tr><th>Seq</th><th>イベント</th><th>日時</th><th>SHA-256</th></tr></thead>
+          <tbody>${auditRowsHtml}</tbody>
+        </table>
+      </section>
     </div>
   `;
 }
 
+/** Screen 2b: 改正案詳細（Git Diff ＋ 本人上書き ＋ Observer投票） */
 export function renderProposalDetailView(input: {
   readonly guildId: string;
   readonly proposal: ProposalRow;
@@ -562,47 +407,42 @@ export function renderProposalDetailView(input: {
     meanScore?: number;
     supportCount?: number;
     opposeCount?: number;
-    neutralCount?: number;
     severeHarmCount?: number;
   };
   const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
-  const totalCit = Math.max(1, Number(score.totalActiveCitizens ?? 0));
-  const posPct = Math.round(((score.supportCount ?? 0) / totalCit) * 100);
-  const negPct = Math.round(((score.opposeCount ?? 0) / totalCit) * 100);
-  const neuPct = Math.max(0, 100 - posPct - negPct);
   const loginUrl = `/auth/login?g=${encodeURIComponent(input.guildId)}&next=${encodeURIComponent(input.returnTo)}`;
 
-  const myEvalSection = input.session
+  const myEvalBlock = input.session
     ? `<section class="section">
-        <div class="section-head"><h2>自分のコンテキスト評価と上書き</h2></div>
+        <div class="section-head"><h2>自分の評価</h2></div>
         ${
           input.myEval
-            ? `<p>現在: <strong>${input.myEval.score > 0 ? '+' : ''}${input.myEval.score}</strong> <span class="tag">${input.myEval.overridden_by_human ? '本人上書き' : 'AI評価'}</span> — <span class="muted">${esc(input.myEval.reason)}</span></p>`
-            : '<p class="muted">この改正案に対する個別評価はまだ記録されていません。</p>'
+            ? `<p>現在: <strong class="mono">${input.myEval.score > 0 ? '+' : ''}${input.myEval.score}</strong>（${input.myEval.overridden_by_human ? '本人上書き' : 'AI評価'}）— <span class="muted">${esc(input.myEval.reason)}</span></p>`
+            : '<p class="muted">個別評価はまだありません。必要なら下から直接スコアを指定できます。</p>'
         }
-        <form method="POST" action="${base}/proposal/${esc(p.proposal_id)}/override" class="form-row">
+        <form method="POST" action="${base}/changes/${esc(p.proposal_id)}/override" class="form-row">
           <select name="score" class="select-score">
             <option value="2">+2 強く賛成</option>
             <option value="1">+1 賛成寄り</option>
             <option value="0" selected>0 中立</option>
             <option value="-1">-1 反対寄り</option>
-            <option value="-2">-2 強い反対・不利益</option>
+            <option value="-2">-2 強い反対</option>
           </select>
           <input type="text" name="reason" class="input-reason" placeholder="理由（任意・300字以内）" maxlength="300">
-          <button type="submit" class="btn">スコアを上書き</button>
+          <button type="submit" class="btn btn-sm">上書き送信</button>
         </form>
       </section>`
-    : `<div class="note-strip"><a href="${esc(loginUrl)}">Discordでログイン</a>すると、あなたの <code>C(u)</code> に対する個別評価の確認と直接上書きができます。</div>`;
+    : `<p class="muted mt-md"><a href="${esc(loginUrl)}">Discordでログイン</a>すると、自分のコンテキストに対する個別評価の確認や直接上書きができます。</p>`;
 
-  const observerSection =
+  const observerBlock =
     input.session && input.isObserver
       ? `<section class="section">
           <div class="section-head"><h2>Observer 投票</h2><span class="muted">賛成 ${tally.approve ?? 0} / 反対 ${tally.reject ?? 0}</span></div>
-          <p class="muted">${p.tier === 'constitutional' ? '憲法改正は明示的多数決（賛成 > 反対）が必須です。' : '単純多数決で反対 > 賛成の場合のみ却下・ロールバック、無投票は可決となります。'}</p>
-          <form method="POST" action="${base}/proposal/${esc(p.proposal_id)}/vote" class="form-row">
-            <button type="submit" name="choice" value="approve" class="btn">賛成 / 維持</button>
-            <button type="submit" name="choice" value="reject" class="btn btn-danger">反対</button>
-            <button type="submit" name="choice" value="rollback" class="btn btn-secondary">事後ロールバック</button>
+          <p class="muted">${p.tier === 'constitutional' ? '憲法改正には明示的多数決（賛成 > 反対）が必要です。' : '反対 > 賛成 で却下・ロールバック、無投票は可決となります。'}</p>
+          <form method="POST" action="${base}/changes/${esc(p.proposal_id)}/vote" class="form-row">
+            <button type="submit" name="choice" value="approve" class="btn btn-sm">賛成 / 維持</button>
+            <button type="submit" name="choice" value="reject" class="btn btn-danger btn-sm">反対</button>
+            <button type="submit" name="choice" value="rollback" class="btn btn-secondary btn-sm">事後ロールバック</button>
           </form>
         </section>`
       : '';
@@ -610,76 +450,54 @@ export function renderProposalDetailView(input: {
   return `
     <div class="page-head">
       <div class="page-head-row">
-        <div>
-          <div class="inline-group mb-sm">
-            ${tierTag(p.tier)} <span class="tag">${esc(p.status)}</span> <code class="muted">${esc(p.proposal_id)}</code>
-          </div>
-          <h1>${esc(p.title)}</h1>
-        </div>
-        <a class="section-link" href="${base}/proposals">← 改正一覧</a>
+        <h1>${esc(p.title)}</h1>
+        <a class="quiet-link" href="${base}/changes">← 改正一覧</a>
       </div>
       <p class="page-lead">${esc(p.summary)}</p>
-    </div>
-
-    <div class="pipeline">
-      <div class="pipeline-step done"><strong>1. 起草</strong><span class="mono">${esc((p.base_commit || '').slice(0, 7))} → ${esc((p.candidate_commit || 'pending').slice(0, 7))}</span></div>
-      <div class="pipeline-step ${p.test_passed ? 'done' : 'fail'}"><strong>2. 静的検査・テスト</strong>${p.test_passed ? 'tsc / boot / security' : '失敗'}</div>
-      <div class="pipeline-step ${p.court_approved ? 'done' : 'fail'}"><strong>3. 独立審査</strong>${esc(p.court_notes.slice(0, 48) || '待機中')}</div>
-      <div class="pipeline-step ${['finalized', 'enacted_post_veto'].includes(p.status) ? 'done' : ''}"><strong>4. 隔離ゲート・ブレーキ</strong>Observer +${tally.approve ?? 0} / -${tally.reject ?? 0}</div>
-    </div>
-
-    <div class="grid-2">
-      <div>
-        <div class="section-head"><h2>市民コンテキスト集計</h2></div>
-        <div class="muted">平均 ${score.meanScore ?? '—'} · 対象 ${score.totalActiveCitizens ?? 0}枠（賛成 ${score.supportCount ?? 0} / 中立 ${score.neutralCount ?? 0} / 反対 ${score.opposeCount ?? 0} / 深刻不利益 ${score.severeHarmCount ?? 0}）</div>
-        <svg class="score-svg" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="賛否分布">
-          <rect class="score-svg-pos" x="0" y="0" width="${posPct}" height="6" />
-          <rect class="score-svg-neu" x="${posPct}" y="0" width="${neuPct}" height="6" />
-          <rect class="score-svg-neg" x="${posPct + neuPct}" y="0" width="${negPct}" height="6" />
-        </svg>
-        <div class="muted mt-sm">変更ファイル: ${files.map((f) => `<a href="${base}/code/${esc(f)}"><code>${esc(f)}</code></a>`).join(' ') || '—'}</div>
+      <div class="meta-line">
+        <span>${esc(tierLabel(p.tier))}</span>
+        <span>状態: ${esc(p.status)}</span>
+        <span>テスト: ${p.test_passed ? 'PASS' : 'FAIL'}</span>
+        <span>審査: ${p.court_approved ? '適合' : '却下'}</span>
+        <span>市民評価: ${score.meanScore ?? '—'} (+${score.supportCount ?? 0}/-${score.opposeCount ?? 0}, 深刻不利益 ${score.severeHarmCount ?? 0})</span>
+        <span>Observer: +${tally.approve ?? 0}/-${tally.reject ?? 0}</span>
       </div>
-      <div>
-        <div class="section-head"><h2>審査所見</h2></div>
-        <p class="prose-body-sm">${esc(p.court_notes || '審査待機中')}</p>
-        ${p.test_summary ? `<div class="muted mono mt-sm break-word">${esc(p.test_summary.slice(0, 220))}</div>` : ''}
-      </div>
+      ${p.court_notes ? `<p class="muted mt-sm">審査所見: ${esc(p.court_notes)}</p>` : ''}
+      ${files.length > 0 ? `<div class="muted mt-sm">変更: ${files.map((f) => `<a href="${base}/code/${esc(f)}"><code>${esc(f)}</code></a>`).join(' ')}</div>` : ''}
     </div>
-
-    ${myEvalSection}
-    ${observerSection}
 
     <section class="section">
-      <div class="section-head"><h2>差分（Git Diff）</h2></div>
+      <div class="section-head"><h2>差分（Git Diff）</h2><span class="muted mono">${esc((p.base_commit || '').slice(0, 7))} → ${esc((p.candidate_commit || 'pending').slice(0, 7))}</span></div>
       ${renderDiffLines(p.diff_text)}
     </section>
+
+    <div class="col">
+      ${myEvalBlock}
+      ${observerBlock}
+    </div>
   `;
 }
 
-export function renderContextConsoleView(input: {
+/** Screen 3: 自分の枠（コンテキスト民主主義 C(u)） */
+export function renderContextView(input: {
   readonly guildId: string;
   readonly session: Session | null;
   readonly row: { readonly human_text: string; readonly auto_draft: string; readonly max_chars: number; readonly updated_at_ms: number } | null;
   readonly myEvals: readonly CitizenEvalRow[];
-  readonly telemetry: TelemetryMeta | null;
   readonly saved: boolean;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const loginUrl = `/auth/login?g=${encodeURIComponent(input.guildId)}&next=${encodeURIComponent(input.returnTo)}`;
-  const ctxStats = input.telemetry?.contextStats ?? { humanCount: 0, autoDraftCount: 0, deletedUnknownCount: 0 };
 
   if (!input.session) {
     return `
-      <div class="narrow">
+      <div class="col">
         <div class="page-head">
-          <h1>コンテキスト枠 C(u)</h1>
-          <p class="page-lead">すべてのメンバーが等しく最大 2,000 文字の枠を持ち、サーバーの方向性を直接記述できます。未記載や削除済みの余白は賛成とみなさず未知のまま残ります。</p>
+          <h1>自分の枠</h1>
+          <p class="page-lead">すべてのメンバーが等しく最大 2,000 文字のコンテキスト枠 C(u) を持ち、このサーバーに望む方向性を直接記述できます。未記載や削除済みの余白は賛成とみなさず未知のまま残ります。</p>
         </div>
-        <p class="muted">現在の登録状況（匿名）: 本人記述 ${ctxStats.humanCount}件 · 補助下書き ${ctxStats.autoDraftCount}件 · 削除済 ${ctxStats.deletedUnknownCount}件</p>
-        <div class="mt-md">
-          <a class="btn" href="${esc(loginUrl)}">Discordでログインして編集する</a>
-        </div>
+        <a class="btn" href="${esc(loginUrl)}">Discord でログイン</a>
       </div>
     `;
   }
@@ -690,32 +508,38 @@ export function renderContextConsoleView(input: {
 
   const evalRowsHtml =
     input.myEvals.length > 0
-      ? input.myEvals
-          .map(
-            (e) => `<tr>
-              <td><a href="${base}/proposal/${esc(e.proposal_id)}">${esc(e.proposal_title || e.proposal_id)}</a></td>
-              <td class="mono">${e.score > 0 ? '+' : ''}${e.score} <span class="tag ml-sm">${e.overridden_by_human ? '本人上書き' : 'AI'}</span></td>
-              <td>${esc(e.reason)}</td>
-            </tr>`,
-          )
-          .join('')
-      : '<tr><td colspan="3" class="muted">評価履歴はまだありません。</td></tr>';
+      ? `<section class="section">
+          <div class="section-head"><h2>改正案ごとの個別評価</h2></div>
+          <table class="data-table">
+            <thead><tr><th>改正案</th><th>スコア</th><th>理由</th></tr></thead>
+            <tbody>${input.myEvals
+              .map(
+                (e) => `<tr>
+                  <td><a href="${base}/changes/${esc(e.proposal_id)}">${esc(e.proposal_title || e.proposal_id)}</a></td>
+                  <td class="mono">${e.score > 0 ? '+' : ''}${e.score}</td>
+                  <td>${esc(e.reason)}</td>
+                </tr>`,
+              )
+              .join('')}</tbody>
+          </table>
+        </section>`
+      : '';
 
   return `
-    <div class="narrow">
+    <div class="col">
       <div class="page-head">
-        <h1>自分のコンテキスト枠 C(u)</h1>
-        <p class="page-lead">${esc(input.session.name)}（<code>${esc(input.session.uid)}</code>）の枠です。本人の編集・削除が常に自動下書きに優先します。</p>
+        <h1>自分の枠</h1>
+        <p class="page-lead">${esc(input.session.name)} のコンテキスト枠 C(u) です。本人の編集・削除は常に自動下書きに優先します。</p>
       </div>
 
-      ${input.saved ? '<div class="note-strip ok">保存しました。HMAC署名付きで本体へ同期されます。</div>' : ''}
+      ${input.saved ? '<div class="notice ok">保存しました。署名付きで本体へ反映されます。</div>' : ''}
 
       <form method="POST" action="${base}/context">
         <div class="label-row">
-          <label for="citizen-context-input" class="field-label">サーバーに望む方向性・価値観・避けたい制約</label>
+          <label for="citizen-context-input" class="muted">このサーバーに望む方向性・大事にしたいこと・避けたい制約</label>
           <span id="citizen-context-counter" class="muted mono">0 / ${maxChars}</span>
         </div>
-        <textarea id="citizen-context-input" name="humanText" rows="10" maxlength="${maxChars}" placeholder="例：雑談や技術相談の自由さを保ってほしい。詐欺や連投荒らしだけ止め、細かい制約は最小限にしたい。">${esc(humanText)}</textarea>
+        <textarea id="citizen-context-input" name="humanText" rows="10" maxlength="${maxChars}" placeholder="自由に記述してください。">${esc(humanText)}</textarea>
         <div class="form-row">
           <button type="submit" name="action" value="save" class="btn">保存</button>
           <button type="submit" name="action" value="delete" class="btn btn-danger">削除して未知に戻す</button>
@@ -725,100 +549,16 @@ export function renderContextConsoleView(input: {
 
       ${
         autoDraft
-          ? `<section class="section">
-              <div class="section-head">
-                <h2>補助自動下書き</h2>
-                <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm">入力欄へコピー</button>
-              </div>
-              <p class="muted">直近の公開発言から自動生成された参考下書きです。上の欄を保存または削除すると即座に置き換わります。</p>
-              <pre id="auto-draft-raw" class="md-code pre-wrap">${esc(autoDraft)}</pre>
-            </section>`
+          ? `<details class="fold mt-lg">
+              <summary>補助自動下書きを見る</summary>
+              <p class="muted mt-sm">直近の公開発言から推測された参考下書きです。</p>
+              <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
+              <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">入力欄へコピー</button>
+            </details>`
           : ''
       }
 
-      <section class="section">
-        <div class="section-head"><h2>改正案ごとの個別評価</h2></div>
-        <table class="data-table">
-          <thead><tr><th>改正案</th><th>スコア</th><th>理由</th></tr></thead>
-          <tbody>${evalRowsHtml}</tbody>
-        </table>
-      </section>
+      ${evalRowsHtml}
     </div>
-  `;
-}
-
-export function renderChronicleView(input: { readonly guildId: string; readonly docs: readonly ChronicleRow[] }): string {
-  const whitepapers = input.docs.filter((d) => d.kind === 'whitepaper');
-  const sunsets = input.docs.filter((d) => d.kind === 'sunset_review');
-  const gaps = input.docs.filter((d) => d.kind === 'gap_report');
-  const dossiers = input.docs.filter((d) => d.kind === 'dossier');
-  const epochs = input.docs.filter((d) => d.kind === 'epoch').sort((a, b) => a.doc_key.localeCompare(b.doc_key));
-
-  const renderSection = (title: string, items: readonly ChronicleRow[], emptyMsg: string) => `
-    <section class="section">
-      <div class="section-head"><h2>${title}</h2><span class="muted">${items.length}件</span></div>
-      ${
-        items.length > 0
-          ? `<ul class="row-list">${items
-              .map(
-                (d) => `<li>
-                  <div class="row-top mb-xs">
-                    <span class="row-title">${esc(d.title)}</span>
-                    <span class="muted">v${d.version} · ${formatJst(d.updated_at_ms)}</span>
-                  </div>
-                  <div class="prose">${renderSafeMarkdown(d.content_md)}</div>
-                </li>`,
-              )
-              .join('')}</ul>`
-          : `<p class="muted">${emptyMsg}</p>`
-      }
-    </section>`;
-
-  return `
-    <div class="narrow">
-      <div class="page-head">
-        <h1>歴史</h1>
-        <p class="page-lead">公開アーカイブ全体の層化サンプリングから編纂された白書・時代史・トピック資料・施行後サンセット検証です。</p>
-      </div>
-      ${renderSection('白書', whitepapers, '初回の白書編纂待ちです。')}
-      ${renderSection('サンセット検証', sunsets, '施行後7日以上経過した改正の検証待ちです。')}
-      ${renderSection('検出された課題', gaps, '現在記録されている課題はありません。')}
-      ${renderSection('トピック資料', dossiers, 'トピック資料は順次編纂されます。')}
-      ${renderSection('時代史', epochs, '全期間時代史は順次編纂されます。')}
-    </div>
-  `;
-}
-
-export function renderAuditView(input: { readonly guildId: string; readonly blocks: readonly AuditRow[] }): string {
-  const rowsHtml =
-    input.blocks.length > 0
-      ? input.blocks
-          .map(
-            (b) => `<tr>
-              <td class="mono">#${b.seq}</td>
-              <td><code>${esc(b.event_type)}</code></td>
-              <td class="muted">${formatJst(b.created_at_ms)}</td>
-              <td class="mono">${esc((b.old_commit || '—').slice(0, 7))} → ${esc((b.new_commit || '—').slice(0, 7))}</td>
-              <td class="mono">${esc(b.entry_hash.slice(0, 16))}…</td>
-            </tr>`,
-          )
-          .join('')
-      : '<tr><td colspan="5" class="muted">記録はまだありません。</td></tr>';
-
-  return `
-    <div class="page-head">
-      <h1>監査</h1>
-      <p class="page-lead">法改正・審査・サンセット・セキュリティ検知・署名済み人間操作の SHA-256 ハッシュ連鎖です。</p>
-    </div>
-
-    <div id="verify-banner" class="verify-bar">
-      <span id="verify-status-text">ブラウザ内の Web Crypto API (SHA-256) で全ブロックの連鎖整合性を直接検証できます。</span>
-      <button type="button" id="verify-chain-btn" class="btn btn-secondary btn-sm">SHA-256 を検証</button>
-    </div>
-
-    <table class="data-table">
-      <thead><tr><th>Seq</th><th>イベント</th><th>日時</th><th>コミット</th><th>SHA-256</th></tr></thead>
-      <tbody>${rowsHtml}</tbody>
-    </table>
   `;
 }

@@ -319,7 +319,7 @@ export function createChronicleLaw(): LawModule<ChronicleLawApi> {
             title: `サンセット見直し：${String(row.title)}`,
             problemStatement: `施行後の実測検証で副作用または形骸化が確認されたため、法コードの縮退・改善または廃止を検討する。`,
             evidenceSummary,
-            targetDomains: domains.length > 0 ? domains : ['rules/core-civility'],
+            targetDomains: domains.length > 0 ? domains : ['society/community-life'],
           });
         }
       }
