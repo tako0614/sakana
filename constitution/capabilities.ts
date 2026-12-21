@@ -13,6 +13,7 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
   'organs/parliament': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'git.sandbox', 'watchdog.propose', 'audit.append'],
   'organs/court': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'discord.send', 'discord.moderate', 'discord.roles', 'audit.append'],
   'organs/human-brake': ['db.polity.read', 'db.polity.write', 'discord.send', 'discord.commands', 'web.sync', 'watchdog.propose', 'watchdog.rollback', 'audit.append'],
+  'organs/sub-polity': ['db.polity.read', 'db.polity.write', 'discord.commands', 'discord.send', 'audit.append'],
 
   // Society implementation laws
   'society/archive': ['discord.read', 'discord.commands', 'discord.send', 'db.archive.read', 'db.archive.write'],

@@ -111,6 +111,29 @@ export class PolityStorage {
         PRIMARY KEY (guild_id, proposal_id, user_id)
       );
 
+      CREATE TABLE IF NOT EXISTS citizen_eval_cache (
+        guild_id TEXT NOT NULL,
+        proposal_key TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        context_hash TEXT NOT NULL,
+        score INTEGER NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        evaluated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, proposal_key, user_id, context_hash)
+      );
+
+      CREATE TABLE IF NOT EXISTS sub_polities (
+        sub_polity_id TEXT PRIMARY KEY,
+        guild_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        scope_channel_ids_json TEXT NOT NULL,
+        granted_capabilities_json TEXT NOT NULL,
+        charter_notes TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS chronicle_docs (
         doc_key TEXT PRIMARY KEY,
         guild_id TEXT NOT NULL,

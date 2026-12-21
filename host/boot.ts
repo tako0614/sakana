@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION, renderCharterMarkdown } from '../constitution/charter.js';
-import { ConstitutionalRuntime } from '../constitution/runtime.js';
+import { ConstitutionalRuntime, type MountedSubPolity } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
 import { PhysicsAiClient } from './physics/ai.js';
@@ -14,6 +14,7 @@ import { loadOrCreateSigningKey, signHumanAction } from './physics/signing.js';
 import { PolityStorage } from './physics/storage.js';
 import type { AiRequest, SignedHumanAction } from './physics/types.js';
 import { PolityWatchdog } from './watchdog/index.js';
+import { WatchdogIpcClient } from './watchdog/ipc.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -78,10 +79,9 @@ export function appendAuditToStorage(
 }
 
 /**
- * Pulls signed Web OAuth actions from Cloudflare Worker, re-verifies live Discord
- * Observer role membership when applicable, re-seals into the host physical ledger,
- * and dispatches `{ type: 'webAction', action }` to ALL Law Modules (context-democracy,
- * human-brake, etc.).
+ * Pulls signed Web OAuth actions from Cloudflare Worker.
+ * - In OS-isolated production (`ipcClient` set): Watchdog IPC verifies HMAC & live Discord roles!
+ * - In standalone/test mode (`signingKey` set): verifies locally & optionally refreshes live Discord roles.
  */
 export async function pollAndDispatchWebActions(options: {
   readonly guildId: string;
@@ -89,7 +89,7 @@ export async function pollAndDispatchWebActions(options: {
   readonly cloudflare: CloudflarePhysicsBridge;
   readonly storage: PolityStorage;
   readonly runtime: ConstitutionalRuntime;
-  readonly signingKey: string;
+  readonly signingKey?: string | null;
   readonly discord?: DiscordPhysicsGateway | null;
   readonly observerRoleId?: string | null;
 }): Promise<number> {
@@ -101,14 +101,12 @@ export async function pollAndDispatchWebActions(options: {
     maxTs = Math.max(maxTs, rawAction.timestampMs);
     let finalAction: SignedHumanAction = rawAction;
 
-    // Defense-in-depth: for Observer votes/rollbacks originating from Web OAuth,
-    // verify real-time Discord Guild role membership directly on the host!
     const isObserverAction =
       rawAction.kind === 'observer_vote_approve' ||
       rawAction.kind === 'observer_vote_reject' ||
       rawAction.kind === 'observer_rollback';
 
-    if (isObserverAction && obsRoleId && options.discord?.client?.isReady()) {
+    if (isObserverAction && obsRoleId && options.signingKey && options.discord?.client?.isReady() && !rawAction.data.liveDiscordRoleVerified) {
       const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
       const member = guild ? await guild.members.fetch(rawAction.actorUserId).catch(() => null) : null;
       const liveRoleIds = member ? [...member.roles.cache.keys()] : [];
@@ -197,21 +195,24 @@ export async function syncWebPortalMetadata(options: {
 export function createHostPolityStack(options: {
   readonly repoDir?: string;
   readonly runtimeRootDir?: string;
-  readonly signingKey?: string;
+  readonly signingKey?: string | null;
+  readonly ipcClient?: WatchdogIpcClient | null;
   readonly storage?: PolityStorage;
   readonly discord?: DiscordPhysicsGateway | null;
   readonly cloudflare?: CloudflarePhysicsBridge | null;
-  readonly watchdog?: PolityWatchdog | null;
+  readonly watchdog?: PolityWatchdog | WatchdogIpcClient | null;
   readonly now?: () => number;
 } = {}): {
   readonly runtime: ConstitutionalRuntime;
   readonly storage: PolityStorage;
   readonly ai: PhysicsAiClient;
   readonly cloudflare: CloudflarePhysicsBridge | null;
-  readonly signingKey: string;
+  readonly signingKey: string | null;
 } {
   const repoDir = options.repoDir ?? REPO_ROOT;
-  const signingKey = options.signingKey ?? loadOrCreateSigningKey();
+  const ipcClient = options.ipcClient ?? null;
+  // When running under OS-isolated Watchdog IPC, the child slot NEVER loads signing.key!
+  const signingKey = ipcClient ? null : options.signingKey !== undefined ? options.signingKey : loadOrCreateSigningKey();
   const storage = options.storage ?? new PolityStorage();
   const ai = new PhysicsAiClient({ storage });
   const cloudflare =
@@ -222,6 +223,7 @@ export function createHostPolityStack(options: {
             baseUrl: process.env.GOVERNANCE_LAW_API_URL,
             apiToken: process.env.GOVERNANCE_LAW_API_TOKEN,
             signingKey,
+            ipcClient,
             storage,
           })
         : null;
@@ -229,11 +231,19 @@ export function createHostPolityStack(options: {
   const watchdog =
     options.watchdog !== undefined
       ? options.watchdog
-      : options.runtimeRootDir
-        ? new PolityWatchdog({ repoDir, runtimeRootDir: options.runtimeRootDir, signingKey, entryRelPath: 'host/boot.ts' })
-        : null;
+      : ipcClient
+        ? ipcClient
+        : options.runtimeRootDir && signingKey
+          ? new PolityWatchdog({ repoDir, runtimeRootDir: options.runtimeRootDir, signingKey, entryRelPath: 'host/boot.ts' })
+          : null;
 
-  const host: HostRuntimeBridge = {
+  let runtimeRef: ConstitutionalRuntime | null = null;
+  const subPolityBridge = {
+    mount: (sub: MountedSubPolity) => runtimeRef?.mountSubPolity(sub),
+    hasMounted: (id: string) => Boolean(runtimeRef?.listSubPolities().some((s) => s.grant.subPolityId === id)),
+  };
+
+  const host: HostRuntimeBridge & { subPolityBridge: typeof subPolityBridge } = {
     repoDir,
     activeCommit: detectActiveCommit(repoDir),
     canonicalAi: async (req) => {
@@ -249,6 +259,7 @@ export function createHostPolityStack(options: {
     cloudflare,
     watchdog,
     auditAppend: (entry) => appendAuditToStorage(storage, entry, cloudflare),
+    subPolityBridge,
   };
 
   const runtime = new ConstitutionalRuntime({
@@ -257,6 +268,7 @@ export function createHostPolityStack(options: {
     policy: INITIAL_CONSTITUTION,
     now: options.now,
   });
+  runtimeRef = runtime;
 
   return { runtime, storage, ai, cloudflare, signingKey };
 }
@@ -269,7 +281,7 @@ async function main(): Promise<void> {
       archiveDbPath: ':memory:',
       memoryDbPath: ':memory:',
     });
-    const { runtime } = createHostPolityStack({ storage, discord: null, cloudflare: null, watchdog: null });
+    const { runtime } = createHostPolityStack({ storage, discord: null, cloudflare: null, watchdog: null, signingKey: null });
     await runtime.reconcileAll();
     const status = runtime.getStatus();
     await runtime.shutdown();
@@ -284,7 +296,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const signingKey = loadOrCreateSigningKey();
+  const watchdogSock = process.env.POLITY_WATCHDOG_SOCK?.trim();
+  const ipcClient = watchdogSock ? new WatchdogIpcClient(watchdogSock) : null;
+  const signingKey = ipcClient ? null : loadOrCreateSigningKey();
+
   const storage = new PolityStorage();
   const allowedGuildIds = (process.env.ALLOWED_GUILD_IDS ?? process.env.ALLOWED_GUILDS ?? process.env.DISCORD_GUILD_ID ?? '')
     .split(',')
@@ -296,11 +311,12 @@ async function main(): Promise<void> {
     clientId: process.env.DISCORD_CLIENT_ID,
     allowedGuildIds,
     signingKey,
+    ipcClient,
     storage,
   });
 
   const runtimeRootDir = process.env.POLITY_RUNTIME_ROOT?.trim();
-  const { runtime, cloudflare } = createHostPolityStack({ storage, discord, signingKey, runtimeRootDir });
+  const { runtime, cloudflare } = createHostPolityStack({ storage, discord, signingKey, ipcClient, runtimeRootDir });
 
   await runtime.reconcileAll();
   const primaryGuildId = process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || '';
@@ -365,7 +381,7 @@ async function main(): Promise<void> {
   await discord.connect();
   runtime.startSchedules();
   console.log(
-    `[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length})`,
+    `[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length}, isolatedIpc=${Boolean(ipcClient)})`,
   );
 }
 

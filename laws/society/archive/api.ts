@@ -14,12 +14,43 @@ export interface ChannelActivityBucket {
   readonly latestAtMs: number;
 }
 
+export interface ArchiveAtlas {
+  readonly guildId: string;
+  readonly totalMessages: number;
+  readonly uniqueAuthors: number;
+  readonly earliestAtMs: number;
+  readonly latestAtMs: number;
+  readonly topChannelsAllTime: readonly ChannelActivityBucket[];
+  readonly topChannelsLast30d: readonly ChannelActivityBucket[];
+}
+
+export interface HistoricalStratumSample {
+  readonly epochIndex: number;
+  readonly totalEpochs: number;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly messageCountInEpoch: number;
+  readonly uniqueAuthorsInEpoch: number;
+  readonly sampledMessages: readonly ArchivedPublicMessage[];
+}
+
 export interface ArchiveLawApi {
   getArchiveDbPath(): string;
   getRecentPublicMessages(
     guildId: string,
     options?: { readonly sinceMs?: number; readonly limit?: number; readonly excludeBots?: boolean },
   ): ArchivedPublicMessage[];
+  getMessagesInWindow(
+    guildId: string,
+    startMs: number,
+    endMs: number,
+    options?: { readonly limit?: number; readonly excludeBots?: boolean },
+  ): ArchivedPublicMessage[];
   searchPublicMessages(guildId: string, keyword: string, limit?: number): ArchivedPublicMessage[];
   getChannelActivity(guildId: string, sinceMs: number, limit?: number): ChannelActivityBucket[];
+  getArchiveAtlas(guildId: string, nowMs?: number): ArchiveAtlas;
+  sampleHistoricalStrata(
+    guildId: string,
+    options?: { readonly epochCount?: number; readonly samplesPerEpoch?: number; readonly epochIndex?: number },
+  ): HistoricalStratumSample[];
 }

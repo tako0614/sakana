@@ -11,6 +11,7 @@ export interface WatchdogConfig {
   readonly healthCheckTimeoutMs?: number;
   readonly entryRelPath?: string;
   readonly publicMirrorRemote?: string;
+  readonly autoDeployWorker?: boolean;
 }
 
 export interface SlotActivationResult {
@@ -19,6 +20,7 @@ export interface SlotActivationResult {
   readonly state: WatchdogSlotState;
   readonly rolledBack: boolean;
   readonly mirrorPushed?: boolean;
+  readonly workerDeployed?: boolean;
   readonly error?: string;
 }
 
@@ -26,6 +28,9 @@ export interface LiveWatchOptions {
   readonly pollIntervalMs?: number;
   readonly crashGraceMs?: number;
   readonly gracefulStopMs?: number;
+  readonly childUid?: number;
+  readonly childGid?: number;
+  readonly stripSecretsFromChild?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly onTransition?: (event: {
     readonly kind: 'boot' | 'reload' | 'crash_rollback';
@@ -80,6 +85,7 @@ export class PolityWatchdog {
   private readonly healthCheckTimeoutMs: number;
   private readonly entryRelPath: string;
   private readonly publicMirrorRemote: string | null;
+  private readonly autoDeployWorker: boolean;
   private activeChild: ChildProcess | null = null;
   private runningCommit: string | null = null;
   private intentionalStop = false;
@@ -96,7 +102,38 @@ export class PolityWatchdog {
     this.entryRelPath = config.entryRelPath ?? 'constitution/runtime.ts';
     const remote = (config.publicMirrorRemote ?? process.env.POLITY_PUBLIC_MIRROR_REMOTE ?? '').trim();
     this.publicMirrorRemote = remote || null;
+    this.autoDeployWorker = config.autoDeployWorker ?? process.env.POLITY_AUTO_DEPLOY_WORKER === '1';
     mkdirSync(this.runtimeRootDir, { recursive: true });
+  }
+
+  /**
+   * Automatically deploys Cloudflare Worker (`sakana.takos.jp`) whenever an enacted
+   * commit or rollback modifies `worker/**` and `POLITY_AUTO_DEPLOY_WORKER=1`.
+   */
+  private maybeDeployWorkerForSlot(slotDir: string, changedFiles: readonly string[]): boolean {
+    if (!this.autoDeployWorker) return false;
+    const touchesWorker = changedFiles.some((f) => f.startsWith('worker/'));
+    if (!touchesWorker) return false;
+    const workerDir = join(slotDir, 'worker');
+    if (!existsSync(join(workerDir, 'wrangler.jsonc'))) return false;
+    try {
+      const hostWorkerModules = join(this.repoDir, 'worker', 'node_modules');
+      const slotWorkerModules = join(workerDir, 'node_modules');
+      if (existsSync(hostWorkerModules) && !existsSync(slotWorkerModules)) {
+        symlinkSync(hostWorkerModules, slotWorkerModules, 'dir');
+      }
+      execFileSync('npx', ['wrangler', 'deploy', '--keep-vars'], {
+        cwd: workerDir,
+        encoding: 'utf8',
+        timeout: 90_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      console.log(`[watchdog] Auto-deployed Cloudflare Worker from ${workerDir}`);
+      return true;
+    } catch (error) {
+      console.warn(`[watchdog] Cloudflare Worker auto-deploy failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   slotDir(slot: 'slot-a' | 'slot-b'): string {
@@ -256,7 +293,8 @@ export class PolityWatchdog {
     };
     this.writeState(nextState);
     const mirrorPushed = this.syncPublicGitMirror(newCommit, `enacted-${evidence.proposalId}`);
-    return { ok: true, verdict, state: nextState, rolledBack: false, mirrorPushed };
+    const workerDeployed = this.maybeDeployWorkerForSlot(nextDir, verdict.changedFiles);
+    return { ok: true, verdict, state: nextState, rolledBack: false, mirrorPushed, workerDeployed };
   }
 
   evaluatePostVetoAndMaybeRollback(evidence: GateEvidence): {
@@ -301,6 +339,11 @@ export class PolityWatchdog {
 
     const rolledState = this.forceRollback(verdict.reason);
     const mirrorPushed = this.syncPublicGitMirror(rolledState.activeCommit, `rollback-${evidence.proposalId}`);
+    const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${targetPrev}`])
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    this.maybeDeployWorkerForSlot(this.slotDir(rolledState.activeSlot), diffBack);
     return { rolledBack: true, verdict, state: rolledState, mirrorPushed };
   }
 
@@ -373,15 +416,22 @@ export class PolityWatchdog {
 
     const startedAt = Date.now();
     this.runningCommit = state.activeCommit;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...options.env,
+      POLITY_ACTIVE_COMMIT: state.activeCommit,
+      POLITY_ACTIVE_SLOT: state.activeSlot,
+    };
+    if (options.stripSecretsFromChild) {
+      delete childEnv.POLITY_SIGNING_KEY;
+      delete childEnv.POLITY_SIGNING_KEY_PATH;
+    }
     const child = spawn(process.execPath, ['--import', tsxImport, entry], {
       cwd: slotDir,
       stdio: 'inherit',
-      env: {
-        ...process.env,
-        ...options.env,
-        POLITY_ACTIVE_COMMIT: state.activeCommit,
-        POLITY_ACTIVE_SLOT: state.activeSlot,
-      },
+      env: childEnv,
+      ...(options.childUid !== undefined ? { uid: options.childUid } : {}),
+      ...(options.childGid !== undefined ? { gid: options.childGid } : {}),
     });
     this.activeChild = child;
 

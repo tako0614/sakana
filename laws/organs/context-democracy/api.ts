@@ -24,7 +24,26 @@ export interface DeterministicSocialScore {
   readonly neutralCount: number;
   readonly severeHarmCount: number;
   readonly recommended: boolean;
+  readonly batchesExecuted?: number;
   readonly entries: readonly CitizenEvaluationEntry[];
+}
+
+export interface CandidateComparisonInput {
+  readonly candidateId: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly diffText: string;
+}
+
+export interface CandidateComparisonResult {
+  readonly winnerId: string | null;
+  readonly ranked: readonly {
+    readonly candidateId: string;
+    readonly title: string;
+    readonly diffLines: number;
+    readonly score: DeterministicSocialScore;
+  }[];
+  readonly rationale: string;
 }
 
 export interface ContextDemocracyLawApi {
@@ -39,4 +58,5 @@ export interface ContextDemocracyLawApi {
     guildId: string,
     proposal: { readonly proposalId: string; readonly title: string; readonly summary: string; readonly diffText: string },
   ): Promise<DeterministicSocialScore>;
+  compareCandidates(guildId: string, candidates: readonly CandidateComparisonInput[]): Promise<CandidateComparisonResult>;
 }

@@ -51,6 +51,7 @@ export function resolveCachedDisplay(ctx: Pick<AgentContext, 'guild' | 'channelS
 
 export interface VexLawPromptPolicy {
   readonly personaAddendum?: string;
+  readonly maxReplyChars?: number;
 }
 
 let vexLawPolicyProvider: (() => VexLawPromptPolicy | null) | null = null;
@@ -115,7 +116,12 @@ export function buildSystemPrompt(ctx: PromptContext, toolset: ToolAvailability)
   }
   const lawPolicy = vexLawPolicyProvider?.();
   if (lawPolicy?.personaAddendum?.trim()) {
-    lines.push('', '## 法律で定められた方針（society/vex-bot）', lawPolicy.personaAddendum.trim());
+    lines.push(
+      '',
+      '## 法律で定められた方針（society/vex-bot）',
+      lawPolicy.personaAddendum.trim(),
+      ...(lawPolicy.maxReplyChars ? [`通常応答の目安上限: ${lawPolicy.maxReplyChars}文字。`] : []),
+    );
   }
   if (toolset.articleRecall) {
     lines.push(

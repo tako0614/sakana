@@ -1,10 +1,31 @@
 import { providerConfig, requestModel } from '../ai/provider.js';
 import { runAgent as runRuntime, type AgentRequest, type AgentResult, type RunAgentOptions } from '../ai/runtime.js';
+import type { ModelResponse } from '../ai/types.js';
 import { agentConfig } from './config.js';
 import { agentFallbackModels, agentProviderPrefs } from './engines.js';
 export { runAgent as runAgentRuntime } from '../ai/runtime.js';
 
-/** 会話 agent の実行に渡すもの。request は OpenRouter に固定するので呼び出し側は渡さない。 */
+export type UnifiedSocietyAiBridge = (req: {
+  readonly model: string;
+  readonly messages: AgentRequest['messages'];
+  readonly tools: AgentRequest['tools'];
+  readonly effort?: string;
+  readonly maxOutputTokens: number;
+  readonly timeoutMs: number;
+  readonly guildId?: string | null;
+}) => Promise<ModelResponse | null>;
+
+let societyAiBridge: UnifiedSocietyAiBridge | null = null;
+
+/**
+ * Allows `laws/society/vex-bot` to unify Vexちゃん's chat LLM transport onto
+ * Polity OS's `host/physics/ai.ts` (supporting OpenAI, DeepSeek, OpenRouter, local-mimic)
+ * while preserving fallback compatibility for standalone legacy scripts.
+ */
+export function setUnifiedSocietyAiBridge(bridge: UnifiedSocietyAiBridge | null): void {
+  societyAiBridge = bridge;
+}
+
 export type AgentRunOptions = Omit<RunAgentOptions, 'request' | 'modelIdentity'> & {
   model?: string;
   onModelElapsed?: (elapsedMs: number) => void;
@@ -14,14 +35,49 @@ export function runAgent({ model = agentConfig.model, onModelElapsed, ...options
   const request = async ({ messages, tools, effort, deadlineAt, guildId, runId, final, beforeSend, consumeRequest }: AgentRequest) => {
     const start = performance.now();
     try {
+      if (societyAiBridge) {
+        await beforeSend?.();
+        await consumeRequest?.({ model });
+        const unified = await societyAiBridge({
+          model,
+          messages,
+          tools,
+          effort: effort ?? agentConfig.reasoningEffort,
+          maxOutputTokens: agentConfig.maxOutputTokens,
+          timeoutMs: agentConfig.httpTimeoutMs,
+          guildId,
+        });
+        if (unified) return unified;
+      }
       return await requestModel({
-        model, fallbackModels: agentFallbackModels(model), fallbackStatuses: [429], providerPrefs: agentProviderPrefs(model), messages, tools, guildId, runId, beforeSend, consumeRequest, role: 'chat', deadlineAt: final ? Infinity : deadlineAt,
-        timeoutMs: agentConfig.httpTimeoutMs, maxOutputTokens: agentConfig.maxOutputTokens, retries: final ? 0 : 2,
+        model,
+        fallbackModels: agentFallbackModels(model),
+        fallbackStatuses: [429],
+        providerPrefs: agentProviderPrefs(model),
+        messages,
+        tools,
+        guildId,
+        runId,
+        beforeSend,
+        consumeRequest,
+        role: 'chat',
+        deadlineAt: final ? Infinity : deadlineAt,
+        timeoutMs: agentConfig.httpTimeoutMs,
+        maxOutputTokens: agentConfig.maxOutputTokens,
+        retries: final ? 0 : 2,
         reasoning: agentConfig.thinking ? { effort: effort ?? agentConfig.reasoningEffort } : { enabled: false },
       });
     } finally {
       onModelElapsed?.(performance.now() - start);
     }
   };
-  return runRuntime({ ...options, modelIdentity: providerConfig.directOpenAI ? 'openai-api:gpt-6-luna' : `openrouter:${model}`, request });
+  return runRuntime({
+    ...options,
+    modelIdentity: societyAiBridge
+      ? `polity-physics:${model}`
+      : providerConfig.directOpenAI
+        ? 'openai-api:gpt-6-luna'
+        : `openrouter:${model}`,
+    request,
+  });
 }

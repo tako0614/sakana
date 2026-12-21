@@ -4,6 +4,7 @@ import { createContextDemocracyLaw } from './organs/context-democracy/index.js';
 import { createCourtLaw } from './organs/court/index.js';
 import { createHumanBrakeLaw } from './organs/human-brake/index.js';
 import { createParliamentLaw } from './organs/parliament/index.js';
+import { createSubPolityOrgan } from './organs/sub-polity/index.js';
 import { createChannelBoundaryRule } from './rules/channel-boundary/index.js';
 import { createCoreCivilityRule } from './rules/core-civility/index.js';
 import { createPrivacyDoxxingRule } from './rules/privacy-doxxing/index.js';
@@ -33,6 +34,7 @@ export function createAllLawModules(): LawModule[] {
     createCourtLaw(),
     createHumanBrakeLaw(),
     createParliamentLaw(),
+    createSubPolityOrgan(),
 
     // 3. Code-as-Statute protective rules
     createSpamFloodRule(),

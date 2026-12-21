@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   ActionRowBuilder,
   MessageFlags,
@@ -15,11 +16,17 @@ import type { SignedHumanAction } from '../../../host/physics/types.js';
 import type { ArchiveLawApi } from '../../society/archive/api.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
 import type {
+  CandidateComparisonInput,
+  CandidateComparisonResult,
   CitizenContextSlot,
   CitizenEvaluationEntry,
   ContextDemocracyLawApi,
   DeterministicSocialScore,
 } from './api.js';
+
+export const EVAL_BATCH_SIZE = 12;
+const EVAL_MAX_CONCURRENCY = 3;
+const EQUAL_BATCH_SLICE_CHARS = 500;
 
 function clampScore(value: number): -2 | -1 | 0 | 1 | 2 {
   const rounded = Math.round(value);
@@ -30,13 +37,20 @@ function clampScore(value: number): -2 | -1 | 0 | 1 | 2 {
   return 2;
 }
 
+function sha256Short(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 24);
+}
+
 /**
  * Pure deterministic social-choice aggregation over equal-bandwidth citizen scores.
  * - Every citizen has strictly equal weight (1 slot = 1 vote-vector).
  * - Unobserved / unknown citizens are NOT counted as silent consent.
  * - Any severe harm (-2 landmine) blocks automatic recommendation so Parliament must redesign.
  */
-export function aggregateSocialScores(entries: readonly CitizenEvaluationEntry[]): DeterministicSocialScore {
+export function aggregateSocialScores(
+  entries: readonly CitizenEvaluationEntry[],
+  batchesExecuted = 0,
+): DeterministicSocialScore {
   const totalActiveCitizens = entries.length;
   if (totalActiveCitizens === 0) {
     return {
@@ -47,6 +61,7 @@ export function aggregateSocialScores(entries: readonly CitizenEvaluationEntry[]
       neutralCount: 0,
       severeHarmCount: 0,
       recommended: true,
+      batchesExecuted,
       entries: [],
     };
   }
@@ -72,8 +87,48 @@ export function aggregateSocialScores(entries: readonly CitizenEvaluationEntry[]
     neutralCount,
     severeHarmCount,
     recommended,
+    batchesExecuted,
     entries,
   };
+}
+
+/**
+ * Pure deterministic ranking across competing candidate methodologies [P1, P2, ...].
+ * Priority:
+ *  1. Safe & recommended (severeHarmCount === 0 && meanScore >= 0) first
+ *  2. Fewer severeHarmCount
+ *  3. Higher meanScore
+ *  4. Fewer opposeCount
+ *  5. More supportCount
+ *  6. Smaller diffLines (Occam's razor tie-breaker)
+ */
+export function rankEvaluatedCandidates(
+  evaluated: readonly {
+    readonly candidateId: string;
+    readonly title: string;
+    readonly diffLines: number;
+    readonly score: DeterministicSocialScore;
+  }[],
+): CandidateComparisonResult {
+  const ranked = [...evaluated].sort((a, b) => {
+    if (a.score.recommended !== b.score.recommended) return a.score.recommended ? -1 : 1;
+    if (a.score.severeHarmCount !== b.score.severeHarmCount) return a.score.severeHarmCount - b.score.severeHarmCount;
+    if (a.score.meanScore !== b.score.meanScore) return b.score.meanScore - a.score.meanScore;
+    if (a.score.opposeCount !== b.score.opposeCount) return a.score.opposeCount - b.score.opposeCount;
+    if (a.score.supportCount !== b.score.supportCount) return b.score.supportCount - a.score.supportCount;
+    return a.diffLines - b.diffLines;
+  });
+
+  const best = ranked[0];
+  const winnerId = best && best.score.recommended ? best.candidateId : null;
+  const rationale = ranked
+    .map(
+      (r, idx) =>
+        `#${idx + 1} ${r.title} (${r.candidateId}): mean=${r.score.meanScore}, +${r.score.supportCount}/-${r.score.opposeCount}, harm=${r.score.severeHarmCount}, diff=${r.diffLines}行${r.candidateId === winnerId ? ' [採択]' : ''}`,
+    )
+    .join(' | ');
+
+  return { winnerId, ranked, rationale };
 }
 
 function rowToSlot(guildId: string, userId: string, row: Record<string, unknown> | undefined): CitizenContextSlot {
@@ -180,7 +235,6 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
     updateAutoDraftHelper(guildId, userId, draft) {
       const storage = getStorage();
       const existing = api.getCitizenContext(guildId, userId);
-      // Human edit or explicit deletion ALWAYS takes absolute precedence over optional auto-extraction.
       if (existing.source === 'human') return;
       const row = storage.polityDb
         .prepare(`SELECT deleted_at_ms FROM citizen_contexts WHERE guild_id = ? AND user_id = ?`)
@@ -226,7 +280,6 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
         const row = storage.polityDb
           .prepare(`SELECT human_text, deleted_at_ms FROM citizen_contexts WHERE guild_id = ? AND user_id = ?`)
           .get(guildId, userId) as { human_text?: string; deleted_at_ms?: number | null } | undefined;
-        // Never touch citizens who edited manually OR explicitly deleted their slot.
         if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
 
         try {
@@ -261,13 +314,13 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
       return updated;
     },
 
-    listActiveContexts(guildId, limit = 200) {
+    listActiveContexts(guildId, limit = 500) {
       const storage = getStorage();
       const rows = storage.polityDb
         .prepare(
           `SELECT * FROM citizen_contexts
            WHERE guild_id = ? AND (LENGTH(TRIM(human_text)) > 0 OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0))
-           ORDER BY COALESCE(human_updated_at_ms, auto_updated_at_ms, 0) DESC
+           ORDER BY user_id ASC
            LIMIT ?`,
         )
         .all(guildId, limit) as Array<Record<string, unknown>>;
@@ -289,22 +342,33 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
         .run(guildId, proposalId, userId, clampScore(score), reason.slice(0, 300), now);
     },
 
+    /**
+     * Scalable Equal-Bandwidth Evaluation:
+     * - Direct human overrides take immediate precedence (0 LLM calls).
+     * - Cached `(proposalKey, userId, contextHash)` scores are reused (0 LLM calls).
+     * - Remaining citizens are evaluated in deterministic fixed-size equal-bandwidth batches
+     *   (EVAL_BATCH_SIZE = 12 per call, up to 3 concurrent waves), giving every citizen an
+     *   exact equal slice and independent per-citizen score e(u, P) ∈ [-2, +2].
+     */
     async evaluateProposal(guildId, proposal) {
       const storage = getStorage();
-      const active = api.listActiveContexts(guildId, 100);
+      const now = ctxRef?.now() ?? Date.now();
+      const proposalKey = sha256Short(`${proposal.proposalId}|${proposal.title}|${proposal.diffText}`);
+      const active = api.listActiveContexts(guildId, 500);
       const overrideRows = storage.polityDb
         .prepare(`SELECT user_id, score, reason FROM citizen_overrides WHERE guild_id = ? AND proposal_id = ?`)
         .all(guildId, proposal.proposalId) as Array<{ user_id: string; score: number; reason: string }>;
       const overrides = new Map(overrideRows.map((r) => [r.user_id, r]));
 
-      const allUserIds = new Set<string>([...active.map((c) => c.userId), ...overrides.keys()]);
+      const allUserIds = [...new Set<string>([...active.map((c) => c.userId), ...overrides.keys()])].sort();
       const contextByUser = new Map(active.map((c) => [c.userId, c]));
-      const entries: CitizenEvaluationEntry[] = [];
+      const entriesByUser = new Map<string, CitizenEvaluationEntry>();
+      const uncachedSlots: Array<{ readonly slot: CitizenContextSlot; readonly contextHash: string }> = [];
 
-      for (const userId of [...allUserIds].sort()) {
+      for (const userId of allUserIds) {
         const direct = overrides.get(userId);
         if (direct) {
-          entries.push({
+          entriesByUser.set(userId, {
             userId,
             score: clampScore(direct.score),
             reason: direct.reason || '本人による直接評価上書き',
@@ -315,48 +379,144 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
         const slot = contextByUser.get(userId);
         if (!slot || !slot.effectiveText) continue;
 
-        let score: -2 | -1 | 0 | 1 | 2 = 0;
-        let reason = '判定保留（中立）';
-        if (ctxRef?.host.canonicalAi) {
-          try {
-            const res = await ctxRef.host.canonicalAi({
-              spec: INITIAL_CONSTITUTION.canonicalLawModel,
-              jsonOnly: true,
-              strictCanonical: true,
-              guildId,
-              domain: 'organs/context-democracy',
-              role: 'citizen_slot_eval',
-              maxOutputTokens: 300,
-              messages: [
-                {
-                  role: 'system',
-                  content:
-                    'あなたはコンテキスト民主主義の厳正な個別評価関数です。与えられた1人の市民のコンテキスト枠 C(u) の観点のみから、改正パッチ P を -2（深刻な不利益・地雷）〜 +2（望む方向性に強く合致）の整数で独立評価し、JSON {"score": int, "reason": string} のみを返してください。未記載の事項は勝手に賛成とみなさず 0 にしてください。',
-                },
-                {
-                  role: 'user',
-                  content: [
-                    `【市民コンテキスト C(u)】\n${slot.effectiveText}`,
-                    `【改正パッチ P】\nタイトル: ${proposal.title}\n要約: ${proposal.summary}\n差分抜粋:\n${proposal.diffText.slice(0, 2500)}`,
-                  ].join('\n\n'),
-                },
-              ],
-            });
-            const parsed = JSON.parse(String(res.text ?? '{}')) as { score?: unknown; reason?: unknown };
-            if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
-              score = clampScore(parsed.score);
-            }
-            if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
-              reason = parsed.reason.trim().slice(0, 200);
-            }
-          } catch (error) {
-            ctxRef.log('warn', 'Per-citizen AI eval fallback to neutral', { userId, error: String(error) });
-          }
+        const contextHash = sha256Short(slot.effectiveText);
+        const cached = storage.polityDb
+          .prepare(`SELECT score, reason FROM citizen_eval_cache WHERE guild_id = ? AND proposal_key = ? AND user_id = ? AND context_hash = ?`)
+          .get(guildId, proposalKey, userId, contextHash) as { score?: number; reason?: string } | undefined;
+        if (cached && typeof cached.score === 'number') {
+          entriesByUser.set(userId, {
+            userId,
+            score: clampScore(cached.score),
+            reason: String(cached.reason ?? 'キャッシュ評価'),
+            overriddenByHuman: false,
+          });
+          continue;
         }
-        entries.push({ userId, score, reason, overriddenByHuman: false });
+        uncachedSlots.push({ slot, contextHash });
       }
 
-      return aggregateSocialScores(entries);
+      // Partition uncached citizens into deterministic fixed-size equal-bandwidth batches.
+      const batches: Array<typeof uncachedSlots> = [];
+      for (let i = 0; i < uncachedSlots.length; i += EVAL_BATCH_SIZE) {
+        batches.push(uncachedSlots.slice(i, i + EVAL_BATCH_SIZE));
+      }
+
+      let batchesExecuted = 0;
+      const runBatch = async (batch: typeof uncachedSlots): Promise<void> => {
+        if (!ctxRef?.host.canonicalAi) {
+          for (const item of batch) {
+            entriesByUser.set(item.slot.userId, { userId: item.slot.userId, score: 0, reason: '判定保留（中立）', overriddenByHuman: false });
+          }
+          return;
+        }
+        batchesExecuted += 1;
+        const citizenBlock = batch
+          .map(
+            (item) =>
+              `- userId="${item.slot.userId}" (${item.slot.source}): ${item.slot.effectiveText.replace(/\s+/g, ' ').slice(0, EQUAL_BATCH_SLICE_CHARS)}`,
+          )
+          .join('\n');
+
+        try {
+          const res = await ctxRef.host.canonicalAi({
+            spec: INITIAL_CONSTITUTION.canonicalLawModel,
+            jsonOnly: true,
+            strictCanonical: true,
+            guildId,
+            domain: 'organs/context-democracy',
+            role: 'citizen_slot_eval',
+            maxOutputTokens: Math.min(2000, 180 + batch.length * 100),
+            messages: [
+              {
+                role: 'system',
+                content: [
+                  'あなたはコンテキスト民主主義の厳正な等帯域個別評価関数です。',
+                  '与えられた各市民のコンテキスト枠 C(u) を互いに独立して評価し、改正パッチ P に対する整合度 e(u, P) を -2（深刻な不利益・地雷）〜 +2（望む方向性に強く合致）の整数で返してください。',
+                  '未記載の事項を勝手に賛成とみなさず 0 にしてください。人数が多い意見に他市民を引っ張らせないでください。',
+                  '出力JSON: {"scores": [{"userId": string, "score": int, "reason": string}]}（単一市民互換で {"score": int, "reason": string} も可）',
+                ].join('\n'),
+              },
+              {
+                role: 'user',
+                content: [
+                  `【改正パッチ P】\nタイトル: ${proposal.title}\n要約: ${proposal.summary}\n差分抜粋:\n${proposal.diffText.slice(0, 2400)}`,
+                  `【評価対象市民枠 (${batch.length}名・全員等帯域)】\n${citizenBlock}`,
+                ].join('\n\n'),
+              },
+            ],
+          });
+
+          const parsed = JSON.parse(String(res.text ?? '{}')) as {
+            scores?: Array<{ userId?: unknown; score?: unknown; reason?: unknown }>;
+            score?: unknown;
+            reason?: unknown;
+          };
+
+          const byId = new Map<string, { score: -2 | -1 | 0 | 1 | 2; reason: string }>();
+          if (Array.isArray(parsed.scores)) {
+            for (const row of parsed.scores) {
+              if (!row || typeof row.userId !== 'string') continue;
+              const s = typeof row.score === 'number' && Number.isFinite(row.score) ? clampScore(row.score) : 0;
+              const r = typeof row.reason === 'string' && row.reason.trim() ? row.reason.trim().slice(0, 180) : '評価済';
+              byId.set(row.userId, { score: s, reason: r });
+            }
+          } else if (typeof parsed.score === 'number' && Number.isFinite(parsed.score) && batch.length === 1) {
+            const only = batch[0]!;
+            byId.set(only.slot.userId, {
+              score: clampScore(parsed.score),
+              reason: typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 180) : '評価済',
+            });
+          }
+
+          for (const item of batch) {
+            const evalRes = byId.get(item.slot.userId) ?? { score: 0 as const, reason: '未言及（未知・中立）' };
+            entriesByUser.set(item.slot.userId, {
+              userId: item.slot.userId,
+              score: evalRes.score,
+              reason: evalRes.reason,
+              overriddenByHuman: false,
+            });
+            storage.polityDb
+              .prepare(
+                `INSERT OR REPLACE INTO citizen_eval_cache (guild_id, proposal_key, user_id, context_hash, score, reason, evaluated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .run(guildId, proposalKey, item.slot.userId, item.contextHash, evalRes.score, evalRes.reason, now);
+          }
+        } catch (error) {
+          ctxRef.log('warn', 'Batched citizen eval failed; defaulting batch to neutral', { error: String(error) });
+          for (const item of batch) {
+            entriesByUser.set(item.slot.userId, { userId: item.slot.userId, score: 0, reason: '評価エラー（中立）', overriddenByHuman: false });
+          }
+        }
+      };
+
+      for (let i = 0; i < batches.length; i += EVAL_MAX_CONCURRENCY) {
+        const wave = batches.slice(i, i + EVAL_MAX_CONCURRENCY);
+        await Promise.all(wave.map((b) => runBatch(b)));
+      }
+
+      const orderedEntries = allUserIds
+        .map((id) => entriesByUser.get(id))
+        .filter((e): e is CitizenEvaluationEntry => Boolean(e));
+      return aggregateSocialScores(orderedEntries, batchesExecuted);
+    },
+
+    async compareCandidates(guildId, candidates: readonly CandidateComparisonInput[]): Promise<CandidateComparisonResult> {
+      const evaluated = [];
+      for (const cand of candidates) {
+        const score = await api.evaluateProposal(guildId, {
+          proposalId: cand.candidateId,
+          title: cand.title,
+          summary: cand.summary,
+          diffText: cand.diffText,
+        });
+        const diffLines = cand.diffText
+          .split('\n')
+          .filter((l) => (l.startsWith('+') && !l.startsWith('+++')) || (l.startsWith('-') && !l.startsWith('---'))).length;
+        evaluated.push({ candidateId: cand.candidateId, title: cand.title, diffLines, score });
+      }
+      return rankEvaluatedCandidates(evaluated);
     },
   };
 
@@ -365,8 +525,8 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
       domain: 'organs/context-democracy',
       category: 'organ',
       title: 'コンテキスト民主主義機関',
-      version: '1.0.0',
-      statuteSummary: '統一1人1枠コンテキスト C(u) の本人編集・削除および決定論的社会選択関数を提供。',
+      version: '2.0.0',
+      statuteSummary: '統一1人1枠コンテキスト C(u) の本人編集・削除、等帯域バッチ評価・キャッシュ、および複数候補の決定論的比較選択を提供。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'auto-draft-citizen-contexts', intervalMs: 6 * 60 * 60_000, timeoutMs: 120_000 }],
@@ -470,7 +630,10 @@ export function createContextDemocracyLaw(): LawModule<ContextDemocracyLawApi> {
     async onSchedule(scheduleId, ctx) {
       ctxRef = ctx;
       if (scheduleId !== 'auto-draft-citizen-contexts') return;
-      const guildId = process.env.POLITY_PRIMARY_GUILD_ID ?? process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim();
+      const guildId =
+        process.env.POLITY_PRIMARY_GUILD_ID ??
+        process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim() ??
+        process.env.ALLOWED_GUILDS?.split(',')[0]?.trim();
       if (!guildId) return;
       await api.runAutoDraftBatch(guildId, 10);
     },

@@ -473,7 +473,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     };
     await syncWebPortalMetadata({ guildId: GUILD_ID, cloudflare: mockBridge, runtime });
     assert.ok(metaStore.has('charter'));
-    assert.equal(metaStore.get('laws').modules.length, 14);
+    assert.equal(metaStore.get('laws').modules.length, 15);
     await pollAndDispatchWebActions({
       guildId: GUILD_ID,
       sinceMs: 0,

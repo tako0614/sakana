@@ -13,6 +13,8 @@ Environment=SAKANA_AI_PROVIDER=openai
 Environment=POLITY_REPO_DIR=/root/sakana-polity/repo
 Environment=POLITY_RUNTIME_ROOT=/root/sakana-polity
 Environment=POLITY_SIGNING_KEY_PATH=/root/sakana-polity/keys/signing.key
+Environment=POLITY_WATCHDOG_SOCK=/root/sakana-polity/watchdog.sock
+Environment=POLITY_RUNTIME_USER=polity-runtime
 Environment=POLITY_DB_PATH=/root/sakana/data/polity.sqlite
 Environment=DATABASE_PATH=/root/sakana/data/database.sqlite
 Environment=ARCHIVE_DB_PATH=/root/sakana/data/archive.sqlite

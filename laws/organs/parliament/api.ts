@@ -1,4 +1,4 @@
-import type { SandboxFileEdit } from '../../../host/watchdog/sandbox.js';
+import type { SandboxFileEdit, SandboxVerifyCommand } from '../../../host/watchdog/sandbox.js';
 import type { DirectionRealityGap } from '../chronicle/api.js';
 
 export interface ProposedPatchRecord {
@@ -20,17 +20,36 @@ export interface ProposedPatchRecord {
   readonly createdAtMs: number;
 }
 
+export interface MultiOptionComparisonRecord {
+  readonly winner: ProposedPatchRecord | null;
+  readonly candidatesConsidered: number;
+  readonly comparisonRationale: string;
+}
+
 export interface ParliamentLawApi {
   proposePatchFromEdits(input: {
     readonly guildId: string;
     readonly title: string;
     readonly summary: string;
     readonly edits: readonly SandboxFileEdit[];
-    readonly verifyCommand?: { readonly cmd: string; readonly args: readonly string[]; readonly timeoutMs?: number };
+    readonly verifyCommand?: SandboxVerifyCommand;
   }): Promise<ProposedPatchRecord>;
   draftProposalForGap(
     guildId: string,
     gap: DirectionRealityGap,
-    options?: { readonly readablePaths?: readonly string[]; readonly verifyCommand?: { readonly cmd: string; readonly args: readonly string[]; readonly timeoutMs?: number } },
+    options?: {
+      readonly readablePaths?: readonly string[];
+      readonly verifyCommand?: SandboxVerifyCommand;
+      readonly strategyHint?: string;
+    },
   ): Promise<ProposedPatchRecord | null>;
+  draftAndCompareCandidatesForGap(
+    guildId: string,
+    gap: DirectionRealityGap,
+    options?: {
+      readonly readablePaths?: readonly string[];
+      readonly verifyCommand?: SandboxVerifyCommand;
+      readonly strategies?: readonly string[];
+    },
+  ): Promise<MultiOptionComparisonRecord>;
 }

@@ -12,9 +12,10 @@ import {
   type Message,
   type RESTPostAPIChatInputApplicationCommandsJSONBody,
 } from 'discord.js';
+import type { WatchdogIpcClient } from '../watchdog/ipc.js';
 import { signHumanAction } from './signing.js';
 import type { PolityStorage } from './storage.js';
-import type { HumanActionKind, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
+import type { HumanActionKind, HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
 
 export type PhysicalEventListener = (event: PhysicalEvent) => Promise<void> | void;
 
@@ -22,7 +23,9 @@ export interface DiscordPhysicsOptions {
   readonly token: string;
   readonly clientId?: string;
   readonly allowedGuildIds: readonly string[];
-  readonly signingKey: string;
+  /** Present ONLY in standalone/test mode. Omitted in OS-isolated production where Watchdog IPC owns signing.key. */
+  readonly signingKey?: string | null;
+  readonly ipcClient?: WatchdogIpcClient | null;
   readonly storage: PolityStorage;
 }
 
@@ -56,26 +59,14 @@ function extractRoleIds(interaction: Interaction): string[] {
   return [];
 }
 
-/**
- * Recognizes official Polity human-action Discord customIds and cryptographically
- * signs them at the physical gateway layer using the host-only key BEFORE any
- * law module can touch or forge them.
- *
- * Format:
- *   polity:vote:approve:<proposalId>
- *   polity:vote:reject:<proposalId>
- *   polity:vote:rollback:<proposalId>
- *   polity:context:modal:<guildId>
- */
-function parseSignedInteraction(
+function extractActionPayload(
   interaction: Interaction,
   roleIds: readonly string[],
-  signingKey: string,
-): SignedHumanAction | undefined {
-  if (!interaction.isButton() && !interaction.isModalSubmit()) return undefined;
+): HumanActionPayload | null {
+  if (!interaction.isButton() && !interaction.isModalSubmit()) return null;
   const id = interaction.customId;
   const guildId = interaction.guildId;
-  if (!guildId) return undefined;
+  if (!guildId) return null;
 
   let kind: HumanActionKind | null = null;
   let targetId = '';
@@ -96,27 +87,25 @@ function parseSignedInteraction(
     data.text = interaction.fields.getTextInputValue('context_text');
   }
 
-  if (!kind || !targetId) return undefined;
-  return signHumanAction(
-    {
-      actionId: `discord:${interaction.id}:${randomUUID().slice(0, 8)}`,
-      kind,
-      guildId,
-      actorUserId: interaction.user.id,
-      actorRoleIds: roleIds,
-      targetId,
-      source: 'discord',
-      timestampMs: Date.now(),
-      data,
-    },
-    signingKey,
-  );
+  if (!kind || !targetId) return null;
+  return {
+    actionId: `discord:${interaction.id}:${randomUUID().slice(0, 8)}`,
+    kind,
+    guildId,
+    actorUserId: interaction.user.id,
+    actorRoleIds: roleIds,
+    targetId,
+    source: 'discord',
+    timestampMs: Date.now(),
+    data,
+  };
 }
 
 export class DiscordPhysicsGateway {
   readonly client: Client;
   private readonly allowedGuilds: ReadonlySet<string>;
-  private readonly signingKey: string;
+  private readonly signingKey: string | null;
+  private readonly ipcClient: WatchdogIpcClient | null;
   private readonly storage: PolityStorage;
   private readonly token: string;
   private readonly clientId: string | undefined;
@@ -126,7 +115,8 @@ export class DiscordPhysicsGateway {
     this.token = options.token;
     this.clientId = options.clientId;
     this.allowedGuilds = new Set(options.allowedGuildIds.map((id) => id.trim()).filter(Boolean));
-    this.signingKey = options.signingKey;
+    this.signingKey = options.signingKey ?? null;
+    this.ipcClient = options.ipcClient ?? null;
     this.storage = options.storage;
 
     this.client = new Client({
@@ -161,6 +151,29 @@ export class DiscordPhysicsGateway {
     Promise.resolve(this.listener(event)).catch((error) => {
       console.error(`[physics:discord] listener failed on ${event.type}:`, error);
     });
+  }
+
+  private async sealHumanInteraction(interaction: Interaction, roleIds: readonly string[]): Promise<SignedHumanAction | undefined> {
+    const payload = extractActionPayload(interaction, roleIds);
+    if (!payload) return undefined;
+
+    // OS-isolated production path: delegate sealing to privileged Watchdog IPC,
+    // which independently verifies Discord GuildMember roles via Discord REST API!
+    if (this.ipcClient) {
+      try {
+        return await this.ipcClient.call<SignedHumanAction>('seal_discord_action', payload as unknown as Record<string, unknown>);
+      } catch (error) {
+        console.error('[physics:discord] Watchdog IPC seal_discord_action failed:', error);
+        return undefined;
+      }
+    }
+
+    if (this.signingKey) {
+      const signed = signHumanAction(payload, this.signingKey);
+      this.storage.appendSignedHumanAction(signed);
+      return signed;
+    }
+    return undefined;
   }
 
   private bindRawEvents(): void {
@@ -283,13 +296,10 @@ export class DiscordPhysicsGateway {
       });
     });
 
-    this.client.on(Events.InteractionCreate, (interaction) => {
+    this.client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.guildId && !this.isAllowedGuild(interaction.guildId)) return;
       const roleIds = extractRoleIds(interaction);
-      const signedAction = parseSignedInteraction(interaction, roleIds, this.signingKey);
-      if (signedAction) {
-        this.storage.appendSignedHumanAction(signedAction);
-      }
+      const signedAction = await this.sealHumanInteraction(interaction, roleIds);
       const kind = interaction.isChatInputCommand()
         ? 'command'
         : interaction.isAutocomplete()

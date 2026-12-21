@@ -10,14 +10,29 @@ import { INITIAL_CONSTITUTION } from '../../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import type { CloudflarePhysicsBridge } from '../../../host/physics/cloudflare.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
-import type { GateEvidence } from '../../../host/physics/types.js';
-import type { PolityWatchdog } from '../../../host/watchdog/index.js';
+import type { GateEvidence, GateVerdict, WatchdogSlotState } from '../../../host/physics/types.js';
+import type { PolityWatchdog, SlotActivationResult } from '../../../host/watchdog/index.js';
+import type { WatchdogIpcClient } from '../../../host/watchdog/ipc.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
 import type { BrakeEvaluationOutcome, HumanBrakeLawApi } from './api.js';
 
 function observerRoleIdFor(): string | null {
   const id = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim();
   return id || null;
+}
+
+interface WatchdogBridgeLike {
+  activateProposal?(newCommit: string, evidence: GateEvidence): SlotActivationResult | Promise<SlotActivationResult>;
+  evaluatePostVetoAndMaybeRollback?(evidence: GateEvidence): {
+    rolledBack: boolean;
+    verdict: GateVerdict;
+    state: WatchdogSlotState;
+  } | Promise<{
+    rolledBack: boolean;
+    verdict: GateVerdict;
+    state: WatchdogSlotState;
+  }>;
+  call?: WatchdogIpcClient['call'];
 }
 
 export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
@@ -53,6 +68,82 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     };
   };
 
+  const renderProposalMessageContent = (
+    row: Record<string, unknown>,
+    statusOverride?: string,
+    tally?: { approve?: number; reject?: number },
+  ): string => {
+    const proposalId = String(row.proposal_id);
+    const guildId = String(row.guild_id);
+    const tier = String(row.tier);
+    const status = statusOverride ?? String(row.status);
+    const portal = ctxRef?.services.get<WebPortalSyncApi>('society/web-portal');
+    const url = portal?.proposalUrl(guildId, proposalId);
+    const diffSnippet = String(row.diff_text ?? '').slice(0, 850);
+    const tierLabel =
+      tier === 'constitutional'
+        ? '憲法改正 (Tier 3・Observer明示多数決必須)'
+        : tier === 'restricted'
+          ? '制約/権限法 (Tier 2・24h事前窓・無投票可決)'
+          : '通常改善法 (Tier 1・自動施行＋72h事後拒否・無投票維持)';
+    const tallyLine = `状態: \`${status}\` ｜ Observer票: 賛成 \`${tally?.approve ?? 0}\` / 反対 \`${tally?.reject ?? 0}\``;
+
+    return [
+      `**[${tierLabel}] ${String(row.title)}** (\`${proposalId}\`)`,
+      tallyLine,
+      String(row.summary).slice(0, 350),
+      url ? `Git diff & 審査詳細: ${url}` : '',
+      `\`\`\`diff\n${diffSnippet}\n\`\`\``,
+    ]
+      .filter(Boolean)
+      .join('\n');
+  };
+
+  const buildProposalButtons = (proposalId: string, tier: string, disabled = false): ActionRowBuilder<ButtonBuilder> =>
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`polity:vote:approve:${proposalId}`)
+        .setLabel('賛成 / 維持')
+        .setStyle(ButtonStyle.Success)
+        .setDisabled(disabled),
+      new ButtonBuilder()
+        .setCustomId(`polity:vote:reject:${proposalId}`)
+        .setLabel('反対 / 拒否')
+        .setStyle(ButtonStyle.Danger)
+        .setDisabled(disabled),
+      ...(tier === 'ordinary'
+        ? [
+            new ButtonBuilder()
+              .setCustomId(`polity:vote:rollback:${proposalId}`)
+              .setLabel('事後ロールバック')
+              .setStyle(ButtonStyle.Secondary)
+              .setDisabled(disabled),
+          ]
+        : []),
+    );
+
+  const updateDiscordProposalCard = async (
+    row: Record<string, unknown>,
+    status: string,
+    tally?: { approve?: number; reject?: number },
+  ): Promise<void> => {
+    const client = (ctxRef?.host.discord as { client?: Client } | null)?.client;
+    const channelId = row.discord_channel_id ? String(row.discord_channel_id) : '';
+    const messageId = row.discord_message_id ? String(row.discord_message_id) : '';
+    if (!client?.isReady() || !channelId || !messageId) return;
+    const ch = await client.channels.fetch(channelId).catch(() => null);
+    if (!ch || !ch.isTextBased() || ch.isDMBased() || !('messages' in ch)) return;
+    const msg = await ch.messages.fetch(messageId).catch(() => null);
+    if (!msg) return;
+    const closed = status === 'finalized' || status === 'rolled_back' || status === 'rejected' || status === 'boot_rollback';
+    await msg
+      .edit({
+        content: renderProposalMessageContent(row, status, tally),
+        components: [buildProposalButtons(String(row.proposal_id), String(row.tier), closed)],
+      })
+      .catch(() => {});
+  };
+
   const syncProposalStatus = (
     proposalId: string,
     updates: {
@@ -61,7 +152,7 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
       enactedAtMs?: number | null;
       postVetoEndsAtMs?: number | null;
       resolvedAtMs?: number | null;
-      tally?: unknown;
+      tally?: { approve?: number; reject?: number };
     },
   ): void => {
     const storage = getStorage();
@@ -87,6 +178,9 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as
       | Record<string, unknown>
       | undefined;
+    if (row) {
+      void updateDiscordProposalCard(row, updates.status, updates.tally);
+    }
     const portal = ctxRef?.services.get<WebPortalSyncApi>('society/web-portal');
     if (row && portal?.isConfigured()) {
       void portal
@@ -121,38 +215,11 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     if (!ch || !ch.isTextBased() || ch.isDMBased()) return;
 
     const proposalId = String(row.proposal_id);
-    const guildId = String(row.guild_id);
     const tier = String(row.tier);
-    const portal = ctxRef?.services.get<WebPortalSyncApi>('society/web-portal');
-    const url = portal?.proposalUrl(guildId, proposalId);
-    const diffSnippet = String(row.diff_text ?? '').slice(0, 900);
-
-    const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId(`polity:vote:approve:${proposalId}`).setLabel('賛成 / 維持').setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId(`polity:vote:reject:${proposalId}`).setLabel('反対 / 拒否').setStyle(ButtonStyle.Danger),
-      ...(tier === 'ordinary'
-        ? [new ButtonBuilder().setCustomId(`polity:vote:rollback:${proposalId}`).setLabel('事後ロールバック').setStyle(ButtonStyle.Secondary)]
-        : []),
-    );
-
-    const tierLabel =
-      tier === 'constitutional'
-        ? '憲法改正 (Tier 3・Observer明示多数決必須)'
-        : tier === 'restricted'
-          ? '制約/権限法 (Tier 2・24h事前窓・無投票可決)'
-          : '通常改善法 (Tier 1・自動施行＋72h事後拒否・無投票維持)';
-
     const msg = await ch
       .send({
-        content: [
-          `**[${tierLabel}] ${String(row.title)}** (\`${proposalId}\`)`,
-          String(row.summary).slice(0, 350),
-          url ? `Git diff & 審査詳細: ${url}` : '',
-          `\`\`\`diff\n${diffSnippet}\n\`\`\``,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        components: [buttons],
+        content: renderProposalMessageContent(row, String(row.status), { approve: 0, reject: 0 }),
+        components: [buildProposalButtons(proposalId, tier, false)],
       })
       .catch(() => null);
 
@@ -163,24 +230,48 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     }
   };
 
+  const callWatchdogActivate = async (newCommit: string, evidence: GateEvidence): Promise<SlotActivationResult | null> => {
+    const wd = ctxRef?.host.watchdog as WatchdogBridgeLike | null | undefined;
+    if (!wd) return null;
+    if (typeof wd.activateProposal === 'function') {
+      return await (wd as PolityWatchdog).activateProposal(newCommit, evidence);
+    }
+    if (typeof wd.call === 'function') {
+      return await wd.call<SlotActivationResult>('activate_proposal', { newCommit, evidence });
+    }
+    return null;
+  };
+
+  const callWatchdogPostVeto = async (
+    evidence: GateEvidence,
+  ): Promise<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState } | null> => {
+    const wd = ctxRef?.host.watchdog as WatchdogBridgeLike | null | undefined;
+    if (!wd) return null;
+    if (typeof wd.evaluatePostVetoAndMaybeRollback === 'function') {
+      return await (wd as PolityWatchdog).evaluatePostVetoAndMaybeRollback(evidence);
+    }
+    if (typeof wd.call === 'function') {
+      return await wd.call<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>('evaluate_post_veto', { evidence });
+    }
+    return null;
+  };
+
   const evaluateProposalRow = async (row: Record<string, unknown>): Promise<BrakeEvaluationOutcome> => {
     const proposalId = String(row.proposal_id);
     const tier = String(row.tier);
     const status = String(row.status);
     const candidateCommit = row.candidate_commit ? String(row.candidate_commit) : null;
     const now = ctxRef?.now() ?? Date.now();
-    const watchdog = ctxRef?.host.watchdog as PolityWatchdog | null | undefined;
 
     if (!candidateCommit) {
       return { proposalId, status, enacted: false, rolledBack: false, reason: 'No candidate commit' };
     }
 
-    // Already enacted Tier 1 inside 72h post-veto window -> check if Observer majority triggered rollback.
     if (status === 'enacted_post_veto') {
       const deadline = Number(row.post_veto_ends_at_ms ?? 0);
       const evidence = buildEvidence(row, 'post_veto_check');
-      if (watchdog) {
-        const rb = watchdog.evaluatePostVetoAndMaybeRollback(evidence);
+      const rb = await callWatchdogPostVeto(evidence);
+      if (rb) {
         if (rb.rolledBack) {
           syncProposalStatus(proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
           ctxRef?.host.auditAppend?.({
@@ -196,12 +287,12 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
           syncProposalStatus(proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
           return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
         }
+        syncProposalStatus(proposalId, { status, tally: rb.verdict.tally });
         return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
       }
       return { proposalId, status, enacted: true, rolledBack: false, reason: 'Watchdog unavailable in test mode' };
     }
 
-    // Newly approved by Court or waiting in Tier 2/3 pre-window.
     const evidence = buildEvidence(row, 'enact');
     if (status === 'reviewed_approved') {
       await publishToDiscord(row);
@@ -217,11 +308,11 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
       }
     }
 
-    if (!watchdog) {
+    const activation = await callWatchdogActivate(candidateCommit, evidence);
+    if (!activation) {
       return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
     }
 
-    const activation = watchdog.activateProposal(candidateCommit, evidence);
     if (activation.ok) {
       const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
       syncProposalStatus(proposalId, {
@@ -236,14 +327,14 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
         guildId: String(row.guild_id),
         oldCommit: String(row.base_commit),
         newCommit: candidateCommit,
-        payload: { proposalId, tier: activation.verdict.tier, tally: activation.verdict.tally },
+        payload: { proposalId, tier: activation.verdict.tier, tally: activation.verdict.tally, workerDeployed: activation.workerDeployed },
       });
       return { proposalId, status: nextStatus, enacted: true, rolledBack: false, reason: activation.verdict.reason };
     }
 
-    // Keep waiting if window simply hasn't elapsed yet; otherwise finalize as rejected/failed.
     const windowEnds = Number(row.window_ends_at_ms ?? 0);
     if ((tier === 'restricted' || tier === 'constitutional') && windowEnds > 0 && now < windowEnds && !activation.verdict.reason.includes('vetoed')) {
+      syncProposalStatus(proposalId, { status: 'voting_window', tally: activation.verdict.tally });
       return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
     }
 
@@ -294,8 +385,8 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
       domain: 'organs/human-brake',
       category: 'organ',
       title: '人間ブレーキ・Observer拒否権機関',
-      version: '1.0.0',
-      statuteSummary: '実Git diff公開、Observer単純多数決（無投票可決）、および72h事後1クリックロールバックを実行。',
+      version: '1.1.0',
+      statuteSummary: '実Git diff公開、Observer単純多数決（無投票可決）、Discordカード票数ライブ更新、およびIPC経由72h事後ロールバックを実行。',
       capabilities: ['db.polity.read', 'db.polity.write', 'discord.send', 'discord.commands', 'web.sync', 'watchdog.propose', 'watchdog.rollback', 'audit.append'],
       schedules: [{ id: 'advance-proposals', intervalMs: 60_000, timeoutMs: 60_000 }],
       eventTimeoutMs: 15_000,
@@ -338,7 +429,10 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     async onSchedule(scheduleId, ctx) {
       ctxRef = ctx;
       if (scheduleId !== 'advance-proposals') return;
-      const guildId = process.env.POLITY_PRIMARY_GUILD_ID ?? process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim();
+      const guildId =
+        process.env.POLITY_PRIMARY_GUILD_ID ??
+        process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim() ??
+        process.env.ALLOWED_GUILDS?.split(',')[0]?.trim();
       await api.advanceOpenProposals(guildId);
     },
   };

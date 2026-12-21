@@ -177,9 +177,9 @@ async function runE2E() {
     });
     await runtime.reconcileAll();
 
-    // 1. Verify all 14 Law Modules loaded cleanly
+    // 1. Verify all 15 Law Modules loaded cleanly
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 14);
+    assert.equal(status.loadedDomains.length, 15);
     assert.ok(status.commandNames.includes('mycontext'));
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);

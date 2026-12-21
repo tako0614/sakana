@@ -4,8 +4,10 @@ import { agentCommands } from '../../../src/agent/commands.js';
 import { agentEnabled } from '../../../src/agent/config.js';
 import { handleAgentRequest, isAgentRequest } from '../../../src/agent/index.js';
 import { sweepStaleIndicators } from '../../../src/agent/indicators.js';
+import { setUnifiedSocietyAiBridge } from '../../../src/agent/llm.js';
 import { setVexLawPolicyProvider } from '../../../src/agent/prompt.js';
 import { isAgentBanned, pruneCalls } from '../../../src/agent/ratelimit.js';
+import type { AiModelSpec, AiResponse } from '../../../host/physics/types.js';
 import { canBotSpeak } from '../../../src/archive/permissions.js';
 import { mimicCommands } from '../../../src/mimic/command.js';
 import { AmbientJudge, type VexMessage } from '../../../src/vex/ambient.js';
@@ -19,10 +21,21 @@ import type { VexBotLawApi, VexBotLawPolicy } from './api.js';
 export const VEX_BOT_LAW_POLICY: VexBotLawPolicy = {
   enabled: true,
   allowAmbientParticipation: true,
+  maxReplyChars: 300,
   allowedSocietyProviders: ['openai', 'deepseek', 'openrouter', 'local-mimic'],
   personaAddendum: '市民の日常会話に寄り添い、根拠のない断定を避けて簡潔・自然に返す。',
   reportMentionPrefixes: ['@通報', '通報:'],
 };
+
+function resolveSocietySpec(model: string): AiModelSpec {
+  if (model.startsWith('deepseek:') || model === 'deepseek-chat' || model === 'deepseek-reasoner' || model === 'deepseek-v4-flash') {
+    return { provider: 'deepseek', model: model.replace(/^deepseek:/, '') };
+  }
+  if (model.startsWith('gpt-') || process.env.SAKANA_AI_PROVIDER === 'openai') {
+    return { provider: 'openai', model: model.startsWith('gpt-') ? model : 'gpt-6-luna', reasoningEffort: 'low' };
+  }
+  return { provider: 'openrouter', model };
+}
 
 function wrapCommands(list: readonly { data: { name: string; toJSON(): unknown }; execute(i: never): Promise<unknown>; autocomplete?(i: never): Promise<unknown> }[]): LawCommandSpec[] {
   return list.map((cmd) => ({
@@ -78,11 +91,60 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
       getPolicy: () => VEX_BOT_LAW_POLICY,
     },
     commands: [...wrapCommands(agentCommands), ...wrapCommands(vexCommands), ...wrapCommands(mimicCommands)],
-    onReconcile() {
+    onReconcile(ctx) {
       setVexLawPolicyProvider(() => VEX_BOT_LAW_POLICY);
+      if (ctx.host.societyAi) {
+        const societyAi = ctx.host.societyAi;
+        setUnifiedSocietyAiBridge(async (req) => {
+          // Only unify plain string/text message lists cleanly; multimodal image arrays fall through safely to legacy adapter.
+          const hasMultipart = req.messages.some((m) => Array.isArray(m.content));
+          if (hasMultipart) return null;
+          const spec = resolveSocietySpec(req.model);
+          if (!VEX_BOT_LAW_POLICY.allowedSocietyProviders.includes(spec.provider)) return null;
+          const res = (await societyAi({
+            spec,
+            messages: req.messages.map((m) => ({
+              role: m.role,
+              content: typeof m.content === 'string' ? m.content : m.content == null ? null : String(m.content),
+              ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
+              ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+              ...(m.reasoning_details ? { reasoning_details: m.reasoning_details } : {}),
+            })),
+            tools: req.tools ?? undefined,
+            maxOutputTokens: req.maxOutputTokens,
+            timeoutMs: req.timeoutMs,
+            guildId: req.guildId ?? null,
+            domain: 'society/vex-bot',
+            role: 'vex_chat',
+            strictCanonical: false,
+          })) as unknown as AiResponse;
+          return {
+            id: res.id,
+            model: res.model,
+            provider: res.provider,
+            usage: {
+              prompt_tokens: res.usage.promptTokens,
+              completion_tokens: res.usage.completionTokens,
+              prompt_cache_hit_tokens: res.usage.cachedTokens,
+              cost: res.usage.estimatedUsd,
+            },
+            choices: [
+              {
+                finish_reason: res.finishReason === 'tool_calls' ? 'tool_calls' : 'stop',
+                message: {
+                  content: res.text,
+                  ...(res.toolCalls.length ? { tool_calls: [...res.toolCalls] } : {}),
+                  ...(res.reasoningDetails ? { reasoning_details: [...res.reasoningDetails] } : {}),
+                },
+              },
+            ],
+          };
+        });
+      }
     },
     onShutdown() {
       setVexLawPolicyProvider(null);
+      setUnifiedSocietyAiBridge(null);
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       if (!VEX_BOT_LAW_POLICY.enabled) return;
