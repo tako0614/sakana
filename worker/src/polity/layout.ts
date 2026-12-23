@@ -27,7 +27,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
     { id: 'code', label: 'コード', href: `${base}` },
-    { id: 'changes', label: '統治・改正', href: `${base}/changes`, count: activeCount },
+    { id: 'changes', label: '改正', href: `${base}/changes`, count: activeCount },
     { id: 'context', label: '自分の枠', href: `${base}/context` },
   ];
 

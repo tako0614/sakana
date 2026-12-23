@@ -71,7 +71,7 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       domain: 'society/web-portal',
       title: '公開Web同期法',
       version: '3.1.0',
-      summary: 'sakana.takos.jp への現行コード・改正差分・自律統治ログ・白書・監査の同期を提供。',
+      summary: 'sakana.takos.jp への現行コード・改正差分・国会記録・白書・監査の同期を提供。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

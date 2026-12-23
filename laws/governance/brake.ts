@@ -154,7 +154,7 @@ function buildGateEvidence(
 async function sendSimpleRuleNotice(
   ctx: LawExecutionContext,
   row: Record<string, unknown>,
-  kind: 'enacted' | 'rolled_back',
+  kind: 'voting' | 'enacted' | 'rolled_back',
   fallbackNote = '',
 ): Promise<void> {
   const client = (ctx.host.discord as { client?: Client } | null)?.client;
@@ -167,12 +167,17 @@ async function sendSimpleRuleNotice(
   const guildId = String(row.guild_id);
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   const url = portal?.proposalUrl(guildId, proposalId);
-  const prefix = kind === 'enacted' ? 'ルール反映' : 'ルール取消（ロールバック）';
+  const prefix =
+    kind === 'voting'
+      ? '改正案・投票受付'
+      : kind === 'enacted'
+        ? 'ルール反映'
+        : 'ルール取消（ロールバック）';
   const summaryLine = String(row.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 180) || fallbackNote;
   const lines = [
     `**[${prefix}] ${String(row.title)}**`,
     summaryLine,
-    url ? `詳細・コード差分・拒否権: ${url}` : '',
+    url ? `詳細・コード差分・投票: ${url}` : '',
   ].filter(Boolean);
   await ch.send({ content: lines.join('\n') }).catch(() => null);
 }
@@ -303,6 +308,7 @@ export async function advanceSingleProposal(
     const windowMs =
       tier === 'constitutional' ? INITIAL_CONSTITUTION.constitutionalApprovalWindowMs : INITIAL_CONSTITUTION.restrictedPreVetoWindowMs;
     syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: Number(row.created_at_ms) + windowMs });
+    await sendSimpleRuleNotice(ctx, row, 'voting', 'Observer 投票受付を開始しました。');
     if (now < Number(row.created_at_ms) + windowMs) {
       return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window opened' };
     }

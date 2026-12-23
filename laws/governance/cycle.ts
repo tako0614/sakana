@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Client } from 'discord.js';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -13,9 +12,8 @@ import {
   type SandboxVerifyCommand,
 } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
-import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
-import { advanceAllOpenProposals, advanceSingleProposal, noticeChannelIdFor, persistProposalRecord } from './brake.js';
+import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
 import { DEFAULT_FULL_VERIFY_COMMAND, draftPatchInSandbox } from './legislator.js';
@@ -352,22 +350,8 @@ export async function runPeriodicGovernanceCycle(
     cycleInProgress = false;
   }
 
-  // Step 4: Final persist, Web sync, & concise Discord reflection notice if real server admin changed
+  // Step 4: Final persist & Web sync (NO noisy Discord governance reports — Discord receives proposal/vote notices only)
   const completed = saveCycle(status, ctx.now());
-  const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  const noticeChannelId = noticeChannelIdFor();
-  const realAdminActions = actions.filter((a) => a.ok && a.tool !== 'queue_amendment' && a.tool !== 'legislate_amendment');
-  if (client?.isReady() && noticeChannelId && realAdminActions.length > 0) {
-    const ch = await client.channels.fetch(noticeChannelId).catch(() => null);
-    if (ch && ch.isTextBased() && 'send' in ch) {
-      const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-      const webUrl = portal?.proposalUrl(guildId, '')?.replace(/\/changes\/$/, '/changes') ?? '';
-      await ch
-        .send({ content: [`**[定期統治反映]** ${summary.slice(0, 180)}`, webUrl ? `詳細・拒否権: ${webUrl}` : ''].filter(Boolean).join('\n') })
-        .catch(() => null);
-    }
-  }
-
   ctx.host.auditAppend?.({
     eventType: 'governance_cycle_completed',
     guildId,

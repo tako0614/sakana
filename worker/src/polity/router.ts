@@ -26,6 +26,7 @@ import {
   renderCodeBlobView,
   renderContextView,
   renderProposalDetailView,
+  renderRecordsWorkspaceView,
   type AuditRow,
   type CharterMeta,
   type ChronicleRow,
@@ -553,7 +554,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (request.method === 'POST' && execVetoMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     const runId = decodeURIComponent(execVetoMatch[1]!);
-    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes`)}`);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/records`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
@@ -595,7 +596,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         signed.signature,
       )
       .run();
-    return redirectResponse(`/${guildId}/changes`, 303);
+    return redirectResponse(`/${guildId}/records`, 303);
   }
 
   const overrideMatch = subPath.match(/^\/(?:changes|proposal)\/([^/]+)\/override$/);
@@ -784,28 +785,41 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     );
   }
 
-  // Tab 2: 統治・改正一覧 (`/<guildId>/changes`)
-  if (subPath === '/changes') {
-    const [propRes, execRes, obsMeta] = await Promise.all([
-      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
-        .bind(guildId)
-        .all<ProposalRow>(),
-      env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 20`)
+  // Tab 1 (Records): 国会記録 (`/<guildId>/records`)
+  if (subPath === '/records') {
+    const [tree, execRes, obsMeta] = await Promise.all([
+      loadWorkspaceTree(env, guildId),
+      env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 30`)
         .bind(guildId)
         .all<ExecutiveRunRow>()
         .catch(() => ({ results: [] as ExecutiveRunRow[] })),
       loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
     ]);
     const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
+    return page(
+      '国会記録',
+      'code',
+      renderRecordsWorkspaceView({
+        guildId,
+        tree,
+        executiveRuns: execRes.results ?? [],
+        isObserver,
+      }),
+    );
+  }
+
+  // Tab 2: 改正・投票一覧 (`/<guildId>/changes`) — proposals & voting ONLY
+  if (subPath === '/changes') {
+    const propRes = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
+      .bind(guildId)
+      .all<ProposalRow>();
 
     return page(
-      '統治・改正',
+      '改正',
       'changes',
       renderChangesView({
         guildId,
         proposals: propRes.results ?? [],
-        executiveRuns: execRes.results ?? [],
-        isObserver,
       }),
     );
   }

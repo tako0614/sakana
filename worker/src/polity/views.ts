@@ -240,6 +240,7 @@ function renderUnifiedTreeHtml(
   active:
     | { kind: 'blob'; path: string }
     | { kind: 'chronicle'; docKey: string }
+    | { kind: 'records' }
     | { kind: 'audit' },
 ): string {
   const base = `/${esc(guildId)}`;
@@ -315,6 +316,12 @@ function renderUnifiedTreeHtml(
     </div>
 
     <div class="tree-section">
+      <a class="tree-root-link${active.kind === 'records' ? ' active' : ''}" href="${base}/records">
+        <span>国会記録</span>
+      </a>
+    </div>
+
+    <div class="tree-section">
       <a class="tree-root-link${active.kind === 'audit' ? ' active' : ''}" href="${base}/audit">
         <span class="mono">audit</span>
         <span class="faint">SHA-256</span>
@@ -332,7 +339,7 @@ function wrapUnifiedWorkspace(input: {
   return `
     <div class="wrap-code">
       <details class="surface toc-mobile">
-        <summary>コード・白書・監査ツリーを開く</summary>
+        <summary>コード・白書・記録ツリーを開く</summary>
         <div class="toc-mobile-body">
           ${input.treeHtml}
           ${input.tocHtml ?? ''}
@@ -562,16 +569,122 @@ export function renderAuditWorkspaceView(input: {
 }
 
 /**
- * Tab 2: 統治・改正 (`/<guildId>/changes`)
- * Pure Context Democracy + Observer Veto Brake:
- *   1. Code Amendments (Git diff & Observer veto/majority)
- *   2. Autonomous Executive Governance Log (with Observer Veto / Revert button)
+ * Tab 1 (Records): 国会記録 (`/<guildId>/records`)
+ * Quiet dedicated archive for periodic governance batch runs & Observer veto undo controls,
+ * kept completely separate from Tab 2 (`/changes` — voting/proposals only).
+ */
+export function renderRecordsWorkspaceView(input: {
+  readonly guildId: string;
+  readonly tree: WorkspaceTreeData;
+  readonly executiveRuns: readonly ExecutiveRunRow[];
+  readonly isObserver: boolean;
+}): string {
+  const base = `/${esc(input.guildId)}`;
+  const listHtml =
+    input.executiveRuns.length > 0
+      ? `<div class="surface list-surface">
+          ${input.executiveRuns
+            .map((run) => {
+              const actions = JSON.parse(run.actions_json || '[]') as Array<{
+                tool?: string;
+                ok?: boolean;
+                detail?: string;
+                undo?: unknown;
+                reverted?: boolean;
+              }>;
+              const vetoTally = JSON.parse(run.veto_tally_json || '{"approve":0,"reject":0}') as {
+                approve?: number;
+                reject?: number;
+              };
+              const hasReversible = actions.some((a) => Boolean(a.undo));
+              const isReverted = run.status === 'vetoed_reverted';
+              const statusBadge = isReverted
+                ? '<span class="pill pill-warn">拒否・取消済み</span>'
+                : run.status === 'failed'
+                  ? '<span class="pill pill-danger">エラー</span>'
+                  : run.status === 'running'
+                    ? '<span class="pill pill-accent">実行中</span>'
+                    : '<span class="pill pill-ok">完了</span>';
+              const actionsHtml =
+                actions.length > 0
+                  ? `<ul class="exec-actions">${actions
+                      .slice(0, 6)
+                      .map(
+                        (a) =>
+                          `<li><code>${esc(a.tool)}</code> ${a.reverted ? '<span class="muted">[取消済]</span> ' : ''}${esc(a.detail ?? '')}</li>`,
+                      )
+                      .join('')}</ul>`
+                  : '';
+              const vetoFormHtml =
+                input.isObserver && hasReversible && !isReverted
+                  ? `<form method="POST" action="${base}/executive/${esc(run.run_id)}/veto" class="btn-row mt-sm">
+                      <button type="submit" name="choice" value="approve" class="btn btn-secondary btn-sm">維持 (+${vetoTally.approve ?? 0})</button>
+                      <button type="submit" name="choice" value="veto" class="btn btn-danger btn-sm">拒否・取消 (-${vetoTally.reject ?? 0})</button>
+                    </form>`
+                  : hasReversible
+                    ? `<div class="faint mt-xs num">Observer拒否権: 維持 ${vetoTally.approve ?? 0} / 拒否 ${vetoTally.reject ?? 0}</div>`
+                    : '';
+
+              return `<div class="exec-run-row">
+                <div class="prop-top">
+                  <div>
+                    <code class="mono">${esc(run.trigger_id)}</code>
+                    <span class="muted ml-xs">${esc(run.trigger_reason)}</span>
+                  </div>
+                  <div class="repo-meta">
+                    ${statusBadge}
+                    <span class="faint num">${formatJst(run.started_at_ms)}</span>
+                  </div>
+                </div>
+                <div class="prop-summary">${esc(run.summary)}</div>
+                ${actionsHtml}
+                ${
+                  run.initiated_proposal_id
+                    ? `<div class="mt-xs"><a class="quiet-link" href="${base}/changes/${esc(run.initiated_proposal_id)}">起草された改正案を見る →</a></div>`
+                    : ''
+                }
+                ${vetoFormHtml}
+              </div>`;
+            })
+            .join('')}
+        </div>`
+      : '<div class="surface surface-pad muted">まだ定期統治サイクルの記録はありません。</div>';
+
+  const mainHtml = `
+    <div class="crumb-bar">
+      <div class="crumb-path">
+        <a href="${base}">Sakana</a>
+        <span>/</span>
+        <span class="crumb-current">国会記録</span>
+      </div>
+      <div class="repo-meta">
+        <span class="faint num">全 ${input.executiveRuns.length} 件</span>
+      </div>
+    </div>
+
+    <div class="surface verify-card">
+      <div>
+        <div class="verify-title">国会記録</div>
+        <p class="muted mt-xs">定期統治サイクルの調査・実施履歴です。コード改正案・投票は「改正」タブに分離されています。</p>
+      </div>
+    </div>
+
+    <div class="mt-md">${listHtml}</div>
+  `;
+
+  return wrapUnifiedWorkspace({
+    treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'records' }),
+    mainHtml,
+  });
+}
+
+/**
+ * Tab 2: 改正 (`/<guildId>/changes`)
+ * Strictly code amendment proposals & voting ONLY — zero autonomous run log clutter.
  */
 export function renderChangesView(input: {
   readonly guildId: string;
   readonly proposals: readonly ProposalRow[];
-  readonly executiveRuns: readonly ExecutiveRunRow[];
-  readonly isObserver: boolean;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const active = input.proposals.filter((p) => isProposalActive(p.status));
@@ -583,7 +696,7 @@ export function renderChangesView(input: {
     return `<div class="prop-meta">
       <span>${esc(tierLabel(p.tier))}</span>
       <span>テスト ${p.test_passed ? '通過' : '失敗'}</span>
-      <span>憲法審査 ${p.court_approved ? '適合' : '却下'}</span>
+      <span>違憲審査 ${p.court_approved ? '適合' : '却下'}</span>
       <span>Observer拒否権 +${tally.approve ?? 0} / -${tally.reject ?? 0}</span>
       ${files.length > 0 ? `<span class="num">変更 ${files.length} ファイル</span>` : ''}
       <span>${formatJst(p.created_at_ms)}</span>
@@ -593,30 +706,9 @@ export function renderChangesView(input: {
   const proposalsBlock =
     input.proposals.length === 0
       ? `<section class="block">
-          <div class="block-head">
-            <h2>コード改正案</h2>
-            <span class="muted num">0件</span>
-          </div>
           <div class="surface surface-pad">
             <div class="empty-title">まだ改正案は提出されていません</div>
-            <p class="empty-body">トリガー検知または自律統治エージェントの調査により法整備が必要と判断されると、即座に以下の手順でコード変更案が作られます。</p>
-            <div class="steps-grid">
-              <div class="step-box">
-                <div class="step-num">STEP 01</div>
-                <div class="step-title">即時調査と Git Diff 起草</div>
-                <div class="step-desc">自律行政と議会がサンドボックス上で実コードパッチを起草・検証します。</div>
-              </div>
-              <div class="step-box">
-                <div class="step-num">STEP 02</div>
-                <div class="step-title">自動テストと憲法審査</div>
-                <div class="step-desc">型検査・静的セキュリティ検査・憲法ゲート・市民枠評価を通します。</div>
-              </div>
-              <div class="step-box">
-                <div class="step-num">STEP 03</div>
-                <div class="step-title">差分公開と Observer 拒否権</div>
-                <div class="step-desc">全差分を公開し、反対 > 賛成 で却下・ロールバック、無投票は可決されます。</div>
-              </div>
-            </div>
+            <p class="empty-body">定期統治サイクルで法・警察ルール・機能の改正が必要と判断されると、サンドボックス検証・違憲審査・市民最終開票を経てここに提出されます。</p>
           </div>
         </section>`
       : `${
@@ -667,91 +759,13 @@ export function renderChangesView(input: {
             : ''
         }`;
 
-  const execRunsBlock = `<section class="block">
-    <div class="block-head">
-      <h2>自律統治ログ</h2>
-      <span class="muted num">${input.executiveRuns.length}件</span>
-    </div>
-    ${
-      input.executiveRuns.length > 0
-        ? `<div class="surface list-surface">
-            ${input.executiveRuns
-              .map((run) => {
-                const actions = JSON.parse(run.actions_json || '[]') as Array<{
-                  tool?: string;
-                  ok?: boolean;
-                  detail?: string;
-                  undo?: unknown;
-                  reverted?: boolean;
-                }>;
-                const vetoTally = JSON.parse(run.veto_tally_json || '{"approve":0,"reject":0}') as {
-                  approve?: number;
-                  reject?: number;
-                };
-                const hasReversible = actions.some((a) => Boolean(a.undo));
-                const isReverted = run.status === 'vetoed_reverted';
-                const statusBadge = isReverted
-                  ? '<span class="pill pill-warn">拒否・取消済み</span>'
-                  : run.status === 'failed'
-                    ? '<span class="pill pill-danger">エラー</span>'
-                    : run.status === 'running'
-                      ? '<span class="pill pill-accent">実行中</span>'
-                      : '<span class="pill pill-ok">完了</span>';
-                const actionsHtml =
-                  actions.length > 0
-                    ? `<ul class="exec-actions">${actions
-                        .slice(0, 6)
-                        .map(
-                          (a) =>
-                            `<li><code>${esc(a.tool)}</code> ${a.reverted ? '<span class="muted">[取消済]</span> ' : ''}${esc(a.detail ?? '')}</li>`,
-                        )
-                        .join('')}</ul>`
-                    : '';
-                const vetoFormHtml =
-                  input.isObserver && hasReversible && !isReverted
-                    ? `<form method="POST" action="${base}/executive/${esc(run.run_id)}/veto" class="btn-row mt-sm">
-                        <button type="submit" name="choice" value="approve" class="btn btn-secondary btn-sm">維持 (+${vetoTally.approve ?? 0})</button>
-                        <button type="submit" name="choice" value="veto" class="btn btn-danger btn-sm">拒否・取消 (-${vetoTally.reject ?? 0})</button>
-                      </form>`
-                    : hasReversible
-                      ? `<div class="faint mt-xs num">Observer拒否権: 維持 ${vetoTally.approve ?? 0} / 拒否 ${vetoTally.reject ?? 0}（反対 &gt; 賛成で自動取消）</div>`
-                      : '';
-
-                return `<div class="exec-run-row">
-                  <div class="prop-top">
-                    <div>
-                      <code class="mono">${esc(run.trigger_id)}</code>
-                      <span class="muted ml-xs">${esc(run.trigger_reason)}</span>
-                    </div>
-                    <div class="repo-meta">
-                      ${statusBadge}
-                      <span class="faint num">${formatJst(run.started_at_ms)}</span>
-                    </div>
-                  </div>
-                  <div class="prop-summary">${esc(run.summary)}</div>
-                  ${actionsHtml}
-                  ${
-                    run.initiated_proposal_id
-                      ? `<div class="mt-xs"><a class="quiet-link" href="${base}/changes/${esc(run.initiated_proposal_id)}">起草された改正案を見る →</a></div>`
-                      : ''
-                  }
-                  ${vetoFormHtml}
-                </div>`;
-              })
-              .join('')}
-          </div>`
-        : '<div class="status-strip"><span>トリガー検知・定期スイープによる自律統治ログがここに記録されます。</span></div>'
-    }
-  </section>`;
-
   return `
     <div class="wrap-home">
       <div class="page-header">
-        <h1>統治・改正</h1>
-        <p class="page-lead">コード改正案（Git diff・Observer 拒否権）と、自律統治エージェントの調査・実行ログ（Observer 拒否権による自動取消対応）です。</p>
+        <h1>改正</h1>
+        <p class="page-lead">コード改正案の一覧と Observer 拒否権・市民評価の投票ページです。</p>
       </div>
       ${proposalsBlock}
-      ${execRunsBlock}
     </div>
   `;
 }

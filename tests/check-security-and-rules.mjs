@@ -449,27 +449,36 @@ async function runSecurityAndMinimalConsoleTests() {
 
     const vetoForm = new FormData();
     vetoForm.set('choice', 'veto');
-    assert.equal(
-      (
-        await workerEntry.fetch(
-          new Request(`https://sakana.takos.jp/${GUILD_ID}/executive/exec-web-1/veto`, {
-            method: 'POST',
-            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-            body: vetoForm,
-          }),
-          env,
-        )
-      ).status,
-      303,
+    const vetoRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/executive/exec-web-1/veto`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: vetoForm,
+      }),
+      env,
     );
+    assert.equal(vetoRes.status, 303);
+    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records`);
 
-    const changesWithExecHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
+    // Tab 2 (`/changes`) must remain strictly proposals & voting ONLY (NO autonomous run logs!)
+    const changesOnlyHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env)).text();
-    assert.equal(changesWithExecHtml.includes('style="'), false);
-    assert.equal(changesWithExecHtml.includes('住民投票'), false, 'Community polls must be removed');
-    assert.match(changesWithExecHtml, /拒否・取消/);
-    assert.match(changesWithExecHtml, /activity_surge/);
+    assert.equal(changesOnlyHtml.includes('style="'), false);
+    assert.equal(changesOnlyHtml.includes('住民投票'), false, 'Community polls must be removed');
+    assert.equal(changesOnlyHtml.includes('自律統治ログ'), false, 'Autonomous governance logs must NOT clutter /changes');
+    assert.equal(changesOnlyHtml.includes('activity_surge'), false, 'Executive run entries must live in /records, not /changes');
+
+    // Dedicated 国会記録 (`/<guildId>/records`) shows periodic governance cycles & Observer veto controls
+    const recordsRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`, {
+      headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+    }), env);
+    assert.equal(recordsRes.status, 200);
+    const recordsHtml = await recordsRes.text();
+    assert.equal(recordsHtml.includes('style="'), false);
+    assert.match(recordsHtml, /国会記録/);
+    assert.match(recordsHtml, /拒否・取消/);
+    assert.match(recordsHtml, /activity_surge/);
 
     const actionsJson = await (
       await workerEntry.fetch(
