@@ -204,15 +204,33 @@ async function runE2E() {
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-del', '削除後の自動抽出はブロックされるべき');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').source, 'unknown');
 
-    // Deterministic social-choice check: landmine -2 blocks even with positive mean
-    const landmineScore = aggregateSocialScores([
+    // Deterministic social-choice check: generalized majority over bounded [-2..+2] intact C(u) ballots
+    // - Strong majority beats single -2 (no 1-person deadlock): +2 + 2 - 2 = +2 > 0 -> passes
+    const majorityWin = aggregateSocialScores([
       { userId: 'u1', score: 2, reason: 'good', overriddenByHuman: false },
       { userId: 'u2', score: 2, reason: 'good', overriddenByHuman: false },
-      { userId: 'u3', score: -2, reason: 'severe harm', overriddenByHuman: true },
+      { userId: 'u3', score: -2, reason: 'harm', overriddenByHuman: true },
     ]);
-    assert.equal(landmineScore.recommended, false);
-    assert.equal(landmineScore.severeHarmCount, 1);
-    console.log('[PASS] 2. Context Democracy C(u) sovereignty, delete-unknown & deterministic social choice');
+    assert.equal(majorityWin.netScore, 2);
+    assert.equal(majorityWin.recommended, true);
+    assert.equal(majorityWin.severeHarmCount, 1);
+
+    // - Strong minority concern (-2) outweighs weak +1: +1 - 2 = -1 <= 0 -> rejected
+    const intensityBlock = aggregateSocialScores([
+      { userId: 'u1', score: 1, reason: 'mild', overriddenByHuman: false },
+      { userId: 'u2', score: -2, reason: 'strong harm', overriddenByHuman: false },
+    ]);
+    assert.equal(intensityBlock.netScore, -1);
+    assert.equal(intensityBlock.recommended, false);
+
+    // - Tie with Status Quo (0) does NOT pass: +1 - 1 = 0 <= 0 -> rejected
+    const tieScore = aggregateSocialScores([
+      { userId: 'u1', score: 1, reason: 'ok', overriddenByHuman: false },
+      { userId: 'u2', score: -1, reason: 'no', overriddenByHuman: false },
+    ]);
+    assert.equal(tieScore.netScore, 0);
+    assert.equal(tieScore.recommended, false);
+    console.log('[PASS] 2. Context Democracy C(u) sovereignty, delete-unknown & generalized-majority social choice');
 
     // 3. Society community-life XP compatibility
     await runtime.dispatchEvent({

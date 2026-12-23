@@ -37,6 +37,23 @@ export interface ExecutiveRunRecord {
   readonly finishedAtMs: number | null;
 }
 
+export interface GovernanceIssueRecord {
+  readonly issueId: string;
+  readonly guildId: string;
+  readonly fingerprint: string;
+  readonly source: 'trigger' | 'will_shift' | 'veto_feedback' | 'court_false_positive' | 'chronicle_gap' | 'sunset';
+  readonly priority: number;
+  readonly status: 'open' | 'resolved' | 'cooldown';
+  readonly title: string;
+  readonly summary: string;
+  readonly evidence: Record<string, unknown>;
+  readonly targetDomains: readonly string[];
+  readonly cooldownUntilMs: number;
+  readonly linkedProposalId: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}
+
 export interface ExecutiveLawApi {
   handleTrigger(trigger: TriggerFiredEvent): Promise<ExecutiveRunRecord>;
   recordObserverVetoVote(input: {
@@ -48,4 +65,16 @@ export interface ExecutiveLawApi {
     readonly source: 'discord' | 'web_oauth';
   }): Promise<{ readonly ok: boolean; readonly reverted: boolean; readonly tally: ExecutiveVetoTally; readonly message: string }>;
   listExecutiveRuns(guildId: string, limit?: number): ExecutiveRunRecord[];
+  enqueueIssue(input: {
+    readonly guildId: string;
+    readonly fingerprint: string;
+    readonly source: GovernanceIssueRecord['source'];
+    readonly priority?: number;
+    readonly title: string;
+    readonly summary: string;
+    readonly evidence?: Record<string, unknown>;
+    readonly targetDomains?: readonly string[];
+  }): GovernanceIssueRecord;
+  listOpenIssues(guildId: string, limit?: number): GovernanceIssueRecord[];
+  resolveIssue(guildId: string, issueId: string, linkedProposalId?: string | null): void;
 }

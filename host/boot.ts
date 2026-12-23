@@ -16,7 +16,7 @@ import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
 import { loadOrCreateSigningKey, signHumanAction } from './physics/signing.js';
 import { PolityStorage } from './physics/storage.js';
-import type { AiRequest, SignedHumanAction } from './physics/types.js';
+import type { AiRequest, DecisionRequest, SignedHumanAction } from './physics/types.js';
 import { PolityWatchdog } from './watchdog/index.js';
 import { WatchdogIpcClient } from './watchdog/ipc.js';
 
@@ -161,6 +161,8 @@ export async function syncWebPortalMetadata(options: {
         version: INITIAL_CONSTITUTION.version,
         activeCommit,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
+        canonicalBallotModel: INITIAL_CONSTITUTION.canonicalBallotModel,
+        canonicalEmbeddingModel: INITIAL_CONSTITUTION.canonicalEmbeddingModel,
         maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
         ordinaryPostVetoWindowMs: INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs,
         restrictedPreVetoWindowMs: INITIAL_CONSTITUTION.restrictedPreVetoWindowMs,
@@ -381,6 +383,12 @@ export function createHostPolityStack(options: {
     },
     societyAi: async (req) => {
       const res = await ai.complete({ ...(req as unknown as AiRequest), strictCanonical: false });
+      return res as unknown as Record<string, unknown>;
+    },
+    embedTexts: async (texts, model) =>
+      ai.embedTexts(texts, { model: model ?? INITIAL_CONSTITUTION.canonicalEmbeddingModel, domain: 'organs/context-democracy' }),
+    ballotDecide: async (req) => {
+      const res = await ai.decide(req as unknown as DecisionRequest);
       return res as unknown as Record<string, unknown>;
     },
     storage,

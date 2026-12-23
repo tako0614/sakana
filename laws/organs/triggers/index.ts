@@ -100,6 +100,21 @@ export function createTriggersLaw(): LawModule<TriggerEngineApi> {
     const executive = ctxRef.services.get<ExecutiveLawApi>('organs/executive');
     if (!executive) return true;
 
+    // Enqueue into the single deduplicated issue queue before running Executive
+    try {
+      executive.enqueueIssue({
+        guildId: ev.guildId,
+        fingerprint: `trigger:${ev.triggerId}:${String(ev.evidence.channelId ?? ev.evidence.proposalId ?? 'guild')}`,
+        source: ev.triggerId === 'citizen_context_updated' || ev.triggerId === 'citizen_proposal_dissatisfaction' ? 'will_shift' : 'trigger',
+        priority: ev.priority === 'urgent' ? 90 : ev.priority === 'normal' ? 60 : 30,
+        title: rule?.title ?? ev.triggerId,
+        summary: ev.reason,
+        evidence: ev.evidence,
+      });
+    } catch {
+      // Non-fatal if issue queue unavailable.
+    }
+
     inFlightDispatch = true;
     try {
       await executive.handleTrigger(ev);
@@ -227,13 +242,20 @@ export function createTriggersLaw(): LawModule<TriggerEngineApi> {
       },
     });
 
-    // 5. Signal-driven triggers (citizen C(u) edits, manual /govern)
+    // 5. Signal-driven triggers (citizen C(u) edits, citizen dissatisfaction, manual /govern)
     rules.set('citizen_context_updated', {
       id: 'citizen_context_updated',
       title: '市民コンテキスト枠 C(u) の更新検知',
       kind: 'signal',
       priority: 'normal',
       cooldownMs: 2 * 60_000,
+    });
+    rules.set('citizen_proposal_dissatisfaction', {
+      id: 'citizen_proposal_dissatisfaction',
+      title: '市民による改正案へのマイナス評価・異議',
+      kind: 'signal',
+      priority: 'normal',
+      cooldownMs: 5 * 60_000,
     });
     rules.set('manual_govern_request', {
       id: 'manual_govern_request',
@@ -286,7 +308,7 @@ export function createTriggersLaw(): LawModule<TriggerEngineApi> {
         const ctxDem = ctxRef.services.get<ContextDemocracyLawApi>('organs/context-democracy');
         if (ctxDem) {
           writeKvNumber(`last_autodraft:${guildId}`, nowMs);
-          void ctxDem.runAutoDraftBatch(guildId, 5).catch(() => {});
+          void ctxDem.runAutoDraftBatch(guildId, 25).catch(() => {});
         }
       }
 

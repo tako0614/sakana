@@ -216,7 +216,62 @@ export class PolityStorage {
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (domain, key)
       );
+
+      CREATE TABLE IF NOT EXISTS will_index_chunks (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        context_hash TEXT NOT NULL,
+        text_snippet TEXT NOT NULL,
+        embedding_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id, chunk_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_will_chunks_guild ON will_index_chunks(guild_id, user_id);
+
+      CREATE TABLE IF NOT EXISTS governance_issues (
+        issue_id TEXT PRIMARY KEY,
+        guild_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        source TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 50,
+        status TEXT NOT NULL DEFAULT 'open',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evidence_json TEXT NOT NULL DEFAULT '{}',
+        target_domains_json TEXT NOT NULL DEFAULT '[]',
+        cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+        linked_proposal_id TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(guild_id, fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_gov_issues_open ON governance_issues(guild_id, status, priority DESC, updated_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS trigger_metrics (
+        guild_id TEXT NOT NULL,
+        trigger_id TEXT NOT NULL,
+        fired_count INTEGER NOT NULL DEFAULT 0,
+        action_taken_count INTEGER NOT NULL DEFAULT 0,
+        no_action_count INTEGER NOT NULL DEFAULT 0,
+        last_fired_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, trigger_id)
+      );
     `);
+
+    // Optional SQLite FTS5 virtual table for fast Layer-2 keyword topic search over intact C(u).
+    try {
+      this.polityDb.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS will_fts USING fts5(
+          guild_id UNINDEXED,
+          user_id UNINDEXED,
+          text,
+          tokenize='unicode61'
+        );
+      `);
+    } catch {
+      // Fallback to SQL LIKE + vector search when FTS5 is unavailable.
+    }
 
     // Forward-compatible column additions for existing polity.sqlite files
     const execCols = new Set(

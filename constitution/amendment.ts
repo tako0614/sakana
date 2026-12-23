@@ -467,7 +467,7 @@ export function evaluateGateRequest(
     };
   }
 
-  // Tier 1 & Tier 2 require Court review approval.
+  // Tier 1 & Tier 2 require Court constitutional review AND Context Democracy ballot mandate.
   checks.push({
     name: 'court_review',
     passed: evidence.courtApproved,
@@ -483,6 +483,49 @@ export function evaluateGateRequest(
       checks,
       requiresPostVetoWindowMs: 0,
     };
+  }
+
+  // Context Democracy Constitutional Binding (`Score(Δ) = Σ v(u, Δ) > 0` with zero skipped citizens):
+  // Enforced inside isolated H_old so `laws/**` cannot weaken or bypass public-will binding.
+  if (evidence.socialBallot && evidence.socialBallot.totalActiveCitizens > 0) {
+    const b = evidence.socialBallot;
+    const remaining = Math.max(0, b.totalActiveCitizens - b.evaluatedCitizens);
+    const worstCaseGuaranteedPass = Boolean(b.earlyStopped) && b.netScore - 2 * remaining > 0;
+    const completeOk = b.evaluatedCitizens >= b.totalActiveCitizens || worstCaseGuaranteedPass;
+    checks.push({
+      name: 'context_democracy_completeness',
+      passed: completeOk,
+      detail: `evaluated=${b.evaluatedCitizens}/${b.totalActiveCitizens}${b.earlyStopped ? ' (early_stop)' : ''}`,
+    });
+    if (!completeOk) {
+      return {
+        approved: false,
+        tier,
+        reason: `Incomplete citizen ballot tally (${b.evaluatedCitizens}/${b.totalActiveCitizens} evaluated without mathematical lock)`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+
+    const scoreOk = b.netScore > 0;
+    checks.push({
+      name: 'context_democracy_mandate',
+      passed: scoreOk,
+      detail: `netScore=${b.netScore} (+${b.supportCount}/-${b.opposeCount}/=${b.neutralCount})`,
+    });
+    if (!scoreOk) {
+      return {
+        approved: false,
+        tier,
+        reason: `Context Democracy ballot rejected patch (netScore=${b.netScore} <= 0 against Status Quo)`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
   }
 
   // Tier 2: Restricted / rules / public API contract changes

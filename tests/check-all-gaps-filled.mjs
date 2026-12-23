@@ -366,10 +366,9 @@ process.on('SIGTERM', () => process.exit(0));
     // Watchdog enacted via IPC onto slot-b!
     assert.equal(watchdog.readState().activeSlot, 'slot-b');
     assert.equal(watchdog.readState().activeCommit, multiRes.winner.candidateCommit);
-    // Live Discord proposal card was sent AND edited with live tally/status!
-    assert.ok(editedDiscordCards.some((c) => c.op === 'send'));
-    assert.ok(editedDiscordCards.some((c) => c.op === 'edit' && c.content.includes('enacted_post_veto')));
-    console.log('[PASS] Gap 2 + Gap 4 (cards): 25-citizen batched/cached eval, multi-candidate P1 vs P2 winner & live Discord card updates');
+    // Simple rule-reflection notice (`かんたんルール反映`) was sent cleanly on enactment (no noisy diff/button card!)
+    assert.ok(editedDiscordCards.some((c) => c.op === 'send' && c.content.includes('ルール反映')));
+    console.log('[PASS] Gap 2 + Gap 4 (reflection notice): 25-citizen batched/cached eval, multi-candidate P1 vs P2 winner & concise rule-reflection notice');
 
     // Gap 4: Unified AI Bridge in src/agent/llm.ts (OpenAI + DeepSeek routed through host/physics/ai.ts) + maxReplyChars prompt injection
     const promptText = buildSystemPrompt({ browserFull: false }, { governanceAvailable: true });

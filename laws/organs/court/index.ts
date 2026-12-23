@@ -9,12 +9,16 @@ import type { CourtLawApi, ProposalReviewVerdict, RuleViolationCase, SanctionRec
 
 const NEUTRAL_SOCIAL_SCORE: DeterministicSocialScore = {
   totalActiveCitizens: 0,
+  evaluatedCitizens: 0,
+  netScore: 0,
   meanScore: 0,
   supportCount: 0,
   opposeCount: 0,
   neutralCount: 0,
   severeHarmCount: 0,
   recommended: true,
+  earlyStopped: false,
+  consistencyChecksPassed: true,
   entries: [],
 };
 
@@ -52,15 +56,19 @@ export function createCourtLaw(): LawModule<CourtLawApi> {
         : NEUTRAL_SOCIAL_SCORE;
 
       if (!socialScore.recommended) {
+        const reason =
+          socialScore.consistencyChecksPassed === false
+            ? `開票ブレ検知テストに失敗したため安全側で差戻し（netScore=${socialScore.netScore}）。`
+            : `コンテキスト民主主義開票により否決（Score=${socialScore.netScore} <= 0, 賛成=${socialScore.supportCount}, 反対=${socialScore.opposeCount}）。`;
         return {
           approved: false,
-          notes: `コンテキスト民主主義評価により差戻し（平均=${socialScore.meanScore}, 深刻不利益=${socialScore.severeHarmCount}件）。`,
+          notes: reason,
           socialScore,
         };
       }
 
       let approved = true;
-      let notes = `憲法整合・最小制約審査を通過（市民評価平均=${socialScore.meanScore}, 深刻不利益=0）。`;
+      let notes = `違憲審査・最小制約審査を通過（開票 Score=${socialScore.netScore > 0 ? `+${socialScore.netScore}` : socialScore.netScore}, 賛成=${socialScore.supportCount}/反対=${socialScore.opposeCount}）。`;
 
       if (ctxRef.host.canonicalAi) {
         try {

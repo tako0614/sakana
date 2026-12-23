@@ -50,6 +50,23 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     const guildId = String(row.guild_id);
     const proposalId = String(row.proposal_id);
     const signedActions = storage.listSignedHumanActions(guildId, proposalId);
+    let socialBallot: GateEvidence['socialBallot'];
+    try {
+      const parsed = JSON.parse(String(row.social_score_json || '{}')) as Record<string, unknown>;
+      if (typeof parsed.totalActiveCitizens === 'number') {
+        socialBallot = {
+          totalActiveCitizens: parsed.totalActiveCitizens,
+          evaluatedCitizens: typeof parsed.evaluatedCitizens === 'number' ? parsed.evaluatedCitizens : parsed.totalActiveCitizens,
+          netScore: typeof parsed.netScore === 'number' ? parsed.netScore : Number(parsed.meanScore ?? 0) * parsed.totalActiveCitizens,
+          supportCount: Number(parsed.supportCount ?? 0),
+          opposeCount: Number(parsed.opposeCount ?? 0),
+          neutralCount: Number(parsed.neutralCount ?? 0),
+          earlyStopped: Boolean(parsed.earlyStopped),
+        };
+      }
+    } catch {
+      socialBallot = undefined;
+    }
     return {
       proposalId,
       guildId,
@@ -65,6 +82,7 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
       observerRoleId: observerRoleIdFor(),
       signedActions,
       mode,
+      ...(socialBallot ? { socialBallot } : {}),
     };
   };
 
@@ -207,26 +225,74 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
     }
   };
 
-  const publishToDiscord = async (row: Record<string, unknown>): Promise<void> => {
+  /**
+   * Simple Rule-Reflection Notice (`かんたんルール反映`):
+   * Abolishes noisy Parliament channel diff/button cards. Details, diffs, ballot breakdowns,
+   * and Observer Veto live on Web (`/changes`). Discord receives ONLY a quiet 2-3 line notice
+   * when a rule/change is actually enacted or rolled back.
+   */
+  const publishRuleReflectionNotice = async (
+    row: Record<string, unknown>,
+    kind: 'enacted' | 'rolled_back',
+    note = '',
+  ): Promise<void> => {
     const client = (ctxRef?.host.discord as { client?: Client } | null)?.client;
-    const channelId = process.env.POLITY_PARLIAMENT_CHANNEL_ID?.trim();
+    const channelId = (process.env.POLITY_NOTICE_CHANNEL_ID ?? process.env.POLITY_PARLIAMENT_CHANNEL_ID ?? '').trim();
     if (!client?.isReady() || !channelId) return;
     const ch = await client.channels.fetch(channelId).catch(() => null);
     if (!ch || !ch.isTextBased() || ch.isDMBased()) return;
 
     const proposalId = String(row.proposal_id);
-    const tier = String(row.tier);
-    const msg = await ch
-      .send({
-        content: renderProposalMessageContent(row, String(row.status), { approve: 0, reject: 0 }),
-        components: [buildProposalButtons(proposalId, tier, false)],
-      })
-      .catch(() => null);
+    const guildId = String(row.guild_id);
+    const portal = ctxRef?.services.get<WebPortalSyncApi>('society/web-portal');
+    const url = portal?.proposalUrl(guildId, proposalId);
+    const prefix = kind === 'enacted' ? 'ルール反映' : 'ルール取消（ロールバック）';
+    const summaryLine = String(row.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const lines = [
+      `**[${prefix}] ${String(row.title)}**`,
+      summaryLine || note,
+      url ? `詳細・コード差分・拒否権: ${url}` : '',
+    ].filter(Boolean);
 
-    if (msg) {
-      getStorage()
-        .polityDb.prepare(`UPDATE proposals SET discord_message_id = ?, discord_channel_id = ? WHERE proposal_id = ?`)
-        .run(msg.id, ch.id, proposalId);
+    await ch.send({ content: lines.join('\n') }).catch(() => null);
+  };
+
+  const recordRejectionFeedback = (row: Record<string, unknown>, status: string, reason: string): void => {
+    const storage = getStorage();
+    const now = ctxRef?.now() ?? Date.now();
+    const proposalId = String(row.proposal_id);
+    const guildId = String(row.guild_id);
+    const fingerprint = `proposal_feedback:${proposalId}`;
+    const cooldownMs = 24 * 60 * 60 * 1000;
+    try {
+      storage.polityDb
+        .prepare(
+          `INSERT INTO governance_issues (
+            issue_id, guild_id, fingerprint, source, priority, status, title, summary,
+            evidence_json, target_domains_json, cooldown_until_ms, linked_proposal_id, created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, 'veto_feedback', 80, 'cooldown', ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(guild_id, fingerprint) DO UPDATE SET
+            status = 'cooldown',
+            summary = excluded.summary,
+            evidence_json = excluded.evidence_json,
+            cooldown_until_ms = excluded.cooldown_until_ms,
+            updated_at_ms = excluded.updated_at_ms`,
+        )
+        .run(
+          `iss-${now}-${proposalId.slice(-6)}`,
+          guildId,
+          fingerprint,
+          `却下・取消フィードバック: ${String(row.title).slice(0, 100)}`,
+          `状態=${status} / 理由: ${reason.slice(0, 300)}`,
+          JSON.stringify({ proposalId, status, reason, changedFiles: JSON.parse(String(row.changed_files_json || '[]')) }),
+          String(row.changed_files_json || '[]'),
+          now + cooldownMs,
+          proposalId,
+          now,
+          now,
+        );
+    } catch {
+      // Non-fatal if feedback table unavailable.
     }
   };
 
@@ -274,6 +340,8 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
       if (rb) {
         if (rb.rolledBack) {
           syncProposalStatus(proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
+          recordRejectionFeedback(row, 'rolled_back', rb.verdict.reason);
+          await publishRuleReflectionNotice(row, 'rolled_back', rb.verdict.reason);
           ctxRef?.host.auditAppend?.({
             eventType: 'proposal_rolled_back',
             guildId: String(row.guild_id),
@@ -295,7 +363,6 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
 
     const evidence = buildEvidence(row, 'enact');
     if (status === 'reviewed_approved') {
-      await publishToDiscord(row);
       if (tier === 'restricted' || tier === 'constitutional') {
         const windowMs =
           tier === 'constitutional'
@@ -322,6 +389,7 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
         resolvedAtMs: nextStatus === 'finalized' ? now : null,
         tally: activation.verdict.tally,
       });
+      await publishRuleReflectionNotice(row, 'enacted', activation.verdict.reason);
       ctxRef?.host.auditAppend?.({
         eventType: 'proposal_enacted',
         guildId: String(row.guild_id),
@@ -340,6 +408,10 @@ export function createHumanBrakeLaw(): LawModule<HumanBrakeLawApi> {
 
     const failStatus = activation.rolledBack ? 'boot_rollback' : 'rejected';
     syncProposalStatus(proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
+    recordRejectionFeedback(row, failStatus, activation.verdict.reason);
+    if (activation.rolledBack) {
+      await publishRuleReflectionNotice(row, 'rolled_back', activation.verdict.reason);
+    }
     return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
   };
 

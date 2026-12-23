@@ -99,7 +99,7 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
           const hasMultipart = req.messages.some((m) => Array.isArray(m.content));
           if (hasMultipart) return null;
           const spec = resolveSocietySpec(req.model);
-          if (!VEX_BOT_LAW_POLICY.allowedSocietyProviders.includes(spec.provider)) return null;
+          if (!(VEX_BOT_LAW_POLICY.allowedSocietyProviders as readonly string[]).includes(spec.provider)) return null;
           const res = (await societyAi({
             spec,
             messages: req.messages.map((m) => ({

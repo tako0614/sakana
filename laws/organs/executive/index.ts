@@ -32,6 +32,7 @@ import type {
   ExecutiveRunRecord,
   ExecutiveUndoPayload,
   ExecutiveVetoTally,
+  GovernanceIssueRecord,
 } from './api.js';
 
 const EXECUTIVE_TOOLS: readonly AiToolDefinition[] = [
@@ -71,6 +72,65 @@ const EXECUTIVE_TOOLS: readonly AiToolDefinition[] = [
           limit: { type: 'integer' },
         },
         required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browse_will_tree',
+      description: 'Layer 2 民意トピック木を俯瞰・ズームし、市民コンテキスト {C(u)} の話題分布を確認する（LLM追加コスト0）。',
+      parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_will',
+      description: '任意の話題キーワードで関連する市民の生のコンテキスト C(u) 全文を検索する（Layer 2 -> 1、LLM追加コスト0）。',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'slice_will',
+      description: '検索ヒットが20人超のときのみ開票モデルで立場別に集計する（20人以下なら生C(u)を0円で返却、1サイクル上限あり）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          categories: { type: 'array', items: { type: 'string' }, description: '分類したい観点（最大6個）' },
+        },
+        required: ['query', 'categories'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_governance_feedback',
+      description: '単一の課題キュー、過去の却下・Observer拒否・ロールバック理由、市民マイナス異議、誤検知（弁明認容）件数、トリガー発火/空振り統計を一括取得する。起案や措置の前に必ず参照して同じ失敗を避ける。',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'analyze_archive_pattern',
+      description: '直近の公開ログ（archive.sqlite）に対してキーワードまたは正規表現を当て、実際のヒット数・人数・誤爆サンプルを実測する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string' },
+          isRegex: { type: 'boolean' },
+          days: { type: 'integer', description: '調査対象日数（1〜90、既定30）' },
+        },
+        required: ['pattern'],
       },
     },
   },
@@ -222,8 +282,8 @@ function observerRoleIdFor(): string | null {
   return (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
 }
 
-function parliamentChannelIdFor(): string | null {
-  return (process.env.POLITY_PARLIAMENT_CHANNEL_ID ?? process.env.GOVERNANCE_CHANNEL_ID ?? '').trim() || null;
+function noticeChannelIdFor(): string | null {
+  return (process.env.POLITY_NOTICE_CHANNEL_ID ?? process.env.POLITY_PARLIAMENT_CHANNEL_ID ?? process.env.GOVERNANCE_CHANNEL_ID ?? '').trim() || null;
 }
 
 function sanitizeNoticeText(text: string): string {
@@ -403,7 +463,98 @@ export function createExecutiveLaw(): LawModule<ExecutiveLawApi> {
     return false;
   };
 
+  const rowToIssue = (r: Record<string, unknown>): GovernanceIssueRecord => ({
+    issueId: String(r.issue_id),
+    guildId: String(r.guild_id),
+    fingerprint: String(r.fingerprint),
+    source: String(r.source) as GovernanceIssueRecord['source'],
+    priority: Number(r.priority ?? 50),
+    status: String(r.status) as GovernanceIssueRecord['status'],
+    title: String(r.title),
+    summary: String(r.summary),
+    evidence: JSON.parse(String(r.evidence_json || '{}')) as Record<string, unknown>,
+    targetDomains: JSON.parse(String(r.target_domains_json || '[]')) as string[],
+    cooldownUntilMs: Number(r.cooldown_until_ms ?? 0),
+    linkedProposalId: r.linked_proposal_id ? String(r.linked_proposal_id) : null,
+    createdAtMs: Number(r.created_at_ms ?? 0),
+    updatedAtMs: Number(r.updated_at_ms ?? 0),
+  });
+
   const api: ExecutiveLawApi = {
+    enqueueIssue(input): GovernanceIssueRecord {
+      const storage = getStorage();
+      const now = ctxRef?.now() ?? Date.now();
+      const existing = storage.polityDb
+        .prepare(`SELECT * FROM governance_issues WHERE guild_id = ? AND fingerprint = ?`)
+        .get(input.guildId, input.fingerprint) as Record<string, unknown> | undefined;
+
+      // Respect active cooldown after rejection/veto to avoid thrashing the same rejected idea
+      if (existing && String(existing.status) === 'cooldown' && Number(existing.cooldown_until_ms ?? 0) > now) {
+        return rowToIssue(existing);
+      }
+
+      const issueId = existing ? String(existing.issue_id) : `iss-${now}-${randomUUID().slice(0, 6)}`;
+      const priority = Math.max(1, Math.min(100, input.priority ?? 50));
+      storage.polityDb
+        .prepare(
+          `INSERT INTO governance_issues (
+            issue_id, guild_id, fingerprint, source, priority, status, title, summary,
+            evidence_json, target_domains_json, cooldown_until_ms, linked_proposal_id, created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 0, NULL, ?, ?)
+          ON CONFLICT(guild_id, fingerprint) DO UPDATE SET
+            source = excluded.source,
+            priority = MAX(governance_issues.priority, excluded.priority),
+            status = 'open',
+            title = excluded.title,
+            summary = excluded.summary,
+            evidence_json = excluded.evidence_json,
+            target_domains_json = excluded.target_domains_json,
+            updated_at_ms = excluded.updated_at_ms`,
+        )
+        .run(
+          issueId,
+          input.guildId,
+          input.fingerprint.slice(0, 160),
+          input.source,
+          priority,
+          input.title.slice(0, 160),
+          input.summary.slice(0, 500),
+          JSON.stringify(input.evidence ?? {}),
+          JSON.stringify(input.targetDomains ?? []),
+          now,
+          now,
+        );
+      const saved = storage.polityDb
+        .prepare(`SELECT * FROM governance_issues WHERE issue_id = ?`)
+        .get(issueId) as Record<string, unknown>;
+      return rowToIssue(saved);
+    },
+
+    listOpenIssues(guildId, limit = 20): GovernanceIssueRecord[] {
+      const storage = getStorage();
+      const now = ctxRef?.now() ?? Date.now();
+      const rows = storage.polityDb
+        .prepare(
+          `SELECT * FROM governance_issues
+           WHERE guild_id = ? AND (status = 'open' OR (status = 'cooldown' AND cooldown_until_ms <= ?))
+           ORDER BY priority DESC, updated_at_ms DESC LIMIT ?`,
+        )
+        .all(guildId, now, limit) as Array<Record<string, unknown>>;
+      return rows.map(rowToIssue);
+    },
+
+    resolveIssue(guildId, issueId, linkedProposalId = null): void {
+      const storage = getStorage();
+      const now = ctxRef?.now() ?? Date.now();
+      storage.polityDb
+        .prepare(
+          `UPDATE governance_issues
+           SET status = 'resolved', linked_proposal_id = COALESCE(?, linked_proposal_id), updated_at_ms = ?
+           WHERE guild_id = ? AND issue_id = ?`,
+        )
+        .run(linkedProposalId, now, guildId, issueId);
+    },
+
     listExecutiveRuns(guildId, limit = 25): ExecutiveRunRecord[] {
       const storage = getStorage();
       const rows = storage.polityDb
@@ -470,6 +621,34 @@ export function createExecutiveLaw(): LawModule<ExecutiveLawApi> {
         }
         reverted = true;
         nextStatus = 'vetoed_reverted';
+        // Record cooldown feedback into single issue queue so Executive learns from Observer veto
+        try {
+          storage.polityDb
+            .prepare(
+              `INSERT INTO governance_issues (
+                issue_id, guild_id, fingerprint, source, priority, status, title, summary,
+                evidence_json, target_domains_json, cooldown_until_ms, linked_proposal_id, created_at_ms, updated_at_ms
+              ) VALUES (?, ?, ?, 'veto_feedback', 85, 'cooldown', ?, ?, ?, '[]', ?, NULL, ?, ?)
+              ON CONFLICT(guild_id, fingerprint) DO UPDATE SET
+                status = 'cooldown',
+                summary = excluded.summary,
+                cooldown_until_ms = excluded.cooldown_until_ms,
+                updated_at_ms = excluded.updated_at_ms`,
+            )
+            .run(
+              `iss-${now}-${run.runId.slice(-6)}`,
+              input.guildId,
+              `exec_veto:${run.triggerId}`,
+              `Observer拒否フィードバック: ${run.triggerId}`,
+              `自律措置 (${run.runId}) が Observer 拒否により取消: ${run.summary.slice(0, 260)}`,
+              JSON.stringify({ runId: run.runId, tally, actions: nextActions.map((a) => ({ tool: a.tool, detail: a.detail })) }),
+              now + 24 * 60 * 60 * 1000,
+              now,
+              now,
+            );
+        } catch {
+          // Non-fatal
+        }
         ctxRef?.host.auditAppend?.({
           eventType: 'executive_run_vetoed_reverted',
           guildId: input.guildId,
@@ -562,17 +741,14 @@ export function createExecutiveLaw(): LawModule<ExecutiveLawApi> {
           await guild.roles.fetch().catch(() => null);
         }
 
+        let sliceWillCallsThisCycle = 0;
+
         const executeTool = async (name: string, args: Record<string, unknown>): Promise<string> => {
           const now = ctxRef!.now();
 
           if (name === 'inspect_server_state') {
             const contextDem = ctxRef!.services.get<ContextDemocracyLawApi>('organs/context-democracy');
-            const activeContexts = contextDem?.listActiveContexts(trigger.guildId, 30) ?? [];
-            const wrappedContexts = wrapUntrustedData(
-              'CITIZEN_SLOTS',
-              activeContexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 260)}`).join('\n') || '（未登録 0枠）',
-              4000,
-            );
+            const willRoot = contextDem ? await contextDem.browseWillTree(trigger.guildId).catch(() => null) : null;
             const publicChannels = guild
               ? [...guild.channels.cache.values()]
                   .filter((ch) => ch.isTextBased() && isPublicTextChannel(guild, ch.id))
@@ -601,18 +777,177 @@ export function createExecutiveLaw(): LawModule<ExecutiveLawApi> {
             const openProposals = storage.polityDb
               .prepare(`SELECT proposal_id, tier, status, title FROM proposals WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 10`)
               .all(trigger.guildId);
+            const openIssues = api.listOpenIssues(trigger.guildId, 10);
             const codeFiles = listAllowedPublicLawFiles(ctxRef!.host.repoDir);
             return JSON.stringify({
               guildId: trigger.guildId,
               memberCount: guild?.memberCount ?? null,
-              parliamentChannelId: parliamentChannelIdFor(),
+              noticeChannelId: noticeChannelIdFor(),
               publicChannels,
               communityRoles,
-              activeCitizenSlotsCount: activeContexts.length,
-              citizenSlots: wrappedContexts.block,
+              activeCitizenSlotsCount: willRoot?.totalCitizens ?? 0,
+              willTreeSummary: willRoot
+                ? {
+                    children: willRoot.children.map((c) => ({
+                      nodeId: c.nodeId,
+                      citizenCount: c.citizenCount,
+                      sharePercent: c.sharePercent,
+                      samples: c.sampleSnippets.map((s) => s.text.slice(0, 100)),
+                    })),
+                    directEntriesCount: willRoot.entries.length,
+                  }
+                : null,
+              openIssues: openIssues.map((i) => ({ issueId: i.issueId, source: i.source, priority: i.priority, title: i.title, summary: i.summary })),
               recentProposals: openProposals,
               publicCodeFiles: codeFiles,
             });
+          }
+
+          if (name === 'browse_will_tree') {
+            const contextDem = ctxRef!.services.get<ContextDemocracyLawApi>('organs/context-democracy');
+            if (!contextDem) return JSON.stringify({ error: 'organs/context-democracy unavailable' });
+            const res = await contextDem.browseWillTree(trigger.guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined);
+            return wrapUntrustedData('WILL_TREE', JSON.stringify(res), 6000).block;
+          }
+
+          if (name === 'search_will') {
+            const contextDem = ctxRef!.services.get<ContextDemocracyLawApi>('organs/context-democracy');
+            if (!contextDem) return JSON.stringify({ error: 'organs/context-democracy unavailable' });
+            const hits = await contextDem.searchWill(
+              trigger.guildId,
+              String(args.query ?? ''),
+              typeof args.limit === 'number' ? args.limit : 20,
+            );
+            return wrapUntrustedData('WILL_SEARCH', JSON.stringify(hits), 6000).block;
+          }
+
+          if (name === 'slice_will') {
+            if (sliceWillCallsThisCycle >= INITIAL_CONSTITUTION.maxWillSliceCallsPerCycle) {
+              return JSON.stringify({ ok: false, error: `slice_will 呼び出し上限（${INITIAL_CONSTITUTION.maxWillSliceCallsPerCycle}回/サイクル）に達しました。search_will を使用してください。` });
+            }
+            const contextDem = ctxRef!.services.get<ContextDemocracyLawApi>('organs/context-democracy');
+            if (!contextDem) return JSON.stringify({ error: 'organs/context-democracy unavailable' });
+            sliceWillCallsThisCycle += 1;
+            const categories = Array.isArray(args.categories) ? args.categories.map(String) : [];
+            const sliced = await contextDem.sliceWill(trigger.guildId, String(args.query ?? ''), categories);
+            return wrapUntrustedData('WILL_SLICE', JSON.stringify(sliced), 6000).block;
+          }
+
+          if (name === 'inspect_governance_feedback') {
+            const rejectedProposals = storage.polityDb
+              .prepare(
+                `SELECT proposal_id, status, title, court_notes, created_at_ms
+                 FROM proposals
+                 WHERE guild_id = ? AND status IN ('rejected', 'rolled_back', 'boot_rollback', 'court_rejected', 'sandbox_failed')
+                 ORDER BY created_at_ms DESC LIMIT 10`,
+              )
+              .all(trigger.guildId);
+            const vetoedRuns = storage.polityDb
+              .prepare(
+                `SELECT run_id, trigger_id, summary, veto_tally_json, started_at_ms
+                 FROM executive_runs
+                 WHERE guild_id = ? AND status = 'vetoed_reverted'
+                 ORDER BY started_at_ms DESC LIMIT 10`,
+              )
+              .all(trigger.guildId);
+            const citizenOverrides = storage.polityDb
+              .prepare(
+                `SELECT proposal_id, score, reason, updated_at_ms
+                 FROM citizen_overrides
+                 WHERE guild_id = ? AND score < 0
+                 ORDER BY updated_at_ms DESC LIMIT 15`,
+              )
+              .all(trigger.guildId);
+            const courtStats = storage.polityDb
+              .prepare(
+                `SELECT rule_id, status, COUNT(*) AS count
+                 FROM law_cases
+                 WHERE guild_id = ?
+                 GROUP BY rule_id, status`,
+              )
+              .all(trigger.guildId);
+            const triggerMetrics = storage.polityDb
+              .prepare(`SELECT trigger_id, fired_count, action_taken_count, no_action_count, last_fired_ms FROM trigger_metrics WHERE guild_id = ?`)
+              .all(trigger.guildId);
+            const issueQueue = storage.polityDb
+              .prepare(
+                `SELECT issue_id, source, priority, status, title, summary, cooldown_until_ms
+                 FROM governance_issues
+                 WHERE guild_id = ? AND status IN ('open', 'cooldown')
+                 ORDER BY priority DESC, updated_at_ms DESC LIMIT 15`,
+              )
+              .all(trigger.guildId);
+            return wrapUntrustedData(
+              'GOVERNANCE_FEEDBACK',
+              JSON.stringify({
+                issueQueue,
+                rejectedOrRolledBackProposals: rejectedProposals,
+                vetoedExecutiveRuns: vetoedRuns,
+                negativeCitizenOverrides: citizenOverrides,
+                courtCaseStatsByRule: courtStats,
+                triggerMetrics,
+              }),
+              6000,
+            ).block;
+          }
+
+          if (name === 'analyze_archive_pattern') {
+            const pattern = String(args.pattern ?? '').trim().slice(0, 120);
+            const isRegex = Boolean(args.isRegex);
+            const days = Math.max(1, Math.min(90, Number(args.days ?? 30)));
+            const arch = storage.getArchiveDb(true);
+            if (!arch || !pattern) return JSON.stringify({ ok: false, error: 'pattern or archive unavailable' });
+            const sinceMs = Math.max(0, now - days * 24 * 60 * 60 * 1000);
+            try {
+              const rows = arch
+                .prepare(
+                  `SELECT m.channel_id, m.author_id, m.content, m.created_at
+                   FROM messages m JOIN channels c ON c.channel_id = m.channel_id
+                   WHERE m.guild_id = ? AND c.is_private = 0 AND m.is_bot = 0 AND m.created_at >= ?
+                   ORDER BY m.created_at DESC LIMIT 3000`,
+                )
+                .all(trigger.guildId, sinceMs) as Array<{ channel_id: string; author_id: string; content: string; created_at: number }>;
+
+              let matcher: (text: string) => boolean;
+              if (isRegex) {
+                const re = new RegExp(pattern, 'i');
+                matcher = (text) => re.test(text);
+              } else {
+                const needle = pattern.toLowerCase();
+                matcher = (text) => text.toLowerCase().includes(needle);
+              }
+
+              const matched: Array<{ channelId: string; authorId: string; snippet: string }> = [];
+              const authors = new Set<string>();
+              const channels = new Set<string>();
+              for (const r of rows) {
+                const text = String(r.content ?? '');
+                if (matcher(text)) {
+                  authors.add(String(r.author_id));
+                  channels.add(String(r.channel_id));
+                  if (matched.length < 10) {
+                    matched.push({ channelId: String(r.channel_id), authorId: String(r.author_id), snippet: text.slice(0, 140) });
+                  }
+                }
+              }
+              return wrapUntrustedData(
+                'ARCHIVE_PATTERN_ANALYSIS',
+                JSON.stringify({
+                  pattern,
+                  isRegex,
+                  daysScanned: days,
+                  messagesScanned: rows.length,
+                  hitCount: matched.length === 10 ? `${authors.size}人以上 / 多数一致` : matched.length,
+                  exactHits: rows.filter((r) => matcher(String(r.content ?? ''))).length,
+                  distinctAuthors: authors.size,
+                  distinctChannels: channels.size,
+                  samples: matched,
+                }),
+                4500,
+              ).block;
+            } catch (err) {
+              return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) });
+            }
           }
 
           if (name === 'read_channel_messages') {
@@ -904,10 +1239,10 @@ export function createExecutiveLaw(): LawModule<ExecutiveLawApi> {
               'あなたの使命は、市民コンテキスト枠 {C(u)} と公開ログ・現実のサーバー状況にもとづき、必要な調査・サーバー運営（案内・チャンネル整理・ロール整備）・違反の司法付託・法コード改正の即時起案（initiate_legislation）を迅速に完遂することです。',
               '重要原則:',
               '1. 現行法は必ず read_code で確認した constitution/** と laws/** の実コードのみを正本とする。過去ログに現れる旧体制の「法案 #XX」等のチャット発言を現行法と誤認してはいけない。',
-              '2. まず inspect_server_state 等で現実を把握する。必要性が明確なものだけをてきぱきと実行し、不要な告知や過剰干渉は避ける。',
+              '2. まず inspect_server_state や inspect_governance_feedback で現実・過去の却下/拒否/誤検知・単一課題キューを確認し、browse_will_tree / search_will で市民の生のコンテキスト {C(u)} を agentic に調べる。新しいルールや閾値変更を考える際は analyze_archive_pattern で過去ログへの誤爆有無も実測する。',
               '3. メンバーの自由を制限する制裁は直接行わず、明確な荒らし・スパム・侵害のみ refer_violation_to_court で独立司法（非公開DM弁明手続）へ付託する。',
-              '4. 仕組み・ルール・トリガー・Bot機能・Web UI のコード改修が必要だと判断したら、先送りせず直ちに initiate_legislation で議会（organs/parliament）を起動する。',
-              '5. すべての調査・措置は Observer の拒否権（反対 > 賛成で自動取消）の下で公開される。完了したら必ず finish_cycle(summary) を呼ぶ。',
+              '4. 仕組み・ルール・トリガー・Bot機能・Web UI のコード改修（不要・誤爆ルールの削減や単純化を含む）が必要だと判断したら、クールダウン中でないことを確認のうえ initiate_legislation で議会（organs/parliament）を起動する。',
+              '5. すべての調査・措置は Web（/changes）で公開され Observer 拒否権（反対 > 賛成で自動取消）の下にある。完了したら必ず finish_cycle(summary) を呼ぶ。',
             ].join('\n'),
           },
           {
@@ -986,21 +1321,44 @@ export function createExecutiveLaw(): LawModule<ExecutiveLawApi> {
         finishedAtMs: ctxRef.now(),
       };
 
-      // Transparent report with Observer Veto buttons to Governance channel whenever real actions were taken
+      // Record lightweight trigger hit/miss telemetry for inspect_governance_feedback
+      try {
+        const storage = getStorage();
+        const tookAction = actions.some((a) => a.ok) ? 1 : 0;
+        const noAction = tookAction ? 0 : 1;
+        storage.polityDb
+          .prepare(
+            `INSERT INTO trigger_metrics (guild_id, trigger_id, fired_count, action_taken_count, no_action_count, last_fired_ms)
+             VALUES (?, ?, 1, ?, ?, ?)
+             ON CONFLICT(guild_id, trigger_id) DO UPDATE SET
+               fired_count = trigger_metrics.fired_count + 1,
+               action_taken_count = trigger_metrics.action_taken_count + excluded.action_taken_count,
+               no_action_count = trigger_metrics.no_action_count + excluded.no_action_count,
+               last_fired_ms = excluded.last_fired_ms`,
+          )
+          .run(trigger.guildId, trigger.triggerId, tookAction, noAction, ctxRef.now());
+      } catch {
+        // Non-fatal telemetry update
+      }
+
+      // Concise 2-line reflection notice (NO noisy Parliament diff/button cards — Observer Veto lives on Web `/changes`)
       const client = getDiscordClient();
-      const govChannelId = parliamentChannelIdFor();
-      const hasReversibleAction = actions.some((a) => Boolean(a.undo));
-      if (client && govChannelId && actions.length > 0) {
-        const ch = await client.channels.fetch(govChannelId).catch(() => null);
+      const noticeChannelId = noticeChannelIdFor();
+      const realServerActions = actions.filter((a) => a.ok && a.tool !== 'initiate_legislation');
+      if (client && noticeChannelId && realServerActions.length > 0) {
+        const ch = await client.channels.fetch(noticeChannelId).catch(() => null);
         if (ch && ch.isTextBased() && 'send' in ch) {
-          const sent = await ch
-            .send({
-              content: renderRunReportContent(completedRun),
-              components: hasReversibleAction ? [buildVetoButtons(runId, false)] : [],
-            })
-            .catch(() => null);
+          const portal = ctxRef.services.get<WebPortalSyncApi>('society/web-portal');
+          const webUrl = portal?.proposalUrl(trigger.guildId, '')?.replace(/\/changes\/$/, '/changes') ?? '';
+          const concise = [
+            `**[自律運営反映]** ${finalSummary.slice(0, 180)}`,
+            webUrl ? `詳細・拒否権: ${webUrl}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          const sent = await ch.send({ content: concise }).catch(() => null);
           if (sent) {
-            discordChannelId = govChannelId;
+            discordChannelId = noticeChannelId;
             discordMessageId = sent.id;
             completedRun = { ...completedRun, discordChannelId, discordMessageId };
           }

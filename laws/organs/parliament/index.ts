@@ -13,7 +13,7 @@ import {
   type SandboxVerifyCommand,
 } from '../../../host/watchdog/sandbox.js';
 import type { WebPortalSyncApi } from '../../society/web-portal/api.js';
-import type { ChronicleLawApi, DirectionRealityGap } from '../chronicle/api.js';
+import type { DirectionRealityGap } from '../chronicle/api.js';
 import type { ContextDemocracyLawApi } from '../context-democracy/api.js';
 import type { CourtLawApi } from '../court/api.js';
 import type { HumanBrakeLawApi } from '../human-brake/api.js';
@@ -90,6 +90,26 @@ const PARLIAMENT_CODING_TOOLS: readonly AiToolDefinition[] = [
       name: 'delete_file',
       description: 'Delete an obsolete file under laws/ or tests/.',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browse_will_tree',
+      description: 'Layer 2 話題インデックス木を俯瞰・ズームし、どの話題に何人の市民コンテキスト C(u) があるか確認する（LLM追加コスト0）。',
+      parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_will',
+      description: '任意の話題キーワードで市民の生のコンテキスト C(u) 全文を検索する（Layer 2 -> 1、LLM追加コスト0）。',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['query'],
+      },
     },
   },
   {
@@ -324,7 +344,7 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
     const proposalId = `p-${now}-${randomUUID().slice(0, 6)}`;
     const baseCommit = ctxRef.host.activeCommit;
     const contextDem = ctxRef.services.get<ContextDemocracyLawApi>('organs/context-democracy');
-    const activeContexts = contextDem?.listActiveContexts(guildId, 30) ?? [];
+    const willRoot = contextDem ? await contextDem.browseWillTree(guildId).catch(() => null) : null;
     const readablePaths =
       options.readablePaths ??
       gap.targetDomains.flatMap((d) => [`laws/${d}/LAW.md`, `laws/${d}/api.ts`, `laws/${d}/index.ts`]);
@@ -349,11 +369,17 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
         `種類: ${gap.kind}\n題名: ${gap.title}\n課題: ${gap.problemStatement}\n根拠: ${gap.evidenceSummary}\n対象ドメイン: ${gap.targetDomains.join(', ')}`,
         2600,
       );
-      const wrappedCitizenDir = wrapUntrustedData(
-        'CITIZEN_DIRECTION',
-        activeContexts.map((c, i) => `#${i + 1}: ${c.effectiveText.slice(0, 260)}`).join('\n') || '（なし）',
-        6000,
-      );
+      const willOverviewText = willRoot
+        ? willRoot.entries.length > 0
+          ? willRoot.entries.map((e, i) => `#${i + 1} (${e.source}): ${e.text.slice(0, 260)}`).join('\n')
+          : willRoot.children
+              .map(
+                (c) =>
+                  `[${c.nodeId}] ${c.citizenCount}人 (${c.sharePercent}%): ${c.sampleSnippets.map((s) => s.text.slice(0, 120)).join(' / ')}`,
+              )
+              .join('\n')
+        : '（未登録）';
+      const wrappedCitizenDir = wrapUntrustedData('CITIZEN_WILL_MAP', willOverviewText || '（なし）', 6000);
       if (wrappedGap.analysis.flagged || wrappedCitizenDir.analysis.flagged) {
         ctxRef.host.auditAppend?.({
           eventType: 'prompt_injection_flagged',
@@ -381,7 +407,7 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
           content: [
             `【課題ギャップ】\n${wrappedGap.block}`,
             options.strategyHint ? `【今回設計するアプローチ方針】\n${options.strategyHint}` : '',
-            `【市民コンテキスト方向性 (${activeContexts.length}枠)】\n${wrappedCitizenDir.block}`,
+            `【市民コンテキスト民意地図 (${willRoot?.totalCitizens ?? 0}名・詳細検索は browse_will_tree / search_will を使用)】\n${wrappedCitizenDir.block}`,
             `【初期参照スナップショット】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
           ]
             .filter(Boolean)
@@ -471,6 +497,20 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
               break;
             case 'delete_file':
               toolOut = session.deleteFile(String(args.path ?? ''));
+              break;
+            case 'browse_will_tree':
+              toolOut = contextDem
+                ? await contextDem.browseWillTree(guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined)
+                : { totalCitizens: 0, node: null, children: [], entries: [] };
+              break;
+            case 'search_will':
+              toolOut = contextDem
+                ? await contextDem.searchWill(
+                    guildId,
+                    String(args.query ?? ''),
+                    typeof args.limit === 'number' ? args.limit : 20,
+                  )
+                : [];
               break;
             case 'run_verify':
               toolOut = session.runVerify(options.verifyCommand);
@@ -661,32 +701,15 @@ export function createParliamentLaw(): LawModule<ParliamentLawApi> {
     manifest: {
       domain: 'organs/parliament',
       title: '自己改変コード議会',
-      version: '2.0.0',
-      summary: '{C(u)}方向性と歴史/サンセットギャップから複数アプローチを起草・全テスト検証し、コンテキスト民主主義で最良案を選定して提出する。',
+      version: '3.0.0',
+      summary: 'Executiveと単一課題キューからの起案依頼を受け、Layer 2民意探索＋隔離サンドボックス検証でコードパッチを起草し、最終賛否開票と独立司法の違憲審査へ提出する。',
       capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'git.sandbox', 'watchdog.propose', 'audit.append'],
       dependsOn: ['organs/context-democracy', 'organs/chronicle', 'organs/court', 'organs/human-brake'],
-      schedules: [{ id: 'autonomous-legislation-cycle', intervalMs: 4 * 60 * 60_000, timeoutMs: 300_000 }],
+      schedules: [],
     },
     api,
     onReconcile(ctx) {
       ctxRef = ctx;
-    },
-    async onSchedule(scheduleId, ctx) {
-      ctxRef = ctx;
-      if (scheduleId !== 'autonomous-legislation-cycle') return;
-      const guildId =
-        process.env.POLITY_PRIMARY_GUILD_ID ??
-        process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim() ??
-        process.env.ALLOWED_GUILDS?.split(',')[0]?.trim();
-      if (!guildId) return;
-      const chronicle = ctx.services.get<ChronicleLawApi>('organs/chronicle');
-      if (!chronicle) return;
-      const { gaps } = await chronicle.compileChronicleAndGaps(guildId);
-      const topGap = gaps[0];
-      if (!topGap) return;
-      await api.draftAndCompareCandidatesForGap(guildId, topGap, {
-        verifyCommand: DEFAULT_FULL_VERIFY_COMMAND,
-      });
     },
   };
 }

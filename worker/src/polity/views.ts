@@ -767,9 +767,12 @@ export function renderProposalDetailView(input: {
   const p = input.proposal;
   const score = JSON.parse(p.social_score_json || '{}') as {
     totalActiveCitizens?: number;
+    evaluatedCitizens?: number;
+    netScore?: number;
     meanScore?: number;
     supportCount?: number;
     opposeCount?: number;
+    neutralCount?: number;
     severeHarmCount?: number;
   };
   const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
@@ -875,8 +878,8 @@ export function renderProposalDetailView(input: {
                 <span class="check-val">${p.court_approved ? '<span class="pill pill-ok">適合</span>' : '<span class="pill pill-danger">却下</span>'}</span>
               </li>
               <li>
-                <span class="check-label">市民コンテキスト評価</span>
-                <span class="check-val num">${score.meanScore ?? '—'} (+${score.supportCount ?? 0} / -${score.opposeCount ?? 0})</span>
+                <span class="check-label">市民開票 Score(Δ)</span>
+                <span class="check-val num">${typeof score.netScore === 'number' ? (score.netScore > 0 ? `+${score.netScore}` : `${score.netScore}`) : (score.meanScore ?? '—')} (+${score.supportCount ?? 0} / -${score.opposeCount ?? 0})</span>
               </li>
               ${
                 (score.severeHarmCount ?? 0) > 0

@@ -4,7 +4,7 @@
  * Everything in this directory is extractable & runnable in complete isolation by the Watchdog gate.
  */
 
-export type ConstitutionalAiProvider = 'openai' | 'deepseek' | 'openrouter' | 'local-mimic';
+export type ConstitutionalAiProvider = 'openai' | 'deepseek' | 'openrouter' | 'openrouter-decisions' | 'local-mimic';
 
 export interface CanonicalModelSpec {
   readonly provider: ConstitutionalAiProvider;
@@ -64,6 +64,24 @@ export interface ObserverTally {
   readonly voterIds: readonly string[];
 }
 
+/**
+ * Deterministic High-Information Ballot Summary verified by the isolated `H_old`
+ * Constitutional Gatekeeper (`constitution/amendment.ts`).
+ * - Every citizen has strictly equal weight = 1 intact `C(u)` slot.
+ * - `netScore = Σ v(u, Δ)` where `v(u, Δ) ∈ [-2, +2]` relative to Status Quo (`0`).
+ * - Enactment requires zero skipped citizens (unless mathematically locked by early stop)
+ *   and `netScore > 0` whenever `totalActiveCitizens > 0`.
+ */
+export interface ConstitutionalBallotSummary {
+  readonly totalActiveCitizens: number;
+  readonly evaluatedCitizens: number;
+  readonly netScore: number;
+  readonly supportCount: number;
+  readonly opposeCount: number;
+  readonly neutralCount: number;
+  readonly earlyStopped?: boolean;
+}
+
 export interface ConstitutionalGateEvidence {
   readonly proposalId: string;
   readonly guildId: string;
@@ -79,6 +97,7 @@ export interface ConstitutionalGateEvidence {
   readonly observerRoleId: string | null;
   readonly signedActions: readonly ConstitutionalHumanAction[];
   readonly mode: 'enact' | 'post_veto_check';
+  readonly socialBallot?: ConstitutionalBallotSummary;
 }
 
 export interface ConstitutionalGateRequest {
@@ -154,6 +173,10 @@ export interface HostRuntimeBridge {
   readonly activeCommit: string;
   readonly canonicalAi: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
   readonly societyAi?: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  /** Fixed-model embedding bridge for Layer 2 Topic Index (topic locality ONLY). */
+  readonly embedTexts?: (texts: readonly string[], model?: string) => Promise<number[][]>;
+  /** Single canonical Decision Oracle (Jev OpenRouter Decisions API or structured LLM) for final ballots & >20 slicing. */
+  readonly ballotDecide?: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
   readonly storage: unknown;
   readonly discord: unknown;
   readonly cloudflare?: unknown;

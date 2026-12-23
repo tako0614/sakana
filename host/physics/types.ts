@@ -1,4 +1,42 @@
-export type AiProviderKind = 'openai' | 'deepseek' | 'openrouter' | 'local-mimic';
+export type AiProviderKind = 'openai' | 'deepseek' | 'openrouter' | 'openrouter-decisions' | 'local-mimic';
+
+export interface DecisionChoiceQuestion {
+  readonly type: 'choice';
+  readonly instructions: string;
+  readonly criteria: Record<string, string>;
+}
+
+export interface DecisionNoulQuestion {
+  readonly type: 'noul';
+  readonly instructions: string;
+  readonly criteria: { readonly true: string; readonly false: string };
+}
+
+export type DecisionQuestion = DecisionChoiceQuestion | DecisionNoulQuestion;
+
+export interface DecisionRequest {
+  readonly spec: AiModelSpec;
+  readonly state: Record<string, unknown>;
+  readonly questions: Record<string, DecisionQuestion>;
+  readonly guildId?: string | null;
+  readonly domain: string;
+  readonly role: string;
+  readonly timeoutMs?: number;
+}
+
+export interface DecisionAnswer {
+  readonly type: 'choice' | 'noul';
+  readonly choice?: string;
+  readonly probabilities?: Record<string, number>;
+  readonly noul?: number;
+}
+
+export interface DecisionResponse {
+  readonly provider: AiProviderKind;
+  readonly model: string;
+  readonly answers: Record<string, DecisionAnswer>;
+  readonly usage: AiUsage;
+}
 
 export interface AiModelSpec {
   readonly provider: AiProviderKind;
@@ -108,6 +146,16 @@ export interface ObserverVoteTally {
   readonly voterIds: readonly string[];
 }
 
+export interface BallotGateSummary {
+  readonly totalActiveCitizens: number;
+  readonly evaluatedCitizens: number;
+  readonly netScore: number;
+  readonly supportCount: number;
+  readonly opposeCount: number;
+  readonly neutralCount: number;
+  readonly earlyStopped?: boolean;
+}
+
 export interface GateEvidence {
   readonly proposalId: string;
   readonly guildId: string;
@@ -123,6 +171,7 @@ export interface GateEvidence {
   readonly observerRoleId: string | null;
   readonly signedActions: readonly SignedHumanAction[];
   readonly mode: 'enact' | 'post_veto_check';
+  readonly socialBallot?: BallotGateSummary;
 }
 
 export interface GateRequest {
