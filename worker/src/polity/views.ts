@@ -131,12 +131,16 @@ function tierPill(tier: string): string {
 
 function statusPill(status: string): string {
   const s = String(status || '').toLowerCase();
-  if (s === 'enacted') return '<span class="pill pill-ok">施行済み</span>';
+  if (s === 'finalized' || s === 'enacted') return '<span class="pill pill-ok">確定・施行済み</span>';
+  if (s === 'enacted_post_veto' || s === 'objection_window') return '<span class="pill pill-ok">施行済み（事後拒否期間）</span>';
+  if (s === 'voting_window' || s === 'voting' || s === 'awaiting_observer') return '<span class="pill pill-accent">事前拒否権期間</span>';
+  if (s === 'ballot_rejected') return '<span class="pill pill-danger">開票否決</span>';
+  if (s === 'court_rejected') return '<span class="pill pill-danger">違憲審査却下</span>';
+  if (s === 'sandbox_failed') return '<span class="pill pill-danger">検証失敗</span>';
+  if (s === 'forbidden') return '<span class="pill pill-danger">物理層変更禁止</span>';
   if (s === 'rejected' || s === 'failed') return '<span class="pill pill-danger">却下</span>';
-  if (s === 'rolled_back') return '<span class="pill pill-warn">ロールバック</span>';
+  if (s === 'rolled_back' || s === 'boot_rollback') return '<span class="pill pill-warn">ロールバック</span>';
   if (s === 'expired') return '<span class="pill">期限終了</span>';
-  if (s === 'voting' || s === 'awaiting_observer') return '<span class="pill pill-accent">確認・投票中</span>';
-  if (s === 'objection_window') return '<span class="pill pill-warn">事後異議期間</span>';
   return `<span class="pill pill-accent">${esc(status || '審査中')}</span>`;
 }
 
@@ -150,8 +154,8 @@ function scorePill(score: number): string {
 function docKindLabel(kind: string): string {
   if (kind === 'whitepaper') return '現況白書';
   if (kind === 'epoch') return '時代史';
-  if (kind === 'topic') return 'トピック資料';
-  if (kind === 'sunset') return 'サンセット検証';
+  if (kind === 'dossier' || kind === 'topic') return 'トピック資料';
+  if (kind === 'sunset' || kind === 'sunset_review') return 'サンセット検証';
   return '記録';
 }
 

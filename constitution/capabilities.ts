@@ -53,10 +53,14 @@ export const DEFAULT_NEW_LAW_CAPABILITIES: readonly CapabilityPermission[] = [
   'audit.append',
 ];
 
+const RESERVED_CORE_DOMAINS = new Set(['democracy', 'police', 'governance']);
+
 export function resolveGrantedCapabilities(manifest: LawModuleManifest): ReadonlySet<CapabilityPermission> {
   const allowedList =
     CONSTITUTIONAL_CAPABILITY_GRANTS[manifest.domain] ??
-    (manifest.domain && !manifest.domain.startsWith('organs/') ? DEFAULT_NEW_LAW_CAPABILITIES : []);
+    (manifest.domain && !RESERVED_CORE_DOMAINS.has(manifest.domain) && !manifest.domain.startsWith('organs/')
+      ? DEFAULT_NEW_LAW_CAPABILITIES
+      : []);
 
   const allowed = new Set<CapabilityPermission>(allowedList);
   const granted = new Set<CapabilityPermission>();

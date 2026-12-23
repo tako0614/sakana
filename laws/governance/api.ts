@@ -111,6 +111,12 @@ export interface GovernanceLawApi {
     plan: AmendmentPlan,
     options?: { readonly verifyCommand?: SandboxVerifyCommand },
   ): Promise<ProposalRecord | null>;
+  /** Lists or drains persisted pending amendment plans (crash-safe resume across Watchdog slot restarts). */
+  listPendingAmendments(guildId: string): AmendmentPlan[];
+  drainPendingAmendments(
+    guildId: string,
+    options?: { readonly verifyCommand?: SandboxVerifyCommand },
+  ): Promise<{ readonly proposals: ProposalRecord[]; readonly pausedForSlotSwitch: boolean }>;
   /** Advances open proposal pre-veto / post-veto windows via Watchdog H_old gate. */
   advanceOpenProposals(guildId?: string): Promise<BrakeOutcome[]>;
   publishAndAdvanceProposal(proposalId: string): Promise<BrakeOutcome>;

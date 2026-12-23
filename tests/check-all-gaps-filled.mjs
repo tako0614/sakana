@@ -399,10 +399,119 @@ process.on('SIGTERM', () => process.exit(0));
     assert.deepEqual(unifiedAiProvidersSeen, ['openai/gpt-6-luna', 'deepseek/deepseek-chat']);
     console.log('[PASS] Gap 4: Vexちゃん unified AI bridge (OpenAI + DeepSeek) & deep law policy injection');
 
-    // Gap 5: Persisted Periodic Governance Clock survives Reboot!
+    // Gap 5: Persisted Periodic Governance Clock + Crash-Safe Multi-Amendment Resume across Slot Reboot!
     govApi.setLastCycleTimestamp(GUILD_ID, now);
-    await runtime.shutdown();
+    const commitBeforeMulti = watchdog.readState().activeCommit;
+    process.env.POLITY_ACTIVE_COMMIT = commitBeforeMulti;
+    let multiPlanStep = 0;
+    let multiDraftNum = 0;
+    setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'periodic_governance_planner') {
+        multiPlanStep += 1;
+        if (multiPlanStep === 1) {
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              {
+                id: 'qa-1',
+                type: 'function',
+                function: {
+                  name: 'queue_amendment',
+                  arguments: JSON.stringify({
+                    kind: 'build',
+                    title: '連続改正パート1',
+                    problemStatement: 'part1.mjs を追加',
+                    evidenceSummary: 'multi-plan test 1',
+                    targetPaths: ['laws/society/policy/part1.mjs'],
+                  }),
+                },
+              },
+              {
+                id: 'qa-2',
+                type: 'function',
+                function: {
+                  name: 'queue_amendment',
+                  arguments: JSON.stringify({
+                    kind: 'build',
+                    title: '連続改正パート2',
+                    problemStatement: 'part2.mjs を追加',
+                    evidenceSummary: 'multi-plan test 2',
+                    targetPaths: ['laws/society/policy/part2.mjs'],
+                  }),
+                },
+              },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 100, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+          };
+        }
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: '',
+          toolCalls: [{ id: 'qa-done', type: 'function', function: { name: 'finish_cycle', arguments: JSON.stringify({ summary: '2件の改正を計画しました。' }) } }],
+          finishReason: 'tool_calls',
+          usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'draft_code_patch') {
+        multiDraftNum += 1;
+        const part = multiDraftNum === 1 ? 'part1' : 'part2';
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({
+            shouldPropose: true,
+            title: `連続改正 ${part}`,
+            summary: `${part}.mjs を追加`,
+            edits: [{ path: `laws/society/policy/${part}.mjs`, op: 'write', content: `export const ${part} = true;\n` }],
+          }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 100, completionTokens: 50, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'citizen_slot_eval') {
+        const txt = req.messages.map((m) => m.content ?? '').join('\n');
+        const ids = [...txt.matchAll(/userId="([^"]+)"/g)].map((m) => m[1]);
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({ scores: ids.map((id) => ({ userId: id, score: 2, reason: '賛成' })) }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      return {
+        provider: 'openai',
+        model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+        text: JSON.stringify({ approved: true, notes: '憲法適合' }),
+        toolCalls: [],
+        finishReason: 'stop',
+        usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+      };
+    });
 
+    // Reboot first runtime onto commitBeforeMulti so baseCommit matches Watchdog active HEAD
+    await runtime.shutdown();
+    const { runtime: slot1 } = createHostPolityStack({ repoDir, storage, ipcClient, discord: null, cloudflare: null, now: () => now + 30_000 });
+    await slot1.reconcileAll();
+    const gov1 = slot1.getService('governance');
+    await gov1.runGovernanceCycle(GUILD_ID, {
+      skipAutoDraft: true,
+      skipChronicle: true,
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 },
+    });
+    const commitAfterPart1 = watchdog.readState().activeCommit;
+    assert.notEqual(commitAfterPart1, commitBeforeMulti, 'Part 1 must enact onto next slot');
+    assert.equal(gov1.listPendingAmendments(GUILD_ID).length, 1, 'Part 2 must remain safely persisted for next slot!');
+    await slot1.shutdown();
+
+    // Simulate Watchdog slot restart on commitAfterPart1 -> fresh runtime drains Part 2 cleanly on top of Part 1!
+    process.env.POLITY_ACTIVE_COMMIT = commitAfterPart1;
     const { runtime: rebooted } = createHostPolityStack({
       repoDir,
       storage,
@@ -413,9 +522,16 @@ process.on('SIGTERM', () => process.exit(0));
     });
     await rebooted.reconcileAll();
     const rebootedGov = rebooted.getService('governance');
-    assert.equal(rebootedGov.getLastCycleTimestamp(GUILD_ID), now);
+    assert.equal(rebootedGov.getLastCycleTimestamp(GUILD_ID), now + 30_000);
+    const resumed = await rebootedGov.drainPendingAmendments(GUILD_ID, {
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 },
+    });
+    assert.equal(resumed.proposals.length, 1);
+    assert.equal(rebootedGov.listPendingAmendments(GUILD_ID).length, 0);
+    assert.equal(existsSync(join(watchdog.activeLinkPath, 'laws/society/policy/part1.mjs')), true, 'Part 1 preserved on top commit');
+    assert.equal(existsSync(join(watchdog.activeLinkPath, 'laws/society/policy/part2.mjs')), true, 'Part 2 layered cleanly with zero Git conflicts');
     await rebooted.shutdown();
-    console.log('[PASS] Gap 5: Persisted periodic governance cycle watermark survives reboot');
+    console.log('[PASS] Gap 5: Persisted governance clock & crash-safe multi-amendment resume across Watchdog slot reboot verified');
 
     setPhysicsAiRequesterForTests(null);
     await ipcServer.close();

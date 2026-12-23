@@ -1,0 +1,201 @@
+import type { Client, Guild } from 'discord.js';
+import type { LawExecutionContext } from '../../constitution/types.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import type {
+  GovernanceActionRecord,
+  GovernanceCycleRecord,
+  GovernanceUndoPayload,
+  GovernanceVetoTally,
+} from './api.js';
+import { observerRoleIdFor } from './brake.js';
+
+/**
+ * Governance Cycle Persistence & Observer Veto Auto-Undo (`laws/governance/veto.ts`).
+ * Keeps `cycle.ts` focused purely on the linear 4-step periodic pipeline.
+ */
+
+export function rowToCycleRun(r: Record<string, unknown>): GovernanceCycleRecord {
+  const initiatedId = r.initiated_proposal_id ? String(r.initiated_proposal_id) : null;
+  return {
+    runId: String(r.run_id),
+    guildId: String(r.guild_id),
+    triggerId: String(r.trigger_id),
+    triggerReason: String(r.trigger_reason),
+    status: String(r.status) as GovernanceCycleRecord['status'],
+    summary: String(r.summary ?? ''),
+    actions: JSON.parse(String(r.actions_json || '[]')) as GovernanceActionRecord[],
+    initiatedProposalId: initiatedId,
+    initiatedProposalIds: initiatedId ? [initiatedId] : [],
+    vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')) as GovernanceVetoTally,
+    startedAtMs: Number(r.started_at_ms),
+    finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
+  };
+}
+
+export function persistCycleRun(ctx: LawExecutionContext, storage: PolityStorage, run: GovernanceCycleRecord): void {
+  storage.polityDb
+    .prepare(
+      `INSERT INTO executive_runs (
+        run_id, guild_id, trigger_id, trigger_reason, status, summary,
+        actions_json, initiated_proposal_id, veto_tally_json, started_at_ms, finished_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET
+        status = excluded.status,
+        summary = excluded.summary,
+        actions_json = excluded.actions_json,
+        initiated_proposal_id = excluded.initiated_proposal_id,
+        veto_tally_json = excluded.veto_tally_json,
+        finished_at_ms = excluded.finished_at_ms`,
+    )
+    .run(
+      run.runId,
+      run.guildId,
+      run.triggerId,
+      run.triggerReason,
+      run.status,
+      run.summary,
+      JSON.stringify(run.actions),
+      run.initiatedProposalId,
+      JSON.stringify(run.vetoTally),
+      run.startedAtMs,
+      run.finishedAtMs,
+    );
+
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured()) {
+    void portal
+      .syncExecutiveRun({
+        guildId: run.guildId,
+        runId: run.runId,
+        triggerId: run.triggerId,
+        triggerReason: run.triggerReason,
+        status: run.status,
+        summary: run.summary,
+        actions: run.actions,
+        initiatedProposalId: run.initiatedProposalId,
+        vetoTally: run.vetoTally,
+        startedAtMs: run.startedAtMs,
+        finishedAtMs: run.finishedAtMs,
+      })
+      .catch(() => {});
+  }
+}
+
+async function executeUndo(guild: Guild | null, undo: GovernanceUndoPayload): Promise<boolean> {
+  if (!guild) return true;
+  try {
+    if (undo.kind === 'delete_message') {
+      const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
+      if (ch && ch.isTextBased() && 'messages' in ch) {
+        const msg = await ch.messages.fetch(undo.messageId).catch(() => null);
+        if (msg) await msg.delete().catch(() => {});
+      }
+      return true;
+    }
+    if (undo.kind === 'restore_topic') {
+      const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
+      if (ch && 'edit' in ch) await ch.edit({ topic: undo.previousTopic, reason: 'Observer veto revert' } as never);
+      return true;
+    }
+    if (undo.kind === 'restore_name') {
+      const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
+      if (ch && 'edit' in ch) await ch.edit({ name: undo.previousName, reason: 'Observer veto revert' } as never);
+      return true;
+    }
+    if (undo.kind === 'revert_role') {
+      const member = await guild.members.fetch(undo.userId).catch(() => null);
+      if (member) {
+        if (undo.undoAction === 'remove') await member.roles.remove(undo.roleId, 'Observer veto revert');
+        else await member.roles.add(undo.roleId, 'Observer veto revert');
+      }
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export async function recordCycleObserverVetoVote(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  input: {
+    readonly guildId: string;
+    readonly runId: string;
+    readonly actorUserId: string;
+    readonly actorRoleIds: readonly string[];
+    readonly choice: 'approve' | 'veto';
+    readonly source: 'discord' | 'web_oauth';
+  },
+): Promise<{ readonly ok: boolean; readonly reverted: boolean; readonly tally: GovernanceVetoTally; readonly message: string }> {
+  const obsRole = observerRoleIdFor();
+  if (obsRole && !input.actorRoleIds.includes(obsRole)) {
+    return { ok: false, reverted: false, tally: { approve: 0, reject: 0 }, message: 'Observer ロール保持者のみ拒否権を行使できます。' };
+  }
+  const row = storage.polityDb
+    .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? AND run_id = ?`)
+    .get(input.guildId, input.runId) as Record<string, unknown> | undefined;
+  if (!row) return { ok: false, reverted: false, tally: { approve: 0, reject: 0 }, message: '該当の統治記録が見つかりません。' };
+
+  const run = rowToCycleRun(row);
+  const votesKey = `cycle_veto_votes:${input.runId}`;
+  const existingRow = storage.polityDb
+    .prepare(`SELECT value_json FROM law_kv WHERE domain = 'governance' AND key = ?`)
+    .get(votesKey) as { value_json?: string } | undefined;
+  const votesMap: Record<string, 'approve' | 'veto'> = existingRow?.value_json
+    ? (JSON.parse(existingRow.value_json) as Record<string, 'approve' | 'veto'>)
+    : {};
+  votesMap[input.actorUserId] = input.choice;
+
+  storage.polityDb
+    .prepare(
+      `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, ?, ?)
+       ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(votesKey, JSON.stringify(votesMap), ctx.now());
+
+  let approve = 0;
+  let reject = 0;
+  for (const v of Object.values(votesMap)) {
+    if (v === 'approve') approve += 1;
+    else reject += 1;
+  }
+  const tally: GovernanceVetoTally = { approve, reject };
+
+  let reverted = run.status === 'vetoed_reverted';
+  let nextStatus = run.status;
+  let nextActions = [...run.actions];
+
+  if (!reverted && reject > approve) {
+    const client = (ctx.host.discord as { client?: Client } | null)?.client;
+    const guild = client?.isReady() ? await client.guilds.fetch(input.guildId).catch(() => null) : null;
+    nextActions = [];
+    for (const act of run.actions) {
+      if (act.undo && !act.reverted) {
+        const undone = await executeUndo(guild, act.undo);
+        nextActions.push({ ...act, reverted: undone });
+      } else {
+        nextActions.push(act);
+      }
+    }
+    reverted = true;
+    nextStatus = 'vetoed_reverted';
+    ctx.host.auditAppend?.({
+      eventType: 'governance_cycle_vetoed_reverted',
+      guildId: input.guildId,
+      payload: { runId: run.runId, tally, revertedActions: nextActions.filter((a) => a.reverted).length },
+    });
+  }
+
+  persistCycleRun(ctx, storage, { ...run, status: nextStatus, actions: nextActions, vetoTally: tally });
+
+  return {
+    ok: true,
+    reverted,
+    tally,
+    message: reverted
+      ? `Observer 拒否権が成立（維持 ${approve} / 拒否 ${reject}）し、対象措置を自動取消しました。`
+      : `投票を記録しました（維持 ${approve} / 拒否 ${reject}）。`,
+  };
+}

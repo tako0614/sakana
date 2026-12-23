@@ -7,12 +7,13 @@ import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
 import { compileGovernanceChronicle, listChronicleDocs } from './chronicle.js';
 import {
+  drainPendingAmendmentPlans,
   executeAmendmentPlan,
   proposeEditsDirectly,
-  recordCycleObserverVetoVote,
-  rowToCycleRun,
+  readPendingAmendmentPlans,
   runPeriodicGovernanceCycle,
 } from './cycle.js';
+import { recordCycleObserverVetoVote, rowToCycleRun } from './veto.js';
 
 const governCommand = new SlashCommandBuilder()
   .setName('govern')
@@ -88,6 +89,13 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     async legislateAmendmentPlan(guildId, plan, options = {}) {
       if (!ctxRef) throw new Error('Governance not initialized');
       return await executeAmendmentPlan(ctxRef, getStorage(), guildId, plan, options);
+    },
+
+    listPendingAmendments: (guildId) => readPendingAmendmentPlans(getStorage(), guildId),
+
+    async drainPendingAmendments(guildId, options = {}) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await drainPendingAmendmentPlans(ctxRef, getStorage(), guildId, options);
     },
 
     async advanceOpenProposals(guildId) {
@@ -231,7 +239,14 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       // 1. Always check due proposal pre/post-veto windows ($0)
       await api.advanceOpenProposals(guildId);
 
-      // 2. Run the single periodic governance batch ONLY when the persisted interval has elapsed!
+      // 2. If persisted pending amendment plans remain after a Watchdog slot switch,
+      //    resume draining them cleanly on top of the NEW activeCommit!
+      if (api.listPendingAmendments(guildId).length > 0) {
+        await api.drainPendingAmendments(guildId);
+        return;
+      }
+
+      // 3. Otherwise, run the single periodic governance batch ONLY when the persisted interval has elapsed!
       const now = ctx.now();
       const lastMs = readLastCycleMs(guildId);
       if (lastMs === 0 || now - lastMs >= INITIAL_CONSTITUTION.governanceCycleIntervalMs) {
