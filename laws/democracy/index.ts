@@ -1,0 +1,244 @@
+import {
+  ActionRowBuilder,
+  MessageFlags,
+  ModalBuilder,
+  SlashCommandBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  type ChatInputCommandInteraction,
+  type ModalSubmitInteraction,
+} from 'discord.js';
+import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
+import type { SignedHumanAction } from '../../host/physics/types.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import type { CandidateComparisonInput, DemocracyLawApi } from './api.js';
+import {
+  aggregateSocialScores,
+  EVAL_BATCH_SIZE,
+  expectedScoreFromJevChoice,
+  rankEvaluatedCandidates,
+  runFinalProposalBallot,
+  sliceWillHitsWithOracle,
+} from './ballot.js';
+import {
+  deleteHumanContext,
+  getCitizenContext,
+  listActiveContexts,
+  runOptionalAutoDraftBatch,
+  setHumanContext,
+  setHumanProposalOverride,
+  updateAutoDraftHelper,
+} from './store.js';
+import {
+  browseLayer2WillTree,
+  buildDeterministicTopicTree,
+  fallbackLocalVector,
+  searchLayer2Will,
+  syncLayer2TopicIndex,
+  type EmbedTextsFn,
+} from './topic-index.js';
+
+export { aggregateSocialScores, buildDeterministicTopicTree, EVAL_BATCH_SIZE, expectedScoreFromJevChoice, rankEvaluatedCandidates };
+
+const contextCommandBuilder = new SlashCommandBuilder()
+  .setName('mycontext')
+  .setDescription('コンテキスト民主主義：あなたの1人1枠コンテキスト C(u) を確認・編集・削除します。')
+  .addSubcommand((sc) => sc.setName('view').setDescription('現在の自分のコンテキスト枠を確認します'))
+  .addSubcommand((sc) => sc.setName('edit').setDescription('自分のコンテキスト枠を編集します'))
+  .addSubcommand((sc) => sc.setName('delete').setDescription('自分のコンテキスト枠を空（削除）にします'));
+
+/**
+ * Context Democracy Module (`laws/democracy`).
+ * Zero background AI timers — auto-drafts & indexing run strictly inside the periodic governance batch.
+ */
+export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
+  let ctxRef: LawExecutionContext | null = null;
+
+  const getStorage = (): PolityStorage => {
+    const s = ctxRef?.host.storage as PolityStorage | null | undefined;
+    if (!s) throw new Error('PolityStorage not bound to democracy');
+    return s;
+  };
+
+  const getEmbedFn = (): EmbedTextsFn => {
+    const bridge = ctxRef?.host.embedTexts;
+    return bridge
+      ? (texts) => bridge(texts, INITIAL_CONSTITUTION.canonicalEmbeddingModel)
+      : async (texts) => texts.map((t) => fallbackLocalVector(t));
+  };
+
+  const api: DemocracyLawApi = {
+    getCitizenContext: (guildId, userId) => getCitizenContext(getStorage(), guildId, userId),
+    setHumanContext: (guildId, userId, text) => setHumanContext(ctxRef, getStorage(), guildId, userId, text),
+    deleteHumanContext: (guildId, userId) => deleteHumanContext(ctxRef, getStorage(), guildId, userId),
+    updateAutoDraftHelper: (guildId, userId, draft) => updateAutoDraftHelper(ctxRef, getStorage(), guildId, userId, draft),
+    listActiveContexts: (guildId, limit = 2000) => listActiveContexts(getStorage(), guildId, limit),
+    setHumanProposalOverride: (guildId, proposalId, userId, score, reason = '') =>
+      setHumanProposalOverride(ctxRef, getStorage(), guildId, proposalId, userId, score, reason),
+
+    async runAutoDraftBatch(guildId, maxUsers = 25) {
+      if (!ctxRef) return 0;
+      const updated = await runOptionalAutoDraftBatch(ctxRef, getStorage(), guildId, maxUsers);
+      if (updated > 0) await api.syncWillTopicIndex(guildId).catch(() => {});
+      return updated;
+    },
+
+    async syncWillTopicIndex(guildId) {
+      const storage = getStorage();
+      return await syncLayer2TopicIndex({
+        storage,
+        guildId,
+        activeSlots: listActiveContexts(storage, guildId, 2000),
+        embedTexts: getEmbedFn(),
+        nowMs: ctxRef?.now() ?? Date.now(),
+      });
+    },
+
+    async browseWillTree(guildId, nodeId) {
+      const storage = getStorage();
+      return await browseLayer2WillTree({
+        storage,
+        guildId,
+        activeSlots: listActiveContexts(storage, guildId, 2000),
+        embedTexts: getEmbedFn(),
+        nowMs: ctxRef?.now() ?? Date.now(),
+        nodeId,
+      });
+    },
+
+    async searchWill(guildId, query, limit = 30) {
+      const storage = getStorage();
+      return await searchLayer2Will({
+        storage,
+        guildId,
+        activeSlots: listActiveContexts(storage, guildId, 2000),
+        query,
+        embedTexts: getEmbedFn(),
+        nowMs: ctxRef?.now() ?? Date.now(),
+        limit,
+      });
+    },
+
+    async sliceWill(guildId, query, categories, options = {}) {
+      const hits = await api.searchWill(guildId, query, Math.max(1, Math.min(100, options.maxHits ?? 100)));
+      return await sliceWillHitsWithOracle({ ctx: ctxRef, guildId, query, hits, categories });
+    },
+
+    async evaluateProposal(guildId, proposal) {
+      return await runFinalProposalBallot({ ctx: ctxRef, storage: getStorage(), guildId, proposal });
+    },
+
+    async compareCandidates(guildId, candidates: readonly CandidateComparisonInput[]) {
+      const evaluated = [];
+      for (const cand of candidates) {
+        const score = await api.evaluateProposal(guildId, {
+          proposalId: cand.candidateId,
+          title: cand.title,
+          summary: cand.summary,
+          diffText: cand.diffText,
+        });
+        const diffLines = cand.diffText
+          .split('\n')
+          .filter((l) => (l.startsWith('+') && !l.startsWith('+++')) || (l.startsWith('-') && !l.startsWith('---'))).length;
+        evaluated.push({ candidateId: cand.candidateId, title: cand.title, diffLines, score });
+      }
+      return rankEvaluatedCandidates(evaluated);
+    },
+  };
+
+  return {
+    manifest: {
+      domain: 'democracy',
+      title: 'コンテキスト民主主義（3層民意・最終開票）',
+      version: '4.0.0',
+      summary: '1人1枠の生C(u)正本（Layer 1）・話題インデックス（Layer 2）・最終賛否開票オラクル（Layer 3）を提供。',
+      capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
+      dependsOn: ['society/archive'],
+      schedules: [],
+      eventTimeoutMs: 15_000,
+    },
+    api,
+    commands: [
+      {
+        name: 'mycontext',
+        dataJson: contextCommandBuilder.toJSON() as unknown as Record<string, unknown>,
+        async execute(rawInteraction, ctx) {
+          ctxRef = ctx;
+          const interaction = rawInteraction as ChatInputCommandInteraction;
+          if (!interaction.guildId) {
+            await interaction.reply({ content: 'サーバー内で実行してください。', flags: MessageFlags.Ephemeral });
+            return;
+          }
+          const sub = interaction.options.getSubcommand();
+          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+          const webUrl = portal?.contextUrl(interaction.guildId);
+
+          if (sub === 'view') {
+            const slot = api.getCitizenContext(interaction.guildId, interaction.user.id);
+            const body = slot.effectiveText
+              ? `あなたのコンテキスト枠（${slot.source === 'human' ? '本人編集' : '自動抽出おまけ'} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              : `あなたのコンテキスト枠は現在空（未知）です（上限 ${slot.maxChars} 文字）。\`/mycontext edit\` で登録できます。`;
+            await interaction.reply({ content: webUrl ? `${body}\nWeb編集: ${webUrl}` : body, flags: MessageFlags.Ephemeral });
+            return;
+          }
+
+          if (sub === 'delete') {
+            api.deleteHumanContext(interaction.guildId, interaction.user.id);
+            await interaction.reply({ content: 'あなたのコンテキスト枠を削除（未知状態）にしました。自動抽出も無効化されます。', flags: MessageFlags.Ephemeral });
+            return;
+          }
+
+          if (sub === 'edit') {
+            const current = api.getCitizenContext(interaction.guildId, interaction.user.id);
+            const modal = new ModalBuilder()
+              .setCustomId(`polity:context:modal:${interaction.guildId}`)
+              .setTitle('自分のコンテキスト枠 C(u) を編集');
+            const input = new TextInputBuilder()
+              .setCustomId('context_text')
+              .setLabel(`望む社会の方向性・価値観・条件（上限 ${current.maxChars} 文字）`)
+              .setStyle(TextInputStyle.Paragraph)
+              .setMaxLength(Math.min(4000, current.maxChars))
+              .setRequired(false)
+              .setValue(current.humanText.slice(0, current.maxChars));
+            modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
+            await interaction.showModal(modal);
+          }
+        },
+      },
+    ],
+    onReconcile(ctx) {
+      ctxRef = ctx;
+    },
+    async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
+      ctxRef = ctx;
+      if (event.type === 'interaction' && event.kind === 'modal') {
+        const modal = event.raw as ModalSubmitInteraction | undefined;
+        if (!modal || !modal.guildId || !modal.customId.startsWith('polity:context:modal:')) return;
+        const text = modal.fields.getTextInputValue('context_text');
+        const slot = text.trim()
+          ? api.setHumanContext(modal.guildId, modal.user.id, text)
+          : api.deleteHumanContext(modal.guildId, modal.user.id);
+        await modal.reply({
+          content: slot.effectiveText ? `コンテキスト枠を更新しました（${slot.effectiveText.length}/${slot.maxChars}文字）。` : 'コンテキスト枠を空（未知）にしました。',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      if (event.type === 'webAction') {
+        const action = event.action as SignedHumanAction | undefined;
+        if (!action) return;
+        if (action.kind === 'citizen_context_edit') {
+          api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''));
+        } else if (action.kind === 'citizen_context_delete') {
+          api.deleteHumanContext(action.guildId, action.actorUserId);
+        } else if (action.kind === 'citizen_proposal_override') {
+          const score = Math.max(-2, Math.min(2, Math.round(Number(action.data.score ?? 0)))) as -2 | -1 | 0 | 1 | 2;
+          api.setHumanProposalOverride(action.guildId, action.targetId, action.actorUserId, score, String(action.data.reason ?? ''));
+        }
+      }
+    },
+  };
+}

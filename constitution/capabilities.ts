@@ -8,14 +8,25 @@ import type { CapabilityPermission, LawModuleManifest } from './types.js';
  * inside `constitution/`, which triggers a Tier 3 Constitutional Amendment.
  */
 export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly CapabilityPermission[]>> = {
-  // Autonomous governance organs (separation of powers)
-  'organs/triggers': ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'audit.append'],
-  'organs/executive': ['discord.read', 'discord.send', 'discord.channels', 'discord.roles', 'discord.commands', 'ai.canonical', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'web.sync', 'audit.append'],
-  'organs/context-democracy': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
-  'organs/chronicle': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'web.sync', 'audit.append'],
-  'organs/parliament': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'git.sandbox', 'watchdog.propose', 'audit.append'],
-  'organs/court': ['db.polity.read', 'db.polity.write', 'db.archive.read', 'ai.canonical', 'discord.send', 'discord.moderate', 'discord.roles', 'audit.append'],
-  'organs/human-brake': ['db.polity.read', 'db.polity.write', 'discord.send', 'discord.commands', 'web.sync', 'watchdog.propose', 'watchdog.rollback', 'audit.append'],
+  // Polity Core (clean 3-block separation of powers)
+  democracy: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
+  police: ['discord.read', 'discord.send', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'ai.canonical', 'audit.append'],
+  governance: [
+    'discord.read',
+    'discord.send',
+    'discord.channels',
+    'discord.roles',
+    'discord.commands',
+    'ai.canonical',
+    'db.polity.read',
+    'db.polity.write',
+    'db.archive.read',
+    'git.sandbox',
+    'watchdog.propose',
+    'watchdog.rollback',
+    'web.sync',
+    'audit.append',
+  ],
 
   // Society implementation laws
   'society/archive': ['discord.read', 'discord.commands', 'discord.send', 'db.archive.read', 'db.archive.write'],

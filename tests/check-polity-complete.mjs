@@ -341,16 +341,15 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       };
     });
 
-    const parliamentApi = runtime.getService('organs/parliament');
-    const prop = await parliamentApi.draftProposalForGap(
+    const govApi = runtime.getService('governance');
+    const prop = await govApi.legislateAmendmentPlan(
       GUILD_ID,
       {
-        gapId: 'g-heal',
         kind: 'build',
         title: 'Set value to 2',
         problemStatement: 'Update feature value to 2',
         evidenceSummary: 'test',
-        targetDomains: ['society/feature'],
+        targetPaths: ['laws/society/feature/index.mjs'],
       },
       { verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 } },
     );
@@ -359,10 +358,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(prop.testPassed, true);
     assert.equal(prop.courtApproved, true);
     assert.equal(watchdog.readState().activeCommit, prop.candidateCommit);
-    console.log('[PASS] 3. Multi-turn tool-assisted Parliament self-healed verify failure and enacted patch');
+    console.log('[PASS] 3. Multi-turn tool-assisted Legislator self-healed verify failure and enacted patch');
 
     // 4. Optional auto-draft C(u) helper respects human edits & deletions
-    const contextApi = runtime.getService('organs/context-democracy');
+    const contextApi = runtime.getService('democracy');
     contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（絶対優先）');
     const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 10);
     assert.equal(draftedCount, 1);
@@ -371,16 +370,16 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容/);
     console.log('[PASS] 4. Optional C(u) auto-draft helper respects human sovereignty');
 
-    // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry + Channel Boundary Rule
-    const courtApi = runtime.getService('organs/court');
-    const kase = await courtApi.fileViolationCase({
+    // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
+    const policeApi = runtime.getService('police');
+    const kase = await policeApi.fileCase({
       guildId: GUILD_ID,
-      ruleId: 'rules/channel-boundary',
+      ruleId: 'police/channel-boundary',
       targetUserId: 'u-accused',
       severity: 'low',
       evidenceSummary: '外部招待リンク連続投稿の疑い',
     });
-    const sanc = await courtApi.applySanction({
+    const sanc = await policeApi.applySanction({
       guildId: GUILD_ID,
       caseId: kase.caseId,
       targetUserId: 'u-accused',
@@ -405,7 +404,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(sancRow.status, 'revoked');
 
     // Expiry check
-    const sancExp = await courtApi.applySanction({
+    const sancExp = await policeApi.applySanction({
       guildId: GUILD_ID,
       caseId: kase.caseId,
       targetUserId: 'u-exp',
@@ -415,12 +414,12 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       reason: '期限テスト',
     });
     mockNow += 120_000;
-    const expiredCount = await courtApi.expireDueSanctions();
+    const expiredCount = await policeApi.expireDueSanctions();
     assert.equal(expiredCount, 1);
     assert.equal(storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sancExp.sanctionId).status, 'expired');
     console.log('[PASS] 5. Private DM defense reception, sanction revocation & auto-expiry');
 
-    // 6. Two-way Web OAuth sync (context edit + charter/laws meta sync + observer rollback via Web)
+    // 6. Two-way Web OAuth sync (context edit + charter/laws meta sync)
     const metaStore = new Map();
     const mockBridge = {
       isConfigured: () => true,
@@ -449,7 +448,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     };
     await syncWebPortalMetadata({ guildId: GUILD_ID, cloudflare: mockBridge, runtime });
     assert.ok(metaStore.has('charter'));
-    assert.equal(metaStore.get('laws').modules.length, 12);
+    assert.equal(metaStore.get('laws').modules.length, 8);
     await pollAndDispatchWebActions({
       guildId: GUILD_ID,
       sinceMs: 0,
@@ -463,45 +462,21 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
     console.log('[PASS] 6. Two-way Web OAuth action dispatch & live Charter/Laws metadata sync');
 
-    // 7. Autonomous Code-Defined Triggers + Executive Governor Agent + Observer Veto/Undo (zero polls)
-    let execTurn = 0;
+    // 7. Strict Two-World Separation:
+    //    (a) Real-time spam burst triggers $0 deterministic police case ONLY (ZERO governance AI calls!)
+    //    (b) Periodic governance cycle executes full batch + Observer Veto auto-undo!
+    let plannerAiCalls = 0;
     setPhysicsAiRequesterForTests(async (req) => {
-      if (req.role === 'executive_governance') {
-        execTurn += 1;
-        if (execTurn === 1) {
+      if (req.role === 'periodic_governance_planner') {
+        plannerAiCalls += 1;
+        if (plannerAiCalls === 1) {
           return {
             provider: 'openai',
             model: INITIAL_CONSTITUTION.canonicalLawModel.model,
             text: '',
-            toolCalls: [
-              { id: 'ex-1', type: 'function', function: { name: 'inspect_server_state', arguments: '{}' } },
-            ],
+            toolCalls: [{ id: 'p-1', type: 'function', function: { name: 'inspect_state', arguments: '{}' } }],
             finishReason: 'tool_calls',
             usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
-          };
-        }
-        if (execTurn === 2) {
-          return {
-            provider: 'openai',
-            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-            text: '',
-            toolCalls: [
-              {
-                id: 'ex-3',
-                type: 'function',
-                function: {
-                  name: 'refer_violation_to_court',
-                  arguments: JSON.stringify({
-                    userId: 'spammer-99',
-                    ruleId: 'executive/flood-detected',
-                    severity: 'medium',
-                    evidenceSummary: '10秒間に6連投をコードトリガーで検知',
-                  }),
-                },
-              },
-            ],
-            finishReason: 'tool_calls',
-            usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0002 },
           };
         }
         return {
@@ -510,12 +485,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           text: '',
           toolCalls: [
             {
-              id: 'ex-4',
+              id: 'p-2',
               type: 'function',
-              function: {
-                name: 'finish_cycle',
-                arguments: JSON.stringify({ summary: '連投を独立司法へ付託しました。' }),
-              },
+              function: { name: 'finish_cycle', arguments: JSON.stringify({ summary: '定期統治バッチを完了しました。' }) },
             },
           ],
           finishReason: 'tool_calls',
@@ -528,11 +500,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         text: '{}',
         toolCalls: [],
         finishReason: 'stop',
-        usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0 },
+        usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0.0001 },
       };
     });
 
-    // Fire spam burst WITHOUT any @通報 -> code-defined trigger fires Executive Agent!
+    const casesBeforeBurst = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
     for (let i = 0; i < 6; i += 1) {
       await runtime.dispatchEvent({
         type: 'messageCreate',
@@ -551,27 +523,32 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         },
       });
     }
-    await new Promise((r) => setTimeout(r, 80));
+    const casesAfterBurst = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
+    assert.equal(casesAfterBurst, casesBeforeBurst + 1, 'Real-time police must immediately file private case on flood burst');
+    assert.equal(plannerAiCalls, 0, 'Real-time chat events must NEVER wake periodic governance AI!');
 
-    const execApi = runtime.getService('organs/executive');
-    const runs = execApi.listExecutiveRuns(GUILD_ID, 5);
-    assert.ok(runs.length >= 1, 'Code-defined flood trigger must launch Executive Governor without @通報');
-    assert.equal(runs[0].triggerId, 'flood_or_disruption');
-    assert.equal(runs[0].actions.length, 1);
+    // Now run periodic governance batch explicitly
+    const cycleRun = await govApi.runGovernanceCycle(GUILD_ID, {
+      reason: '定期統治テスト実行',
+      skipAutoDraft: true,
+      skipChronicle: true,
+    });
+    assert.equal(cycleRun.status, 'completed');
+    assert.ok(plannerAiCalls >= 2);
 
-    // Observer Veto reverts executive run on majority reject > approve!
-    const vetoRes = await execApi.recordObserverVetoVote({
+    // Observer Veto reverts governance cycle on majority reject > approve!
+    const vetoRes = await govApi.recordCycleObserverVeto({
       guildId: GUILD_ID,
-      runId: runs[0].runId,
+      runId: cycleRun.runId,
       actorUserId: 'obs-1',
       actorRoleIds: [OBSERVER_ROLE],
       choice: 'veto',
-      source: 'discord',
+      source: 'web_oauth',
     });
     assert.equal(vetoRes.ok, true);
     assert.equal(vetoRes.reverted, true);
-    assert.equal(execApi.listExecutiveRuns(GUILD_ID, 5)[0].status, 'vetoed_reverted');
-    console.log('[PASS] 7. Code-defined flood trigger -> Autonomous Executive Governor -> Court referral & Observer Veto verified');
+    assert.equal(govApi.listCycleRuns(GUILD_ID, 5)[0].status, 'vetoed_reverted');
+    console.log('[PASS] 7. Two-World Separation: real-time $0 police (0 governance AI calls) + periodic governance batch & Observer Veto verified');
 
     setPhysicsAiRequesterForTests(null);
     await runtime.shutdown();

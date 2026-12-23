@@ -11,7 +11,7 @@ import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
-import { aggregateSocialScores } from '../laws/organs/context-democracy/index.ts';
+import { aggregateSocialScores } from '../laws/democracy/index.ts';
 import { handlePolityNativeRequest } from '../worker/src/polity/router.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -177,12 +177,12 @@ async function runE2E() {
     });
     await runtime.reconcileAll();
 
-    // 1. Verify all 12 Law Modules loaded cleanly (no sub-polity bloat; triggers + executive active)
+    // 1. Verify all 8 clean Law Modules loaded (5 society + democracy + police + governance)
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 12);
-    assert.ok(status.loadedDomains.includes('organs/triggers'));
-    assert.ok(status.loadedDomains.includes('organs/executive'));
-    assert.equal(status.loadedDomains.includes('organs/sub-polity'), false);
+    assert.equal(status.loadedDomains.length, 8);
+    assert.ok(status.loadedDomains.includes('democracy'));
+    assert.ok(status.loadedDomains.includes('police'));
+    assert.ok(status.loadedDomains.includes('governance'));
     assert.ok(status.commandNames.includes('mycontext'));
     assert.ok(status.commandNames.includes('govern'));
     assert.equal(status.commandNames.includes('poll'), false);
@@ -190,7 +190,7 @@ async function runE2E() {
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 
     // 2. Context Democracy: unified 1-slot C(u), human precedence, delete honors unknown, deterministic aggregation
-    const contextApi = runtime.getService('organs/context-democracy');
+    const contextApi = runtime.getService('democracy');
     assert.ok(contextApi);
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '自動抽出ドラフト');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'auto_draft');
@@ -262,10 +262,10 @@ async function runE2E() {
       0,
       'Genesis must start with zero pre-baked behavioral rules',
     );
-    const courtApiForCase = runtime.getService('organs/court');
-    await courtApiForCase.fileViolationCase({
+    const policeApi = runtime.getService('police');
+    await policeApi.fileCase({
       guildId: GUILD_ID,
-      ruleId: 'rules/member-report',
+      ruleId: 'police/member-report',
       targetUserId: 'user-oops',
       channelId: 'ch-general',
       messageId: 'msg-report-1',
@@ -274,26 +274,17 @@ async function runE2E() {
     });
     const cases = storage.polityDb.prepare(`SELECT * FROM law_cases WHERE guild_id = ?`).all(GUILD_ID);
     assert.equal(cases.length, 1);
-    console.log(`[PASS] 4. Zero-rule Genesis verified & private court case recorded (${cases.length} private case)`);
+    console.log(`[PASS] 4. Real-time police private case recorded (${cases.length} private case)`);
 
-    // 5. Full Autonomous Loop: Chronicle -> Parliament (real TS code patch) -> Court -> Watchdog A/B Enactment -> Post-Veto Rollback!
+    // 5. Full Periodic Governance Loop: Chronicle -> Sandbox Patch -> Court (違憲審査) -> Final Ballot -> Watchdog A/B Enactment -> Post-Veto Rollback!
     setPhysicsAiRequesterForTests(async (req) => {
-      if (req.role === 'compile_chronicle_and_gaps') {
+      if (req.role === 'compile_chronicle') {
         return {
           provider: req.spec.provider,
           model: req.spec.model,
           text: JSON.stringify({
             whitepaperMd: '# コミュニティ歴史白書 v1\n新規参加者への親しみやすい案内を望む声が確認された。',
-            gaps: [
-              {
-                gapId: 'gap-welcome-1',
-                kind: 'build',
-                title: '新規歓迎文言の改善',
-                problemStatement: '新規参加者向けタグラインを親しみやすい表現に更新する。',
-                evidenceSummary: '市民コンテキストおよび一般チャンネルの議論より。',
-                targetDomains: ['society/community-life'],
-              },
-            ],
+            dossiers: [],
           }),
           toolCalls: [],
           finishReason: 'stop',
@@ -351,13 +342,17 @@ async function runE2E() {
       };
     });
 
-    const chronicleApi = runtime.getService('organs/chronicle');
-    const { whitepaper, gaps } = await chronicleApi.compileChronicleAndGaps(GUILD_ID);
+    const govApi = runtime.getService('governance');
+    const { whitepaper } = await govApi.compileChronicle(GUILD_ID);
     assert.equal(whitepaper.version, 1);
-    assert.equal(gaps.length, 1);
 
-    const parliamentApi = runtime.getService('organs/parliament');
-    const proposed = await parliamentApi.draftProposalForGap(GUILD_ID, gaps[0]);
+    const proposed = await govApi.legislateAmendmentPlan(GUILD_ID, {
+      kind: 'build',
+      title: '新規歓迎文言の改善',
+      problemStatement: '新規参加者向けタグラインを親しみやすい表現に更新する。',
+      evidenceSummary: '市民コンテキストおよび一般チャンネルの議論より。',
+      targetPaths: ['laws/society/community-life/index.ts'],
+    });
     assert.ok(proposed);
     assert.equal(proposed.tier, 'ordinary');
     assert.equal(proposed.courtApproved, true);
@@ -386,17 +381,15 @@ async function runE2E() {
       SIGNING_KEY,
     );
     storage.appendSignedHumanAction(rollbackAction);
-    const brakeApi = runtime.getService('organs/human-brake');
-    const rbOutcome = await brakeApi.publishAndAdvanceProposal(proposed.proposalId);
+    const rbOutcome = await govApi.publishAndAdvanceProposal(proposed.proposalId);
     assert.equal(rbOutcome.rolledBack, true);
     assert.equal(rbOutcome.status, 'rolled_back');
     assert.equal(watchdog.readState().activeCommit, genesisCommit);
     const rolledCode = readFileSync(join(watchdog.activeLinkPath, 'laws/society/community-life/index.ts'), 'utf8');
     assert.match(rolledCode, /v1-default/);
 
-    // Verify private DM defense adjudication
-    const courtApi = runtime.getService('organs/court');
-    const adjudicated = await courtApi.submitPrivateDefense(cases[0].case_id, cases[0].target_user_id, 'テスト鍵でした、即失効済みです');
+    // Verify private DM defense adjudication via police
+    const adjudicated = await policeApi.submitPrivateDefense(cases[0].case_id, cases[0].target_user_id, 'テスト鍵でした、即失効済みです');
     assert.equal(adjudicated.status, 'acquitted');
 
     // Verify SHA-256 Audit Hash Chain integrity across all recorded events

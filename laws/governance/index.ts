@@ -1,0 +1,248 @@
+import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
+import type { SignedHumanAction } from '../../host/physics/types.js';
+import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
+import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
+import { compileGovernanceChronicle, listChronicleDocs } from './chronicle.js';
+import {
+  executeAmendmentPlan,
+  proposeEditsDirectly,
+  recordCycleObserverVetoVote,
+  rowToCycleRun,
+  runPeriodicGovernanceCycle,
+} from './cycle.js';
+
+const governCommand = new SlashCommandBuilder()
+  .setName('govern')
+  .setDescription('定期統治サイクルの状態確認・手動即時実行（Observer向け）')
+  .addSubcommand((sc) =>
+    sc
+      .setName('run')
+      .setDescription('今すぐ定期統治サイクルを1周実行します')
+      .addStringOption((o) => o.setName('focus').setDescription('重点テーマ（任意）').setRequired(false)),
+  )
+  .addSubcommand((sc) => sc.setName('status').setDescription('次回定期統治までの状態と直近の実行履歴を表示します'));
+
+function primaryGuildId(): string | null {
+  const g =
+    process.env.POLITY_PRIMARY_GUILD_ID ??
+    process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim() ??
+    process.env.ALLOWED_GUILDS?.split(',')[0]?.trim() ??
+    '';
+  return g.trim() || null;
+}
+
+/**
+ * Unified Periodic Governance Module (`laws/governance`).
+ *
+ * - ZERO chat-event governance triggers! Governance runs ONLY on its persisted periodic
+ *   schedule (`governanceCycleIntervalMs`) or explicit Observer `/govern run`.
+ * - Single 60s lightweight housekeeping tick checks open proposal windows & persisted cycle clock.
+ */
+export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
+  let ctxRef: LawExecutionContext | null = null;
+
+  const getStorage = (): PolityStorage => {
+    const s = ctxRef?.host.storage as PolityStorage | null | undefined;
+    if (!s) throw new Error('PolityStorage not bound to governance');
+    return s;
+  };
+
+  const readLastCycleMs = (guildId: string): number => {
+    const row = getStorage()
+      .polityDb.prepare(`SELECT value_json FROM law_kv WHERE domain = 'governance' AND key = ?`)
+      .get(`last_cycle_ms:${guildId}`) as { value_json?: string } | undefined;
+    if (!row?.value_json) return 0;
+    try {
+      const n = Number(JSON.parse(row.value_json));
+      return Number.isFinite(n) ? n : 0;
+    } catch {
+      return 0;
+    }
+  };
+
+  const writeLastCycleMs = (guildId: string, tsMs: number): void => {
+    getStorage()
+      .polityDb.prepare(
+        `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, ?, ?)
+         ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(`last_cycle_ms:${guildId}`, JSON.stringify(tsMs), ctxRef?.now() ?? Date.now());
+  };
+
+  const api: GovernanceLawApi = {
+    async runGovernanceCycle(guildId, options = {}) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      const now = ctxRef.now();
+      writeLastCycleMs(guildId, now);
+      return await runPeriodicGovernanceCycle(ctxRef, getStorage(), guildId, options);
+    },
+
+    async proposePatchFromEdits(input) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await proposeEditsDirectly(ctxRef, getStorage(), input);
+    },
+
+    async legislateAmendmentPlan(guildId, plan, options = {}) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await executeAmendmentPlan(ctxRef, getStorage(), guildId, plan, options);
+    },
+
+    async advanceOpenProposals(guildId) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await advanceAllOpenProposals(ctxRef, getStorage(), guildId);
+    },
+
+    async publishAndAdvanceProposal(proposalId) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await advanceSingleProposal(ctxRef, getStorage(), proposalId);
+    },
+
+    async recordCycleObserverVeto(input) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await recordCycleObserverVetoVote(ctxRef, getStorage(), input);
+    },
+
+    async compileChronicle(guildId) {
+      if (!ctxRef) throw new Error('Governance not initialized');
+      return await compileGovernanceChronicle(ctxRef, getStorage(), guildId);
+    },
+
+    listChronicleDocuments: (guildId, kind) => listChronicleDocs(getStorage(), guildId, kind),
+
+    listCycleRuns(guildId, limit = 20): GovernanceCycleRecord[] {
+      const rows = getStorage()
+        .polityDb.prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT ?`)
+        .all(guildId, limit) as Array<Record<string, unknown>>;
+      return rows.map(rowToCycleRun);
+    },
+
+    getLastCycleTimestamp: (guildId) => readLastCycleMs(guildId),
+    setLastCycleTimestamp: (guildId, tsMs) => writeLastCycleMs(guildId, tsMs),
+  };
+
+  return {
+    manifest: {
+      domain: 'governance',
+      title: '定期統治バッチ機関（調査・立法・違憲審査・施行）',
+      version: '4.0.0',
+      summary: 'イベント統治を廃し、永続周期による1本の直線バッチ（準備→調査＆全実行→起草/違憲審査/最終開票/憲法門番施行→Web＆簡易通知）で統治する。',
+      capabilities: [
+        'discord.read',
+        'discord.send',
+        'discord.channels',
+        'discord.roles',
+        'discord.commands',
+        'ai.canonical',
+        'db.polity.read',
+        'db.polity.write',
+        'db.archive.read',
+        'git.sandbox',
+        'watchdog.propose',
+        'watchdog.rollback',
+        'web.sync',
+        'audit.append',
+      ],
+      dependsOn: ['democracy', 'police', 'society/archive'],
+      schedules: [{ id: 'governance-housekeeping', intervalMs: 60_000, timeoutMs: 300_000 }],
+      eventTimeoutMs: 15_000,
+    },
+    api,
+    commands: [
+      {
+        name: 'govern',
+        dataJson: governCommand.toJSON() as unknown as Record<string, unknown>,
+        async execute(rawInteraction, ctx) {
+          ctxRef = ctx;
+          const interaction = rawInteraction as ChatInputCommandInteraction;
+          if (!interaction.guildId) return;
+          const sub = interaction.options.getSubcommand(true);
+
+          if (sub === 'status') {
+            const lastMs = readLastCycleMs(interaction.guildId);
+            const intervalHours = Number((INITIAL_CONSTITUTION.governanceCycleIntervalMs / 3_600_000).toFixed(1));
+            const runs = api.listCycleRuns(interaction.guildId, 5);
+            const lines = [
+              `**定期統治ステータス**（周期: ${intervalHours}時間ごと / 前回: ${lastMs > 0 ? new Date(lastMs).toISOString() : '未実行'}）`,
+              `直近のサイクル (${runs.length}件):`,
+              ...(runs.length > 0
+                ? runs.map((r) => `- \`${r.runId}\` (${r.status}, 措置${r.actions.length}件, 拒否権 +${r.vetoTally.approve}/-${r.vetoTally.reject}): ${r.summary.slice(0, 90)}`)
+                : ['- まだ実行記録はありません']),
+            ];
+            await interaction.reply({ content: lines.join('\n'), flags: MessageFlags.Ephemeral });
+            return;
+          }
+
+          const obsRole = observerRoleIdFor();
+          const roles =
+            interaction.member && 'roles' in interaction.member && interaction.member.roles && 'cache' in interaction.member.roles
+              ? [...interaction.member.roles.cache.keys()]
+              : [];
+          if (obsRole && !roles.includes(obsRole)) {
+            await interaction.reply({ content: '手動実行は Observer ロール保持者のみ実行できます。', flags: MessageFlags.Ephemeral });
+            return;
+          }
+          const focus = interaction.options.getString('focus')?.trim() || '手動実行：サーバー全体を確認し、やるべき運営・法改正をすべて実行する';
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          const run = await api.runGovernanceCycle(interaction.guildId, {
+            triggerId: 'manual_govern_request',
+            reason: focus,
+          });
+          await interaction.editReply({
+            content: `定期統治サイクル完了（\`${run.runId}\`, 措置 ${run.actions.length} 件, 提出改正 ${run.initiatedProposalIds.length} 件）:\n${run.summary.slice(0, 600)}`,
+          });
+        },
+      },
+    ],
+    onReconcile(ctx) {
+      ctxRef = ctx;
+    },
+    async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
+      ctxRef = ctx;
+      // Handle signed Web OAuth Observer Veto actions ONLY (zero Discord chat-event governance!)
+      if (event.type === 'webAction') {
+        const action = event.action as SignedHumanAction | undefined;
+        if (!action) return;
+        if (
+          action.targetId &&
+          (action.kind === 'observer_vote_approve' || action.kind === 'observer_vote_reject' || action.kind === 'observer_rollback')
+        ) {
+          await api.publishAndAdvanceProposal(action.targetId);
+        } else if (action.kind === 'observer_executive_approve' || action.kind === 'observer_executive_veto') {
+          await api.recordCycleObserverVeto({
+            guildId: action.guildId,
+            runId: action.targetId,
+            actorUserId: action.actorUserId,
+            actorRoleIds: action.actorRoleIds,
+            choice: action.kind === 'observer_executive_veto' ? 'veto' : 'approve',
+            source: 'web_oauth',
+          });
+        }
+      }
+    },
+    async onSchedule(scheduleId, ctx) {
+      ctxRef = ctx;
+      if (scheduleId !== 'governance-housekeeping') return;
+      const guildId = primaryGuildId();
+      if (!guildId) return;
+
+      // 1. Always check due proposal pre/post-veto windows ($0)
+      await api.advanceOpenProposals(guildId);
+
+      // 2. Run the single periodic governance batch ONLY when the persisted interval has elapsed!
+      const now = ctx.now();
+      const lastMs = readLastCycleMs(guildId);
+      if (lastMs === 0 || now - lastMs >= INITIAL_CONSTITUTION.governanceCycleIntervalMs) {
+        await api.runGovernanceCycle(guildId, {
+          triggerId: 'periodic_governance_cycle',
+          reason:
+            lastMs === 0
+              ? '初回定期統治サイクル：サーバー全体調査・必要運営・法改正を一括実行'
+              : '定期統治周期到達：前回以降のログ・民意・警察実績を確認し必要事項を一括実行',
+        });
+      }
+    },
+  };
+}

@@ -1,38 +1,33 @@
-import type { DeterministicSocialScore } from '../context-democracy/api.js';
+export interface PoliceRuleMatch {
+  readonly ruleId: string;
+  readonly severity: 'low' | 'medium' | 'high';
+  readonly evidenceSummary: string;
+}
 
-export interface ProposalReviewInput {
-  readonly proposalId: string;
+export interface PoliceMessageInput {
   readonly guildId: string;
-  readonly tier: string;
-  readonly title: string;
-  readonly summary: string;
-  readonly changedFiles: readonly string[];
-  readonly diffText: string;
-  readonly testPassed: boolean;
-  readonly testSummary: string;
+  readonly channelId: string;
+  readonly messageId: string;
+  readonly authorId: string;
+  readonly content: string;
+  readonly nowMs: number;
 }
 
-export interface ProposalReviewVerdict {
-  readonly approved: boolean;
-  readonly notes: string;
-  readonly socialScore: DeterministicSocialScore;
-}
-
-export interface RuleViolationCase {
+export interface PoliceCase {
   readonly caseId: string;
   readonly guildId: string;
   readonly ruleId: string;
   readonly targetUserId: string;
   readonly channelId: string | null;
   readonly messageId: string | null;
-  readonly status: 'open' | 'awaiting_defense' | 'sanctioned' | 'acquitted';
+  readonly status: 'awaiting_defense' | 'sanctioned' | 'acquitted' | 'revoked';
   readonly severity: 'low' | 'medium' | 'high';
   readonly evidenceSummary: string;
   readonly defenseText: string | null;
   readonly verdictReason?: string;
 }
 
-export interface SanctionRecord {
+export interface PoliceSanction {
   readonly sanctionId: string;
   readonly guildId: string;
   readonly caseId: string;
@@ -44,9 +39,15 @@ export interface SanctionRecord {
   readonly status: 'active' | 'expired' | 'revoked';
 }
 
-export interface CourtLawApi {
-  reviewProposal(input: ProposalReviewInput): Promise<ProposalReviewVerdict>;
-  fileViolationCase(input: {
+export interface PoliceRuleStat {
+  readonly ruleId: string;
+  readonly status: string;
+  readonly count: number;
+}
+
+export interface PoliceLawApi {
+  evaluateMessage(input: PoliceMessageInput): PoliceRuleMatch | null;
+  fileCase(input: {
     readonly guildId: string;
     readonly ruleId: string;
     readonly targetUserId: string;
@@ -54,18 +55,19 @@ export interface CourtLawApi {
     readonly messageId?: string | null;
     readonly severity: 'low' | 'medium' | 'high';
     readonly evidenceSummary: string;
-  }): Promise<RuleViolationCase>;
-  submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<RuleViolationCase | null>;
+  }): Promise<PoliceCase>;
+  submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<PoliceCase | null>;
   applySanction(input: {
     readonly guildId: string;
     readonly caseId: string;
     readonly targetUserId: string;
     readonly kind: 'timeout' | 'role';
-    readonly durationMs: number;
     readonly roleId?: string | null;
+    readonly durationMs: number;
     readonly reason: string;
-  }): Promise<SanctionRecord>;
+  }): Promise<PoliceSanction>;
   revokeSanction(sanctionId: string, reason?: string): Promise<boolean>;
   expireDueSanctions(): Promise<number>;
   restoreSanctionsOnJoin(guildId: string, userId: string): Promise<number>;
+  getCaseStats(guildId: string): PoliceRuleStat[];
 }

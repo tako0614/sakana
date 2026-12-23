@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
-import type { PolityStorage } from '../../../host/physics/storage.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
 import type { CitizenContextSlot, WillSearchHit, WillTopicNode, WillTreeBrowseResult } from './api.js';
+
+/**
+ * Layer 2: Topic Index (`laws/democracy/topic-index.ts`)
+ * - Pure topic locality ONLY — NEVER makes stance judgments or summarizes away intact C(u).
+ * - Multi-paragraph C(u) gets paragraph pointers in `will_index_chunks` so multi-topic citizens
+ *   are discoverable from ANY topic; every search & tree result resolves back to the intact whole C(u).
+ */
 
 export type EmbedTextsFn = (texts: readonly string[]) => Promise<number[][]>;
 
@@ -11,9 +18,6 @@ function sha256Short(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 24);
 }
 
-/**
- * Deterministic local char-trigram fallback vector when host embedding bridge is unavailable.
- */
 export function fallbackLocalVector(text: string, dim = 64): number[] {
   const vec = new Float64Array(dim);
   const norm = text.toLowerCase().replace(/[\s\u3000]+/g, ' ').trim();
@@ -58,13 +62,6 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
   return denom > 0 ? dot / denom : 0;
 }
 
-/**
- * Extracts search-only paragraph pointers for Layer 2 Topic Index.
- * - Chunk 0 is ALWAYS the intact whole C(u).
- * - Only when C(u) exceeds 260 chars with multiple paragraphs do we add paragraph pointers
- *   so multi-topic citizens match ANY of their topics during search.
- * - Every query/tree hit ALWAYS resolves back to the intact whole C(u) deduplicated by user_id!
- */
 export function extractSearchPointers(wholeText: string): string[] {
   const trimmed = wholeText.trim();
   if (!trimmed) return [];
@@ -83,10 +80,6 @@ export function extractSearchPointers(wholeText: string): string[] {
   return chunks;
 }
 
-/**
- * Incrementally synchronizes Layer 1 (`citizen_contexts`) -> Layer 2 (`will_index_chunks` + `will_fts`).
- * Only embeds newly added or edited citizens whose `context_hash` changed.
- */
 export async function syncLayer2TopicIndex(options: {
   readonly storage: PolityStorage;
   readonly guildId: string;
@@ -108,7 +101,6 @@ export async function syncLayer2TopicIndex(options: {
     .all(guildId) as Array<{ user_id: string; context_hash: string }>;
   const existingHashByUser = new Map(existingRows.map((r) => [r.user_id, r.context_hash]));
 
-  // Remove stale / deleted users from Layer 2
   const deleteChunksStmt = db.prepare(`DELETE FROM will_index_chunks WHERE guild_id = ? AND user_id = ?`);
   let hasWillFts = false;
   try {
@@ -125,7 +117,6 @@ export async function syncLayer2TopicIndex(options: {
     }
   }
 
-  // Gather only changed/new citizens to embed
   const toIndex: Array<{ userId: string; hash: string; pointers: string[]; wholeText: string }> = [];
   for (const [userId, item] of activeByUser.entries()) {
     if (existingHashByUser.get(userId) === item.hash) continue;
@@ -187,13 +178,6 @@ interface VectorCitizen {
   readonly vector: readonly number[];
 }
 
-function normalizeVec(v: number[]): number[] {
-  let magSq = 0;
-  for (const x of v) magSq += x * x;
-  const mag = Math.sqrt(magSq) || 1;
-  return v.map((x) => x / mag);
-}
-
 function computeCentroid(items: readonly VectorCitizen[]): number[] {
   if (items.length === 0) return [];
   const dim = items[0]!.vector.length;
@@ -201,32 +185,29 @@ function computeCentroid(items: readonly VectorCitizen[]): number[] {
   for (const it of items) {
     for (let i = 0; i < dim; i++) acc[i] = (acc[i] ?? 0) + (it.vector[i] ?? 0);
   }
-  return normalizeVec(acc);
+  let magSq = 0;
+  for (const x of acc) magSq += x * x;
+  const mag = Math.sqrt(magSq) || 1;
+  return acc.map((x) => x / mag);
 }
 
-/**
- * Deterministic cosine k-means partitioning (pure topic locality — NEVER stance judgment).
- * Uses deterministic farthest-point seeding from sorted `userId` so identical `{C(u)}`
- * always yields the exact same topic tree regardless of insertion order!
- */
 function deterministicTopicPartition(items: readonly VectorCitizen[], k: number): VectorCitizen[][] {
   const sorted = [...items].sort((a, b) => a.userId.localeCompare(b.userId));
   if (sorted.length <= k || k <= 1) return sorted.map((x) => [x]);
 
-  // Deterministic farthest-point seed initialization
   const seeds: VectorCitizen[] = [sorted[0]!];
   while (seeds.length < k) {
     let bestCandidate: VectorCitizen | null = null;
     let bestMinSim = Infinity;
     for (const cand of sorted) {
       if (seeds.some((s) => s.userId === cand.userId)) continue;
-      let maxSimToSeed = -Infinity;
+      let maxSim = -Infinity;
       for (const s of seeds) {
         const sim = cosineSimilarity(cand.vector, s.vector);
-        if (sim > maxSimToSeed) maxSimToSeed = sim;
+        if (sim > maxSim) maxSim = sim;
       }
-      if (maxSimToSeed < bestMinSim) {
-        bestMinSim = maxSimToSeed;
+      if (maxSim < bestMinSim) {
+        bestMinSim = maxSim;
         bestCandidate = cand;
       }
     }
@@ -262,22 +243,6 @@ function deterministicTopicPartition(items: readonly VectorCitizen[], k: number)
     .sort((a, b) => b.length - a.length || a[0]!.userId.localeCompare(b[0]!.userId));
 }
 
-function selectCentralSamples(items: readonly VectorCitizen[], maxSamples = 2): { userId: string; text: string }[] {
-  if (items.length <= maxSamples) {
-    return items.map((i) => ({ userId: i.userId, text: i.text.slice(0, 260) }));
-  }
-  const centroid = computeCentroid(items);
-  return [...items]
-    .sort((a, b) => cosineSimilarity(b.vector, centroid) - cosineSimilarity(a.vector, centroid) || a.userId.localeCompare(b.userId))
-    .slice(0, maxSamples)
-    .map((i) => ({ userId: i.userId, text: i.text.slice(0, 260) }));
-}
-
-/**
- * Builds a deterministic hierarchical topic tree (`will_tree`) purely from Layer 2 embeddings.
- * - Branching factor <= 6, leaf size <= 10, depth <= 3.
- * - Small communities (<= 10 citizens) fit cleanly in root with direct leaf access.
- */
 export function buildDeterministicTopicTree(items: readonly VectorCitizen[]): Map<string, WillTopicNode> {
   const nodes = new Map<string, WillTopicNode>();
   const total = items.length;
@@ -289,10 +254,8 @@ export function buildDeterministicTopicTree(items: readonly VectorCitizen[]): Ma
   const MAX_DEPTH = 3;
 
   const buildNode = (nodeId: string, parentId: string | null, depth: number, subset: readonly VectorCitizen[]): WillTopicNode => {
-    const shouldSplit = subset.length > MAX_LEAF_SIZE && depth < MAX_DEPTH;
     const childIds: string[] = [];
-
-    if (shouldSplit) {
+    if (subset.length > MAX_LEAF_SIZE && depth < MAX_DEPTH) {
       const k = Math.min(MAX_BRANCH, Math.max(2, Math.ceil(subset.length / MAX_LEAF_SIZE)));
       const parts = deterministicTopicPartition(subset, k);
       if (parts.length > 1) {
@@ -304,13 +267,19 @@ export function buildDeterministicTopicTree(items: readonly VectorCitizen[]): Ma
       }
     }
 
+    const centroid = computeCentroid(subset);
+    const sampleSnippets = [...subset]
+      .sort((a, b) => cosineSimilarity(b.vector, centroid) - cosineSimilarity(a.vector, centroid) || a.userId.localeCompare(b.userId))
+      .slice(0, 2)
+      .map((i) => ({ userId: i.userId, text: i.text.slice(0, 260) }));
+
     const node: WillTopicNode = {
       nodeId,
       parentId,
       depth,
       citizenCount: subset.length,
       sharePercent: Number(((subset.length / total) * 100).toFixed(1)),
-      sampleSnippets: selectCentralSamples(subset, 2),
+      sampleSnippets,
       childNodeIds: childIds,
       userIds: subset.map((s) => s.userId),
     };
@@ -332,9 +301,7 @@ export async function browseLayer2WillTree(options: {
 }): Promise<WillTreeBrowseResult> {
   await syncLayer2TopicIndex(options);
   const { storage, guildId, activeSlots } = options;
-  if (activeSlots.length === 0) {
-    return { totalCitizens: 0, node: null, children: [], entries: [] };
-  }
+  if (activeSlots.length === 0) return { totalCitizens: 0, node: null, children: [], entries: [] };
 
   const slotByUser = new Map(activeSlots.map((s) => [s.userId, s]));
   const rows = storage.polityDb
@@ -355,17 +322,10 @@ export async function browseLayer2WillTree(options: {
   }
 
   const tree = buildDeterministicTopicTree(items);
-  const targetId = options.nodeId?.trim() || 'root';
-  const node = tree.get(targetId) ?? tree.get('root') ?? null;
-  if (!node) {
-    return { totalCitizens: items.length, node: null, children: [], entries: [] };
-  }
+  const node = tree.get(options.nodeId?.trim() || 'root') ?? tree.get('root') ?? null;
+  if (!node) return { totalCitizens: items.length, node: null, children: [], entries: [] };
 
-  const children = node.childNodeIds
-    .map((cid) => tree.get(cid))
-    .filter((n): n is WillTopicNode => Boolean(n));
-
-  // Expose intact raw C(u) directly at leaves OR when the whole community is small (<= 20 citizens).
+  const children = node.childNodeIds.map((cid) => tree.get(cid)).filter((n): n is WillTopicNode => Boolean(n));
   const exposeEntries = children.length === 0 || node.citizenCount <= 20;
   const entries = exposeEntries
     ? node.userIds
@@ -374,20 +334,9 @@ export async function browseLayer2WillTree(options: {
         .map((s) => ({ userId: s.userId, source: s.source, text: s.effectiveText }))
     : [];
 
-  return {
-    totalCitizens: items.length,
-    node,
-    children,
-    entries,
-  };
+  return { totalCitizens: items.length, node, children, entries };
 }
 
-/**
- * Layer 2 -> Layer 1 hybrid topic search:
- * - Combines keyword matching (FTS5 + substring) with max cosine similarity across
- *   paragraph pointers so multi-topic citizens match ANY of their topics.
- * - Strictly deduplicates by user_id and returns intact whole C(u).
- */
 export async function searchLayer2Will(options: {
   readonly storage: PolityStorage;
   readonly guildId: string;
@@ -405,7 +354,6 @@ export async function searchLayer2Will(options: {
   const limit = Math.max(1, Math.min(200, options.limit ?? 30));
   const slotByUser = new Map(activeSlots.map((s) => [s.userId, s]));
 
-  // 1. Keyword / FTS5 matches
   const tokens = query
     .toLowerCase()
     .split(/[\s　、,./|]+/)
@@ -415,13 +363,11 @@ export async function searchLayer2Will(options: {
   const keywordScoreByUser = new Map<string, number>();
   for (const slot of activeSlots) {
     const lower = slot.effectiveText.toLowerCase();
-    let hits = 0;
+    let matches = 0;
     for (const tok of tokens) {
-      if (lower.includes(tok)) hits += 1;
+      if (lower.includes(tok)) matches += 1;
     }
-    if (hits > 0) {
-      keywordScoreByUser.set(slot.userId, hits / Math.max(1, tokens.length));
-    }
+    if (matches > 0) keywordScoreByUser.set(slot.userId, matches / Math.max(1, tokens.length));
   }
 
   try {
@@ -439,10 +385,9 @@ export async function searchLayer2Will(options: {
       }
     }
   } catch {
-    // Substring match above already covers Japanese non-whitespace terms cleanly.
+    // Substring match above covers non-whitespace Japanese cleanly.
   }
 
-  // 2. Vector similarity across paragraph pointers (max over user's chunks -> pure topic locality)
   const [queryVec] = await options.embedTexts([query]);
   const qVec = queryVec ?? fallbackLocalVector(query);
   const chunkRows = storage.polityDb
@@ -453,31 +398,26 @@ export async function searchLayer2Will(options: {
   for (const row of chunkRows) {
     if (!slotByUser.has(row.user_id)) continue;
     try {
-      const vec = JSON.parse(row.embedding_json) as number[];
-      const sim = cosineSimilarity(qVec, vec);
-      const prev = vectorScoreByUser.get(row.user_id) ?? -1;
-      if (sim > prev) vectorScoreByUser.set(row.user_id, sim);
+      const sim = cosineSimilarity(qVec, JSON.parse(row.embedding_json) as number[]);
+      if (sim > (vectorScoreByUser.get(row.user_id) ?? -1)) vectorScoreByUser.set(row.user_id, sim);
     } catch {
-      // Skip malformed chunk vector.
+      // Ignore malformed vector
     }
   }
 
-  // 3. Hybrid ranking & strict deduplication by user_id -> intact whole C(u)
   const hits: WillSearchHit[] = [];
   for (const slot of activeSlots) {
     if (slot.source === 'unknown' || !slot.effectiveText.trim()) continue;
     const kw = keywordScoreByUser.get(slot.userId) ?? 0;
     const vs = Math.max(0, vectorScoreByUser.get(slot.userId) ?? 0);
-    // Keep genuinely relevant topic matches (keyword hit OR meaningful vector proximity)
     if (kw === 0 && vs < 0.22) continue;
     const relevanceScore = Number((kw * 0.65 + vs * 0.55).toFixed(4));
-    const matchedVia: WillSearchHit['matchedVia'] = kw > 0 && vs >= 0.22 ? 'hybrid' : kw > 0 ? 'fts' : 'vector';
     hits.push({
       userId: slot.userId,
       source: slot.source,
       text: slot.effectiveText,
       relevanceScore,
-      matchedVia,
+      matchedVia: kw > 0 && vs >= 0.22 ? 'hybrid' : kw > 0 ? 'fts' : 'vector',
     });
   }
 

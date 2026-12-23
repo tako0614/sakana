@@ -618,7 +618,7 @@ export class PhysicsAiClient {
       const promptTokens = Number(raw.usage?.prompt_tokens ?? 0);
       this.storage?.recordAiSpend({
         guildId: options.guildId ?? null,
-        domain: options.domain ?? 'organs/context-democracy',
+        domain: options.domain ?? 'democracy',
         role: 'will_topic_embedding',
         provider: 'openai',
         model,

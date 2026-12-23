@@ -1,11 +1,7 @@
 import type { LawModule } from '../constitution/types.js';
-import { createChronicleLaw } from './organs/chronicle/index.js';
-import { createContextDemocracyLaw } from './organs/context-democracy/index.js';
-import { createCourtLaw } from './organs/court/index.js';
-import { createExecutiveLaw } from './organs/executive/index.js';
-import { createHumanBrakeLaw } from './organs/human-brake/index.js';
-import { createParliamentLaw } from './organs/parliament/index.js';
-import { createTriggersLaw } from './organs/triggers/index.js';
+import { createDemocracyLaw } from './democracy/index.js';
+import { createGovernanceLaw } from './governance/index.js';
+import { createPoliceLaw } from './police/index.js';
 import { createArchiveLaw } from './society/archive/index.js';
 import { createCommunityLifeLaw } from './society/community-life/index.js';
 import { createMemoryWikiLaw } from './society/memory-wiki/index.js';
@@ -14,26 +10,25 @@ import { createWebPortalLaw } from './society/web-portal/index.js';
 
 /**
  * Unified Law Module Registry (`laws/**`).
- * Everything in the polity — autonomous governance organs, code-defined triggers,
- * executive governor agent, society systems, and any future modules enacted by
- * Parliament — is registered here as executable `LawModule` code.
+ *
+ * Clean Two-World Architecture (8 Law Modules total):
+ *  - Real-time Discord Society (5): archive, community-life, memory-wiki, web-portal, vex-bot
+ *  - Real-time Protective Reflexes (1): police (deterministic $0 rules + private DM defense)
+ *  - Context Democracy (1): democracy (Layer 1 intact C(u) + Layer 2 topic index + Layer 3 final ballot)
+ *  - Periodic Batch Governance (1): governance (single linear cycle: prepare -> plan/act -> legislate -> report)
  */
 export function createAllLawModules(): LawModule[] {
   return [
-    // Society implementation
+    // Real-time Discord society
     createArchiveLaw(),
     createCommunityLifeLaw(),
     createMemoryWikiLaw(),
     createWebPortalLaw(),
     createVexBotLaw(),
 
-    // Autonomous governance organs (separation of powers)
-    createContextDemocracyLaw(),
-    createChronicleLaw(),
-    createCourtLaw(),
-    createHumanBrakeLaw(),
-    createParliamentLaw(),
-    createExecutiveLaw(),
-    createTriggersLaw(),
+    // Polity Core (3 crystal-clear single-responsibility blocks)
+    createDemocracyLaw(),
+    createPoliceLaw(),
+    createGovernanceLaw(),
   ];
 }

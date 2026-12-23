@@ -718,11 +718,10 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
     let pairedLawMd: string | null = null;
     if (selectedFile && selectedFile.path.startsWith('laws/') && !selectedFile.path.endsWith('.md')) {
-      const parts = selectedFile.path.split('/');
-      const domain = parts.length >= 3 ? `${parts[1]}/${parts[2]}` : '';
-      if (domain) {
+      const dir = selectedFile.path.slice(0, selectedFile.path.lastIndexOf('/'));
+      if (dir && dir !== 'laws') {
         const mdRow = await env.LAWS.prepare(`SELECT content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
-          .bind(guildId, `laws/${domain}/LAW.md`)
+          .bind(guildId, `${dir}/LAW.md`)
           .first<{ content: string }>();
         pairedLawMd = mdRow?.content ?? null;
       }

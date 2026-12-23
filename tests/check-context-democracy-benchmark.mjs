@@ -16,8 +16,11 @@ import {
 import { PolityStorage } from '../host/physics/storage.ts';
 import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
-import { aggregateSocialScores } from '../laws/organs/context-democracy/index.ts';
-import { buildDeterministicTopicTree } from '../laws/organs/context-democracy/will-index.ts';
+import {
+  aggregateSocialScores,
+  buildDeterministicTopicTree,
+  expectedScoreFromJevChoice,
+} from '../laws/democracy/index.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'bench-signing-key-0123456789abcdef0123456789abcdef';
@@ -367,8 +370,8 @@ async function runBenchmarkSuite() {
     });
     await runtime.reconcileAll();
 
-    const contextApi = runtime.getService('organs/context-democracy');
-    const execApi = runtime.getService('organs/executive');
+    const contextApi = runtime.getService('democracy');
+    const policeApi = runtime.getService('police');
 
     // Populate all 20 realistic citizens
     for (const c of TWENTY_CITIZENS) {
@@ -525,28 +528,34 @@ async function runBenchmarkSuite() {
     assert.equal(totalSliced, largeSlice.totalHits, 'All sliced hits must sum cleanly to totalHits');
     console.log(`[PASS] Pillar 3c: >20-hit agentic sliceWill engaged Decision Oracle (${largeSlice.totalHits} hits -> ${largeSlice.buckets.length} buckets)`);
 
-    // 3g. Single Issue Queue deduplication & cooldown check
-    const iss1 = execApi.enqueueIssue({
-      guildId: GUILD_ID,
-      fingerprint: 'rule:flood-check',
-      source: 'trigger',
-      priority: 60,
-      title: '連投ルール見直し',
-      summary: '初回登録',
+    // 3g. Jev calibrated probability distribution expected-value scoring + real-time police deterministic check
+    const jevHigh = expectedScoreFromJevChoice({
+      type: 'choice',
+      choice: 's_p2',
+      probabilities: { s_m2: 0.0, s_m1: 0.0, s_0: 0.1, s_p1: 0.2, s_p2: 0.7 },
     });
-    const iss2 = execApi.enqueueIssue({
-      guildId: GUILD_ID,
-      fingerprint: 'rule:flood-check',
-      source: 'will_shift',
-      priority: 80,
-      title: '連投ルール見直し（優先度上昇）',
-      summary: '重複統合テスト',
+    assert.equal(jevHigh.score, 1.6);
+    const jevNeg = expectedScoreFromJevChoice({
+      type: 'choice',
+      choice: 's_m2',
+      probabilities: { s_m2: 0.8, s_m1: 0.2, s_0: 0.0, s_p1: 0.0, s_p2: 0.0 },
     });
-    assert.equal(iss1.issueId, iss2.issueId, 'Identical fingerprint must deduplicate into 1 issue');
-    assert.equal(iss2.priority, 80);
-    execApi.resolveIssue(GUILD_ID, iss1.issueId, 'bench-scoped-help');
-    assert.equal(execApi.listOpenIssues(GUILD_ID).length, 0);
-    console.log('[PASS] Pillar 3d: Single Issue Queue deduplication & resolution verified');
+    assert.equal(jevNeg.score, -1.8);
+
+    // Real-time police deterministic flood check ($0, pure code)
+    let matchedPolice = null;
+    for (let i = 0; i < 6; i++) {
+      matchedPolice = policeApi.evaluateMessage({
+        guildId: GUILD_ID,
+        channelId: 'ch-test',
+        messageId: `m-${i}`,
+        authorId: 'u-flood',
+        content: `burst ${i}`,
+        nowMs: 1_000_000 + i * 300,
+      });
+    }
+    assert.ok(matchedPolice && matchedPolice.ruleId === 'police/short-burst-flood');
+    console.log('[PASS] Pillar 3d: Jev calibrated E[v] scoring & deterministic real-time police rules verified');
 
     setPhysicsAiRequesterForTests(null);
     setPhysicsDecisionRequesterForTests(null);

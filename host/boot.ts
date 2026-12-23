@@ -386,7 +386,7 @@ export function createHostPolityStack(options: {
       return res as unknown as Record<string, unknown>;
     },
     embedTexts: async (texts, model) =>
-      ai.embedTexts(texts, { model: model ?? INITIAL_CONSTITUTION.canonicalEmbeddingModel, domain: 'organs/context-democracy' }),
+      ai.embedTexts(texts, { model: model ?? INITIAL_CONSTITUTION.canonicalEmbeddingModel, domain: 'democracy' }),
     ballotDecide: async (req) => {
       const res = await ai.decide(req as unknown as DecisionRequest);
       return res as unknown as Record<string, unknown>;

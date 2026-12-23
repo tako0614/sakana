@@ -11,7 +11,7 @@ import type { CanonicalModelSpec } from './types.js';
  * gatekeeper (closure check + static security gate + tests + 24h window
  * + explicit Observer majority `approve > reject`).
  */
-export const CONSTITUTION_VERSION = '3.1.0-context-democracy';
+export const CONSTITUTION_VERSION = '4.0.0-clean-batch-polity';
 
 export interface ConstitutionalPolicy {
   readonly version: string;
@@ -40,6 +40,9 @@ export interface ConstitutionalPolicy {
 
   /** Hard per-cycle cap on Layer 3 `slice_will` invocations to prevent cost spikes. */
   readonly maxWillSliceCallsPerCycle: number;
+
+  /** Persisted interval between periodic governance batch cycles (ms). Default: 6 hours. */
+  readonly governanceCycleIntervalMs: number;
 
   /**
    * Equal Context Bandwidth `B` per citizen slot `C(u)` (in characters).
@@ -116,6 +119,7 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   canonicalEmbeddingModel: process.env.POLITY_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
   willSliceMinHits: 20,
   maxWillSliceCallsPerCycle: 2,
+  governanceCycleIntervalMs: Number(process.env.POLITY_GOVERNANCE_INTERVAL_MS) || 6 * 60 * 60 * 1000,
   maxCitizenContextChars: 2000,
   ordinaryPostVetoWindowMs: 72 * 60 * 60 * 1000,
   restrictedPreVetoWindowMs: 24 * 60 * 60 * 1000,

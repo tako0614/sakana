@@ -1,0 +1,364 @@
+import type { Client } from 'discord.js';
+import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import type { LawExecutionContext } from '../../constitution/types.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
+import type { GateEvidence, GateVerdict, WatchdogSlotState } from '../../host/physics/types.js';
+import type { PolityWatchdog, SlotActivationResult } from '../../host/watchdog/index.js';
+import type { WatchdogIpcClient } from '../../host/watchdog/ipc.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import type { BrakeOutcome, ProposalRecord } from './api.js';
+
+/**
+ * Constitutional Gate Bridge, Watchdog A/B Enactment & Simple Reflection Notice (`laws/governance/brake.ts`).
+ *
+ * - Zero dead Discord voting card code: all Git diffs, ballot details, and Observer Veto live on Web (`/changes`).
+ * - Zero duplicate Cloudflare polling (single poller lives in `host/boot.ts`).
+ * - Sends a crisp 2-3 line `かんたんルール反映` notice to Discord ONLY when a rule is actually enacted or rolled back.
+ */
+
+interface WatchdogBridgeLike {
+  activateProposal?(newCommit: string, evidence: GateEvidence): SlotActivationResult | Promise<SlotActivationResult>;
+  evaluatePostVetoAndMaybeRollback?(evidence: GateEvidence):
+    | { rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }
+    | Promise<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>;
+  call?: WatchdogIpcClient['call'];
+}
+
+export function observerRoleIdFor(): string | null {
+  return (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+}
+
+export function noticeChannelIdFor(): string | null {
+  return (
+    process.env.POLITY_NOTICE_CHANNEL_ID ??
+    process.env.POLITY_PARLIAMENT_CHANNEL_ID ??
+    process.env.GOVERNANCE_CHANNEL_ID ??
+    ''
+  ).trim() || null;
+}
+
+export function persistProposalRecord(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  rec: ProposalRecord,
+): void {
+  storage.polityDb
+    .prepare(
+      `INSERT INTO proposals (
+        proposal_id, guild_id, tier, status, title, summary, proposer_domain,
+        base_commit, candidate_commit, branch_name, diff_text, changed_files_json,
+        test_passed, test_summary, court_approved, court_notes, social_score_json, created_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, 'governance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(proposal_id) DO UPDATE SET
+        tier = excluded.tier,
+        status = excluded.status,
+        candidate_commit = excluded.candidate_commit,
+        diff_text = excluded.diff_text,
+        changed_files_json = excluded.changed_files_json,
+        test_passed = excluded.test_passed,
+        test_summary = excluded.test_summary,
+        court_approved = excluded.court_approved,
+        court_notes = excluded.court_notes,
+        social_score_json = excluded.social_score_json`,
+    )
+    .run(
+      rec.proposalId,
+      rec.guildId,
+      rec.tier,
+      rec.status,
+      rec.title,
+      rec.summary,
+      rec.baseCommit,
+      rec.candidateCommit,
+      rec.branchName,
+      rec.diffText,
+      JSON.stringify(rec.changedFiles),
+      rec.testPassed ? 1 : 0,
+      rec.testSummary,
+      rec.courtApproved ? 1 : 0,
+      rec.courtNotes,
+      JSON.stringify(rec.socialScore ?? {}),
+      rec.createdAtMs,
+    );
+
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured()) {
+    void portal
+      .syncProposal({
+        guildId: rec.guildId,
+        proposalId: rec.proposalId,
+        tier: rec.tier,
+        status: rec.status,
+        title: rec.title,
+        summary: rec.summary,
+        baseCommit: rec.baseCommit,
+        candidateCommit: rec.candidateCommit,
+        diffText: rec.diffText,
+        changedFiles: rec.changedFiles,
+        testPassed: rec.testPassed,
+        testSummary: rec.testSummary,
+        courtApproved: rec.courtApproved,
+        courtNotes: rec.courtNotes,
+        socialScore: rec.socialScore ?? {},
+        createdAtMs: rec.createdAtMs,
+      })
+      .catch(() => {});
+  }
+}
+
+function buildGateEvidence(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  row: Record<string, unknown>,
+  mode: 'enact' | 'post_veto_check',
+): GateEvidence {
+  const guildId = String(row.guild_id);
+  const proposalId = String(row.proposal_id);
+  const signedActions = storage.listSignedHumanActions(guildId, proposalId);
+  let socialBallot: GateEvidence['socialBallot'];
+  try {
+    const parsed = JSON.parse(String(row.social_score_json || '{}')) as Record<string, unknown>;
+    if (typeof parsed.totalActiveCitizens === 'number') {
+      socialBallot = {
+        totalActiveCitizens: parsed.totalActiveCitizens,
+        evaluatedCitizens: typeof parsed.evaluatedCitizens === 'number' ? parsed.evaluatedCitizens : parsed.totalActiveCitizens,
+        netScore: typeof parsed.netScore === 'number' ? parsed.netScore : Number(parsed.meanScore ?? 0) * parsed.totalActiveCitizens,
+        supportCount: Number(parsed.supportCount ?? 0),
+        opposeCount: Number(parsed.opposeCount ?? 0),
+        neutralCount: Number(parsed.neutralCount ?? 0),
+        earlyStopped: Boolean(parsed.earlyStopped),
+      };
+    }
+  } catch {
+    socialBallot = undefined;
+  }
+  return {
+    proposalId,
+    guildId,
+    proposerDomain: String(row.proposer_domain ?? 'governance'),
+    title: String(row.title ?? ''),
+    summary: String(row.summary ?? ''),
+    proposedAtMs: Number(row.created_at_ms ?? 0),
+    evaluatedAtMs: ctx.now(),
+    testsPassed: Number(row.test_passed ?? 0) === 1,
+    testSummary: String(row.test_summary ?? ''),
+    courtApproved: Number(row.court_approved ?? 0) === 1,
+    courtNotes: String(row.court_notes ?? ''),
+    observerRoleId: observerRoleIdFor(),
+    signedActions,
+    mode,
+    ...(socialBallot ? { socialBallot } : {}),
+  };
+}
+
+async function sendSimpleRuleNotice(
+  ctx: LawExecutionContext,
+  row: Record<string, unknown>,
+  kind: 'enacted' | 'rolled_back',
+  fallbackNote = '',
+): Promise<void> {
+  const client = (ctx.host.discord as { client?: Client } | null)?.client;
+  const channelId = noticeChannelIdFor();
+  if (!client?.isReady() || !channelId) return;
+  const ch = await client.channels.fetch(channelId).catch(() => null);
+  if (!ch || !ch.isTextBased() || ch.isDMBased()) return;
+
+  const proposalId = String(row.proposal_id);
+  const guildId = String(row.guild_id);
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  const url = portal?.proposalUrl(guildId, proposalId);
+  const prefix = kind === 'enacted' ? 'ルール反映' : 'ルール取消（ロールバック）';
+  const summaryLine = String(row.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 180) || fallbackNote;
+  const lines = [
+    `**[${prefix}] ${String(row.title)}**`,
+    summaryLine,
+    url ? `詳細・コード差分・拒否権: ${url}` : '',
+  ].filter(Boolean);
+  await ch.send({ content: lines.join('\n') }).catch(() => null);
+}
+
+function syncProposalStatus(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  proposalId: string,
+  updates: {
+    status: string;
+    windowEndsAtMs?: number | null;
+    enactedAtMs?: number | null;
+    postVetoEndsAtMs?: number | null;
+    resolvedAtMs?: number | null;
+    tally?: { approve?: number; reject?: number };
+  },
+): void {
+  storage.polityDb
+    .prepare(
+      `UPDATE proposals
+       SET status = ?,
+           window_ends_at_ms = COALESCE(?, window_ends_at_ms),
+           enacted_at_ms = COALESCE(?, enacted_at_ms),
+           post_veto_ends_at_ms = COALESCE(?, post_veto_ends_at_ms),
+           resolved_at_ms = COALESCE(?, resolved_at_ms)
+       WHERE proposal_id = ?`,
+    )
+    .run(
+      updates.status,
+      updates.windowEndsAtMs ?? null,
+      updates.enactedAtMs ?? null,
+      updates.postVetoEndsAtMs ?? null,
+      updates.resolvedAtMs ?? null,
+      proposalId,
+    );
+
+  const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (row && portal?.isConfigured()) {
+    void portal
+      .syncProposal({
+        guildId: String(row.guild_id),
+        proposalId,
+        tier: String(row.tier),
+        status: String(row.status),
+        title: String(row.title),
+        summary: String(row.summary),
+        baseCommit: String(row.base_commit),
+        candidateCommit: row.candidate_commit ? String(row.candidate_commit) : null,
+        diffText: String(row.diff_text),
+        changedFiles: JSON.parse(String(row.changed_files_json || '[]')),
+        testPassed: Number(row.test_passed) === 1,
+        testSummary: String(row.test_summary),
+        courtApproved: Number(row.court_approved) === 1,
+        courtNotes: String(row.court_notes),
+        socialScore: JSON.parse(String(row.social_score_json || '{}')),
+        tally: updates.tally ?? {},
+        createdAtMs: Number(row.created_at_ms),
+      })
+      .catch(() => {});
+  }
+}
+
+async function callWatchdogActivate(ctx: LawExecutionContext, newCommit: string, evidence: GateEvidence): Promise<SlotActivationResult | null> {
+  const wd = ctx.host.watchdog as WatchdogBridgeLike | null | undefined;
+  if (!wd) return null;
+  if (typeof wd.activateProposal === 'function') return await (wd as PolityWatchdog).activateProposal(newCommit, evidence);
+  if (typeof wd.call === 'function') return await wd.call<SlotActivationResult>('activate_proposal', { newCommit, evidence });
+  return null;
+}
+
+async function callWatchdogPostVeto(
+  ctx: LawExecutionContext,
+  evidence: GateEvidence,
+): Promise<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState } | null> {
+  const wd = ctx.host.watchdog as WatchdogBridgeLike | null | undefined;
+  if (!wd) return null;
+  if (typeof wd.evaluatePostVetoAndMaybeRollback === 'function') return await (wd as PolityWatchdog).evaluatePostVetoAndMaybeRollback(evidence);
+  if (typeof wd.call === 'function') {
+    return await wd.call<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>('evaluate_post_veto', { evidence });
+  }
+  return null;
+}
+
+export async function advanceSingleProposal(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  proposalId: string,
+): Promise<BrakeOutcome> {
+  const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
+  if (!row) return { proposalId, status: 'missing', enacted: false, rolledBack: false, reason: 'Proposal not found' };
+
+  const tier = String(row.tier);
+  const status = String(row.status);
+  const candidateCommit = row.candidate_commit ? String(row.candidate_commit) : null;
+  const now = ctx.now();
+  if (!candidateCommit) return { proposalId, status, enacted: false, rolledBack: false, reason: 'No candidate commit' };
+
+  // Post-veto window check for enacted Tier 1 patches
+  if (status === 'enacted_post_veto') {
+    const deadline = Number(row.post_veto_ends_at_ms ?? 0);
+    const rb = await callWatchdogPostVeto(ctx, buildGateEvidence(ctx, storage, row, 'post_veto_check'));
+    if (!rb) return { proposalId, status, enacted: true, rolledBack: false, reason: 'Watchdog unavailable in test mode' };
+
+    if (rb.rolledBack) {
+      syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
+      await sendSimpleRuleNotice(ctx, row, 'rolled_back', rb.verdict.reason);
+      ctx.host.auditAppend?.({
+        eventType: 'proposal_rolled_back',
+        guildId: String(row.guild_id),
+        oldCommit: candidateCommit,
+        newCommit: rb.state.activeCommit,
+        payload: { proposalId, reason: rb.verdict.reason, tally: rb.verdict.tally },
+      });
+      return { proposalId, status: 'rolled_back', enacted: false, rolledBack: true, reason: rb.verdict.reason };
+    }
+    if (deadline > 0 && now >= deadline) {
+      syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
+      return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
+    }
+    syncProposalStatus(ctx, storage, proposalId, { status, tally: rb.verdict.tally });
+    return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
+  }
+
+  // Enactment evaluation via isolated H_old Constitutional Gatekeeper
+  const evidence = buildGateEvidence(ctx, storage, row, 'enact');
+  if (status === 'reviewed_approved' && (tier === 'restricted' || tier === 'constitutional')) {
+    const windowMs =
+      tier === 'constitutional' ? INITIAL_CONSTITUTION.constitutionalApprovalWindowMs : INITIAL_CONSTITUTION.restrictedPreVetoWindowMs;
+    syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: Number(row.created_at_ms) + windowMs });
+    if (now < Number(row.created_at_ms) + windowMs) {
+      return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window opened' };
+    }
+  }
+
+  const activation = await callWatchdogActivate(ctx, candidateCommit, evidence);
+  if (!activation) return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
+
+  if (activation.ok) {
+    const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
+    syncProposalStatus(ctx, storage, proposalId, {
+      status: nextStatus,
+      enactedAtMs: now,
+      postVetoEndsAtMs: activation.verdict.requiresPostVetoWindowMs > 0 ? now + activation.verdict.requiresPostVetoWindowMs : null,
+      resolvedAtMs: nextStatus === 'finalized' ? now : null,
+      tally: activation.verdict.tally,
+    });
+    await sendSimpleRuleNotice(ctx, row, 'enacted', activation.verdict.reason);
+    ctx.host.auditAppend?.({
+      eventType: 'proposal_enacted',
+      guildId: String(row.guild_id),
+      oldCommit: String(row.base_commit),
+      newCommit: candidateCommit,
+      payload: { proposalId, tier: activation.verdict.tier, tally: activation.verdict.tally, workerDeployed: activation.workerDeployed },
+    });
+    return { proposalId, status: nextStatus, enacted: true, rolledBack: false, reason: activation.verdict.reason };
+  }
+
+  const windowEnds = Number(row.window_ends_at_ms ?? 0);
+  if ((tier === 'restricted' || tier === 'constitutional') && windowEnds > 0 && now < windowEnds && !activation.verdict.reason.includes('vetoed')) {
+    syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', tally: activation.verdict.tally });
+    return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
+  }
+
+  const failStatus = activation.rolledBack ? 'boot_rollback' : 'rejected';
+  syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
+  if (activation.rolledBack) await sendSimpleRuleNotice(ctx, row, 'rolled_back', activation.verdict.reason);
+  return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
+}
+
+export async function advanceAllOpenProposals(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId?: string,
+): Promise<BrakeOutcome[]> {
+  const rows = guildId
+    ? (storage.polityDb
+        .prepare(`SELECT proposal_id FROM proposals WHERE guild_id = ? AND status IN ('reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY created_at_ms ASC`)
+        .all(guildId) as Array<{ proposal_id: string }>)
+    : (storage.polityDb
+        .prepare(`SELECT proposal_id FROM proposals WHERE status IN ('reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY created_at_ms ASC`)
+        .all() as Array<{ proposal_id: string }>);
+
+  const outcomes: BrakeOutcome[] = [];
+  for (const r of rows) {
+    outcomes.push(await advanceSingleProposal(ctx, storage, r.proposal_id));
+  }
+  return outcomes;
+}

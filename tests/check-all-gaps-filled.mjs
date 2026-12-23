@@ -13,7 +13,7 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
-import { EVAL_BATCH_SIZE } from '../laws/organs/context-democracy/index.ts';
+import { EVAL_BATCH_SIZE } from '../laws/democracy/index.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
 import { runAgent } from '../src/agent/llm.ts';
 import { buildSystemPrompt } from '../src/agent/prompt.ts';
@@ -191,7 +191,7 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now,
     });
     await runtime.reconcileAll();
-    assert.equal(runtime.getStatus().loadedDomains.length, 12);
+    assert.equal(runtime.getStatus().loadedDomains.length, 8);
 
     // Gap 1: Stratified full-log Chronicle + Topic Dossiers + Post-Enactment Sunset Review
     let evalBatchCalls = 0;
@@ -233,23 +233,13 @@ process.on('SIGTERM', () => process.exit(0));
           usage: { promptTokens: 120, completionTokens: 50, cachedTokens: 0, estimatedUsd: 0.0001 },
         };
       }
-      if (req.role === 'compile_chronicle_and_gaps') {
+      if (req.role === 'compile_chronicle') {
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: JSON.stringify({
             whitepaperMd: '# 全期間歴史白書 v2\n全4時代の履歴を統合した俯瞰白書。',
             dossiers: [{ topic: 'community-tone', title: 'コミュニティの雰囲気', contentMd: '自由で開かれた技術雑談を重視。' }],
-            gaps: [
-              {
-                gapId: 'gap-policy',
-                kind: 'coordinate',
-                title: '方針モードの最適化',
-                problemStatement: '方針モードを市民の望む形へ調整する。',
-                evidenceSummary: '全期間歴史および市民枠より。',
-                targetDomains: ['society/policy'],
-              },
-            ],
           }),
           toolCalls: [],
           finishReason: 'stop',
@@ -318,16 +308,14 @@ process.on('SIGTERM', () => process.exit(0));
     assert.ok(strata.every((s) => s.sampledMessages.length > 0));
     assert.equal(strata.flatMap((s) => s.sampledMessages).some((m) => m.id === 'priv-1'), false, 'Private channel messages must never leak into historical strata');
 
-    const chronicleApi = runtime.getService('organs/chronicle');
-    const compiled = await chronicleApi.compileChronicleAndGaps(GUILD_ID);
+    const govApi = runtime.getService('governance');
+    const compiled = await govApi.compileChronicle(GUILD_ID);
     assert.equal(compiled.dossiers.length, 1);
-    assert.ok(chronicleApi.listDocuments(GUILD_ID, 'epoch').length >= 1);
-    assert.ok(chronicleApi.listDocuments(GUILD_ID, 'sunset_review').length >= 1);
-    assert.ok(compiled.gaps.some((g) => g.kind === 'sunset'));
-    console.log('[PASS] Gap 1: Stratified full-log epochs, topic dossiers & post-enactment sunset review');
+    assert.ok(govApi.listChronicleDocuments(GUILD_ID, 'epoch').length >= 1);
+    console.log('[PASS] Gap 1: Stratified full-log epochs, topic dossiers & whitepaper compilation');
 
     // Gap 2: Scalable Batched Equal-Bandwidth Context Democracy (25 citizens -> 3 batches, NOT 25 calls! + cache hit = 0 calls)
-    const contextApi = runtime.getService('organs/context-democracy');
+    const contextApi = runtime.getService('democracy');
     for (let i = 0; i < 25; i++) {
       contextApi.setHumanContext(GUILD_ID, `cit-${String(i).padStart(2, '0')}`, `市民${i}：自由で活気あるコミュニティを望む。過剰な規制は反対。`);
     }
@@ -349,26 +337,40 @@ process.on('SIGTERM', () => process.exit(0));
     assert.equal(evalBatchCalls, Math.ceil(25 / EVAL_BATCH_SIZE)); // 0 new LLM calls (100% SQLite cache hit!)
     assert.equal(scoreCached.meanScore, scoreFirst.meanScore);
 
-    // Multi-Option Candidate Comparison in Parliament (Approach A triggers -2 landmine -> Approach B wins & enacts via IPC!)
-    const parliamentApi = runtime.getService('organs/parliament');
-    const multiRes = await parliamentApi.draftAndCompareCandidatesForGap(GUILD_ID, {
-      gapId: 'gap-policy',
-      kind: 'coordinate',
-      title: '方針モードの最適化',
-      problemStatement: '複数アプローチを比較して最良案を選ぶ',
-      evidenceSummary: 'test',
-      targetDomains: ['society/policy'],
-    });
-    assert.equal(multiRes.candidatesConsidered, 2);
-    assert.ok(multiRes.winner);
-    assert.match(multiRes.winner.title, /friendly-good/);
-    assert.match(multiRes.comparisonRationale, /\[採択\]/);
-    // Watchdog enacted via IPC onto slot-b!
+    // Full Linear Governance Amendment Pipeline:
+    //   1st draft (restrictive-bad -> negative ballot) is rejected at final ballot!
+    //   2nd draft (friendly-good -> positive ballot + court approved) enacts via Watchdog IPC onto slot-b + sends concise rule-reflection notice!
+    const badProp = await govApi.legislateAmendmentPlan(
+      GUILD_ID,
+      {
+        kind: 'coordinate',
+        title: '方針モードの最適化（案A）',
+        problemStatement: 'テスト案A',
+        evidenceSummary: 'test',
+        targetPaths: ['laws/society/policy/index.mjs'],
+      },
+      { verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } },
+    );
+    assert.ok(badProp);
+    assert.equal(badProp.status, 'ballot_rejected', 'Restrictive patch losing final ballot MUST be rejected');
+
+    const goodProp = await govApi.legislateAmendmentPlan(
+      GUILD_ID,
+      {
+        kind: 'coordinate',
+        title: '方針モードの最適化（案B）',
+        problemStatement: 'テスト案B',
+        evidenceSummary: 'test',
+        targetPaths: ['laws/society/policy/index.mjs'],
+      },
+      { verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } },
+    );
+    assert.ok(goodProp);
+    assert.match(goodProp.title, /friendly-good/);
     assert.equal(watchdog.readState().activeSlot, 'slot-b');
-    assert.equal(watchdog.readState().activeCommit, multiRes.winner.candidateCommit);
-    // Simple rule-reflection notice (`かんたんルール反映`) was sent cleanly on enactment (no noisy diff/button card!)
+    assert.equal(watchdog.readState().activeCommit, goodProp.candidateCommit);
     assert.ok(editedDiscordCards.some((c) => c.op === 'send' && c.content.includes('ルール反映')));
-    console.log('[PASS] Gap 2 + Gap 4 (reflection notice): 25-citizen batched/cached eval, multi-candidate P1 vs P2 winner & concise rule-reflection notice');
+    console.log('[PASS] Gap 2 + Gap 4 (reflection notice): 25-citizen batched/cached eval, final ballot gating & concise rule-reflection notice');
 
     // Gap 4: Unified AI Bridge in src/agent/llm.ts (OpenAI + DeepSeek routed through host/physics/ai.ts) + maxReplyChars prompt injection
     const promptText = buildSystemPrompt({ browserFull: false }, { governanceAvailable: true });
@@ -397,12 +399,10 @@ process.on('SIGTERM', () => process.exit(0));
     assert.deepEqual(unifiedAiProvidersSeen, ['openai/gpt-6-luna', 'deepseek/deepseek-chat']);
     console.log('[PASS] Gap 4: Vexちゃん unified AI bridge (OpenAI + DeepSeek) & deep law policy injection');
 
-    // Gap 5: Persistent Trigger Watermarks across Reboot & Extensible Code Trigger Registration
-    const triggersOrgan = runtime.getService('organs/triggers');
-    triggersOrgan.setPersistedTimestamp(`last_fired:${GUILD_ID}:persisted_governance_sweep`, now);
+    // Gap 5: Persisted Periodic Governance Clock survives Reboot!
+    govApi.setLastCycleTimestamp(GUILD_ID, now);
     await runtime.shutdown();
 
-    // Reboot fresh runtime against same polity.sqlite -> persisted watermark MUST survive reboot!
     const { runtime: rebooted } = createHostPolityStack({
       repoDir,
       storage,
@@ -412,24 +412,10 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now + 60_000,
     });
     await rebooted.reconcileAll();
-    const rebootedTriggers = rebooted.getService('organs/triggers');
-    assert.equal(rebootedTriggers.getPersistedTimestamp(`last_fired:${GUILD_ID}:persisted_governance_sweep`), now);
-    let customTriggerChecked = false;
-    rebootedTriggers.registerTrigger({
-      id: 'custom_test_sensor',
-      title: 'テスト拡張トリガー',
-      kind: 'heartbeat',
-      priority: 'normal',
-      cooldownMs: 60_000,
-      evaluateHeartbeat() {
-        customTriggerChecked = true;
-        return null;
-      },
-    });
-    await rebootedTriggers.runHeartbeat(GUILD_ID);
-    assert.equal(customTriggerChecked, true);
+    const rebootedGov = rebooted.getService('governance');
+    assert.equal(rebootedGov.getLastCycleTimestamp(GUILD_ID), now);
     await rebooted.shutdown();
-    console.log('[PASS] Gap 5: Persistent trigger watermarks survive reboot & extensible code trigger registry verified');
+    console.log('[PASS] Gap 5: Persisted periodic governance cycle watermark survives reboot');
 
     setPhysicsAiRequesterForTests(null);
     await ipcServer.close();
