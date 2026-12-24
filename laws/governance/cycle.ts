@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
+import { POLITY_CONFIG } from '../../config.js';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -10,8 +12,9 @@ import {
   type SandboxVerifyCommand,
 } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
-import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
+import { advanceAllOpenProposals, advanceSingleProposal, notifyObserversByDm, persistProposalRecord } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
 import { draftPatchInSandbox } from './legislator.js';
@@ -420,8 +423,25 @@ export async function runPeriodicGovernanceCycle(
     cycleInProgress = false;
   }
 
-  // Step 4: Final persist & Web sync (NO noisy Discord governance reports — Discord receives proposal/vote notices only)
+  // Step 4: Final persist & Web sync — notify Observers via DM -> Web `/records` ONLY when reversible admin actions ran.
   const completed = saveCycle(status, ctx.now());
+  const reversibleCount = actions.filter((a) => a.ok && Boolean(a.undo)).length;
+  if (status === 'completed' && reversibleCount > 0) {
+    const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+    const baseUrl = (portal?.rulesUrl(guildId) ?? `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}`).replace(/\/+$/, '');
+    const recordsUrl = `${baseUrl}/records`;
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で実施内容を確認・取消').setURL(recordsUrl),
+    );
+    await notifyObserversByDm(ctx, guildId, {
+      content: [
+        `**[統治サイクル実施] 運営措置 ${reversibleCount}件を実行しました**`,
+        summary.replace(/\s+/g, ' ').trim().slice(0, 220),
+        `確認・拒否（自動取消）は Web から: ${recordsUrl}`,
+      ].join('\n'),
+      components: [row],
+    }).catch(() => 0);
+  }
   ctx.host.auditAppend?.({
     eventType: 'governance_cycle_completed',
     guildId,

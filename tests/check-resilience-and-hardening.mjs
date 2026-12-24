@@ -35,6 +35,7 @@ import { createArchiveLaw } from '../laws/society/archive/index.ts';
 import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
 import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
+import { notifyObserversByDm } from '../laws/governance/brake.ts';
 import { buildRuleGuidePayload, syncRulesChannelGuide } from '../laws/governance/rule-guide.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
 import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
@@ -2498,7 +2499,58 @@ async function main() {
         if (prevRulesCh === undefined) delete process.env.POLITY_RULES_CHANNEL_ID;
         else process.env.POLITY_RULES_CHANNEL_ID = prevRulesCh;
       }
-      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context, /rules, 3-tab Web UI & #ルール channel sync verified');
+
+      // 20h. Observer DM -> Web notification (zero dedicated parliament/court/record channels needed!)
+      const prevObsForDm = process.env.POLITY_OBSERVER_ROLE_ID;
+      process.env.POLITY_OBSERVER_ROLE_ID = 'obs-dm-role-20';
+      try {
+        const dmRecipients = [];
+        const dmCtx = {
+          domain: 'governance',
+          capabilities: new Set(['discord.read', 'discord.send']),
+          services: { get: () => undefined, listDomains: () => [] },
+          host: {
+            repoDir,
+            activeCommit: genesisCommit,
+            canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }),
+            storage,
+            discord: {
+              client: {
+                isReady: () => true,
+                guilds: {
+                  cache: new Map([
+                    [
+                      GUILD_ID,
+                      {
+                        members: {
+                          fetch: async () =>
+                            new Map([
+                              ['u-obs-1', { id: 'u-obs-1', user: { bot: false }, roles: { cache: new Set(['obs-dm-role-20']) }, send: async (p) => { dmRecipients.push({ id: 'u-obs-1', p }); } }],
+                              ['u-bot-obs', { id: 'u-bot-obs', user: { bot: true }, roles: { cache: new Set(['obs-dm-role-20']) }, send: async (p) => { dmRecipients.push({ id: 'u-bot-obs', p }); } }],
+                              ['u-normal', { id: 'u-normal', user: { bot: false }, roles: { cache: new Set(['other-role']) }, send: async (p) => { dmRecipients.push({ id: 'u-normal', p }); } }],
+                            ]),
+                        },
+                      },
+                    ],
+                  ]),
+                },
+              },
+            },
+            cloudflare: null,
+            watchdog: null,
+          },
+          now: () => 500_000,
+          log: () => {},
+        };
+        const sentCount = await notifyObserversByDm(dmCtx, GUILD_ID, { content: 'Web で確認してください https://sakana.takos.jp' });
+        assert.equal(sentCount, 1, 'notifyObserversByDm must send strictly to non-bot Observers');
+        assert.deepEqual(dmRecipients.map((r) => r.id), ['u-obs-1']);
+        assert.deepEqual(dmRecipients[0].p.allowedMentions, { parse: [] });
+      } finally {
+        if (prevObsForDm === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
+        else process.env.POLITY_OBSERVER_ROLE_ID = prevObsForDm;
+      }
+      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context, /rules, 3-tab Web UI, #ルール sync & Observer DM notices verified');
     }
 
     d1.db.close();

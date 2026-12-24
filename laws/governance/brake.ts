@@ -11,10 +11,11 @@ import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { BrakeOutcome, ProposalRecord } from './api.js';
 
 /**
- * Constitutional Gate Bridge, Watchdog A/B Enactment & Simple Reflection Notice (`laws/governance/brake.ts`).
+ * Constitutional Gate Bridge, Watchdog A/B Enactment & Observer DM -> Web Notice (`laws/governance/brake.ts`).
  *
  * - Single privileged Watchdog path: ALWAYS invokes `ctx.host.watchdog.call(...)` (Watchdog IPC).
- * - Sends a crisp 2-3 line `かんたんルール反映` notice to Discord ONLY when a rule is actually enacted or rolled back.
+ * - Needs NO dedicated Discord parliament/court/record channels: notifies Observers via private DM
+ *   with a direct link button to the Web Console (`/changes/<id>`, `/records`).
  */
 
 export function observerRoleIdFor(): string | null {
@@ -22,12 +23,65 @@ export function observerRoleIdFor(): string | null {
 }
 
 export function noticeChannelIdFor(): string | null {
+  // Optional legacy/test override ONLY — production needs zero governance channels (uses Observer DM -> Web).
   return (
     process.env.POLITY_NOTICE_CHANNEL_ID ??
     process.env.POLITY_PARLIAMENT_CHANNEL_ID ??
     process.env.GOVERNANCE_CHANNEL_ID ??
-    POLITY_CONFIG.discord.noticeChannelId
+    ''
   ).trim() || null;
+}
+
+export async function notifyObserversByDm(
+  ctx: LawExecutionContext,
+  guildId: string,
+  payload: { readonly content: string; readonly components?: readonly ActionRowBuilder<ButtonBuilder>[] },
+): Promise<number> {
+  const client = (ctx.host.discord as { client?: Client } | null)?.client;
+  const roleId = observerRoleIdFor();
+  if (!client || !roleId) return 0;
+
+  const guild =
+    client.guilds?.cache?.get?.(guildId) ??
+    (await client.guilds?.fetch?.(guildId).catch(() => null));
+  if (!guild?.members) return 0;
+
+  type DmCapableMember = {
+    readonly id: string;
+    readonly user?: { readonly bot?: boolean };
+    readonly roles?: { readonly cache?: { has(id: string): boolean } } | readonly string[];
+    readonly send?: (p: unknown) => Promise<unknown>;
+  };
+
+  let members: Iterable<DmCapableMember> = [];
+  if (typeof guild.members.fetch === 'function') {
+    const fetched = await guild.members.fetch().catch(() => null);
+    if (fetched && typeof (fetched as { values?: () => Iterable<DmCapableMember> }).values === 'function') {
+      members = (fetched as { values: () => Iterable<DmCapableMember> }).values();
+    }
+  } else if (guild.members.cache && typeof guild.members.cache.values === 'function') {
+    members = guild.members.cache.values() as unknown as Iterable<DmCapableMember>;
+  }
+
+  let sentCount = 0;
+  for (const m of members) {
+    if (sentCount >= 20) break;
+    if (m.user?.bot) continue;
+    const hasRole = Array.isArray(m.roles)
+      ? m.roles.includes(roleId)
+      : Boolean(m.roles && typeof m.roles === 'object' && 'cache' in m.roles && m.roles.cache?.has(roleId));
+    if (!hasRole || typeof m.send !== 'function') continue;
+    const ok = await m
+      .send({
+        content: payload.content,
+        ...(payload.components ? { components: [...payload.components] } : {}),
+        allowedMentions: { parse: [] },
+      })
+      .then(() => true)
+      .catch(() => false);
+    if (ok) sentCount += 1;
+  }
+  return sentCount;
 }
 
 export function persistProposalRecord(
@@ -160,18 +214,15 @@ async function sendSimpleRuleNotice(
   fallbackNote = '',
 ): Promise<void> {
   const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  const channelId = noticeChannelIdFor();
-  if (!client?.isReady() || !channelId) return;
-  const ch = await client.channels.fetch(channelId).catch(() => null);
-  if (!ch || !ch.isTextBased() || ch.isDMBased()) return;
+  if (!client?.isReady?.()) return;
 
   const proposalId = String(row.proposal_id);
   const guildId = String(row.guild_id);
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-  const url = portal?.proposalUrl(guildId, proposalId);
+  const url = portal?.proposalUrl(guildId, proposalId) ?? `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/changes/${encodeURIComponent(proposalId)}`;
   const prefix =
     kind === 'voting'
-      ? '改正案・投票受付'
+      ? '改正案・Observer 確認'
       : kind === 'enacted'
         ? 'ルール反映'
         : 'ルール取消（ロールバック）';
@@ -179,19 +230,28 @@ async function sendSimpleRuleNotice(
   const lines = [
     `**[${prefix}] ${String(row.title)}**`,
     summaryLine,
-    url ? `詳細・コード差分・Observer 投票: ${url}` : '',
+    `Web で詳細・差分・投票を確認: ${url}`,
   ].filter(Boolean);
-  const components = url
-    ? [
-        new ActionRowBuilder<ButtonBuilder>().addComponents(
-          new ButtonBuilder()
-            .setStyle(ButtonStyle.Link)
-            .setLabel(kind === 'voting' ? '差分確認・Observer 投票へ' : '詳細・コード差分を見る')
-            .setURL(url),
-        ),
-      ]
-    : undefined;
-  await ch.send({ content: lines.join('\n'), ...(components ? { components } : {}) }).catch(() => null);
+  const components = [
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setStyle(ButtonStyle.Link)
+        .setLabel(kind === 'voting' ? 'Web で差分確認・Observer 投票' : 'Web で詳細・コード差分を見る')
+        .setURL(url),
+    ),
+  ];
+
+  // Primary notification path: private DM to Observers pointing to the Web Console (no dedicated Discord channels needed).
+  await notifyObserversByDm(ctx, guildId, { content: lines.join('\n'), components });
+
+  // Optional legacy/test channel mirror ONLY when explicitly configured via env var.
+  const channelId = noticeChannelIdFor();
+  if (channelId) {
+    const ch = await client.channels?.fetch?.(channelId).catch(() => null);
+    if (ch && ch.isTextBased() && !ch.isDMBased()) {
+      await ch.send({ content: lines.join('\n'), components, allowedMentions: { parse: [] } }).catch(() => null);
+    }
+  }
 }
 
 async function syncProposalStatus(
