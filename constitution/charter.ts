@@ -124,7 +124,10 @@ export interface ConstitutionalPolicy {
   /** Minimum substantive public messages within `activeCitizenWindowMs` to count as an active speaker. */
   readonly activeCitizenMinMessages: number;
 
-  /** Minimum interval between automatic refreshes for already-generated active users (ms). Default: 7 days. */
+  /** Guild-wide low-frequency background cadence for auto-context batch sweeps (ms). Default: 7 days (decoupled from Parliament). */
+  readonly autoContextSweepIntervalMs: number;
+
+  /** Minimum interval between automatic refreshes for already-generated active users (ms). Default: 14 days. */
   readonly autoContextRefreshIntervalMs: number;
 
   /** Minimum new public messages since last auto-generation before refreshing an existing auto slot. */
@@ -206,8 +209,9 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   activeCitizenWindowMs: 30 * 24 * 60 * 60 * 1000,
   activeManualContextWindowMs: 90 * 24 * 60 * 60 * 1000,
   activeCitizenMinMessages: 3,
-  autoContextRefreshIntervalMs: 7 * 24 * 60 * 60 * 1000,
-  autoContextRefreshMinNewMessages: 10,
+  autoContextSweepIntervalMs: 7 * 24 * 60 * 60 * 1000,
+  autoContextRefreshIntervalMs: 14 * 24 * 60 * 60 * 1000,
+  autoContextRefreshMinNewMessages: 20,
   ordinaryPostVetoWindowMs: 72 * 60 * 60 * 1000,
   restrictedPreVetoWindowMs: 24 * 60 * 60 * 1000,
   constitutionalApprovalWindowMs: 24 * 60 * 60 * 1000,

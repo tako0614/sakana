@@ -374,11 +374,12 @@ export async function runPeriodicGovernanceCycle(
   saveCycle('running', null);
 
   try {
-    // Step 1: Prepare (open windows, auto-generate/refresh ALL active citizen C(u) slots, Layer 2 will index, ALL remaining epochs + whitepaper)
+    // Step 1: Prepare (open windows, fast hash-checked Layer 2 will index sync, chronicle/whitepaper).
+    // Citizen auto-context generation/refresh is decoupled into `laws/democracy`'s own low-frequency schedule
+    // so Parliament cycles never redundantly run context LLM updates.
     await advanceAllOpenProposals(ctx, storage, guildId).catch(() => {});
     const democracy = ctx.services.get<DemocracyLawApi>('democracy');
     if (democracy) {
-      if (!options.skipAutoDraft) await democracy.runAutoDraftBatch(guildId, 120).catch(() => 0);
       await democracy.syncWillTopicIndex(guildId).catch(() => null);
     }
     if (!options.skipChronicle) await compileGovernanceChronicle(ctx, storage, guildId).catch(() => null);

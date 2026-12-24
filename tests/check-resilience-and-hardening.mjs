@@ -32,6 +32,7 @@ import { computeEscalatedTimeout, PoliceRuleEngine } from '../laws/police/rules.
 import { canManageIndex } from '../laws/society/archive/lib/permissions.ts';
 import { createCommunityLifeLaw } from '../laws/society/community-life/index.ts';
 import { createArchiveLaw } from '../laws/society/archive/index.ts';
+import { createDemocracyLaw } from '../laws/democracy/index.ts';
 import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
 import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
@@ -2818,17 +2819,22 @@ async function main() {
       assert.ok(getCitizenContext(storage, p21Guild, 'u-deep').effectiveText.length >= 260);
       assert.ok(getCitizenContext(storage, p21Guild, 'u-shallow').effectiveText.length >= 260);
 
-      // 21c. Subsequent refresh after 8 days + 12 new messages uses lightweight incremental merge (NOT deep re-scan!)
-      clock21 = baseMs + 8 * dayMs;
-      for (let i = 0; i < 12; i++) {
-        ins21.run(`m21-new-${i}`, p21Guild, 'ch-pub-21', 'u-deep', `新着のイベント企画に関する追加発言 #${i} です`, baseMs + (1 + i * 0.5) * dayMs);
+      // 21c. Subsequent refresh after 15 days + 22 new messages uses lightweight incremental merge (NOT deep re-scan!)
+      // (At 10 days it must still skip under the 14-day / 20-message low-frequency cadence!)
+      clock21 = baseMs + 10 * dayMs;
+      for (let i = 0; i < 22; i++) {
+        ins21.run(`m21-new-${i}`, p21Guild, 'ch-pub-21', 'u-deep', `新着のイベント企画に関する追加発言 #${i} です`, baseMs + (1 + i * 0.3) * dayMs);
       }
       aiCalls21.length = 0;
+      const countTooEarly = await runOptionalAutoDraftBatch(ctx21, storage, p21Guild, 50);
+      assert.equal(countTooEarly, 0, 'Must skip refresh before 14-day cooldown elapses');
+
+      clock21 = baseMs + 15 * dayMs;
       const count2 = await runOptionalAutoDraftBatch(ctx21, storage, p21Guild, 50);
-      assert.equal(count2, 1, 'Incremental batch must only refresh u-deep who got >=10 new messages after 7d');
+      assert.equal(count2, 1, 'Incremental batch must only refresh u-deep who got >=20 new messages after 14d');
       assert.equal(aiCalls21.length, 1);
       assert.equal(aiCalls21[0].maxOutputTokens, 2000, 'Incremental refresh must stay lightweight (maxOutputTokens=2000)');
-      assert.ok(String(aiCalls21[0].messages[1].content).includes('最近の新着公開発言サンプル（12件）'), 'Incremental refresh must feed ONLY the 12 newly arrived messages');
+      assert.ok(String(aiCalls21[0].messages[1].content).includes('最近の新着公開発言サンプル（22件）'), 'Incremental refresh must feed ONLY the 22 newly arrived messages');
 
       // 21d. Web "今すぐ公開発言を反映" on unedited shallow auto_draft triggers deep upgrade without stamping human_text
       updateAutoDraftHelper(null, storage, p21Guild, 'u-web-sh', '浅い旧ドラフト');
@@ -2888,8 +2894,48 @@ async function main() {
       assert.equal('activeHumanCount' in stateJson.citizenContextStats, false, 'inspect_state must not split human vs auto counts');
       assert.equal('activeAutoDraftCount' in stateJson.citizenContextStats, false, 'inspect_state must not split human vs auto counts');
       assert.equal(stateJson.willTreeOverview.directEntries.every((e) => !('source' in e)), true, 'directEntries must not label auto_draft vs human');
+
+      // 21f. Democracy independent low-frequency `auto-context-sweep` schedule (weekly 7d cadence, decoupled from Parliament!)
+      const prevPrimaryGuild = process.env.POLITY_PRIMARY_GUILD_ID;
+      process.env.POLITY_PRIMARY_GUILD_ID = p21Guild;
+      try {
+        const dem21 = createDemocracyLaw();
+        assert.ok(dem21.manifest.schedules?.some((s) => s.id === 'auto-context-sweep'), 'democracy must own its independent auto-context-sweep schedule');
+        let sweepClock = baseMs + 30 * dayMs;
+        let sweepAiCalls = 0;
+        const sweepCtx = {
+          ...ctx21,
+          now: () => sweepClock,
+          host: {
+            ...ctx21.host,
+            canonicalAi: async (req) => {
+              sweepAiCalls += 1;
+              return ctx21.host.canonicalAi(req);
+            },
+          },
+        };
+        // Seed a fresh user who qualifies for auto-generation
+        for (let i = 0; i < 6; i++) {
+          ins21.run(`m21-sw-${i}`, p21Guild, 'ch-pub-21', 'u-sweep-new', `週次スイープ検証用の十分な長さの公開発言 #${i}`, sweepClock - (6 - i) * 1000);
+        }
+        // First sweep on a guild with existing contexts seeds last_auto_context_sweep_ms without immediately firing
+        await dem21.onSchedule('auto-context-sweep', sweepCtx);
+        assert.equal(sweepAiCalls, 0, 'First sweep tick on existing guild seeds cadence clock without burst');
+        // 3 days later (< 7d weekly cadence) -> still skips!
+        sweepClock += 3 * dayMs;
+        await dem21.onSchedule('auto-context-sweep', sweepCtx);
+        assert.equal(sweepAiCalls, 0, 'Must skip auto-context-sweep before 7-day cadence elapses');
+        // 7+ days later -> runs sweep and generates u-sweep-new!
+        sweepClock += 5 * dayMs;
+        await dem21.onSchedule('auto-context-sweep', sweepCtx);
+        assert.equal(sweepAiCalls, 1, 'Weekly auto-context-sweep must run once 7 days have elapsed');
+        assert.ok(getCitizenContext(storage, p21Guild, 'u-sweep-new').effectiveText.length >= 260);
+      } finally {
+        if (prevPrimaryGuild === undefined) delete process.env.POLITY_PRIMARY_GUILD_ID;
+        else process.env.POLITY_PRIMARY_GUILD_ID = prevPrimaryGuild;
+      }
       archDb21.close();
-      console.log('[PASS] 21. Deep initial auto-context (96-msg history), one-time shallow upgrade, lightweight incremental refresh & equal-weight planner state verified');
+      console.log('[PASS] 21. Deep initial auto-context (96-msg history), one-time shallow upgrade, 14d/20-msg incremental refresh, decoupled weekly sweep & equal-weight planner state verified');
     }
 
     d1.db.close();

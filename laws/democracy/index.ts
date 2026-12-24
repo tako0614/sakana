@@ -9,6 +9,7 @@ import {
   type Client,
   type ModalSubmitInteraction,
 } from 'discord.js';
+import { envOrConfig, POLITY_CONFIG } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
@@ -64,14 +65,24 @@ const contextCommandBuilder = new SlashCommandBuilder()
 
 /**
  * Context Democracy Module (`laws/democracy`).
- * Zero background AI timers — auto-drafts & indexing run strictly inside the periodic governance batch.
+ * Runs auto-context sweeps on its own low-frequency weekly schedule (`autoContextSweepIntervalMs`),
+ * completely decoupled from Parliament (`laws/governance`) cycles.
  */
 export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
   let ctxRef: LawExecutionContext | null = null;
+  let readyGuildId: string | null = null;
   const memberCacheByGuild = new Map<string, { readonly ids: Set<string>; readonly fetchedAtMs: number }>();
   const lastManualAutoRefreshByUser = new Map<string, number>();
   const MEMBER_CACHE_TTL_MS = 5 * 60 * 1000;
   const MANUAL_AUTO_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+
+  const primaryGuildId = (): string | null => {
+    const configured = envOrConfig('POLITY_PRIMARY_GUILD_ID', POLITY_CONFIG.discord.primaryGuildId);
+    if (configured) return configured;
+    if (readyGuildId) return readyGuildId;
+    const client = (ctxRef?.host.discord as { client?: Client } | null)?.client;
+    return client?.guilds.cache.first()?.id ?? null;
+  };
 
   const getStorage = (): PolityStorage => {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
@@ -229,7 +240,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
       summary: 'アクティブ市民限定の1人1枠C(u)（Layer 1）・話題インデックス（Layer 2）・最終賛否開票（Layer 3）を提供。',
       capabilities: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
       dependsOn: ['society/archive'],
-      schedules: [],
+      schedules: [{ id: 'auto-context-sweep', intervalMs: 5 * 60_000, timeoutMs: 1_800_000 }],
       eventTimeoutMs: 60_000,
     },
     api,
@@ -314,8 +325,67 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     onReconcile(ctx) {
       ctxRef = ctx;
     },
+    async onSchedule(scheduleId, ctx) {
+      ctxRef = ctx;
+      if (scheduleId !== 'auto-context-sweep') return;
+      const guildId = primaryGuildId();
+      if (!guildId) return;
+      const storage = getStorage();
+      const now = ctx.now();
+      const sweepKey = `last_auto_context_sweep_ms:${guildId}`;
+      const lastSweepMs = Number(storage.getLawKv<number>('democracy', sweepKey) ?? 0);
+      const deepUpgradeDone = Boolean(storage.getLawKv<boolean>('democracy', `deep_auto_context_v2:${guildId}`));
+      const legacyShallowCount = !deepUpgradeDone
+        ? Number(
+            (
+              storage.polityDb
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM citizen_contexts
+                   WHERE guild_id = ? AND deleted_at_ms IS NULL AND auto_update_enabled != 0
+                     AND LENGTH(TRIM(human_text)) = 0 AND LENGTH(TRIM(auto_draft)) > 0 AND LENGTH(TRIM(auto_draft)) < 260`,
+                )
+                .get(guildId) as { c?: number } | undefined
+            )?.c ?? 0,
+          )
+        : 0;
+
+      if (legacyShallowCount > 0) {
+        storage.setLawKv('democracy', sweepKey, now, now);
+        const upgraded = await api.runAutoDraftBatch(guildId, 120);
+        ctx.log('info', 'Completed one-time deep auto-context upgrade sweep', { guildId, upgraded });
+        return;
+      }
+
+      if (lastSweepMs === 0) {
+        const totalExisting = Number(
+          (
+            storage.polityDb
+              .prepare(`SELECT COUNT(*) AS c FROM citizen_contexts WHERE guild_id = ?`)
+              .get(guildId) as { c?: number } | undefined
+          )?.c ?? 0,
+        );
+        const archiveTotal = getArchive()?.getArchiveAtlas(guildId, now).totalMessages ?? 0;
+        storage.setLawKv('democracy', sweepKey, now, now);
+        if (totalExisting === 0 && archiveTotal > 0) {
+          const generated = await api.runAutoDraftBatch(guildId, 120);
+          ctx.log('info', 'Completed initial auto-context sweep', { guildId, generated });
+        }
+        return;
+      }
+
+      if (now - lastSweepMs >= INITIAL_CONSTITUTION.autoContextSweepIntervalMs) {
+        storage.setLawKv('democracy', sweepKey, now, now);
+        const updated = await api.runAutoDraftBatch(guildId, 120);
+        ctx.log('info', 'Completed low-frequency auto-context sweep', { guildId, updated });
+      }
+    },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
+      if (event.type === 'ready') {
+        const readyIds = Array.isArray(event.guildIds) ? event.guildIds.map(String).filter(Boolean) : [];
+        if (readyIds[0]) readyGuildId = readyIds[0];
+        return;
+      }
       if (event.type === 'guildMemberRemove') {
         const g = String(event.guildId ?? '');
         const u = String(event.userId ?? '');

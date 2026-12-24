@@ -620,8 +620,8 @@ export async function enableAutoContextAndRefresh(
  * - Respects user choices:
  *   - NEVER touches citizens who opted out (`deleted_at_ms IS NOT NULL`) or disabled auto-update (`auto_update_enabled = 0`).
  *   - Citizens with `auto_update_enabled = 1` (including those who manually edited their context!) are refreshed ONLY
- *     when BOTH `autoContextRefreshIntervalMs` (7d) elapsed since `max(human_updated_at_ms, auto_updated_at_ms)` AND
- *     >= `autoContextRefreshMinNewMessages` (10) new substantive public messages arrived ($0 skip otherwise).
+ *     when BOTH `autoContextRefreshIntervalMs` (14d) elapsed since `max(human_updated_at_ms, auto_updated_at_ms)` AND
+ *     >= `autoContextRefreshMinNewMessages` (20) new substantive public messages arrived ($0 skip otherwise).
  *   - When refreshing a citizen who has manual edits, merges new public speech onto their existing context without
  *     erasing their explicitly written values/conditions.
  */
