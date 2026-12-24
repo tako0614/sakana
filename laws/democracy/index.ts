@@ -56,10 +56,10 @@ export {
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
-  .setDescription('あなたのコンテキスト（意見・方針）を確認・自動更新・編集・停止します。')
-  .addSubcommand((sc) => sc.setName('view').setDescription('現在のあなたのコンテキストを確認します'))
-  .addSubcommand((sc) => sc.setName('auto').setDescription('自動更新を優先にし、公開発言からコンテキストを今すぐ最新化します'))
-  .addSubcommand((sc) => sc.setName('edit').setDescription('コンテキストを手動で編集します'))
+  .setDescription('あなたのコンテキスト（意見・方針）を確認・編集・公開発言反映・停止します。')
+  .addSubcommand((sc) => sc.setName('view').setDescription('現在のあなたのコンテキストと自動更新設定を確認します'))
+  .addSubcommand((sc) => sc.setName('auto').setDescription('現在の内容を土台に、最近の公開発言を反映して自動更新を有効にします'))
+  .addSubcommand((sc) => sc.setName('edit').setDescription('コンテキストを手動で編集します（自動更新との併用も維持）'))
   .addSubcommand((sc) => sc.setName('delete').setDescription('コンテキストを空（棄権・自動更新停止）にします'));
 
 /**
@@ -130,9 +130,9 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
   const api: DemocracyLawApi = {
     getCitizenContext: (guildId, userId) => getCitizenContext(getStorage(), guildId, userId),
-    setHumanContext: (guildId, userId, text) => setHumanContext(ctxRef, getStorage(), guildId, userId, text),
-    async enableAutoContextAndRefresh(guildId, userId) {
-      const slot = await enableAutoContextAndRefresh(ctxRef, getStorage(), guildId, userId);
+    setHumanContext: (guildId, userId, text, options) => setHumanContext(ctxRef, getStorage(), guildId, userId, text, options),
+    async enableAutoContextAndRefresh(guildId, userId, options) {
+      const slot = await enableAutoContextAndRefresh(ctxRef, getStorage(), guildId, userId, options);
       await api.syncWillTopicIndex(guildId).catch(() => {});
       return slot;
     },
@@ -250,12 +250,14 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
           if (sub === 'view') {
             const slot = api.getCitizenContext(interaction.guildId, interaction.user.id);
-            const sourceLabel =
-              slot.source === 'human'
-                ? '本人編集済み（自動更新なし）'
-                : slot.source === 'auto_draft'
-                  ? '公開発言から自動生成・稼働中（`/mycontext edit` でいつでも編集・本人確定、`/mycontext delete` で棄権＆自動生成オフ）'
-                  : '未登録（未知・棄権）';
+            const hasHuman = slot.humanText.trim().length > 0;
+            const sourceLabel = !slot.effectiveText
+              ? '未登録（未知・棄権）'
+              : !slot.autoUpdateEnabled
+                ? '手動固定・自動更新 OFF（1人1票）'
+                : hasHuman
+                  ? '本人編集＋自動更新 ON（1人1票）'
+                  : '公開発言から自動更新 ON（1人1票）';
             const body = slot.effectiveText
               ? `あなたのコンテキスト（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
               : `あなたのコンテキストは現在 ${sourceLabel}（上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` でいつでも登録できます。`;
@@ -270,7 +272,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             if (nowMs - lastAt < MANUAL_AUTO_REFRESH_COOLDOWN_MS) {
               const remainSec = Math.ceil((MANUAL_AUTO_REFRESH_COOLDOWN_MS - (nowMs - lastAt)) / 1000);
               await interaction.reply({
-                content: `自動更新の連続実行は 5 分間隔です（あと約 ${remainSec} 秒お待ちください）。`,
+                content: `公開発言の反映は 5 分間隔です（あと約 ${remainSec} 秒お待ちください）。`,
                 flags: MessageFlags.Ephemeral,
               });
               return;
@@ -279,8 +281,8 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
             const slot = await api.enableAutoContextAndRefresh(interaction.guildId, interaction.user.id);
             const body = slot.effectiveText
-              ? `自動更新モードを有効にし、公開発言からコンテキストを最新化しました（${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
-              : '自動更新モードを有効にしました（まだ十分な公開発言がないため現在は未生成・棄権です。発言が溜まると自動で生成されます）。';
+              ? `自動更新を ON にし、最近の公開発言を反映しました（${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              : '自動更新を ON にしました（まだ十分な公開発言がないため現在は未生成・棄権です。発言が溜まると自動で生成されます）。';
             await interaction.editReply({ content: webUrl ? `${body}\nWeb確認・編集: ${webUrl}` : body });
             return;
           }
@@ -302,7 +304,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
               .setStyle(TextInputStyle.Paragraph)
               .setMaxLength(Math.min(4000, current.maxChars))
               .setRequired(false)
-              .setValue((current.humanText || current.autoDraft).slice(0, current.maxChars));
+              .setValue(current.effectiveText.slice(0, current.maxChars));
             modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
             await interaction.showModal(modal);
           }
@@ -339,11 +341,15 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           return;
         }
         const text = modal.fields.getTextInputValue('context_text');
+        const current = api.getCitizenContext(modal.guildId, modal.user.id);
+        const keepAutoUpdate = current.effectiveText ? current.autoUpdateEnabled : true;
         const slot = text.trim()
-          ? api.setHumanContext(modal.guildId, modal.user.id, text)
+          ? api.setHumanContext(modal.guildId, modal.user.id, text, { autoUpdateEnabled: keepAutoUpdate })
           : api.deleteHumanContext(modal.guildId, modal.user.id);
         await modal.reply({
-          content: slot.effectiveText ? `コンテキストを更新しました（${slot.effectiveText.length}/${slot.maxChars}文字）。` : 'コンテキストを空（棄権・自動更新停止）にしました。',
+          content: slot.effectiveText
+            ? `コンテキストを保存しました（${slot.effectiveText.length}/${slot.maxChars}文字 / 自動更新: ${slot.autoUpdateEnabled ? 'ON' : 'OFF'}）。`
+            : 'コンテキストを空（棄権・自動更新停止）にしました。',
           flags: MessageFlags.Ephemeral,
         });
         return;
@@ -369,14 +375,16 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           }
         }
         if (action.kind === 'citizen_context_edit') {
-          api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''));
+          const autoUpdateEnabled = action.data.autoUpdateEnabled !== false;
+          api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''), { autoUpdateEnabled });
         } else if (action.kind === 'citizen_context_auto') {
           const nowMs = ctx.now();
           const cdKey = `${action.guildId}:${action.actorUserId}`;
           const lastAt = lastManualAutoRefreshByUser.get(cdKey) ?? 0;
+          const baseTextOverride = typeof action.data.text === 'string' ? action.data.text : undefined;
           if (nowMs - lastAt >= MANUAL_AUTO_REFRESH_COOLDOWN_MS) {
             lastManualAutoRefreshByUser.set(cdKey, nowMs);
-            await api.enableAutoContextAndRefresh(action.guildId, action.actorUserId);
+            await api.enableAutoContextAndRefresh(action.guildId, action.actorUserId, { baseTextOverride });
           }
         } else if (action.kind === 'citizen_context_delete') {
           api.deleteHumanContext(action.guildId, action.actorUserId);

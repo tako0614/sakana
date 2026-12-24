@@ -36,6 +36,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];

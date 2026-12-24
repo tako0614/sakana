@@ -384,10 +384,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     // 4. Active-User-Only Context Democracy:
     //    - Auto-generates ONLY for active 30-day speakers (ignores 60-day dormant `u-dormant`!)
     //    - Dormant auto_draft & 120-day stale manual slots are excluded from active voters & ballots
-    //    - 2-tier ballot weighting: `auto_draft` ∈ [-1, +1], `human` & direct override ∈ [-2, +2]
-    //    - Prioritized Auto-Update button works from both manual & opt-out states!
+    //    - Equal 1.0 ballot weight (1 person = 1 vote) across both `auto_draft` and `human` slots
+    //    - Hybrid Auto+Manual editing: human edits keep auto-update ON by default, merge preserves human base,
+    //      and explicit manual lock (`autoUpdateEnabled: false`) blocks auto-overwrite!
     const contextApi = runtime.getService('democracy');
-    contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（絶対優先）');
+    contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（手動固定）', { autoUpdateEnabled: false });
     contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
     // Pre-seed a dormant auto_draft (60d ago) & a stale manual slot (120d ago) to confirm both stay excluded!
     storage.polityDb
@@ -403,6 +404,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const autoSlot = contextApi.getCitizenContext(GUILD_ID, 'u-auto');
     assert.ok(autoSlot.autoDraft.length > 0);
     assert.equal(autoSlot.source, 'auto_draft', 'Auto-generated C(u) must be active immediately for active speaker');
+    assert.equal(autoSlot.autoUpdateEnabled, true);
     assert.match(autoSlot.effectiveText, /Rustや型安全な技術雑談/);
     const activeIds = contextApi.listActiveContexts(GUILD_ID).map((s) => s.userId);
     assert.equal(activeIds.includes('u-auto'), true);
@@ -410,14 +412,17 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(activeIds.includes('u-dormant-auto'), false, 'Dormant auto_draft must be excluded from active voters');
     assert.equal(activeIds.includes('u-stale-manual'), false, '120-day inactive manual slot must be excluded from active voters');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').source, 'human');
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容/);
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').autoUpdateEnabled, false);
+    contextApi.updateAutoDraftHelper(GUILD_ID, 'u-human', '手動固定への自動上書きは拒否されるべき');
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容（手動固定）/);
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-deleted').source, 'unknown', 'Deleted citizen must stay opted-out');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-noise').source, 'unknown', 'No-opinion citizen must stay unknown');
 
-    // Verify 2-tier ballot weighting (0%–100% weighted approval: auto_draft weight 0.5 vs human weight 1.0) & dormant exclusion:
-    // Give u-auto (auto_draft, weight 0.5) 100% (+25 margin) and u-human (human, weight 1.0) 0% (-50 margin).
-    // Weighted approval rate MUST be (0.5*100 + 1.0*0) / 1.5 = 33.3% <= 50% (explicit human objection outweighs single auto inference),
+    // Verify equal 1.0 ballot weight (1 person = 1 vote) across auto_draft & human, plus dormant exclusion:
+    // Give u-auto (auto_draft, weight 1.0) 100% and u-human (human, weight 1.0) 0%.
+    // Equal-weight approval rate MUST be (1.0*100 + 1.0*0) / 2.0 = 50% (exact tie -> recommended === false),
     // and dormant accounts must NOT appear in evaluated entries!
+    let lastAutoDraftUserPrompt = '';
     const prevRequester = setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'citizen_slot_eval') {
         return {
@@ -425,8 +430,8 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: JSON.stringify({
             votes: [
-              { userId: 'u-auto', relevant: true, approvalPct: 100, reason: '自動枠から賛成推定' },
-              { userId: 'u-human', relevant: true, approvalPct: 0, reason: '本人枠で強い反対' },
+              { userId: 'u-auto', relevant: true, approvalPct: 100, reason: '自動更新コンテキストから賛成' },
+              { userId: 'u-human', relevant: true, approvalPct: 0, reason: '手動固定コンテキストから反対' },
             ],
           }),
           toolCalls: [],
@@ -435,10 +440,17 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         };
       }
       if (req.role === 'optional_auto_draft') {
+        lastAutoDraftUserPrompt = req.messages.map((m) => m.content).join('\n');
+        const hasManualBase = lastAutoDraftUserPrompt.includes('自分で書き直した方針');
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ hasClearContext: true, context: 'Rustや型安全な技術雑談を好む傾向。' }),
+          text: JSON.stringify({
+            hasClearContext: true,
+            context: hasManualBase
+              ? '自分で書き直した方針：RustもGoも歓迎。さらに最近の公開発言から型安全な議論を好む傾向も反映。'
+              : 'Rustや型安全な技術雑談を好む傾向。',
+          }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -453,49 +465,57 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
       };
     });
-    const weightedBallot = await contextApi.evaluateProposal(GUILD_ID, {
+    const equalBallot = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'prop-weight-check',
-      title: 'Weight check',
-      summary: 'Verify auto weight 0.5 vs human weight 1.0 and dormant exclusion',
+      title: 'Equal weight check',
+      summary: 'Verify equal weight 1.0 across auto and human contexts plus dormant exclusion',
       diffText: '+const test = 1;',
     });
-    assert.equal(weightedBallot.totalActiveCitizens, 2, 'Only active u-auto and u-human may vote (dormant & deleted excluded)');
-    const autoVote = weightedBallot.entries.find((e) => e.userId === 'u-auto');
-    const humanVote = weightedBallot.entries.find((e) => e.userId === 'u-human');
-    assert.equal(autoVote?.weight, 0.5, 'auto_draft slot must have 0.5 weight');
-    assert.equal(humanVote?.weight, 1, 'human slot must have full 1.0 weight');
-    assert.equal(weightedBallot.approvalRatePct, 33.3);
-    assert.equal(weightedBallot.recommended, false, 'Explicit human 0% (weight 1.0) must outweigh single auto 100% (weight 0.5)');
+    assert.equal(equalBallot.totalActiveCitizens, 2, 'Only active u-auto and u-human may vote (dormant & deleted excluded)');
+    const autoVote = equalBallot.entries.find((e) => e.userId === 'u-auto');
+    const humanVote = equalBallot.entries.find((e) => e.userId === 'u-human');
+    assert.equal(autoVote?.weight, 1, 'auto_draft slot must have equal 1.0 weight (1 person = 1 vote)');
+    assert.equal(humanVote?.weight, 1, 'human slot must have equal 1.0 weight (1 person = 1 vote)');
+    assert.equal(equalBallot.approvalRatePct, 50);
+    assert.equal(equalBallot.recommended, false, 'Exact 50% tie (1.0 vs 1.0) must not pass');
     void prevRequester;
 
     // Re-running immediately with no new messages skips for $0!
     const secondDraftCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
     assert.equal(secondDraftCount, 0, 'Unchanged active authors must be skipped without redundant regeneration');
-    // Verify Web UI pre-fills active auto-generated slot and clearly labels prioritized Auto-Update button
+    // Verify Web UI shows equal 1 person = 1 vote copy, hybrid autoUpdate checkbox, and Save + Reflect buttons
     const { renderContextView } = await import('../worker/src/polity/views/context.ts');
     const autoViewHtml = renderContextView({
       guildId: GUILD_ID,
       session: { uid: 'u-auto', name: 'AutoUser', avatar: null },
-      row: { human_text: '', auto_draft: autoSlot.autoDraft, max_chars: 2000, updated_at_ms: now },
+      row: { human_text: '', auto_draft: autoSlot.autoDraft, effective_text: autoSlot.effectiveText, auto_update_enabled: 1, max_chars: 2000, updated_at_ms: now },
       myEvals: [],
       saved: false,
       returnTo: `/${GUILD_ID}/context`,
     });
-    assert.match(autoViewHtml, /公開発言から自動生成（稼働中）/);
+    assert.match(autoViewHtml, /公開発言から自動更新 ON/);
     assert.match(autoViewHtml, /Rustや型安全な技術雑談を好む傾向。/);
-    assert.match(autoViewHtml, /name="action" value="auto" class="btn">自動で更新する<\/button>/);
-    // Citizen can freely edit manually when needed, then switch back to prioritized auto-update at any time!
-    contextApi.setHumanContext(GUILD_ID, 'u-auto', '自分で書き直した方針：RustもGoも歓迎。');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-auto').source, 'human');
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-auto').effectiveText, /自分で書き直した方針/);
-    const backToAuto = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-auto');
-    assert.equal(backToAuto.source, 'auto_draft', 'Clicking Auto-Update must switch back to prioritized auto mode and regenerate immediately');
-    assert.match(backToAuto.effectiveText, /Rustや型安全な技術雑談/);
+    assert.match(autoViewHtml, /name="autoUpdate" value="1" checked/);
+    assert.match(autoViewHtml, /name="action" value="save" class="btn">保存する<\/button>/);
+    assert.match(autoViewHtml, /name="action" value="auto" class="btn btn-secondary">今すぐ公開発言を反映<\/button>/);
+    assert.equal(autoViewHtml.includes('重み 0.5'), false, 'Web UI must not show unequal 0.5 weight');
+    // Hybrid Auto+Manual workflow: citizen edits manually (autoUpdateEnabled stays true by default),
+    // and refreshing merges recent public speech WHILE preserving the human-written base!
+    const editedSlot = contextApi.setHumanContext(GUILD_ID, 'u-auto', '自分で書き直した方針：RustもGoも歓迎。');
+    assert.equal(editedSlot.source, 'human');
+    assert.equal(editedSlot.autoUpdateEnabled, true, 'Manual edits keep auto-update ON by default for hybrid mode');
+    assert.match(editedSlot.effectiveText, /自分で書き直した方針/);
+    const mergedSlot = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-auto');
+    assert.equal(mergedSlot.autoUpdateEnabled, true);
+    assert.match(lastAutoDraftUserPrompt, /自分で書き直した方針/, 'Hybrid auto-refresh MUST pass human-written base to merge prompt');
+    assert.match(mergedSlot.effectiveText, /自分で書き直した方針/, 'Hybrid auto-refresh MUST preserve human-written values');
+    assert.match(mergedSlot.effectiveText, /型安全な議論を好む傾向/, 'Hybrid auto-refresh MUST integrate recent public speech');
+    assert.match(mergedSlot.humanText, /自分で書き直した方針/, 'Original human snapshot remains preserved');
     // Also verify switching back from deleted/opted-out state via Auto-Update works cleanly
     const reactivated = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-deleted');
     assert.equal(reactivated.source, 'auto_draft', 'Auto-Update button can re-enable auto-generation even after opt-out');
     contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
-    console.log('[PASS] 4. Active-user-only C(u) auto-gen, dormant exclusion, ±1/±2 ballot weighting & prioritized Auto-Update verified');
+    console.log('[PASS] 4. Active-user-only C(u), equal 1.0 weight, hybrid auto+manual merge & manual lock verified');
 
     // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
     const policeApi = runtime.getService('police');

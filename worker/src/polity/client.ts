@@ -194,7 +194,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/my-context', { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        if (data && data.hasAutoDraft && Number(data.updatedAtMs || 0) > initialUpdatedAt) {
+        if (data && (data.hasEffectiveText || data.hasAutoDraft) && Number(data.updatedAtMs || 0) > initialUpdatedAt) {
           window.clearInterval(pollTimer);
           window.location.replace(window.location.pathname);
         }

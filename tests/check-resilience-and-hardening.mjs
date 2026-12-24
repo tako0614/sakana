@@ -61,6 +61,7 @@ function createSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
   const bindStmt = (sql, params = []) => {
     const ordered = [];
     const normalizedSql = sql.replace(/\?(\d+)/g, (_m, n) => {
@@ -670,9 +671,55 @@ async function main() {
       env,
     );
     assert.equal(saveRes.status, 303);
-    const savedRow = d1.db.prepare(`SELECT human_text, max_chars FROM polity_citizen_contexts WHERE user_id = 'u-long-ctx'`).get();
+    const savedRow = d1.db
+      .prepare(`SELECT human_text, effective_text, auto_update_enabled, max_chars FROM polity_citizen_contexts WHERE user_id = 'u-long-ctx'`)
+      .get();
     assert.equal(savedRow.human_text.length, 2600, 'Web /context POST must respect amended Charter maxCitizenContextChars (3500), not hardcoded 2000');
+    assert.equal(savedRow.effective_text.length, 2600);
+    assert.equal(savedRow.auto_update_enabled, 1, 'Saving without unchecking autoUpdate defaults to hybrid auto-update ON');
     assert.equal(savedRow.max_chars, 3500);
+
+    // Explicit manual-lock save (autoUpdatePresent=1, autoUpdate unchecked) persists auto_update_enabled=0,
+    // while action=auto preserves edited humanText as base and re-enables auto_update_enabled=1!
+    const lockForm = new FormData();
+    lockForm.set('action', 'save');
+    lockForm.set('autoUpdatePresent', '1');
+    lockForm.set('humanText', '手動固定テスト');
+    const lockRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/context`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: lockForm,
+      }),
+      env,
+    );
+    assert.equal(lockRes.status, 303);
+    const lockedRow = d1.db
+      .prepare(`SELECT human_text, effective_text, auto_update_enabled FROM polity_citizen_contexts WHERE user_id = 'u-long-ctx'`)
+      .get();
+    assert.equal(lockedRow.auto_update_enabled, 0, 'Unchecking autoUpdate must lock auto_update_enabled=0');
+    assert.equal(lockedRow.effective_text, '手動固定テスト');
+
+    const mergeForm = new FormData();
+    mergeForm.set('action', 'auto');
+    mergeForm.set('humanText', '土台として残したい手動テキスト');
+    const mergeRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/context`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: mergeForm,
+      }),
+      env,
+    );
+    assert.equal(mergeRes.status, 303);
+    assert.equal(mergeRes.headers.get('location'), `/${GUILD_ID}/context?auto=1`);
+    const mergedRow = d1.db
+      .prepare(`SELECT human_text, effective_text, auto_update_enabled FROM polity_citizen_contexts WHERE user_id = 'u-long-ctx'`)
+      .get();
+    assert.equal(mergedRow.auto_update_enabled, 1, 'action=auto must re-enable auto_update_enabled=1');
+    assert.equal(mergedRow.human_text, '土台として残したい手動テキスト', 'action=auto must preserve human base text instead of wiping it');
+    assert.equal(mergedRow.effective_text, '土台として残したい手動テキスト');
+    assert.equal(loggedOutCtxHtml.includes('重み 0.5'), false, '/context must never display unequal 0.5 weight');
 
     // Malformed JSON to Host Sync API returns clean 400 (never unhandled 500)
     const badJsonRes = await workerEntry.fetch(

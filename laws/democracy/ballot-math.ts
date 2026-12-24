@@ -5,8 +5,8 @@ import type { CandidateComparisonResult, CitizenEvaluationEntry, DeterministicSo
  * Pure Deterministic Social-Choice Math (`laws/democracy/ballot-math.ts`).
  * - Per-citizen evaluation: either `relevant = false` (abstention, excluded from denominator)
  *   or `approvalPct ∈ [0, 100]` (`0%` = full oppose, `50%` = neutral, `100%` = full support).
- * - Slot weighting: `human` C(u) = weight 1.0, `auto_draft` C(u) = weight 0.5.
- * - Generalized majority: weighted approval rate `> 50%` (strictly `weightedMargin > 0` and `relevantWeight > 0`).
+ * - Equal ballot weight: every active citizen (auto or manual) has equal weight 1.0 (1 person = 1 vote).
+ * - Generalized majority: approval rate `> 50%` (strictly `weightedMargin > 0` and `relevantWeight > 0`).
  */
 
 export function clampApprovalPct(value: number): number {
@@ -15,9 +15,7 @@ export function clampApprovalPct(value: number): number {
 }
 
 export function weightForSlotSource(source: 'human' | 'auto_draft' | 'unknown'): number {
-  if (source === 'human') return 1;
-  if (source === 'auto_draft') return 0.5;
-  return 0;
+  return source === 'unknown' ? 0 : 1;
 }
 
 export function approvalFromJevChoice(

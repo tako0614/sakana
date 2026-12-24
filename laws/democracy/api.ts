@@ -5,6 +5,8 @@ export interface CitizenContextSlot {
   readonly autoDraft: string;
   readonly effectiveText: string;
   readonly source: 'human' | 'auto_draft' | 'unknown';
+  /** When true (default), periodic & on-demand auto-updates merge new public speech while preserving human edits. */
+  readonly autoUpdateEnabled: boolean;
   readonly maxChars: number;
   readonly updatedAtMs: number | null;
 }
@@ -15,7 +17,7 @@ export interface CitizenEvaluationEntry {
   readonly relevant: boolean;
   /** Approval percentage in [0, 100] (50 = neutral, >50 = support, <50 = oppose), or null when irrelevant/abstain. */
   readonly approvalPct: number | null;
-  /** Ballot weight: 1.0 for human-authored C(u), 0.5 for auto-generated active-user C(u). */
+  /** Equal ballot weight: 1.0 for every active citizen regardless of auto/manual source. */
   readonly weight: number;
   readonly reason: string;
 }
@@ -102,8 +104,17 @@ export interface CandidateComparisonResult {
 export interface DemocracyLawApi {
   // Layer 1: Sovereign Store (intact whole C(u))
   getCitizenContext(guildId: string, userId: string): CitizenContextSlot;
-  setHumanContext(guildId: string, userId: string, text: string): CitizenContextSlot;
-  enableAutoContextAndRefresh(guildId: string, userId: string): Promise<CitizenContextSlot>;
+  setHumanContext(
+    guildId: string,
+    userId: string,
+    text: string,
+    options?: { readonly autoUpdateEnabled?: boolean },
+  ): CitizenContextSlot;
+  enableAutoContextAndRefresh(
+    guildId: string,
+    userId: string,
+    options?: { readonly baseTextOverride?: string },
+  ): Promise<CitizenContextSlot>;
   deleteHumanContext(guildId: string, userId: string): CitizenContextSlot;
   updateAutoDraftHelper(guildId: string, userId: string, draft: string): void;
   runAutoDraftBatch(guildId: string, maxUsers?: number): Promise<number>;

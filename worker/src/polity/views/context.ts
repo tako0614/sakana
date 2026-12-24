@@ -5,12 +5,21 @@ import { approvalPill, type CitizenEvalRow } from './shared.ts';
 /**
  * Tab 3 View (`worker/src/polity/views/context.ts`):
  * Citizen Sovereign Context Slot Editor (`/<guildId>/context`).
+ * Equal ballot weight 1.0 (1 person = 1 vote) across auto-updated and manually edited contexts,
+ * with hybrid auto-update + manual editing enabled by default.
  */
 
 export function renderContextView(input: {
   readonly guildId: string;
   readonly session: Session | null;
-  readonly row: { readonly human_text: string; readonly auto_draft: string; readonly max_chars: number; readonly updated_at_ms: number } | null;
+  readonly row: {
+    readonly human_text: string;
+    readonly auto_draft: string;
+    readonly effective_text?: string;
+    readonly auto_update_enabled?: number;
+    readonly max_chars: number;
+    readonly updated_at_ms: number;
+  } | null;
   readonly charterMaxChars?: number;
   readonly myEvals: readonly CitizenEvalRow[];
   readonly saved: boolean;
@@ -32,11 +41,11 @@ export function renderContextView(input: {
         </div>
 
         <div class="surface login-preview">
-          <div class="empty-title">メンバー1人あたり、同じ ${formattedLimit} 文字で意見・方針を残せます</div>
+          <div class="empty-title">メンバー1人あたり、同じ ${formattedLimit} 文字・等しい 1人1票 で意見を残せます</div>
           <ul class="preview-points">
-            <li><strong>今のアクティブメンバー限定</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、休眠・脱退アカウントは自動で棄権になります。</li>
-            <li><strong>公開発言から自動更新（重み 0.5）</strong>普段の公開発言から自動でコンテキストが作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
-            <li><strong>手動保存は最優先（重み 1.0）・賛成率 0%〜100% 採決</strong>自分で書いた内容はフル重みで反映され、各改正案は関係あるメンバーの賛成率が 50% を超えた場合のみ可決されます（無関係は棄権）。空にすれば即・棄権＆自動更新オフにできます。</li>
+            <li><strong>今のアクティブメンバー限定・全員等しく 1人1票</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、自動更新でも手動編集でも重みは同じ 1.0 です。休眠・脱退アカウントは自動で棄権になります。</li>
+            <li><strong>自動更新を使いながら、自分で編集もできる</strong>普段の公開発言から自動でコンテキストが更新されます。自分で書き換えて保存しても、自動更新をオンにしたままなら「書いた内容を土台に保ちつつ、これからの公開発言の変化も自動反映」できます。</li>
+            <li><strong>手動固定も停止（棄権）も自由</strong>自動更新をオフにして完全に手動固定にしたり、空にして即・棄権＆自動更新停止にしたりもワンクリックで選べます。各改正案は関係あるメンバーの賛成率（0%〜100%）が 50% を超えた場合のみ可決されます。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
@@ -47,16 +56,32 @@ export function renderContextView(input: {
   const maxChars = liveMaxChars;
   const humanText = input.row?.human_text ?? '';
   const autoDraft = input.row?.auto_draft ?? '';
-  const isHumanLocked = humanText.trim().length > 0;
-  const isAutoActive = !isHumanLocked && autoDraft.trim().length > 0;
-  const editorValue = isHumanLocked ? humanText : autoDraft;
-  const statusBadgeHtml = isHumanLocked
-    ? '<span class="pill pill-ok ml-xs">本人編集済み（自動更新なし）</span>'
-    : isAutoActive
-      ? '<span class="pill pill-accent ml-xs">公開発言から自動生成（稼働中）</span>'
-      : input.autoTriggered
-        ? '<span class="pill pill-accent ml-xs">自動更新を待機中</span>'
-        : '<span class="pill ml-xs">未登録・棄権</span>';
+  const explicitEffective = input.row?.effective_text ?? '';
+  const editorValue = explicitEffective.trim().length > 0
+    ? explicitEffective
+    : humanText.trim().length > 0
+      ? humanText
+      : autoDraft;
+  const hasContent = editorValue.trim().length > 0;
+  const hasHuman = humanText.trim().length > 0;
+  const autoUpdateEnabled = input.row ? input.row.auto_update_enabled !== 0 : true;
+  const isAutoMerged =
+    hasContent &&
+    hasHuman &&
+    autoUpdateEnabled &&
+    autoDraft.trim().length > 0 &&
+    editorValue.trim() === autoDraft.trim() &&
+    humanText.trim() !== editorValue.trim();
+
+  const statusBadgeHtml = !hasContent
+    ? input.autoTriggered
+      ? '<span class="pill pill-accent ml-xs">公開発言から生成中</span>'
+      : '<span class="pill ml-xs">未登録・棄権</span>'
+    : !autoUpdateEnabled
+      ? '<span class="pill pill-ok ml-xs">手動固定（自動更新 OFF）</span>'
+      : hasHuman
+        ? '<span class="pill pill-ok ml-xs">本人編集＋自動更新 ON</span>'
+        : '<span class="pill pill-accent ml-xs">公開発言から自動更新 ON</span>';
 
   const evalsHtml =
     input.myEvals.length > 0
@@ -79,19 +104,16 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>コンテキスト</h1>
-        <p class="page-lead">アクティブメンバーのコンテキストから各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新は重み 0.5、手動保存は重み 1.0 として扱われ、いつでも切り替えられます。</p>
+        <p class="page-lead">アクティブメンバーのコンテキストから各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新でも手動編集でも重みは全員等しく 1人1票 です。</p>
       </div>
 
-      ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}
-      ${input.saved ? '<div class="notice ok">手動保存しました。必要になったらいつでも「自動で更新する」で自動更新優先に戻せます。</div>' : ''}
-      ${input.deleted ? '<div class="notice ok">コンテキストを空にして自動更新を停止（棄権）しました。いつでも「自動で更新する」または「手動で保存する」で再開できます。</div>' : ''}
+      ${input.autoTriggered ? '<div class="notice ok">現在の内容を土台に、最近の公開発言を反映するリクエストを送信しました。まもなく更新されます。</div>' : ''}
       ${
-        isAutoActive
-          ? '<div class="notice">現在は<strong>自動更新モード（優先）</strong>で稼働中です。公開発言に合わせて自動更新されます。今すぐ最新化したいときは「自動で更新する」、自分で書き換えたいときは内容を変えて「手動で保存する」を押してください。</div>'
-          : isHumanLocked
-            ? '<div class="notice">現在は<strong>手動保存</strong>の内容が優先されています。「自動で更新する」を押すと、いつでも公開発言からの自動更新優先へ戻せます。</div>'
-            : ''
+        input.saved
+          ? `<div class="notice ok">保存しました（自動更新: ${autoUpdateEnabled ? 'ON — あなたの内容を保ちつつ今後の公開発言も反映します' : 'OFF — 手動固定で自動更新しません'}）。</div>`
+          : ''
       }
+      ${input.deleted ? '<div class="notice ok">コンテキストを空にして自動更新を停止（棄権）しました。いつでも編集や「今すぐ公開発言を反映」で再開できます。</div>' : ''}
 
       <form method="POST" action="${base}/context" class="surface editor-card" id="citizen-context-form" data-updated-at="${Number(input.row?.updated_at_ms ?? 0)}">
         <div class="editor-top">
@@ -117,24 +139,43 @@ export function renderContextView(input: {
           <button type="button" class="prompt-chip" data-insert="【残したい自由・仕組み】\n">残したい自由・仕組み</button>
         </div>
 
+        <div class="editor-toggle">
+          <input type="hidden" name="autoUpdatePresent" value="1">
+          <label class="toggle-check">
+            <input type="checkbox" name="autoUpdate" value="1"${autoUpdateEnabled ? ' checked' : ''}>
+            <span>公開発言から自動で更新も続ける（自分で書いた内容を保ちつつ変化を反映）</span>
+          </label>
+        </div>
+
         <div class="editor-foot">
-          <button type="submit" name="action" value="auto" class="btn">自動で更新する</button>
-          <button type="submit" name="action" value="save" class="btn btn-secondary">手動で保存する</button>
+          <div class="editor-foot-main">
+            <button type="submit" name="action" value="save" class="btn">保存する</button>
+            <button type="submit" name="action" value="auto" class="btn btn-secondary">今すぐ公開発言を反映</button>
+          </div>
           <button type="submit" name="action" value="delete" class="btn btn-ghost">空にして停止（棄権）</button>
         </div>
       </form>
 
       ${
-        isHumanLocked && autoDraft
+        isAutoMerged
           ? `<details class="surface fold-card mt-md">
-              <summary>以前の自動生成テキストを参照する</summary>
+              <summary>直前の手動編集テキストを参照する</summary>
               <div class="fold-body">
-                <p class="muted">現在は本人編集版が優先されています。必要ならエディタへコピーできます。</p>
-                <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
-                <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ取り込む</button>
+                <p class="muted">現在のコンテキストは直前の手動編集に最近の公開発言を統合した内容です。必要ならエディタへ戻せます。</p>
+                <pre id="auto-draft-raw" class="md-code mt-sm">${esc(humanText)}</pre>
+                <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ戻す</button>
               </div>
             </details>`
-          : ''
+          : !autoUpdateEnabled && autoDraft && autoDraft.trim() !== editorValue.trim()
+            ? `<details class="surface fold-card mt-md">
+                <summary>以前の自動更新テキストを参照する</summary>
+                <div class="fold-body">
+                  <p class="muted">現在は自動更新オフ（手動固定）です。必要ならエディタへ取り込めます。</p>
+                  <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
+                  <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ取り込む</button>
+                </div>
+              </details>`
+            : ''
       }
 
       ${evalsHtml}

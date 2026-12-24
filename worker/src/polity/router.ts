@@ -234,14 +234,24 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (isRead && subPath === '/api/my-context') {
     if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
     const row = await env.LAWS.prepare(
-      `SELECT human_text, auto_draft, updated_at_ms FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
+      `SELECT human_text, auto_draft, effective_text, auto_update_enabled, updated_at_ms
+       FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
     )
       .bind(guildId, session.uid)
-      .first<{ human_text: string; auto_draft: string; updated_at_ms: number }>();
+      .first<{
+        human_text: string;
+        auto_draft: string;
+        effective_text: string;
+        auto_update_enabled: number;
+        updated_at_ms: number;
+      }>();
+    const effective = (row?.effective_text ?? '').trim() || (row?.human_text ?? '').trim() || (row?.auto_draft ?? '').trim();
     return jsonResponse({
       updatedAtMs: Number(row?.updated_at_ms ?? 0),
       hasHumanText: Boolean(row?.human_text && row.human_text.trim().length > 0),
       hasAutoDraft: Boolean(row?.auto_draft && row.auto_draft.trim().length > 0),
+      hasEffectiveText: effective.length > 0,
+      autoUpdateEnabled: row?.auto_update_enabled === 0 ? false : true,
     });
   }
 
@@ -455,9 +465,19 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const charterMaxChars = Math.max(200, Math.min(10_000, Number(charter?.maxCitizenContextChars ?? 2000) || 2000));
     const [ctxRow, myEvalsRes] = session
       ? await Promise.all([
-          env.LAWS.prepare(`SELECT human_text, auto_draft, max_chars, updated_at_ms FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`)
+          env.LAWS.prepare(
+            `SELECT human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms
+             FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
+          )
             .bind(guildId, session.uid)
-            .first<{ human_text: string; auto_draft: string; max_chars: number; updated_at_ms: number }>(),
+            .first<{
+              human_text: string;
+              auto_draft: string;
+              effective_text: string;
+              auto_update_enabled: number;
+              max_chars: number;
+              updated_at_ms: number;
+            }>(),
           env.LAWS.prepare(`
             SELECT e.proposal_id, e.score, e.reason, e.updated_at_ms, p.title AS proposal_title
             FROM polity_proposal_citizen_evals e

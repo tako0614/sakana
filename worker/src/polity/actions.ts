@@ -108,12 +108,19 @@ export async function handleHumanPostAction(input: {
     const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
     const form = await safeFormData(request);
     if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
-    const action = String(form.get('action') ?? 'auto');
+    const action = String(form.get('action') ?? 'save');
     const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
     const isAuto = action === 'auto';
     const isDelete = !isAuto && (action === 'delete' || text.length === 0);
+    const autoUpdateEnabled = isDelete
+      ? false
+      : isAuto
+        ? true
+        : form.has('autoUpdatePresent')
+          ? form.get('autoUpdate') === '1'
+          : form.get('autoUpdate') !== '0';
     if (isAuto && (await isAutoContextCoolingDown(env, guildId, session.uid, now))) {
-      return jsonResponse({ error: '自動更新は5分に1回までです。少し待ってから再度お試しください。' }, 429);
+      return jsonResponse({ error: '公開発言の反映は5分に1回までです。少し待ってから再度お試しください。' }, 429);
     }
     const kind = isAuto ? 'citizen_context_auto' : isDelete ? 'citizen_context_delete' : 'citizen_context_edit';
 
@@ -127,7 +134,7 @@ export async function handleHumanPostAction(input: {
         targetId: session.uid,
         source: 'web_oauth',
         timestampMs: now,
-        data: isAuto || isDelete ? {} : { text },
+        data: isDelete ? {} : isAuto ? { text } : { text, autoUpdateEnabled },
       },
       signingKey,
     );
@@ -149,22 +156,37 @@ export async function handleHumanPostAction(input: {
       ),
       isAuto
         ? env.LAWS.prepare(`
-            INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
-            VALUES (?1,?2,'','',?3,?4)
-            ON CONFLICT(guild_id, user_id) DO UPDATE SET
-              human_text='',
-              max_chars=excluded.max_chars,
-              updated_at_ms=excluded.updated_at_ms
-          `).bind(guildId, session.uid, maxChars, now)
-        : env.LAWS.prepare(`
-            INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
-            VALUES (?1,?2,?3,'',?4,?5)
+            INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
+            VALUES (?1,?2,?3,'',?3,1,?4,?5)
             ON CONFLICT(guild_id, user_id) DO UPDATE SET
               human_text=excluded.human_text,
-              auto_draft=CASE WHEN excluded.human_text='' THEN '' ELSE polity_citizen_contexts.auto_draft END,
+              effective_text=excluded.effective_text,
+              auto_update_enabled=1,
               max_chars=excluded.max_chars,
               updated_at_ms=excluded.updated_at_ms
-          `).bind(guildId, session.uid, isDelete ? '' : text, maxChars, now),
+          `).bind(guildId, session.uid, text, maxChars, now)
+        : isDelete
+          ? env.LAWS.prepare(`
+              INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
+              VALUES (?1,?2,'','','',0,?3,?4)
+              ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                human_text='',
+                auto_draft='',
+                effective_text='',
+                auto_update_enabled=0,
+                max_chars=excluded.max_chars,
+                updated_at_ms=excluded.updated_at_ms
+            `).bind(guildId, session.uid, maxChars, now)
+          : env.LAWS.prepare(`
+              INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
+              VALUES (?1,?2,?3,'',?3,?4,?5,?6)
+              ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                human_text=excluded.human_text,
+                effective_text=excluded.effective_text,
+                auto_update_enabled=excluded.auto_update_enabled,
+                max_chars=excluded.max_chars,
+                updated_at_ms=excluded.updated_at_ms
+            `).bind(guildId, session.uid, text, autoUpdateEnabled ? 1 : 0, maxChars, now),
     ]);
     return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : isDelete ? 'deleted=1' : 'saved=1'}`, 303);
   }

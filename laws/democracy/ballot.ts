@@ -38,7 +38,7 @@ export { aggregateSocialScores, approvalFromJevChoice, clampApprovalPct, rankEva
 
 export const EVAL_BATCH_SIZE = 10;
 const EVAL_MAX_CONCURRENCY = 3;
-const CACHE_SCHEMA_VERSION = 'v2-pct';
+const CACHE_SCHEMA_VERSION = 'v3-eq';
 
 function sha256Short(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -198,8 +198,8 @@ export async function runFinalProposalBallot(options: {
     const slot = contextByUser.get(userId);
     if (!slot || !slot.effectiveText) continue;
 
-    // Include version & source in cache key so schema changes or `auto_draft` -> `human` upgrades invalidate cleanly.
-    const contextHash = sha256Short(`${CACHE_SCHEMA_VERSION}|${slot.source}|${slot.effectiveText}`);
+    // Include version in cache key so schema changes invalidate cleanly; weight is equal (1.0) across sources.
+    const contextHash = sha256Short(`${CACHE_SCHEMA_VERSION}|${slot.effectiveText}`);
     const cached = storage.polityDb
       .prepare(`SELECT score, reason FROM citizen_eval_cache WHERE guild_id = ? AND proposal_key = ? AND user_id = ? AND context_hash = ?`)
       .get(guildId, proposalKey, userId, contextHash) as { score?: number; reason?: string } | undefined;

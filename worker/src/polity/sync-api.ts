@@ -230,19 +230,31 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/context') {
     const body = (await request.json()) as Record<string, unknown>;
+    const humanText = String(body.humanText ?? '');
+    const autoDraft = String(body.autoDraft ?? '');
+    const effectiveText =
+      typeof body.effectiveText === 'string'
+        ? body.effectiveText
+        : humanText.trim().length > 0
+          ? humanText
+          : autoDraft;
+    const autoUpdateEnabled = body.autoUpdateEnabled === false || body.autoUpdateEnabled === 0 ? 0 : 1;
     await env.LAWS.prepare(`
-      INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
-      VALUES (?1,?2,?3,?4,?5,?6)
+      INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
+      VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
       ON CONFLICT(guild_id, user_id) DO UPDATE SET
         human_text=excluded.human_text, auto_draft=excluded.auto_draft,
+        effective_text=excluded.effective_text, auto_update_enabled=excluded.auto_update_enabled,
         max_chars=excluded.max_chars, updated_at_ms=excluded.updated_at_ms
       WHERE excluded.updated_at_ms >= polity_citizen_contexts.updated_at_ms
     `)
       .bind(
         String(body.guildId),
         String(body.userId),
-        String(body.humanText ?? ''),
-        String(body.autoDraft ?? ''),
+        humanText,
+        autoDraft,
+        effectiveText,
+        autoUpdateEnabled,
         Number(body.maxChars ?? 2000),
         Number(body.updatedAtMs ?? Date.now()),
       )

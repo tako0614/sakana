@@ -100,6 +100,7 @@ export class PolityStorage {
         human_updated_at_ms INTEGER,
         auto_updated_at_ms INTEGER,
         deleted_at_ms INTEGER,
+        auto_update_enabled INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (guild_id, user_id)
       );
 
@@ -266,6 +267,12 @@ export class PolityStorage {
     }
     if (!execCols.has('veto_tally_json')) {
       this.polityDb.exec(`ALTER TABLE executive_runs ADD COLUMN veto_tally_json TEXT NOT NULL DEFAULT '{"approve":0,"reject":0}'`);
+    }
+    const ctxCols = new Set(
+      (this.polityDb.prepare(`PRAGMA table_info(citizen_contexts)`).all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!ctxCols.has('auto_update_enabled')) {
+      this.polityDb.exec(`ALTER TABLE citizen_contexts ADD COLUMN auto_update_enabled INTEGER NOT NULL DEFAULT 1`);
     }
   }
 

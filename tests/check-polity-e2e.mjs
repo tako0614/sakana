@@ -205,9 +205,19 @@ async function runE2E() {
     assert.equal(draftOnlySlot.effectiveText, '自動抽出ドラフト');
     assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-a' && s.source === 'auto_draft'), true);
     contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。過剰な制限は反対。');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').autoUpdateEnabled, true);
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /新規参加者に優しい/);
+    // Hybrid default allows merged auto-update while preserving humanText snapshot:
+    contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。最近は技術雑談にも関心。');
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /最近は技術雑談にも関心/);
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').humanText, /新規参加者に優しい/);
+    // Explicit manual lock (`autoUpdateEnabled: false`) blocks automatic updates completely:
+    contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。手動固定。', { autoUpdateEnabled: false });
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '上書き試行');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /新規参加者に優しい/);
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').autoUpdateEnabled, false);
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /手動固定/);
 
     contextApi.setHumanContext(GUILD_ID, 'user-del', 'いったん書く');
     contextApi.deleteHumanContext(GUILD_ID, 'user-del');

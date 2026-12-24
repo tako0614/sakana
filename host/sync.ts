@@ -398,10 +398,10 @@ export async function syncWebPortalMetadata(options: {
         if (auditAllOk) storage.setLawKv('host', `audit_sync_hash:${options.guildId}`, latestAuditHash, now);
       }
 
-      const lastCtxSyncMs = storage.getLawKv<number>('host', `ctx_sync_watermark:${options.guildId}`) ?? 0;
+      const lastCtxSyncMs = storage.getLawKv<number>('host', `ctx_sync_watermark_v2:${options.guildId}`) ?? 0;
       const ctxRows = storage.polityDb
         .prepare(
-          `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms
+          `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms, auto_update_enabled
            FROM citizen_contexts
            WHERE guild_id = ?
              AND MAX(COALESCE(human_updated_at_ms, 0), COALESCE(auto_updated_at_ms, 0), COALESCE(deleted_at_ms, 0)) >= ?
@@ -413,14 +413,27 @@ export async function syncWebPortalMetadata(options: {
       let maxCtxTs = lastCtxSyncMs;
       for (const c of ctxRows) {
         const isDeleted = c.deleted_at_ms != null;
+        const autoUpdateEnabled = isDeleted ? false : Number(c.auto_update_enabled ?? 1) !== 0;
+        const humanText = isDeleted ? '' : String(c.human_text ?? '');
+        const autoDraft = isDeleted ? '' : String(c.auto_draft ?? '');
+        const hTs = Number(c.human_updated_at_ms ?? 0);
+        const aTs = Number(c.auto_updated_at_ms ?? 0);
+        let effectiveText = '';
+        if (!isDeleted) {
+          if (!autoUpdateEnabled) effectiveText = humanText.trim() ? humanText : autoDraft;
+          else if (humanText.trim() && autoDraft.trim()) effectiveText = aTs > hTs ? autoDraft : humanText;
+          else effectiveText = humanText.trim() ? humanText : autoDraft;
+        }
         const rowUpdatedMs =
-          Math.max(Number(c.human_updated_at_ms ?? 0), Number(c.auto_updated_at_ms ?? 0), Number(c.deleted_at_ms ?? 0)) || now;
+          Math.max(hTs, aTs, Number(c.deleted_at_ms ?? 0)) || now;
         const res = await options.cloudflare
           .pushJson('/api/polity/context', {
             guildId: options.guildId,
             userId: String(c.user_id),
-            humanText: isDeleted ? '' : String(c.human_text ?? ''),
-            autoDraft: isDeleted ? '' : String(c.auto_draft ?? ''),
+            humanText,
+            autoDraft,
+            effectiveText,
+            autoUpdateEnabled,
             maxChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
             updatedAtMs: rowUpdatedMs,
           })
@@ -429,7 +442,7 @@ export async function syncWebPortalMetadata(options: {
         else ctxAllOk = false;
       }
       if (ctxAllOk && ctxRows.length > 0) {
-        storage.setLawKv('host', `ctx_sync_watermark:${options.guildId}`, maxCtxTs + 1, now);
+        storage.setLawKv('host', `ctx_sync_watermark_v2:${options.guildId}`, maxCtxTs + 1, now);
       }
 
       if (typeof storage.pruneOldProcessedWebActions === 'function') {

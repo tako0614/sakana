@@ -266,6 +266,27 @@ export const PAGES_CSS = `
 }
 .prompt-chip:hover { border-color: var(--border-strong); background: var(--subtle); }
 
+.editor-toggle {
+  padding: 12px 24px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--paper);
+}
+.toggle-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+.toggle-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .editor-foot {
   padding: 14px 24px;
   border-top: 1px solid var(--border);
@@ -274,6 +295,12 @@ export const PAGES_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+.editor-foot-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
