@@ -35,6 +35,7 @@ import { createArchiveLaw } from '../laws/society/archive/index.ts';
 import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
 import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
+import { buildRuleGuidePayload, syncRulesChannelGuide } from '../laws/governance/rule-guide.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
 import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
 import { isProposalActive } from '../worker/src/polity/views.ts';
@@ -2409,37 +2410,95 @@ async function main() {
       const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
       assert.ok(lastField && /コンテキスト編集/.test(lastField.name), '/rules embed must end with context editing guidance');
 
-      // 20f. Web human-readable server rules page (`/` and `/rules`) synced from live rules + context CTA at the bottom + zero "自分の枠"
-      await pushApi('/api/polity/meta', {
-        guildId: GUILD_ID,
-        key: 'rules',
-        value: {
-          activeVersion: 'v2.1.0',
-          bannedWords: ['test-banned-word'],
-          floodExemptChannelIds: [],
-          thresholds: { shortBurstCount: 8, shortBurstWindowSec: 10, duplicateCount: 4, duplicateWindowSec: 30, massMentionCount: 2, provisionalTimeoutMin: 5 },
-          governanceCycleHours: 6,
-          maxContextChars: 2000,
-          activeCitizenCount: 25,
-        },
-        updatedAtMs: Date.now(),
-      });
-      const rulesPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
-      assert.equal(rulesPageRes.status, 200);
-      const rulesHtml = await rulesPageRes.text();
-      assert.ok(rulesHtml.includes('サーバールール'), 'Root page must render human-readable server rules');
-      assert.ok(rulesHtml.includes('test-banned-word'), 'Server rules page must render live banned words from synced rules meta');
-      assert.ok(rulesHtml.includes('/context'), 'Server rules page must guide users to the context editor');
-      assert.ok(rulesHtml.includes('コンテキストを編集'), 'Server rules page must include clear context editing CTA');
-      assert.equal(rulesHtml.includes('自分の枠'), false, 'Web UI must no longer use the awkward "自分の枠" label');
-      const rulesAliasRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/rules`), env);
-      assert.equal(rulesAliasRes.status, 200);
-      const codeTabRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code`), env);
-      assert.equal(codeTabRes.status, 200);
+      // 20f. Clean 3-tab Web UI (`コード` / `改正` / `コンテキスト`) with zero "自分の枠"
+      const rootWebRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
+      assert.equal(rootWebRes.status, 200);
+      const rootWebHtml = await rootWebRes.text();
+      assert.equal(rootWebHtml.includes('自分の枠'), false, 'Web UI must not use "自分の枠"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">コンテキスト</a>`), '3-tab nav must label the context tab "コンテキスト"');
       const ctxPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/context`), env);
       const ctxHtml = await ctxPageRes.text();
       assert.equal(ctxHtml.includes('自分の枠'), false, '/context page must not contain "自分の枠"');
-      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context, /rules & live Web rules page verified');
+
+      // 20g. Persistent `#ルール` channel guide: first sync sends once with Context CTA + buttons, second skips, drift edits in place!
+      const prevRulesCh = process.env.POLITY_RULES_CHANNEL_ID;
+      process.env.POLITY_RULES_CHANNEL_ID = 'ch-rules-guide-20';
+      try {
+        const guideSent = [];
+        const guideEdits = [];
+        let storedMsg = null;
+        const fakeRulesChannel = {
+          id: 'ch-rules-guide-20',
+          guildId: GUILD_ID,
+          isTextBased: () => true,
+          send: async (payload) => {
+            guideSent.push(payload);
+            storedMsg = {
+              id: 'msg-rule-guide-1',
+              author: { id: 'bot-self-20' },
+              webhookId: null,
+              content: payload.content,
+              edit: async (next) => {
+                guideEdits.push(next);
+                storedMsg.content = next.content;
+              },
+            };
+            return storedMsg;
+          },
+          messages: {
+            fetch: async (arg) => {
+              if (typeof arg === 'string') return storedMsg && storedMsg.id === arg ? storedMsg : null;
+              return storedMsg ? new Map([[storedMsg.id, storedMsg]]) : new Map();
+            },
+          },
+        };
+        const guideCtx = {
+          domain: 'governance',
+          capabilities: new Set(['discord.read', 'discord.send', 'db.polity.read', 'db.polity.write']),
+          services: { get: () => undefined, listDomains: () => [] },
+          host: {
+            repoDir,
+            activeCommit: genesisCommit,
+            canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }),
+            storage,
+            discord: {
+              client: {
+                user: { id: 'bot-self-20' },
+                channels: { fetch: async (id) => (id === 'ch-rules-guide-20' ? fakeRulesChannel : null) },
+              },
+            },
+            cloudflare: null,
+            watchdog: null,
+          },
+          now: () => 500_000,
+          log: () => {},
+        };
+        const r1 = await syncRulesChannelGuide(guideCtx, storage, GUILD_ID);
+        assert.equal(r1.status, 'created');
+        assert.equal(guideSent.length, 1);
+        assert.deepEqual(guideSent[0].allowedMentions, { parse: [] });
+        assert.ok(guideSent[0].content.includes('## かんたんルール'));
+        assert.ok(guideSent[0].content.includes('/context'), 'Rules channel guide must end with context editor CTA');
+        assert.equal(guideSent[0].components.length, 1, 'Rules channel guide must include link buttons');
+        assert.equal(guideSent[0].content.includes('自分の枠'), false);
+        assert.ok(buildRuleGuidePayload(GUILD_ID).content.length <= 1980);
+
+        const r2 = await syncRulesChannelGuide(guideCtx, storage, GUILD_ID);
+        assert.equal(r2.status, 'unchanged', 'Second sync with unchanged rules must not double-post or edit');
+        assert.equal(guideSent.length, 1);
+        assert.equal(guideEdits.length, 0);
+
+        // Simulate outdated message content on Discord -> edits in place without posting a duplicate!
+        storedMsg.content = '## かんたんルール\n古いルール本文';
+        const r3 = await syncRulesChannelGuide(guideCtx, storage, GUILD_ID);
+        assert.equal(r3.status, 'edited');
+        assert.equal(guideSent.length, 1);
+        assert.equal(guideEdits.length, 1);
+      } finally {
+        if (prevRulesCh === undefined) delete process.env.POLITY_RULES_CHANNEL_ID;
+        else process.env.POLITY_RULES_CHANNEL_ID = prevRulesCh;
+      }
+      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context, /rules, 3-tab Web UI & #ルール channel sync verified');
     }
 
     d1.db.close();

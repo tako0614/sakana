@@ -19,6 +19,7 @@ import {
   readPendingAmendmentPlans,
   runPeriodicGovernanceCycle,
 } from './cycle.js';
+import { SERVER_RULE_GUIDE_ITEMS, syncRulesChannelGuide } from './rule-guide.js';
 import { recordCycleObserverVetoVote, rowToCycleRun } from './veto.js';
 
 const rulesCommand = new SlashCommandBuilder()
@@ -92,6 +93,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           writeLastCycleMs(guildId, now);
         }
       }
+      void syncRulesChannelGuide(ctxRef, getStorage(), guildId).catch(() => {});
       return rec;
     },
 
@@ -198,6 +200,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             .all(interaction.guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as Array<{ proposal_id: string; title: string; status: string }>;
           const activeCitizenCount = democracy ? democracy.listActiveContexts(interaction.guildId, 2000).length : 0;
 
+          const guideLines = SERVER_RULE_GUIDE_ITEMS.map((item) => `- **${item.title}**: ${item.lines[0] ?? ''}`);
           const policeLines = [
             `- 禁止ワード: ${BANNED_WORDS.length > 0 ? BANNED_WORDS.map((w) => `\`${w}\``).join(' / ') : '現在なし'}`,
             `- 短時間連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.shortBurstCount} 件以上`,
@@ -226,7 +229,8 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             .setTitle('📜 サーバールール')
             .setDescription('現在このサーバーで有効なルールです。稼働中のコードと連動し、改正されると自動で更新されます。')
             .addFields(
-              { name: '🛡️ 禁止事項・自動検知ルール', value: policeLines.join('\n') },
+              ...(guideLines.length > 0 ? [{ name: '📌 かんたんルール', value: guideLines.join('\n').slice(0, 1024) }] : []),
+              { name: '🛡️ 自動検知ルール（リアルタイム警察）', value: policeLines.join('\n') },
               { name: '📣 通報と異議申し立て', value: supportLines.join('\n') },
               { name: `⚖️ 進行中の改正案 (${openProps.length}件)`, value: proposalLines.join('\n') },
               { name: '✏️ ルールへの要望・コンテキスト編集', value: contextGuideLines.join('\n') },
@@ -236,8 +240,8 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           const components = rulesUrl
             ? [
                 new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('かんたんルールを見る').setURL(rulesUrl),
                   new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コンテキストを編集').setURL(`${rulesUrl}/context`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コードを見る').setURL(rulesUrl),
                   new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正案を見る').setURL(`${rulesUrl}/changes`),
                 ),
               ]
@@ -334,6 +338,17 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         const readyIds = Array.isArray(event.guildIds) ? event.guildIds.map(String).filter(Boolean) : [];
         if (readyIds[0]) readyGuildId = readyIds[0];
         const guildId = primaryGuildId();
+        if (guildId) {
+          void syncRulesChannelGuide(ctx, getStorage(), guildId)
+            .then((res) => {
+              if (res.status === 'created' || res.status === 'edited') {
+                ctx.log('info', `Synced #ルール guide (${res.status})`, { guildId, messageId: res.messageId });
+              }
+            })
+            .catch((err) => {
+              ctx.log('warn', 'Post-boot rules channel guide sync failed', { error: String(err) });
+            });
+        }
         if (guildId && api.listPendingAmendments(guildId).length > 0 && !isGovernanceLoopBusy()) {
           const t = setTimeout(() => {
             if (!isGovernanceLoopBusy()) {

@@ -1,4 +1,3 @@
-import type { ConstitutionalArticle } from '../../../../constitution/charter.ts';
 import { isProposalActive } from '../../../../constitution/proposal-state.ts';
 import { esc } from '../security.ts';
 
@@ -13,7 +12,6 @@ export interface CharterMeta {
   readonly activeVersion?: string;
   readonly publicRepoUrl?: string;
   readonly activeCommit?: string;
-  readonly articles?: readonly ConstitutionalArticle[];
   readonly canonicalLawModel?: { readonly provider: string; readonly model: string };
   readonly maxCitizenContextChars?: number;
   readonly ordinaryPostVetoWindowMs?: number;
@@ -21,25 +19,6 @@ export interface CharterMeta {
   readonly constitutionalApprovalWindowMs?: number;
   readonly constitutionalProtectedPaths?: readonly string[];
   readonly forbiddenPatchPrefixes?: readonly string[];
-}
-
-export interface RulesMeta {
-  readonly activeCommit?: string;
-  readonly activeVersion?: string;
-  readonly bannedWords?: readonly string[];
-  readonly floodExemptChannelIds?: readonly string[];
-  readonly thresholds?: {
-    readonly shortBurstCount: number;
-    readonly shortBurstWindowSec: number;
-    readonly duplicateCount: number;
-    readonly duplicateWindowSec: number;
-    readonly massMentionCount: number;
-    readonly provisionalTimeoutMin: number;
-  };
-  readonly reportRoleId?: string | null;
-  readonly governanceCycleHours?: number;
-  readonly maxContextChars?: number;
-  readonly activeCitizenCount?: number;
 }
 
 export interface LawModuleMeta {
@@ -317,11 +296,10 @@ export function renderUnifiedTreeHtml(
 
   return `
     <div class="tree-section">
-      <a class="tree-root-link" href="${base}"><span>かんたんルール</span><span class="faint">rules</span></a>
       ${hasCharter ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'constitution/charter.ts' ? ' active' : ''}" href="${base}/blob/constitution/charter.ts"><span>現行憲法</span><span class="faint">charter</span></a>` : ''}
-      ${hasPoliceRules ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'laws/police/rules.ts' ? ' active' : ''}" href="${base}/blob/laws/police/rules.ts"><span>警察・禁止条件</span><span class="faint">police</span></a>` : ''}
+      ${hasPoliceRules ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'laws/police/rules.ts' ? ' active' : ''}" href="${base}/blob/laws/police/rules.ts"><span>警察・禁止条件</span><span class="faint">rules</span></a>` : ''}
       <a class="tree-root-link" href="${base}/changes"><span>改正案・投票</span></a>
-      <a class="tree-root-link" href="${base}/context"><span>コンテキスト編集</span></a>
+      <a class="tree-root-link" href="${base}/context"><span>コンテキスト</span></a>
     </div>
 
     <div class="tree-section">

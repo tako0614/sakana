@@ -1,7 +1,7 @@
 import type { Session } from './auth.ts';
 import { esc } from './security.ts';
 
-export type ActiveTab = 'rules' | 'code' | 'changes' | 'context';
+export type ActiveTab = 'code' | 'changes' | 'context';
 
 export interface KernelMeta {
   readonly activeCommit: string;
@@ -27,8 +27,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   const activeCount = opts.activeProposalCount ?? 0;
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
-    { id: 'rules', label: 'ルール', href: `${base}` },
-    { id: 'code', label: 'コード', href: `${base}/code` },
+    { id: 'code', label: 'コード', href: `${base}` },
     { id: 'changes', label: '改正', href: `${base}/changes`, count: activeCount },
     { id: 'context', label: 'コンテキスト', href: `${base}/context` },
   ];

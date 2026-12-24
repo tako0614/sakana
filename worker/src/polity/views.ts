@@ -15,10 +15,8 @@ export {
   type ExecutiveRunRow,
   type LawModuleMeta,
   type ProposalRow,
-  type RulesMeta,
   type WorkspaceTreeData,
 } from './views/shared.ts';
-export { renderRulesView } from './views/rules.ts';
 export { renderAuditWorkspaceView, renderChronicleWorkspaceView, renderCodeBlobView, renderRecordsWorkspaceView } from './views/workspace.ts';
 export { renderChangesView, renderProposalDetailView } from './views/changes.ts';
 export { renderContextView } from './views/context.ts';
