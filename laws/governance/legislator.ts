@@ -12,7 +12,8 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan } from './api.js';
 
-const MAX_LEGISLATOR_TURNS = 30;
+// High runaway-loop fuse only (physical daily AI budget is the real economic brake)
+const MAX_LEGISLATOR_TURNS = 200;
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   {
@@ -394,7 +395,7 @@ export async function draftPatchInSandbox(
           toolOut = { ok: false, error: toolErr instanceof Error ? toolErr.message : String(toolErr) };
         }
         const turnNotice =
-          !submittedMeta && !aborted && remainingTurns <= 4
+          !submittedMeta && !aborted && remainingTurns <= 10
             ? { _turnBudgetWarning: `残り ${remainingTurns} ターンです。編集と run_verify を完了して submit_proposal（または困難なら abort_proposal）を呼んでください。` }
             : null;
         const payload = turnNotice && toolOut && typeof toolOut === 'object' ? { ...(toolOut as Record<string, unknown>), ...turnNotice } : toolOut;

@@ -171,7 +171,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       dependsOn: ['democracy', 'police', 'society/archive'],
       schedules: [
         { id: 'proposal-windows', intervalMs: 60_000, timeoutMs: 60_000 },
-        { id: 'periodic-cycle', intervalMs: 60_000, timeoutMs: 900_000 },
+        { id: 'periodic-cycle', intervalMs: 60_000, timeoutMs: 3_600_000 },
       ],
       eventTimeoutMs: 90_000,
     },

@@ -21,7 +21,8 @@ import { computeEscalatedTimeout, POLICE_THRESHOLDS } from './rules.js';
  * - Optionally handles quiet, strictly reversible public channel/community-role hygiene when clearly needed.
  */
 
-const MAX_PATROL_TURNS = 6;
+// High runaway-loop fuse only (physical daily AI budget is the real economic brake)
+const MAX_PATROL_TURNS = 40;
 const MAX_PATROL_CASES = 3;
 const MAX_PATROL_CHANNEL_OPS = 1;
 const MAX_PATROL_ROLE_OPS = 2;
