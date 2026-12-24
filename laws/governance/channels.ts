@@ -12,6 +12,7 @@ import { POLITY_CONFIG } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import type { PublicDeliberationRecord } from './api.js';
 
 /**
  * Public Governance Discord Channels (`laws/governance/channels.ts`):
@@ -569,4 +570,217 @@ export async function syncProposalPublicChannels(
   }
 
   return { parliamentThreadUrl, courtThreadUrl };
+}
+
+const MAX_STORED_DELIBERATIONS = 40;
+
+export function listPublicDeliberations(storage: PolityStorage, guildId: string): PublicDeliberationRecord[] {
+  const raw = storage.getLawKv<unknown>('governance', `public_deliberations:${guildId}`);
+  return Array.isArray(raw) ? (raw as PublicDeliberationRecord[]) : [];
+}
+
+function savePublicDeliberations(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId: string,
+  records: readonly PublicDeliberationRecord[],
+): void {
+  storage.setLawKv('governance', `public_deliberations:${guildId}`, records.slice(-MAX_STORED_DELIBERATIONS), ctx.now());
+}
+
+export async function openPublicDeliberationThread(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  input: {
+    readonly guildId: string;
+    readonly title: string;
+    readonly topicSummary: string;
+    readonly questions: readonly string[];
+    readonly targetPaths: readonly string[];
+    readonly durationHours?: number;
+  },
+): Promise<PublicDeliberationRecord | null> {
+  const forum = await fetchForumChannel(ctx, parliamentChannelIdFor());
+  if (!forum) return null;
+
+  const now = ctx.now();
+  const hours = Math.max(6, Math.min(72, Math.round(input.durationHours ?? 24)));
+  const closesAtMs = now + hours * 60 * 60_000;
+  const deliberationId = `delib-${now}-${hashText(`${input.title}:${now}`).slice(0, 6)}`;
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  const origin = POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '');
+  const contextUrl = portal?.contextUrl?.(input.guildId) ?? `${origin}/${encodeURIComponent(input.guildId)}/context`;
+  const parliamentUrl = `${origin}/${encodeURIComponent(input.guildId)}/parliament`;
+
+  const tagIds = resolveForumTagIds(forum, ['議論中', '議題']);
+  const qLines = input.questions.slice(0, 5).map((q, idx) => `${idx + 1}. ${q.slice(0, 200)}`);
+  const filesLine =
+    input.targetPaths.length > 0
+      ? `関連コード領域: ${input.targetPaths.slice(0, 6).map((p) => `\`${p}\``).join(', ')}`
+      : '';
+  const content = [
+    `**[公開議論・意見募集] ${input.title}**`,
+    `議論目安期限: ${formatJstShort(closesAtMs)}（約 ${hours} 時間）`,
+    `\n**論点・背景:**\n${input.topicSummary.slice(0, 700)}`,
+    qLines.length > 0 ? `\n**市民の皆さんに聞きたい点:**\n${qLines.join('\n')}` : '',
+    filesLine,
+    `\nこのスレッドの議論内容は次回の国会審議で読み込み、改正案の起草または見送りに反映します。最終採決は全アクティブ市民のコンテキスト民主主義（1人1票・賛成率 > 50%）と Observer 確認で行われます。`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 1980);
+
+  const components = [
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('自分のコンテキストを編集').setURL(contextUrl),
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 国会を見る').setURL(parliamentUrl),
+    ),
+  ];
+
+  try {
+    const created = await forum.threads.create({
+      name: `【議論】${input.title}`.slice(0, 96),
+      ...(tagIds.length > 0 ? { appliedTags: tagIds } : {}),
+      message: {
+        content,
+        components,
+        allowedMentions: { parse: [] },
+      },
+    });
+    const starter = await created.fetchStarterMessage().catch(() => null);
+    const rec: PublicDeliberationRecord = {
+      deliberationId,
+      guildId: input.guildId,
+      threadId: created.id,
+      starterMessageId: starter?.id ?? null,
+      title: input.title.slice(0, 120),
+      topicSummary: input.topicSummary.slice(0, 700),
+      questions: input.questions.slice(0, 5),
+      targetPaths: input.targetPaths.slice(0, 8),
+      status: 'open',
+      openedAtMs: now,
+      closesAtMs,
+      linkedProposalId: null,
+      closingSummary: null,
+    };
+    const existing = listPublicDeliberations(storage, input.guildId);
+    savePublicDeliberations(ctx, storage, input.guildId, [...existing, rec]);
+    return rec;
+  } catch (err) {
+    ctx.log('warn', 'Failed to open #議会 public deliberation thread', { title: input.title, error: String(err) });
+    return null;
+  }
+}
+
+export async function readPublicDeliberationMessages(
+  ctx: LawExecutionContext,
+  threadId: string,
+  limit = 40,
+): Promise<{
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly threadName?: string;
+  readonly messages: readonly { readonly authorId: string; readonly content: string; readonly createdAtMs: number }[];
+}> {
+  const client = (ctx.host.discord as { client?: Client } | null)?.client;
+  const parliamentChId = parliamentChannelIdFor();
+  if (!client?.isReady?.() || !parliamentChId) {
+    return { ok: false, error: 'Discord または #議会 チャンネルが未接続です。', messages: [] };
+  }
+  const ch = await client.channels?.fetch?.(threadId).catch(() => null);
+  if (!ch || !ch.isThread() || ch.parentId !== parliamentChId) {
+    return { ok: false, error: '#議会 フォーラム配下の公開スレッド以外は閲覧できません。', messages: [] };
+  }
+  const capped = Math.max(1, Math.min(60, limit));
+  const fetched = await ch.messages.fetch({ limit: capped }).catch(() => null);
+  if (!fetched) return { ok: true, threadName: ch.name, messages: [] };
+  const humanMsgs = [...fetched.values()]
+    .filter((m) => !m.author?.bot && String(m.content ?? '').trim().length > 0)
+    .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
+    .map((m) => ({
+      authorId: m.author.id,
+      content: String(m.content ?? '').trim().slice(0, 400),
+      createdAtMs: m.createdTimestamp,
+    }));
+  return { ok: true, threadName: ch.name, messages: humanMsgs };
+}
+
+export async function closePublicDeliberationThread(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId: string,
+  deliberationId: string,
+  outcome: 'drafting' | 'closed',
+  closingSummary: string,
+): Promise<PublicDeliberationRecord | null> {
+  const list = listPublicDeliberations(storage, guildId);
+  const idx = list.findIndex((d) => d.deliberationId === deliberationId);
+  if (idx < 0) return null;
+  const current = list[idx]!;
+  const updated: PublicDeliberationRecord = {
+    ...current,
+    status: outcome,
+    closingSummary: closingSummary.slice(0, 600),
+  };
+  const nextList = [...list];
+  nextList[idx] = updated;
+  savePublicDeliberations(ctx, storage, guildId, nextList);
+
+  const client = (ctx.host.discord as { client?: Client } | null)?.client;
+  if (client?.isReady?.() && current.threadId) {
+    const thread = (await client.channels?.fetch?.(current.threadId).catch(() => null)) as ThreadChannel | null;
+    if (thread && thread.isThread()) {
+      if (outcome === 'closed') {
+        const forum = await fetchForumChannel(ctx, parliamentChannelIdFor());
+        if (forum && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {
+          const tagIds = resolveForumTagIds(forum, ['不成立']);
+          if (tagIds.length > 0) await thread.setAppliedTags(tagIds).catch(() => {});
+        }
+        await thread
+          .send({
+            content: `**【議論終了・見送り】**\n${closingSummary.slice(0, 800)}`,
+            allowedMentions: { parse: [] },
+          })
+          .catch(() => {});
+      }
+    }
+  }
+  return updated;
+}
+
+/**
+ * Links an existing `#議会` pre-draft deliberation thread to its drafted proposal so
+ * `syncProposalPublicChannels` seamlessly evolves the same thread from `議論中` -> `投票中`
+ * with live Observer voting buttons!
+ */
+export function bindDeliberationThreadToProposal(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId: string,
+  deliberationId: string,
+  proposalId: string,
+): boolean {
+  const list = listPublicDeliberations(storage, guildId);
+  const idx = list.findIndex((d) => d.deliberationId === deliberationId);
+  if (idx < 0) return false;
+  const current = list[idx]!;
+  const nextList = [...list];
+  nextList[idx] = { ...current, status: 'drafting', linkedProposalId: proposalId };
+  savePublicDeliberations(ctx, storage, guildId, nextList);
+
+  if (current.threadId) {
+    storage.setLawKv(
+      'governance',
+      `parliament_thread:${proposalId}`,
+      {
+        threadId: current.threadId,
+        starterMessageId: current.starterMessageId ?? null,
+        lastHash: '',
+        lastStatus: 'deliberating',
+      },
+      ctx.now(),
+    );
+    return true;
+  }
+  return false;
 }

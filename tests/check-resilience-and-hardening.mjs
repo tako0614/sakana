@@ -37,7 +37,7 @@ import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
 import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
 import { postGovernanceChannelNotice } from '../laws/governance/brake.ts';
-import { buildProposalVoteComponents, syncProposalPublicChannels } from '../laws/governance/channels.ts';
+import { bindDeliberationThreadToProposal, buildProposalVoteComponents, syncProposalPublicChannels } from '../laws/governance/channels.ts';
 import { findCourtThreadCase, syncPoliceCaseCourtThread } from '../laws/police/court-channel.ts';
 import { buildRuleGuidePayload, syncRulesChannelGuide } from '../laws/governance/rule-guide.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
@@ -3052,18 +3052,27 @@ async function main() {
               msgMap.set(starterId, starter);
               const th = {
                 id: tid,
+                parentId: id,
+                name: opts.name,
                 appliedTags: opts.appliedTags ?? [],
                 isThread: () => true,
                 setAppliedTags: async (t) => {
                   th.appliedTags = t;
                 },
                 fetchStarterMessage: async () => starter,
-                messages: { fetch: async (mid) => msgMap.get(mid) ?? null },
+                messages: {
+                  fetch: async (arg) => {
+                    if (typeof arg === 'string') return msgMap.get(arg) ?? null;
+                    const arr = sentByCh.get(tid) ?? [];
+                    return new Map(arr.map((m, idx) => [m.id ?? `${tid}-m-${idx}`, m]));
+                  },
+                },
                 send: async (p) => {
                   const arr = sentByCh.get(tid) ?? [];
-                  arr.push(p);
+                  const m = { id: `${tid}-m-${arr.length + 1}`, author: { id: 'bot-22', bot: true }, createdTimestamp: 1_760_000_000_100 + arr.length, ...p };
+                  arr.push(m);
                   sentByCh.set(tid, arr);
-                  return { id: `${tid}-m-${arr.length}` };
+                  return m;
                 },
               };
               threadMap.set(tid, th);
@@ -3193,6 +3202,67 @@ async function main() {
           { appealed: true },
         );
         assert.deepEqual(caseTh.thread.appliedTags, ['ch-court-22-tag-2'], 'Acquitted appeal must switch #裁判所 tag to 責任なし');
+
+        // 22d. Pre-draft public deliberation in `#議会` (`open_public_deliberation` -> citizen reply -> `read_deliberation_thread` -> `queue_amendment(deliberationId)` -> upgrades SAME thread to `投票中`!)
+        const delibActions = [];
+        const delibPlans = [];
+        const delibPlanner = createPlannerToolExecutor({
+          ctx: pubChCtx,
+          storage,
+          guildId: GUILD_ID,
+          guild: null,
+          reason: 'deliberation-test',
+          actions: delibActions,
+          amendmentPlans: delibPlans,
+        });
+        const openRes = JSON.parse(
+          await delibPlanner('open_public_deliberation', {
+            title: '新ルールの公開議論テスト',
+            topicSummary: '雑談と質問チャンネルの運用境界を市民と事前に議論します。',
+            questionsForCitizens: ['雑談chの自由度はどの程度が望ましいですか？'],
+            targetPaths: ['laws/police/rules.ts'],
+            durationHours: 24,
+          }),
+        );
+        assert.equal(openRes.ok, true);
+        assert.ok(openRes.deliberationId && openRes.threadId);
+        const delibTh = threadMap.get(openRes.threadId);
+        assert.deepEqual(delibTh.appliedTags, ['ch-parl-22-tag-1'], 'Opened deliberation must auto-apply 議論中 tag');
+
+        // Simulate a human citizen replying inside the #議会 deliberation thread
+        const humanReplies = sentByCh.get(openRes.threadId) ?? [];
+        humanReplies.push({ id: 'hm-1', author: { id: 'u-citizen-22', bot: false }, content: '雑談は自由にして質問chだけ整理するのが良いです', createdTimestamp: 1_760_000_050_000 });
+        sentByCh.set(openRes.threadId, humanReplies);
+
+        const readDelibOut = await delibPlanner('read_deliberation_thread', { threadId: openRes.threadId });
+        assert.equal(readDelibOut.includes('雑談は自由にして質問chだけ整理するのが良いです'), true, 'Planner must read citizen replies from #議会 deliberation thread');
+        const deniedNonParl = JSON.parse(await delibPlanner('read_deliberation_thread', { threadId: caseTh.thread.id }));
+        assert.equal(deniedNonParl.ok, false, 'read_deliberation_thread must refuse non-#議会 threads');
+
+        // Queue amendment linked to deliberationId -> binds same thread -> upgrades tag 議論中 -> 投票中 with live voting buttons!
+        const qRes = JSON.parse(
+          await delibPlanner('queue_amendment', {
+            kind: 'coordinate',
+            title: '議論反映テスト改正案',
+            problemStatement: '議論を反映した改正',
+            evidenceSummary: '市民議論より',
+            targetPaths: ['laws/police/rules.ts'],
+            deliberationId: openRes.deliberationId,
+          }),
+        );
+        assert.equal(qRes.ok, true);
+        assert.equal(qRes.linkedDeliberationId, openRes.deliberationId);
+        assert.equal(delibPlans[0].deliberationThreadId, openRes.threadId);
+        const bound = bindDeliberationThreadToProposal(pubChCtx, storage, GUILD_ID, openRes.deliberationId, 'p-22-from-delib');
+        assert.equal(bound, true);
+        const threadsBeforeSync = createdThreads.length;
+        await syncProposalPublicChannels(pubChCtx, storage, {
+          ...row22,
+          proposal_id: 'p-22-from-delib',
+          title: '議論反映テスト改正案',
+        });
+        assert.equal(createdThreads.length, threadsBeforeSync + 1, 'Must reuse existing #議会 deliberation thread (creating only the #裁判所 thread)');
+        assert.deepEqual(delibTh.appliedTags, ['ch-parl-22-tag-2'], 'Reused #議会 deliberation thread must transition from 議論中 -> 投票中!');
       } finally {
         if (prevEnv22.parl === undefined) delete process.env.POLITY_PARLIAMENT_CHANNEL_ID; else process.env.POLITY_PARLIAMENT_CHANNEL_ID = prevEnv22.parl;
         if (prevEnv22.court === undefined) delete process.env.POLITY_COURT_CHANNEL_ID; else process.env.POLITY_COURT_CHANNEL_ID = prevEnv22.court;

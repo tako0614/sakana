@@ -24,6 +24,22 @@ export interface GovernanceVetoTally {
   readonly reject: number;
 }
 
+export interface PublicDeliberationRecord {
+  readonly deliberationId: string;
+  readonly guildId: string;
+  readonly threadId: string;
+  readonly starterMessageId?: string | null;
+  readonly title: string;
+  readonly topicSummary: string;
+  readonly questions: readonly string[];
+  readonly targetPaths: readonly string[];
+  readonly status: 'open' | 'drafting' | 'closed';
+  readonly openedAtMs: number;
+  readonly closesAtMs: number;
+  readonly linkedProposalId?: string | null;
+  readonly closingSummary?: string | null;
+}
+
 export interface AmendmentPlan {
   readonly kind: 'build' | 'coordinate' | 'protect' | 'repeal';
   readonly title: string;
@@ -32,6 +48,10 @@ export interface AmendmentPlan {
   readonly targetPaths: readonly string[];
   /** Originating GovernanceCycleRecord runId so post-slot-switch resumes append to the same cycle record. */
   readonly cycleRunId?: string;
+  /** Optional `#議会` public deliberation ID that preceded this amendment (reuses the same Forum thread!). */
+  readonly deliberationId?: string;
+  /** Optional `#議会` Forum thread ID for the preceding deliberation. */
+  readonly deliberationThreadId?: string;
 }
 
 export interface ProposalRecord {

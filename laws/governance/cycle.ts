@@ -12,7 +12,7 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
-import { syncProposalPublicChannels } from './channels.js';
+import { bindDeliberationThreadToProposal, syncProposalPublicChannels } from './channels.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
 import { draftPatchInSandbox } from './legislator.js';
@@ -221,6 +221,9 @@ export async function executeAmendmentPlan(
 ): Promise<ProposalRecord | null> {
   const drafted = await draftPatchInSandbox(ctx, guildId, plan, { verifyCommand: options.verifyCommand });
   if (!drafted) return null;
+  if (plan.deliberationId) {
+    bindDeliberationThreadToProposal(ctx, storage, guildId, plan.deliberationId, drafted.proposalId);
+  }
   return finalizeVerifiedPatch(ctx, storage, {
     proposalId: drafted.proposalId,
     guildId,

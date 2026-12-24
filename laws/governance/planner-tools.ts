@@ -12,6 +12,12 @@ import type { ArchiveLawApi } from '../society/archive/api.js';
 import { publicChannels } from '../society/archive/lib/visibility.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
 import { observerRoleIdFor } from './brake.js';
+import {
+  closePublicDeliberationThread,
+  listPublicDeliberations,
+  openPublicDeliberationThread,
+  readPublicDeliberationMessages,
+} from './channels.js';
 import { listChronicleDocs } from './chronicle.js';
 
 /**
@@ -119,8 +125,50 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'open_public_deliberation',
+      description: 'いきなり法改正コードを書く前に、#議会 フォーラムへ公開議論スレッド（議論中）を立てて市民の意見を募る。賛否が割れやすい大きな制度変更・新規規制・憲法改正（Tier 3）・具体仕様の詰めに議論が有益な論点で使用する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          topicSummary: { type: 'string' },
+          questionsForCitizens: { type: 'array', items: { type: 'string' } },
+          targetPaths: { type: 'array', items: { type: 'string' } },
+          durationHours: { type: 'integer' },
+        },
+        required: ['title', 'topicSummary', 'questionsForCitizens'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_deliberation_thread',
+      description: '#議会 フォーラムの公開議論スレッドまたは進行中の改正案スレッドに投稿された市民の意見を読む。',
+      parameters: {
+        type: 'object',
+        properties: { threadId: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['threadId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'close_public_deliberation',
+      description: '公開議論の結果、今回の法改正を見送る（不要と判断した）場合に #議会 議論スレッドへ理由を明記して閉じる。法案化へ進む場合は閉じずに queue_amendment(deliberationId) を使う。',
+      parameters: {
+        type: 'object',
+        properties: { deliberationId: { type: 'string' }, closingSummary: { type: 'string' } },
+        required: ['deliberationId', 'closingSummary'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'queue_amendment',
-      description: '今回のループで実行すべきコード改正を登録する。対象は constitution/**（Tier 3 憲法）・laws/**（通常/Tier 2 警察・社会実装）・worker/src/polity/**（Tier 2 Web UI）・tests/**（host/**・秘密設定は禁止）。密接に連動する同一Tierの変更は1件にまとめ、異なるTierや独立した論点は別々に登録する（最大15件）。',
+      description: '今回のループで実行すべきコード改正を登録する。対象は constitution/**（Tier 3 憲法）・laws/**（通常/Tier 2 警察・社会実装）・worker/src/polity/**（Tier 2 Web UI）・tests/**（host/**・秘密設定は禁止）。先行する #議会 公開議論から法案化する場合は deliberationId を指定すると同一スレッドをそのまま投票中へ移行できる（最大15件）。',
       parameters: {
         type: 'object',
         properties: {
@@ -129,6 +177,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
           problemStatement: { type: 'string' },
           evidenceSummary: { type: 'string' },
           targetPaths: { type: 'array', items: { type: 'string' } },
+          deliberationId: { type: 'string' },
         },
         required: ['kind', 'title', 'problemStatement', 'evidenceSummary', 'targetPaths'],
       },
@@ -281,6 +330,7 @@ export function createPlannerToolExecutor(input: {
 }): (name: string, args: Record<string, unknown>) => Promise<string> {
   const { ctx, storage, guildId, guild, reason, actions, amendmentPlans } = input;
   let sliceWillCalls = 0;
+  let deliberationsOpened = 0;
 
   return async (name: string, args: Record<string, unknown>): Promise<string> => {
     const now = ctx.now();
@@ -319,6 +369,24 @@ export function createPlannerToolExecutor(input: {
            FROM citizen_contexts WHERE guild_id = ?`,
         )
         .get(guildId) as { totalActiveOrDormantRows?: number; deletedCount?: number } | undefined;
+      const openDeliberations = listPublicDeliberations(storage, guildId)
+        .filter((d) => d.status === 'open')
+        .map((d) => ({
+          deliberationId: d.deliberationId,
+          threadId: d.threadId,
+          title: d.title,
+          topicSummary: d.topicSummary.slice(0, 180),
+          targetPaths: d.targetPaths,
+          readyToConclude: now >= d.closesAtMs,
+          closesAtIso: new Date(d.closesAtMs).toISOString(),
+        }));
+      const openProposalThreads = (recentProposals as Array<Record<string, unknown>>)
+        .filter((p) => p.status === 'voting_window' || p.status === 'enacted_post_veto')
+        .map((p) => {
+          const ref = storage.getLawKv<{ threadId?: string }>('governance', `parliament_thread:${String(p.proposal_id)}`);
+          return ref?.threadId ? { proposalId: String(p.proposal_id), title: String(p.title), status: String(p.status), threadId: ref.threadId } : null;
+        })
+        .filter(Boolean);
       return wrapUntrustedData(
         'GUILD_GOVERNANCE_STATE',
         JSON.stringify({
@@ -333,6 +401,8 @@ export function createPlannerToolExecutor(input: {
             dormantCount: Math.max(0, Number(ctxStatsRow?.totalActiveOrDormantRows ?? 0) - activeSlots.length),
             deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
           },
+          openDeliberations,
+          openProposalThreads,
           willTreeOverview: willRoot
             ? {
                 children: willRoot.children.map((c) => ({
@@ -537,6 +607,66 @@ export function createPlannerToolExecutor(input: {
       });
     }
 
+    if (name === 'open_public_deliberation') {
+      if (deliberationsOpened >= 3) {
+        return JSON.stringify({ ok: false, error: '1ループあたりの新規公開議論スレッド作成上限（3件）に達しました。' });
+      }
+      const existingOpen = listPublicDeliberations(storage, guildId).filter((d) => d.status === 'open');
+      if (existingOpen.length >= 6) {
+        return JSON.stringify({ ok: false, error: '同時進行中の公開議論が上限（6件）に達しています。既存議論の結論付けを優先してください。' });
+      }
+      const title = String(args.title ?? '').trim().slice(0, 120);
+      const topicSummary = String(args.topicSummary ?? '').trim().slice(0, 700);
+      const questions = Array.isArray(args.questionsForCitizens)
+        ? args.questionsForCitizens.map((q) => String(q ?? '').trim()).filter(Boolean).slice(0, 5)
+        : [];
+      const rawPaths = Array.isArray(args.targetPaths) ? args.targetPaths.map((p) => String(p).trim().replace(/^\/+/, '')) : [];
+      const targetPaths = rawPaths.filter((p) => isAmendableRepoPath(p));
+      if (!title || !topicSummary || questions.length === 0) {
+        return JSON.stringify({ ok: false, error: 'title, topicSummary, questionsForCitizens（1件以上）を指定してください。' });
+      }
+      if (existingOpen.some((d) => d.title.toLowerCase() === title.toLowerCase())) {
+        return JSON.stringify({ ok: false, error: '同名の公開議論スレッドが既に進行中です。' });
+      }
+      const durationHours = typeof args.durationHours === 'number' && Number.isFinite(args.durationHours) ? args.durationHours : 24;
+      const opened = await openPublicDeliberationThread(ctx, storage, {
+        guildId,
+        title,
+        topicSummary,
+        questions,
+        targetPaths,
+        durationHours,
+      });
+      if (!opened) {
+        return JSON.stringify({ ok: false, error: '#議会 フォーラムチャンネルが利用できないため公開議論を作成できませんでした。' });
+      }
+      deliberationsOpened += 1;
+      actions.push({ tool: name, target: opened.deliberationId, ok: true, detail: `#議会 へ公開議論を開設: ${opened.title}`, atMs: now });
+      return JSON.stringify({ ok: true, deliberationId: opened.deliberationId, threadId: opened.threadId, closesAtIso: new Date(opened.closesAtMs).toISOString() });
+    }
+
+    if (name === 'read_deliberation_thread') {
+      const threadId = String(args.threadId ?? '').trim();
+      if (!threadId) return JSON.stringify({ ok: false, error: 'threadId を指定してください。' });
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 40;
+      const res = await readPublicDeliberationMessages(ctx, threadId, limit);
+      if (!res.ok) return JSON.stringify({ ok: false, error: res.error ?? 'read failed' });
+      const lines = res.messages.map((m) => `[u:${m.authorId}] ${m.content}`);
+      return wrapUntrustedData('PARLIAMENT_DISCUSSION', lines.join('\n') || '（市民からの発言はまだありません）', 5500).block;
+    }
+
+    if (name === 'close_public_deliberation') {
+      const deliberationId = String(args.deliberationId ?? '').trim();
+      const closingSummary = String(args.closingSummary ?? '').trim().slice(0, 600);
+      if (!deliberationId || !closingSummary) {
+        return JSON.stringify({ ok: false, error: 'deliberationId と closingSummary を指定してください。' });
+      }
+      const closed = await closePublicDeliberationThread(ctx, storage, guildId, deliberationId, 'closed', closingSummary);
+      if (!closed) return JSON.stringify({ ok: false, error: '指定された deliberationId が見つかりません。' });
+      actions.push({ tool: name, target: deliberationId, ok: true, detail: `公開議論を終了・見送り: ${closed.title}`, atMs: now });
+      return JSON.stringify({ ok: true, deliberationId, status: closed.status });
+    }
+
     if (name === 'queue_amendment') {
       if (amendmentPlans.length >= 15) {
         return JSON.stringify({ ok: false, error: '1ループあたりの改正登録上限（15件）に達しました。関連変更を1件に束ねてください。' });
@@ -551,16 +681,24 @@ export function createPlannerToolExecutor(input: {
           error: `有効な改正対象パスを指定してください（constitution/**, laws/**, worker/src/polity/**, tests/**）${forbidden.length ? ` / 改正禁止パス: ${forbidden.join(', ')}` : ''}`,
         });
       }
+      const requestedDelibId = typeof args.deliberationId === 'string' ? args.deliberationId.trim() : '';
+      const matchedDelib = requestedDelibId
+        ? listPublicDeliberations(storage, guildId).find((d) => d.deliberationId === requestedDelibId && d.status !== 'closed')
+        : undefined;
+      if (matchedDelib) {
+        await closePublicDeliberationThread(ctx, storage, guildId, matchedDelib.deliberationId, 'drafting', `議論を踏まえて改正案「${String(args.title ?? matchedDelib.title)}」の起草へ進みます。`);
+      }
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
         problemStatement: String(args.problemStatement ?? '').slice(0, 600),
         evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
         targetPaths,
+        ...(matchedDelib ? { deliberationId: matchedDelib.deliberationId, deliberationThreadId: matchedDelib.threadId } : {}),
       };
       amendmentPlans.push(plan);
-      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}`, atMs: now });
-      return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length, acceptedPaths: plan.targetPaths, ignoredPaths: forbidden });
+      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}${matchedDelib ? ` [議論:${matchedDelib.deliberationId}]` : ''}`, atMs: now });
+      return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length, acceptedPaths: plan.targetPaths, ignoredPaths: forbidden, linkedDeliberationId: matchedDelib?.deliberationId ?? null });
     }
 
     return JSON.stringify({ error: `Unknown tool: ${name}` });
