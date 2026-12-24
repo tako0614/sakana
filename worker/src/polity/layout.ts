@@ -1,7 +1,7 @@
 import type { Session } from './auth.ts';
 import { esc } from './security.ts';
 
-export type ActiveTab = 'code' | 'changes' | 'context';
+export type ActiveTab = 'rules' | 'code' | 'changes' | 'context';
 
 export interface KernelMeta {
   readonly activeCommit: string;
@@ -27,9 +27,10 @@ export function renderPageShell(opts: PageShellOptions): string {
   const activeCount = opts.activeProposalCount ?? 0;
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
-    { id: 'code', label: 'コード', href: `${base}` },
+    { id: 'rules', label: 'ルール', href: `${base}` },
+    { id: 'code', label: 'コード', href: `${base}/code` },
     { id: 'changes', label: '改正', href: `${base}/changes`, count: activeCount },
-    { id: 'context', label: '自分の枠', href: `${base}/context` },
+    { id: 'context', label: 'コンテキスト', href: `${base}/context` },
   ];
 
   const navHtml = tabs
@@ -71,7 +72,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/assets/polity.css?v=9">
+  <link rel="stylesheet" href="/assets/polity.css?v=10">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">

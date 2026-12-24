@@ -56,11 +56,11 @@ export {
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
-  .setDescription('【民意枠】あなたの1人1枠コンテキスト C(u) を確認・自動更新・編集・削除します。')
-  .addSubcommand((sc) => sc.setName('view').setDescription('現在の自分のコンテキスト枠を確認します'))
-  .addSubcommand((sc) => sc.setName('auto').setDescription('自動更新を優先にし、公開発言から自分の枠を今すぐ最新化します'))
-  .addSubcommand((sc) => sc.setName('edit').setDescription('自分のコンテキスト枠を手動で編集します'))
-  .addSubcommand((sc) => sc.setName('delete').setDescription('自分のコンテキスト枠を空（棄権・自動更新停止）にします'));
+  .setDescription('あなたのコンテキスト（意見・方針）を確認・自動更新・編集・停止します。')
+  .addSubcommand((sc) => sc.setName('view').setDescription('現在のあなたのコンテキストを確認します'))
+  .addSubcommand((sc) => sc.setName('auto').setDescription('自動更新を優先にし、公開発言からコンテキストを今すぐ最新化します'))
+  .addSubcommand((sc) => sc.setName('edit').setDescription('コンテキストを手動で編集します'))
+  .addSubcommand((sc) => sc.setName('delete').setDescription('コンテキストを空（棄権・自動更新停止）にします'));
 
 /**
  * Context Democracy Module (`laws/democracy`).
@@ -257,8 +257,8 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
                   ? '公開発言から自動生成・稼働中（`/mycontext edit` でいつでも編集・本人確定、`/mycontext delete` で棄権＆自動生成オフ）'
                   : '未登録（未知・棄権）';
             const body = slot.effectiveText
-              ? `あなたのコンテキスト枠（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
-              : `あなたのコンテキスト枠は現在 ${sourceLabel}（上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` でいつでも自分で登録できます。`;
+              ? `あなたのコンテキスト（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              : `あなたのコンテキストは現在 ${sourceLabel}（上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` でいつでも登録できます。`;
             await interaction.reply({ content: webUrl ? `${body}\nWeb編集: ${webUrl}` : body, flags: MessageFlags.Ephemeral });
             return;
           }
@@ -279,7 +279,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
             const slot = await api.enableAutoContextAndRefresh(interaction.guildId, interaction.user.id);
             const body = slot.effectiveText
-              ? `自動更新モードを有効にし、公開発言から枠を最新化しました（${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              ? `自動更新モードを有効にし、公開発言からコンテキストを最新化しました（${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
               : '自動更新モードを有効にしました（まだ十分な公開発言がないため現在は未生成・棄権です。発言が溜まると自動で生成されます）。';
             await interaction.editReply({ content: webUrl ? `${body}\nWeb確認・編集: ${webUrl}` : body });
             return;
@@ -287,7 +287,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
           if (sub === 'delete') {
             api.deleteHumanContext(interaction.guildId, interaction.user.id);
-            await interaction.reply({ content: 'あなたのコンテキスト枠を削除（未知状態）にしました。自動抽出も無効化されます。', flags: MessageFlags.Ephemeral });
+            await interaction.reply({ content: 'あなたのコンテキストを空（棄権・自動更新停止）にしました。', flags: MessageFlags.Ephemeral });
             return;
           }
 
@@ -295,7 +295,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             const current = api.getCitizenContext(interaction.guildId, interaction.user.id);
             const modal = new ModalBuilder()
               .setCustomId(`polity:context:modal:${interaction.guildId}`)
-              .setTitle('自分のコンテキスト枠 C(u) を編集');
+              .setTitle('コンテキストを編集');
             const input = new TextInputBuilder()
               .setCustomId('context_text')
               .setLabel(`望む社会の方向性・価値観・条件（上限 ${current.maxChars} 文字）`)
@@ -343,7 +343,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           ? api.setHumanContext(modal.guildId, modal.user.id, text)
           : api.deleteHumanContext(modal.guildId, modal.user.id);
         await modal.reply({
-          content: slot.effectiveText ? `コンテキスト枠を更新しました（${slot.effectiveText.length}/${slot.maxChars}文字）。` : 'コンテキスト枠を空（未知）にしました。',
+          content: slot.effectiveText ? `コンテキストを更新しました（${slot.effectiveText.length}/${slot.maxChars}文字）。` : 'コンテキストを空（棄権・自動更新停止）にしました。',
           flags: MessageFlags.Ephemeral,
         });
         return;

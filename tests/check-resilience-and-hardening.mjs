@@ -1796,7 +1796,7 @@ async function main() {
         env,
       )
     ).text();
-    assert.match(delPageHtml, /枠を空にして自動更新を停止/);
+    assert.match(delPageHtml, /コンテキストを空にして自動更新を停止/);
 
     // POST /context action=auto twice within 5 minutes -> 429!
     const autoForm1 = new FormData();
@@ -2406,7 +2406,40 @@ async function main() {
         },
       });
       assert.ok(rulesEmbed && /サーバールール/.test(rulesEmbed.title), '/rules command must render current server rules embed');
-      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context & /rules verified');
+      const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
+      assert.ok(lastField && /コンテキスト編集/.test(lastField.name), '/rules embed must end with context editing guidance');
+
+      // 20f. Web human-readable server rules page (`/` and `/rules`) synced from live rules + context CTA at the bottom + zero "自分の枠"
+      await pushApi('/api/polity/meta', {
+        guildId: GUILD_ID,
+        key: 'rules',
+        value: {
+          activeVersion: 'v2.1.0',
+          bannedWords: ['test-banned-word'],
+          floodExemptChannelIds: [],
+          thresholds: { shortBurstCount: 8, shortBurstWindowSec: 10, duplicateCount: 4, duplicateWindowSec: 30, massMentionCount: 2, provisionalTimeoutMin: 5 },
+          governanceCycleHours: 6,
+          maxContextChars: 2000,
+          activeCitizenCount: 25,
+        },
+        updatedAtMs: Date.now(),
+      });
+      const rulesPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
+      assert.equal(rulesPageRes.status, 200);
+      const rulesHtml = await rulesPageRes.text();
+      assert.ok(rulesHtml.includes('サーバールール'), 'Root page must render human-readable server rules');
+      assert.ok(rulesHtml.includes('test-banned-word'), 'Server rules page must render live banned words from synced rules meta');
+      assert.ok(rulesHtml.includes('/context'), 'Server rules page must guide users to the context editor');
+      assert.ok(rulesHtml.includes('コンテキストを編集'), 'Server rules page must include clear context editing CTA');
+      assert.equal(rulesHtml.includes('自分の枠'), false, 'Web UI must no longer use the awkward "自分の枠" label');
+      const rulesAliasRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/rules`), env);
+      assert.equal(rulesAliasRes.status, 200);
+      const codeTabRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code`), env);
+      assert.equal(codeTabRes.status, 200);
+      const ctxPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/context`), env);
+      const ctxHtml = await ctxPageRes.text();
+      assert.equal(ctxHtml.includes('自分の枠'), false, '/context page must not contain "自分の枠"');
+      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context, /rules & live Web rules page verified');
     }
 
     d1.db.close();

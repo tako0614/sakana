@@ -27,16 +27,16 @@ export function renderContextView(input: {
     return `
       <div class="wrap-writing">
         <div class="page-header">
-          <h1>自分の枠</h1>
+          <h1>コンテキスト</h1>
           <p class="page-lead">このサーバーに望む雰囲気や仕組みへの考えを、あなたの言葉でそのまま置いておける場所です。</p>
         </div>
 
         <div class="surface login-preview">
-          <div class="empty-title">メンバー全員に、同じ ${formattedLimit} 文字の枠があります</div>
+          <div class="empty-title">メンバー1人あたり、同じ ${formattedLimit} 文字で意見・方針を残せます</div>
           <ul class="preview-points">
             <li><strong>今のアクティブメンバー限定</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、休眠・脱退アカウントは自動で棄権になります。</li>
-            <li><strong>公開発言から自動更新（重み 0.5）</strong>普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
-            <li><strong>手動保存は最優先（重み 1.0）・賛成率 0%〜100% 採決</strong>自分で書いた枠はフル重みで反映され、各改正案は関係ある市民の賛成率が 50% を超えた場合のみ可決されます（無関係は棄権）。空にすれば即・棄権＆自動更新オフにできます。</li>
+            <li><strong>公開発言から自動更新（重み 0.5）</strong>普段の公開発言から自動でコンテキストが作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
+            <li><strong>手動保存は最優先（重み 1.0）・賛成率 0%〜100% 採決</strong>自分で書いた内容はフル重みで反映され、各改正案は関係あるメンバーの賛成率が 50% を超えた場合のみ可決されます（無関係は棄権）。空にすれば即・棄権＆自動更新オフにできます。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
@@ -78,13 +78,13 @@ export function renderContextView(input: {
   return `
     <div class="wrap-writing">
       <div class="page-header">
-        <h1>自分の枠</h1>
-        <p class="page-lead">アクティブメンバーの枠から各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新枠は重み 0.5、手動保存枠は重み 1.0 として扱われ、いつでも切り替えられます。</p>
+        <h1>コンテキスト</h1>
+        <p class="page-lead">アクティブメンバーのコンテキストから各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新は重み 0.5、手動保存は重み 1.0 として扱われ、いつでも切り替えられます。</p>
       </div>
 
       ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}
       ${input.saved ? '<div class="notice ok">手動保存しました。必要になったらいつでも「自動で更新する」で自動更新優先に戻せます。</div>' : ''}
-      ${input.deleted ? '<div class="notice ok">枠を空にして自動更新を停止（棄権）しました。いつでも「自動で更新する」または「手動で保存する」で再開できます。</div>' : ''}
+      ${input.deleted ? '<div class="notice ok">コンテキストを空にして自動更新を停止（棄権）しました。いつでも「自動で更新する」または「手動で保存する」で再開できます。</div>' : ''}
       ${
         isAutoActive
           ? '<div class="notice">現在は<strong>自動更新モード（優先）</strong>で稼働中です。公開発言に合わせて自動更新されます。今すぐ最新化したいときは「自動で更新する」、自分で書き換えたいときは内容を変えて「手動で保存する」を押してください。</div>'

@@ -132,21 +132,21 @@ export function renderProposalDetailView(input: {
 
   const myEvalCard = input.session
     ? `<div class="surface surface-pad-sm">
-        <h3>自分の枠からの評価</h3>
+        <h3>あなたのコンテキストからの評価</h3>
         ${
           input.myEval
             ? `<div class="mt-sm">
-                <div class="prop-top">${approvalPill(input.myEval.score)}<span class="faint">あなたの枠 C(u) から算出</span></div>
+                <div class="prop-top">${approvalPill(input.myEval.score)}<span class="faint">あなたのコンテキストから算出</span></div>
                 <p class="muted mt-xs">${esc(input.myEval.reason)}</p>
               </div>`
-            : '<p class="muted mt-xs">この改正案に対するあなたの枠からの評価記録はまだありません（棄権または未評価）。</p>'
+            : '<p class="muted mt-xs">この改正案に対するあなたのコンテキストからの評価記録はまだありません（棄権または未評価）。</p>'
         }
-        <p class="faint mt-sm">解釈が意図と異なる場合は、今後の採決に反映されるよう「自分の枠」を更新してください。</p>
-        <div class="mt-sm"><a class="btn btn-secondary btn-sm btn-block" href="${base}/context">自分の枠を確認・編集する</a></div>
+        <p class="faint mt-sm">解釈が意図と異なる場合は、今後の採決に反映されるようコンテキストを更新してください。</p>
+        <div class="mt-sm"><a class="btn btn-secondary btn-sm btn-block" href="${base}/context">コンテキストを確認・編集する</a></div>
       </div>`
     : `<div class="surface surface-pad-sm">
-        <h3>自分の枠からの評価</h3>
-        <p class="muted mt-xs">Discord でログインすると、あなたのコンテキスト枠がこの改正案にどう反応したか確認できます。</p>
+        <h3>あなたのコンテキストからの評価</h3>
+        <p class="muted mt-xs">Discord でログインすると、あなたのコンテキストがこの改正案にどう反応したか確認できます。</p>
         <div class="mt-sm"><a class="btn btn-secondary btn-sm btn-block" href="${esc(loginUrl)}">Discord でログイン</a></div>
       </div>`;
 

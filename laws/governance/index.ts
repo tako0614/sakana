@@ -23,7 +23,7 @@ import { recordCycleObserverVetoVote, rowToCycleRun } from './veto.js';
 
 const rulesCommand = new SlashCommandBuilder()
   .setName('rules')
-  .setDescription('現在有効なサーバールール（警察条件・禁止語・進行中の改正・民意枠）をわかりやすく表示します')
+  .setDescription('現在有効なサーバールール（禁止事項・通報と弁明・進行中の改正）をわかりやすく表示します')
   .addBooleanOption((o) =>
     o.setName('public').setDescription('true にするとチャンネル全体に表示します（既定はあなただけに表示）').setRequired(false),
   );
@@ -199,42 +199,46 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           const activeCitizenCount = democracy ? democracy.listActiveContexts(interaction.guildId, 2000).length : 0;
 
           const policeLines = [
-            `- 禁止ワード: ${BANNED_WORDS.length > 0 ? `${BANNED_WORDS.length}件設定中` : 'なし（初期状態）'}`,
+            `- 禁止ワード: ${BANNED_WORDS.length > 0 ? BANNED_WORDS.map((w) => `\`${w}\``).join(' / ') : '現在なし'}`,
             `- 短時間連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.shortBurstCount} 件以上`,
             `- 同一文連投: ${POLICE_THRESHOLDS.duplicateWindowMs / 1000}秒に ${POLICE_THRESHOLDS.duplicateCount} 回以上`,
             `- 全体メンション連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.massMentionCount} 件以上`,
             ...(FLOOD_EXEMPT_CHANNEL_IDS.length > 0
-              ? [`- 連投制限免除チャンネル: ${FLOOD_EXEMPT_CHANNEL_IDS.map((id) => `<#${id}>`).join(' ')}`]
+              ? [`- 連投対象外チャンネル: ${FLOOD_EXEMPT_CHANNEL_IDS.map((id) => `<#${id}>`).join(' ')}`]
               : []),
-            `- 検知時の弁明: 非公開 DM 返信 または \`/appeal submit\`（無罪なら暫定制限を即時解除）`,
+            `- 暫定クールダウン: 重度・再発・禁止語一致時のみ最大 ${Math.round(POLICE_THRESHOLDS.provisionalTimeoutMs / 60_000)} 分`,
           ];
-          const democracyLines = [
-            `- 現在のアクティブ有権者: **${activeCitizenCount} 名**（直近30日の発言者 / 90日以内の手動枠）`,
-            `- 採決ルール: 関係ある市民の加重賛成率 **0%〜100%**（**50%超** で可決・無関係は棄権）`,
-            `- 枠の確認・編集: \`/mycontext view\` / \`/mycontext edit\` / \`/mycontext auto\``,
+          const supportLines = [
+            `- 迷惑行為の通報: 対象メッセージに返信して \`@通報\``,
+            `- 誤検知・異議申し立て: 非公開 DM に返信 または \`/appeal submit\`（問題なければ即時解除）`,
           ];
           const proposalLines =
             openProps.length > 0
               ? openProps.map((p) => `- **${p.title}** (\`${p.status}\`)`)
               : ['- 現在進行中の改正案はありません'];
+          const contextGuideLines = [
+            `ルールへの要望やサーバーに望む雰囲気は、あなたのコンテキストから次のルール見直し・採決（現在 ${activeCitizenCount} 名が対象・賛成率 50%超で可決）に反映されます。`,
+            `\`/mycontext\` または下のボタンからいつでも確認・編集・自動更新・停止ができます。`,
+          ];
 
           const embed = new EmbedBuilder()
             .setColor('#111827')
-            .setTitle('📜 現在のサーバールール・統治概要')
-            .setDescription('すべてのルールは検証可能なコードとして稼働しています。詳しくは Vex に聞くか Web から確認できます。')
+            .setTitle('📜 サーバールール')
+            .setDescription('現在このサーバーで有効なルールです。稼働中のコードと連動し、改正されると自動で更新されます。')
             .addFields(
-              { name: '🛡️ リアルタイム警察の自動条件', value: policeLines.join('\n') },
-              { name: '🗳️ コンテキスト民主主義', value: democracyLines.join('\n') },
+              { name: '🛡️ 禁止事項・自動検知ルール', value: policeLines.join('\n') },
+              { name: '📣 通報と異議申し立て', value: supportLines.join('\n') },
               { name: `⚖️ 進行中の改正案 (${openProps.length}件)`, value: proposalLines.join('\n') },
+              { name: '✏️ ルールへの要望・コンテキスト編集', value: contextGuideLines.join('\n') },
             );
 
           const rulesUrl = portal?.rulesUrl(interaction.guildId);
           const components = rulesUrl
             ? [
                 new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード・憲法').setURL(rulesUrl),
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正案・投票').setURL(`${rulesUrl}/changes`),
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('自分の枠を編集').setURL(`${rulesUrl}/context`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('かんたんルールを見る').setURL(rulesUrl),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コンテキストを編集').setURL(`${rulesUrl}/context`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正案を見る').setURL(`${rulesUrl}/changes`),
                 ),
               ]
             : undefined;

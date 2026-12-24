@@ -316,7 +316,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/law/1'), env)).status, 404);
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/bills'), env)).status, 404);
 
-    // Tab 1 (Root): Unified Code Workspace (`/<guildId>`) — strict CSP, zero inline styles, unified constitution/laws/worker tree
+    // Tab 1 (Root): Human-Readable Server Rules (`/<guildId>`) — strict CSP, zero inline styles, synced rules + context CTA
     const homeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
     assert.equal(homeRes.status, 200);
     const csp = homeRes.headers.get('content-security-policy') ?? '';
@@ -324,9 +324,17 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(csp.includes('unsafe-inline'), false);
     const homeHtml = await homeRes.text();
     assert.equal(homeHtml.includes('style="'), false, 'HTML must contain zero inline style attributes');
-    assert.match(homeHtml, /constitution\/charter\.ts/);
-    assert.match(homeHtml, /worker\/src\/polity\//);
+    assert.match(homeHtml, /サーバールール/);
+    assert.match(homeHtml, /コンテキストを編集/);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
+
+    // Tab 2 (Code): Unified Code Workspace (`/<guildId>/code`) — unified constitution/laws/worker tree
+    const codeRootRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code`), env);
+    assert.equal(codeRootRes.status, 200);
+    const codeRootHtml = await codeRootRes.text();
+    assert.equal(codeRootHtml.includes('style="'), false);
+    assert.match(codeRootHtml, /constitution\/charter\.ts/);
+    assert.match(codeRootHtml, /worker\/src\/polity\//);
 
     // Tab 2: 改正 (`/<guildId>/changes`) — dedicated proposals view
     const changesRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env);

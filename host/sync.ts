@@ -7,6 +7,8 @@ import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import type { ConstitutionalRuntime } from '../constitution/runtime.js';
+import type { DemocracyLawApi } from '../laws/democracy/api.js';
+import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS } from '../laws/police/rules.js';
 import type { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import type { DiscordPhysicsGateway } from './physics/discord.js';
 import { listAllowedPublicLawFiles } from './physics/public-code.js';
@@ -210,6 +212,7 @@ export async function syncWebPortalMetadata(options: {
         activeVersion,
         ...(publicRepoUrl ? { publicRepoUrl } : {}),
         activeCommit,
+        articles: INITIAL_CONSTITUTION.articles,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
         canonicalBallotModel: INITIAL_CONSTITUTION.canonicalBallotModel,
         canonicalEmbeddingModel: INITIAL_CONSTITUTION.canonicalEmbeddingModel,
@@ -251,6 +254,35 @@ export async function syncWebPortalMetadata(options: {
       guildId: options.guildId,
       key: 'laws',
       value: { activeCommit, commandNames: runtimeStatus.commandNames, modules: modulesPayload },
+      updatedAtMs: now,
+    })
+    .catch(() => {});
+
+  // 2b. Live Human-Readable Rules Snapshot (auto-synced from executable police rules & constitution)
+  const democracyApi = options.runtime.getService<DemocracyLawApi>('democracy');
+  const activeCitizenCount = democracyApi ? democracyApi.listActiveContexts(options.guildId, 2000).length : 0;
+  await options.cloudflare
+    .pushJson('/api/polity/meta', {
+      guildId: options.guildId,
+      key: 'rules',
+      value: {
+        activeCommit,
+        activeVersion,
+        bannedWords: [...BANNED_WORDS],
+        floodExemptChannelIds: [...FLOOD_EXEMPT_CHANNEL_IDS],
+        thresholds: {
+          shortBurstCount: POLICE_THRESHOLDS.shortBurstCount,
+          shortBurstWindowSec: Math.round(POLICE_THRESHOLDS.shortBurstWindowMs / 1000),
+          duplicateCount: POLICE_THRESHOLDS.duplicateCount,
+          duplicateWindowSec: Math.round(POLICE_THRESHOLDS.duplicateWindowMs / 1000),
+          massMentionCount: POLICE_THRESHOLDS.massMentionCount,
+          provisionalTimeoutMin: Math.round(POLICE_THRESHOLDS.provisionalTimeoutMs / 60_000),
+        },
+        reportRoleId: (process.env.POLITY_REPORT_ROLE_ID ?? POLITY_CONFIG.discord.reportRoleId).trim() || null,
+        governanceCycleHours: Number((INITIAL_CONSTITUTION.governanceCycleIntervalMs / 3_600_000).toFixed(1)),
+        maxContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
+        activeCitizenCount,
+      },
       updatedAtMs: now,
     })
     .catch(() => {});
