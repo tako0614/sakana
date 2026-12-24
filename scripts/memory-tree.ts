@@ -1,17 +1,17 @@
 import 'dotenv/config';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { db as archive } from '../src/archive/db.js';
-import { modelBudgetStatus, settleUnknownCalls } from '../src/ai/cost.js';
-import { fetchKeyUsage } from '../src/ai/provider.js';
-import { StopRun, budgetIdFor, openRouterCaller, runBuild, segmentPrompt, treeConfig } from '../src/memory/build.js';
+import { db as archive } from '../laws/society/archive/lib/db.js';
+import { modelBudgetStatus, settleUnknownCalls } from '../laws/society/shared/ai/cost.js';
+import { fetchKeyUsage } from '../laws/society/shared/ai/provider.js';
+import { StopRun, budgetIdFor, openRouterCaller, runBuild, segmentPrompt, treeConfig } from '../laws/society/memory-wiki/lib/build.js';
 import {
   getCursor, getNode, getState, loadPublicChannels, memoryCounts, memoryDb, reopenEmptySegments, resetTree, segmentStats
-} from '../src/memory/store.js';
-import { recallFor } from '../src/memory/recall.js';
-import { memoryRootPrompt, runMemoryTool } from '../src/memory/tool.js';
-import { planPack } from '../src/memory/transcript.js';
-import { arrayOf, errorMessage, isLockState, isRecord, type JsonRecord } from '../src/memory/types.js';
+} from '../laws/society/memory-wiki/lib/store.js';
+import { recallFor } from '../laws/society/memory-wiki/lib/recall.js';
+import { memoryRootPrompt, runMemoryTool } from '../laws/society/memory-wiki/lib/tool.js';
+import { planPack } from '../laws/society/memory-wiki/lib/transcript.js';
+import { arrayOf, errorMessage, isLockState, isRecord, type JsonRecord } from '../laws/society/memory-wiki/lib/types.js';
 
 // 記憶の builder。bot とは別プロセスで動かす (systemd timer: deploy/sakana-memory.*)。
 // TypeScript なので tsx を通して動かす (src の .ts を読む)。
@@ -147,7 +147,7 @@ async function tryOnce(): Promise<void> {
   if (!pack) { console.log('読む区切りがありません'); return; }
   const models = args.model ? [String(args.model)] : treeConfig.models;
   const call = openRouterCaller({ guildId, models });
-  const { SEGMENT_SYSTEM } = await import('../src/memory/build.js');
+  const { SEGMENT_SYSTEM } = await import('../laws/society/memory-wiki/lib/build.js');
   const started = Date.now();
   try {
     const result = await call({ kind: 'segment', system: SEGMENT_SYSTEM, user: segmentPrompt(guildId, pack) });

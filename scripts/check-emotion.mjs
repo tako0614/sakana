@@ -10,12 +10,12 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 
-const { renderEmotionHtml } = await import('../src/emotion-image.js');
-const { EMOTIONS, EMOTION_QUESTIONS, analyzeEmotion, loadEmotionJevConfig, resetEmotionJevState } = await import('../src/emotion-jev.js');
-const { DESIRE_QUESTIONS, analyzeDesire } = await import('../src/desire-jev.js');
-const { isDesireRequest } = await import('../src/desire.js');
-const { renderDesireHtml } = await import('../src/emotion-image.js');
-const { isAllowedImageRequest, parseEmotionResult, renderEmotionImage } = await import('../src/emotion.js');
+const { renderEmotionHtml } = await import('../laws/society/community-life/lib/emotion-image.js');
+const { EMOTIONS, EMOTION_QUESTIONS, analyzeEmotion, loadEmotionJevConfig, resetEmotionJevState } = await import('../laws/society/community-life/lib/emotion-jev.js');
+const { DESIRE_QUESTIONS, analyzeDesire } = await import('../laws/society/community-life/lib/desire-jev.js');
+const { isDesireRequest } = await import('../laws/society/community-life/lib/desire.js');
+const { renderDesireHtml } = await import('../laws/society/community-life/lib/emotion-image.js');
+const { isAllowedImageRequest, parseEmotionResult, renderEmotionImage } = await import('../laws/society/community-life/lib/emotion.js');
 
 const result = { emotions: [{ label: 'joy', score: 0.8 }, { label: 'anger', score: 0.1 }, { label: 'unknown<b>', score: 0.05 }] };
 const html = renderEmotionHtml({ authorName: '<img src=x onerror=alert(1)>', avatarUrl: 'https://cdn.discordapp.com/avatars/1/a.png', text: '</div><script>alert(1)</script>', result });
@@ -139,7 +139,7 @@ if (existsSync(chrome)) {
   assert.equal(png.subarray(1, 4).toString(), 'PNG', 'renders a PNG');
   assert.equal(png.readUInt32BE(16), 960, 'the image is 960 wide');
   assert.equal(png.readUInt32BE(20), 540, 'and 540 high');
-  const { renderHtmlImage } = await import('../src/emotion.js');
+  const { renderHtmlImage } = await import('../laws/society/community-life/lib/emotion.js');
   const desirePng = await renderHtmlImage(renderDesireHtml({ authorName: 'たこ', avatarUrl: 'https://cdn.discordapp.com/embed/avatars/0.png', text: 'お腹すいたし眠いし', result: { desires: [{ label: 'hunger', score: 0.94 }, { label: 'sleep', score: 0.98 }, { label: 'sex', score: 0.06 }] } }));
   assert.equal(desirePng.subarray(1, 4).toString(), 'PNG', 'the desire image renders a PNG');
   assert.equal(desirePng.readUInt32BE(16), 960);

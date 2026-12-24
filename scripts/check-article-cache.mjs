@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
-import { ArticleTree } from '../src/memory/article-tree/store.js';
-import { ArticleRecallIndex } from '../src/memory/article-tree/recall-index.js';
-import { articleOverviewSource, readArticleOverview, writeArticleOverview } from '../src/memory/article-tree/root-overview.js';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.js';
+import { ArticleRecallIndex } from '../laws/society/memory-wiki/lib/article-tree/recall-index.js';
+import { articleOverviewSource, readArticleOverview, writeArticleOverview } from '../laws/society/memory-wiki/lib/article-tree/root-overview.js';
 
 const directory = mkdtempSync(join(tmpdir(), 'article-cache-check-'));
 const path = join(directory, 'articles.sqlite');
@@ -58,10 +58,10 @@ try {
 
 // Read an archived original, revoke it between model calls, and restore from its checkpoint.
 process.env.ARCHIVE_DB_PATH = ':memory:';
-const { HistoryGuard } = await import('../src/agent/history-guard.js');
-const { formatMessageLines, RefTable } = await import('../src/agent/format.js');
-const { db: archive } = await import('../src/archive/db.js');
-const { relatedArchiveMessages } = await import('../src/archive/search.js');
+const { HistoryGuard } = await import('../laws/society/vex-bot/agent/history-guard.js');
+const { formatMessageLines, RefTable } = await import('../laws/society/vex-bot/agent/format.js');
+const { db: archive } = await import('../laws/society/archive/lib/db.js');
+const { relatedArchiveMessages } = await import('../laws/society/archive/lib/search.js');
 archive.prepare('INSERT INTO messages(message_id,guild_id,channel_id,author_id,content,created_at) VALUES(?,?,?,?,?,?)')
   .run('cache-fixture-1', 'cache-fixture', 'a', author, '絵文字を増やすので数秒落ちます', 1);
 archive.prepare('INSERT INTO messages(message_id,guild_id,channel_id,author_id,content,created_at) VALUES(?,?,?,?,?,?)')

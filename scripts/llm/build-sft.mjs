@@ -27,8 +27,8 @@ import { gunzipSync } from 'node:zlib';
 import { ADDRESSED, EXCERPT, longExcerptRanges, responseExcerptRanges } from './excerpts.mjs';
 
 process.env.ARCHIVE_DB_PATH = path.join(os.tmpdir(), 'sakana-sft-scratch.sqlite');
-const { splitIntoChunks } = await import('../../src/archive/chunks.js');
-const { assignRoles } = await import('../../src/mimic/serialize.js');
+const { splitIntoChunks } = await import('../../laws/society/archive/lib/chunks.js');
+const { assignRoles } = await import('../../laws/society/vex-bot/mimic/serialize.js');
 
 const src = process.argv[2] ?? 'corpus';
 const dst = process.argv[3] ?? 'sft';

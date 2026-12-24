@@ -273,6 +273,36 @@ export function renderUnifiedTreeHtml(
       })
       .join('');
 
+  const renderNestedLawTree = (items: readonly CodeFileSummary[]): string => {
+    if (items.length === 0) return '<span class="faint">同期待機中</span>';
+    const rootFiles: CodeFileSummary[] = [];
+    const groups = new Map<string, CodeFileSummary[]>();
+    for (const f of items) {
+      const rel = f.path.startsWith('laws/') ? f.path.slice(5) : f.path;
+      const parts = rel.split('/');
+      if (parts.length === 1) {
+        rootFiles.push(f);
+        continue;
+      }
+      const groupKey = parts[0] === 'society' && parts.length >= 3 ? `society/${parts[1]}/` : `${parts[0]}/`;
+      const list = groups.get(groupKey) ?? [];
+      list.push(f);
+      groups.set(groupKey, list);
+    }
+    const groupHtml = [...groups.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([prefix, list]) => {
+        const fullPrefix = `laws/${prefix}`;
+        const isGroupOpen = active.kind === 'blob' && active.path.startsWith(fullPrefix);
+        return `<details class="tree-folder"${isGroupOpen ? ' open' : ''}>
+          <summary><span>${esc(prefix)}</span><span class="faint num">${list.length}</span></summary>
+          <div class="tree-children">${renderFileLinks(list, fullPrefix)}</div>
+        </details>`;
+      })
+      .join('');
+    return `${renderFileLinks(rootFiles, 'laws/')}${groupHtml}`;
+  };
+
   return `
     <div class="tree-section">
       <details class="tree-folder"${openConstitution ? ' open' : ''}>
@@ -284,7 +314,7 @@ export function renderUnifiedTreeHtml(
     <div class="tree-section">
       <details class="tree-folder"${openLaws ? ' open' : ''}>
         <summary><span>laws/</span><span class="faint num">${lawFiles.length}</span></summary>
-        <div class="tree-children">${renderFileLinks(lawFiles, 'laws/') || '<span class="faint">同期待機中</span>'}</div>
+        <div class="tree-children">${renderNestedLawTree(lawFiles)}</div>
       </details>
     </div>
 

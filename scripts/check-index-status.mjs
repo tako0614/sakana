@@ -8,9 +8,9 @@
 // ARCHIVE_DB_PATH を一時ファイルに向けて呼ぶこと。
 
 import { PermissionFlagsBits } from 'discord.js';
-import { db } from '../src/archive/db.js';
-import { COVERAGE_SQL, chunkCoverage, hasChunkVectors } from '../src/archive/chunks.js';
-import { archiveCommands } from '../src/archive/commands.js';
+import { db } from '../laws/society/archive/lib/db.js';
+import { COVERAGE_SQL, chunkCoverage, hasChunkVectors } from '../laws/society/archive/lib/chunks.js';
+import { archiveCommands } from '../laws/society/archive/lib/commands.js';
 
 const fail = (message) => { throw new Error(message); };
 const GUILD = 'check-status-guild';

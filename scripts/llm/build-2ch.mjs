@@ -45,7 +45,7 @@ import os from 'node:os';
 
 process.env.ARCHIVE_DB_PATH = path.join(os.tmpdir(), 'sakana-2ch-scratch.sqlite');
 const { ROLE_TOKENS, buildPrompt, messageText } =
-  await import('../../src/mimic/serialize.js');
+  await import('../../laws/society/vex-bot/mimic/serialize.js');
 
 // 長い投稿を連投に割り、直前の相手への返信に印を付ける。**3 つの builder で共通**
 import { discordify } from './discordify.mjs';

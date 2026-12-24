@@ -1,8 +1,8 @@
 import type { ButtonInteraction, Client, Message, PartialMessage } from 'discord.js';
 import type { LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
-import { archiveCommands, handleArchiveComponent } from '../../../src/archive/commands.js';
-import { sweepEnabledGuilds } from '../../../src/archive/embed-job.js';
+import { archiveCommands, handleArchiveComponent } from './lib/commands.js';
+import { sweepEnabledGuilds } from './lib/embed-job.js';
 import {
   catchupAllGuilds,
   indexLiveEdit,
@@ -10,8 +10,8 @@ import {
   markLiveDelete,
   resetCatchup,
   syncLiveReactions,
-} from '../../../src/archive/indexer.js';
-import { setVisibilityClient } from '../../../src/archive/visibility.js';
+} from './lib/indexer.js';
+import { setVisibilityClient } from './lib/visibility.js';
 import type {
   ArchiveAtlas,
   ArchivedPublicMessage,

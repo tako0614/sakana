@@ -12,8 +12,8 @@
 
 import assert from 'node:assert/strict';
 
-const { db: archive } = await import('../src/archive/db.js');
-const store = await import('../src/memory/store.js');
+const { db: archive } = await import('../laws/society/archive/lib/db.js');
+const store = await import('../laws/society/memory-wiki/lib/store.js');
 const { buildSnapshot, chunkByBytes, cleanContent, syncSite } = await import('./memory-site-sync.ts');
 const { createD1 } = await import('../worker/test/d1-shim.ts');
 const { handleIngest } = await import('../worker/src/wiki/ingest.ts');
@@ -174,9 +174,9 @@ const options = { url: 'https://site.test', token: TOKEN, guildId: GUILD, fetchI
 
 // ---- 公開状態 (/memory site: off / members / public)。bot の DB に残し、サイトにも送る ----------------------------------
 {
-  const { siteConfigFor } = await import('../src/memory/site.js');
-  const { siteApi, pushSiteAccess, changeSiteAccess } = await import('../src/memory/site-access.js');
-  const { memoryCommand } = await import('../src/memory/command.js');
+  const { siteConfigFor } = await import('../laws/society/memory-wiki/lib/site.js');
+  const { siteApi, pushSiteAccess, changeSiteAccess } = await import('../laws/society/memory-wiki/lib/site-access.js');
+  const { memoryCommand } = await import('../laws/society/memory-wiki/lib/command.js');
   const env = { MEMORY_SITE_PUBLIC_URL: 'https://site.test', MEMORY_SITE_GUILDS: GUILD };
   const apiEnv = { MEMORY_SITE_URL: 'https://api.test/', MEMORY_SITE_TOKEN: 'tok', GOVERNANCE_LAW_API_URL: 'https://old.test', GOVERNANCE_LAW_API_TOKEN: 'old' };
 

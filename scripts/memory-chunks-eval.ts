@@ -14,8 +14,8 @@
 //
 // MEMORY_DB_PATH / ARCHIVE_DB_PATH を向ける。GUILD は EVAL_GUILD (既定: Evex)。
 import Database from 'better-sqlite3';
-import { embedTexts } from '../src/embed/worker.js';
-import { chunkText, packPieces, plainText, splitPieces, type Piece } from '../src/memory/chunks.js';
+import { embedTexts } from '../laws/society/shared/embed/worker.js';
+import { chunkText, packPieces, plainText, splitPieces, type Piece } from '../laws/society/memory-wiki/lib/chunks.js';
 
 const G = process.env.EVAL_GUILD ?? '1255359848644608035';
 const CHANNEL = process.env.EVAL_CHANNEL ?? '1437420093259907175';

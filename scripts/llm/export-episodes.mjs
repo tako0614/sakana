@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, chmodSync, statSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import path from 'node:path';
-import { normalize, messageText } from '../../src/mimic/serialize.js';
+import { normalize, messageText } from '../../laws/society/vex-bot/mimic/serialize.js';
 
 function args(argv) {
   const result = {};

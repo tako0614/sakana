@@ -3,10 +3,10 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import 'dotenv/config';
-import { pushSiteAccess } from '../src/memory/site-access.js';
-import { siteGuilds } from '../src/memory/site.js';
-import { isV3Memory, v3ReadScope } from '../src/memory/v3/scope.js';
-import type { SiteAccess } from '../src/memory/store.js';
+import { pushSiteAccess } from '../laws/society/memory-wiki/lib/site-access.js';
+import { siteGuilds } from '../laws/society/memory-wiki/lib/site.js';
+import { isV3Memory, v3ReadScope } from '../laws/society/memory-wiki/lib/v3/scope.js';
+import type { SiteAccess } from '../laws/society/memory-wiki/lib/store.js';
 
 // 記憶を公開サイト (Worker + D1) へ送る。builder の後に timer から動かす (deploy/sakana-memory-site.*)。
 //

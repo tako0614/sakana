@@ -13,9 +13,9 @@
 
 import assert from 'node:assert/strict';
 
-const { applySortResult, runBuild, treeConfig } = await import('../src/memory/build.js');
-const st = await import('../src/memory/store.js');
-const { matchPages, forgetNames } = await import('../src/memory/recall.js');
+const { applySortResult, runBuild, treeConfig } = await import('../laws/society/memory-wiki/lib/build.js');
+const st = await import('../laws/society/memory-wiki/lib/store.js');
+const { matchPages, forgetNames } = await import('../laws/society/memory-wiki/lib/recall.js');
 
 const G = 'check-sort';
 st.resetTree(G);
@@ -130,7 +130,7 @@ assert.throws(() => applySortResult(G, job, { children: [{ name: '技術・言�
 const ok = applySortResult(G, job, { children: [{ name: 'ディストロ', lines: [1, 2, 3, 4, 5] }, { name: '機材', lines: [6, 7, 8, 9] }] });
 assert.deepEqual(ok.children.sort(), ['ディストロ', '機材'].sort());
 assert.equal(ok.kept, 1);
-const sortPromptText = (await import('../src/memory/build.js')).sortPrompt(G, { path: 'people/あかり/環境', consumed: '- x\n' });
+const sortPromptText = (await import('../laws/society/memory-wiki/lib/build.js')).sortPrompt(G, { path: 'people/あかり/環境', consumed: '- x\n' });
 assert.match(sortPromptText, /親のページ: people\/あかり/);
 assert.match(sortPromptText, /兄弟のページ \(この名前は使わない\): .*技術・言語観/, 'a deep page sees its siblings');
 

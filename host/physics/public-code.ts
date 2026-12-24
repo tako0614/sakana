@@ -5,9 +5,9 @@ import type { LawModuleManifest } from '../../constitution/types.js';
 /**
  * Unified 2B Public Code Boundary & Live Polity Inspector Registry (`host/physics/public-code.ts`).
  *
- * Single source of truth shared by `host/boot.ts`, `laws/governance`, and `src/agent/boundary.ts`:
+ * Single source of truth shared by `host/boot.ts`, `laws/governance`, and `laws/society/vex-bot/agent/boundary.ts`:
  *  - Publicly readable scope is strictly `constitution/**`, `laws/**`, and `worker/src/polity/**`.
- *  - `host/**`, `src/**`, `.env`, and secrets are NEVER exposed.
+ *  - `host/**`, `.env`, and secrets are NEVER exposed.
  */
 
 export const PUBLIC_CODE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/'] as const;
@@ -29,7 +29,7 @@ export function getLivePolityInspector(): LivePolityInspector | null {
   return liveInspector;
 }
 
-/** Strictly validates public code-read scope: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**` or `src/**`. */
+/** Strictly validates public code-read scope: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**` or secrets. */
 export function resolveAllowedPublicLawPath(
   repoDir: string,
   requestedPath: string,
@@ -46,11 +46,11 @@ export function resolveAllowedPublicLawPath(
   if (!PUBLIC_CODE_PREFIXES.some((p) => rel.startsWith(p))) {
     return {
       ok: false,
-      error: `公開コード閲覧範囲外です（2Bポリシー: constitution/**, laws/**, worker/src/polity/** のみ公開、host/** や src/** は非公開）: ${rel}`,
+      error: `公開コード閲覧範囲外です（2Bポリシー: constitution/**, laws/**, worker/src/polity/** のみ公開、host/** や秘密設定は非公開）: ${rel}`,
     };
   }
-  if (!/\.(ts|js|mjs|md)$/.test(rel)) {
-    return { ok: false, error: '閲覧可能なファイル形式は .ts / .js / .mjs / .md のみです。' };
+  if (!/\.(?:tsx?|js|mjs|md)$/.test(rel)) {
+    return { ok: false, error: '閲覧可能なファイル形式は .ts / .tsx / .js / .mjs / .md のみです。' };
   }
   if (!existsSync(abs) || !statSync(abs).isFile()) {
     return { ok: false, error: `ファイルが見つかりません: ${rel}` };
@@ -65,11 +65,11 @@ export function listAllowedPublicLawFiles(repoDir: string): string[] {
     if (!existsSync(start)) continue;
     const walk = (dir: string) => {
       for (const entry of readdirSync(dir)) {
-        if (entry === 'node_modules' || entry === '.git') continue;
+        if (entry === 'node_modules' || entry === '.git' || entry === '__pycache__') continue;
         const full = join(dir, entry);
         const st = statSync(full);
         if (st.isDirectory()) walk(full);
-        else if (/\.(ts|js|mjs|md)$/.test(entry)) {
+        else if (/\.(?:tsx?|js|mjs|md)$/.test(entry)) {
           out.push(relative(repoDir, full).replace(/\\/g, '/'));
         }
       }

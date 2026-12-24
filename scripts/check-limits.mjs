@@ -14,7 +14,7 @@ process.on('exit', () => {
   for (const suffix of ['', '-wal', '-shm']) rmSync(`${checkDatabasePath}${suffix}`, { force: true });
 });
 
-const { db } = await import('../src/db.js');
+const { db } = await import('../laws/society/shared/db.js');
 const {
   costOf,
   dailyUsdFor,
@@ -27,7 +27,7 @@ const {
   resetUsage,
   usdToBudget,
   weighCost
-} = await import('../src/agent/ratelimit.js');
+} = await import('../laws/society/vex-bot/agent/ratelimit.js');
 
 const USERS = ['check-normal', 'check-admin', 'check-granted'];
 const cleanup = () => {

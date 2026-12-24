@@ -13,19 +13,19 @@
 // ARCHIVE_DB_PATH / MEMORY_DB_PATH を一時ファイルに向けて呼ぶこと。
 
 process.env.MEMORY_V2_ARC_MIN = '2';   // 計画の下限 (本番は 4)
-import { db as archive } from '../src/archive/db.js';
-import { StopRun } from '../src/memory/build.js';
-import { getEpisode, getNode, memoryDb, resetTree, savePublicChannels } from '../src/memory/store.js';
-import { composeAll, makeCtx, runSections } from '../src/memory/v2/run.js';
-import { cleanBody, citeEpisodes, loadGroups, planBundles, mechanicalLines } from '../src/memory/v2/compose.js';
-import { normalizeExtract, uncoveredConvs } from '../src/memory/v2/extract.js';
-import { v2Config } from '../src/memory/v2/call.js';
-import { initV2 } from '../src/memory/v2/init.js';
-import { planFrom, renderSection, splitLong } from '../src/memory/v2/prepare.js';
-import { projectToV1 } from '../src/memory/v2/project.js';
-import { resolveEntities, nameKey } from '../src/memory/v2/resolve.js';
-import { ensureV2Schema } from '../src/memory/v2/schema.js';
-import { verifyPolicy } from '../src/memory/v2/verify.js';
+import { db as archive } from '../laws/society/archive/lib/db.js';
+import { StopRun } from '../laws/society/memory-wiki/lib/build.js';
+import { getEpisode, getNode, memoryDb, resetTree, savePublicChannels } from '../laws/society/memory-wiki/lib/store.js';
+import { composeAll, makeCtx, runSections } from '../laws/society/memory-wiki/lib/v2/run.js';
+import { cleanBody, citeEpisodes, loadGroups, planBundles, mechanicalLines } from '../laws/society/memory-wiki/lib/v2/compose.js';
+import { normalizeExtract, uncoveredConvs } from '../laws/society/memory-wiki/lib/v2/extract.js';
+import { v2Config } from '../laws/society/memory-wiki/lib/v2/call.js';
+import { initV2 } from '../laws/society/memory-wiki/lib/v2/init.js';
+import { planFrom, renderSection, splitLong } from '../laws/society/memory-wiki/lib/v2/prepare.js';
+import { projectToV1 } from '../laws/society/memory-wiki/lib/v2/project.js';
+import { resolveEntities, nameKey } from '../laws/society/memory-wiki/lib/v2/resolve.js';
+import { ensureV2Schema } from '../laws/society/memory-wiki/lib/v2/schema.js';
+import { verifyPolicy } from '../laws/society/memory-wiki/lib/v2/verify.js';
 
 const fail = (message) => { throw new Error(message); };
 const equal = (actual, expected, label) => {
@@ -397,7 +397,7 @@ for (const page of pages) if (page.cited > page.claims) fail('cited <= claims');
 // ---- 筋書き・根 ----------------------------------------------------------------
 
 {
-  const { composeArcs, composeRoot, planArcs } = await import('../src/memory/v2/arcs.js');
+  const { composeArcs, composeRoot, planArcs } = await import('../laws/society/memory-wiki/lib/v2/arcs.js');
   const arcs = planArcs(GUILD);
   equal(arcs.length, 1, '同じもの (Go vs Rust) をめぐる出来事が 3 日以内に続けば 1 つの筋');
   equal(arcs[0].episodes.length, 2, '筋の出来事');

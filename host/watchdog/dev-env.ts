@@ -240,7 +240,7 @@ export function getSandboxDevEnvInfo(sandboxDir: string): SandboxDevEnvInfo {
     hasTsx: existsSync(resolveTsxLoaderPath(sandboxDir)),
     secretIsolation: true,
     availableChecks: SANDBOX_DEV_CHECK_NAMES,
-    editableRoots: ['constitution/', 'laws/', 'worker/src/polity/', 'src/', 'tests/'],
+    editableRoots: ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'],
     forbiddenRoots: ['host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars'],
   };
 }
@@ -416,7 +416,7 @@ export function planSmartVerifyChecks(
   }
 
   if (
-    changedFiles.some((f) => f.startsWith('src/agent/') || f.startsWith('laws/society/vex-bot/')) &&
+    changedFiles.some((f) => f.startsWith('laws/society/vex-bot/') || f.startsWith('laws/society/shared/')) &&
     existsSync(join(sandboxDir, 'scripts', 'check-agent-runtime.mjs'))
   ) {
     named.add('test_agent');

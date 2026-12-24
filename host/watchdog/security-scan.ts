@@ -83,15 +83,15 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
   },
   {
     id: 'raw_http_in_laws',
-    detail: 'Disallowed raw HTTP/fetch call in laws/** (use host physics bridges instead)',
+    detail: 'Disallowed raw HTTP/fetch call in core polity laws (use host physics bridges instead)',
     re: /(?:(?<![.\w$])fetch\s*\(|from\s+['"](?:node:)?(?:http|https|http2|undici)['"]|require\s*\(\s*['"](?:node:)?(?:http|https|http2|undici)['"]\s*\))/,
-    onlyPrefixes: ['laws/'],
+    onlyPrefixes: ['laws/governance/', 'laws/democracy/', 'laws/police/', 'laws/society/community-life/', 'laws/society/web-portal/'],
   },
   {
     id: 'raw_fs_write_in_laws',
-    detail: 'Disallowed direct filesystem write/delete in laws/** (use scoped storage capabilities)',
+    detail: 'Disallowed direct filesystem write/delete in core polity laws (use scoped storage capabilities)',
     re: /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|unlink|rmSync|rmdirSync|renameSync|chmodSync|chownSync|createWriteStream)\s*\(/,
-    onlyPrefixes: ['laws/'],
+    onlyPrefixes: ['laws/governance/', 'laws/democracy/', 'laws/police/', 'laws/society/community-life/', 'laws/society/web-portal/'],
   },
 ];
 

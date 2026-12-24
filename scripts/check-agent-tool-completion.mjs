@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { attachMemoryDelivery, completeAgentTool, runAgent } from '../src/ai/runtime.js';
+import { attachMemoryDelivery, completeAgentTool, runAgent } from '../laws/society/shared/ai/runtime.js';
 
 const directory = mkdtempSync(join(tmpdir(), 'sakana-tool-completion-'));
 process.env.AGENT_RUNTIME_PATH = join(directory, 'runs.sqlite');

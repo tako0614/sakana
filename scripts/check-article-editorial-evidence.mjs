@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 
 process.env.AGENT_RUNTIME_PATH = ':memory:';
-const { ArticleTree } = await import('../src/memory/article-tree/store.js');
-const { editWikiNavigation } = await import('../src/memory/article-tree/editorial.js');
-const { articleOverviewSource, writeArticleOverview } = await import('../src/memory/article-tree/root-overview.js');
-const { writeArticleLead } = await import('../src/memory/article-tree/branch-lead.js');
+const { ArticleTree } = await import('../laws/society/memory-wiki/lib/article-tree/store.js');
+const { editWikiNavigation } = await import('../laws/society/memory-wiki/lib/article-tree/editorial.js');
+const { articleOverviewSource, writeArticleOverview } = await import('../laws/society/memory-wiki/lib/article-tree/root-overview.js');
+const { writeArticleLead } = await import('../laws/society/memory-wiki/lib/article-tree/branch-lead.js');
 
 const db = new Database(':memory:');
 const tree = new ArticleTree(db);

@@ -5,9 +5,9 @@
 // 取りこぼしと重複がいちばん出やすいので、「小さいページで作った結果」が
 // 「一度に作った結果」と完全に一致することを固定する。
 
-import { db, msToSnowflake } from '../src/archive/db.js';
-import { buildGuildChunks, clearGuildChunks } from '../src/archive/chunks.js';
-import { embedConfig } from '../src/embed/config.js';
+import { db, msToSnowflake } from '../laws/society/archive/lib/db.js';
+import { buildGuildChunks, clearGuildChunks } from '../laws/society/archive/lib/chunks.js';
+import { embedConfig } from '../laws/society/shared/embed/config.js';
 
 const GUILD = 'check-paging';
 const CHANNEL = 'check-channel';

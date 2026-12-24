@@ -28,7 +28,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'list_files',
-      description: '隔離開発環境内のファイル一覧を取得する（"constitution", "laws", "worker/src/polity", "src", "tests", "." 等。host/**・秘密ファイルは除外）。',
+      description: '隔離開発環境内のファイル一覧を取得する（"constitution", "laws", "worker/src/polity", "tests", "." 等。host/**・秘密ファイルは除外）。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -80,7 +80,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'constitution/・laws/・worker/src/polity/・src/・tests/ の既存ファイルを正確に部分置換する（複数箇所に一致した場合はエラーで教えてくれる。全置換したいときのみ replaceAll: true）。',
+      description: 'constitution/・laws/・worker/src/polity/・tests/ の既存ファイルを正確に部分置換する（複数箇所に一致した場合はエラーで教えてくれる。全置換したいときのみ replaceAll: true）。',
       parameters: {
         type: 'object',
         properties: {
@@ -97,7 +97,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'constitution/・laws/・worker/src/polity/・src/・tests/ にファイルを新規作成または上書きする（host/**・.env・wrangler.jsonc は物理禁止）。新規回帰テストを tests/ に書くことも可能。',
+      description: 'constitution/・laws/・worker/src/polity/・tests/ にファイルを新規作成または上書きする（host/**・.env・wrangler.jsonc は物理禁止）。新規回帰テストを tests/ に書くことも可能。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, content: { type: 'string' } },
@@ -109,7 +109,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'delete_file',
-      description: '不要になったファイルを laws/・src/・tests/ から削除する（constitution/・host/・設定ファイルは削除不可）。',
+      description: '不要になったファイルを laws/・tests/ から削除する（constitution/・host/・設定ファイルは削除不可）。',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     },
   },

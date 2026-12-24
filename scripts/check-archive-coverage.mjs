@@ -13,7 +13,7 @@ process.env.ARCHIVE_FETCH_DELAY_MS='0';
 // into queue tables through triggers.
 const legacyCoverage=JSON.stringify({schema:1,guildId:'legacy-guild',mode:'full',complete:true,channelIds:['c']});
 {
-  const schema=spawnSync(process.execPath,[...process.execArgv,'--input-type=module','-e',"await import('./src/archive/db.js')"],
+  const schema=spawnSync(process.execPath,[...process.execArgv,'--input-type=module','-e',"await import('./laws/society/archive/lib/db.js')"],
     {cwd:process.cwd(),env:process.env,encoding:'utf8'});
   assert.equal(schema.status,0,schema.stderr);
   const legacy=new Database(process.env.ARCHIVE_DB_PATH);
@@ -36,8 +36,8 @@ const legacyCoverage=JSON.stringify({schema:1,guildId:'legacy-guild',mode:'full'
     INSERT INTO memory_projection_state VALUES ('seeded-v1','1'), ('archive-full-coverage:legacy-guild', '${legacyCoverage}');`);
   legacy.close();
 }
-const {db,saveMessage}=await import('../src/archive/db.js');
-const {coverageReport,runIndexJob,toRecord}=await import('../src/archive/indexer.js');
+const {db,saveMessage}=await import('../laws/society/archive/lib/db.js');
+const {coverageReport,runIndexJob,toRecord}=await import('../laws/society/archive/lib/indexer.js');
 const guildId='1255359848644608035',me={id:'bot'};
 const guild={id:guildId,members:{me},channels:{cache:new Map()}};
 const permission={has:flag=>flag!==PermissionsBitField.Flags.ManageThreads};

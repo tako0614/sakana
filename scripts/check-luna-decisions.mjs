@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { providerConfig } from '../src/ai/provider.js';
-import { loadVexConfig } from '../src/vex/config.js';
-import { decide, resetDecideState } from '../src/vex/decide.js';
-import { EMOTIONS, analyzeEmotion, loadEmotionJevConfig, resetEmotionJevState } from '../src/emotion-jev.js';
+import { providerConfig } from '../laws/society/shared/ai/provider.js';
+import { loadVexConfig } from '../laws/society/vex-bot/vex/config.js';
+import { decide, resetDecideState } from '../laws/society/vex-bot/vex/decide.js';
+import { EMOTIONS, analyzeEmotion, loadEmotionJevConfig, resetEmotionJevState } from '../laws/society/community-life/lib/emotion-jev.js';
 
 const response = (content) => ({
   choices: [{ message: { content: JSON.stringify(content) } }],

@@ -190,7 +190,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   },
 ];
 
-const AMENDABLE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/', 'src/', 'tests/'] as const;
+const AMENDABLE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'] as const;
 const FORBIDDEN_PLANNER_PATHS = ['host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars', 'credentials/'] as const;
 
 export function isAmendableRepoPath(rel: string): boolean {
@@ -209,16 +209,16 @@ function resolveEditableCodePath(
   const abs = resolve(repoDir, raw);
   const rel = relative(repoDir, abs).replace(/\\/g, '/');
   if (!rel || rel.startsWith('..') || isAbsolute(rel) || !isAmendableRepoPath(rel)) {
-    return { ok: false, error: `閲覧・改正対象外パスです（constitution/**, laws/**, worker/src/polity/**, src/**, tests/** のみ可）: ${rel}` };
+    return { ok: false, error: `閲覧・改正対象外パスです（constitution/**, laws/**, worker/src/polity/**, tests/** のみ可）: ${rel}` };
   }
-  if (!/\.(ts|js|mjs|md|json|sql)$/.test(rel)) return { ok: false, error: 'テキストコードファイルのみ閲覧できます。' };
+  if (!/\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) return { ok: false, error: 'テキストコードファイルのみ閲覧できます。' };
   if (!existsSync(abs) || !statSync(abs).isFile()) return { ok: false, error: `ファイルが見つかりません: ${rel}` };
   return { ok: true, relPath: rel, absPath: abs };
 }
 
 function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120): string[] {
   const cleanDir = String(dirRel || 'laws').trim().replace(/^\/+/, '').replace(/\\/g, '/').replace(/\/+$/, '');
-  const roots = cleanDir === '.' || cleanDir === '' ? ['constitution', 'laws', 'worker/src/polity', 'src', 'tests'] : [cleanDir];
+  const roots = cleanDir === '.' || cleanDir === '' ? ['constitution', 'laws', 'worker/src/polity', 'tests'] : [cleanDir];
   const out: string[] = [];
   for (const r of roots) {
     if (FORBIDDEN_PLANNER_PATHS.some((p) => r === p.replace(/\/$/, '') || r.startsWith(p))) continue;

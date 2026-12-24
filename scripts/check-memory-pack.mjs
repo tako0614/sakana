@@ -1,12 +1,12 @@
 // v2 の主張・出来事を使った会話の自動想起を、ローカルの偽ベクトルで検証する。
 
 import assert from 'node:assert/strict';
-import { memoryDb, resetTree } from '../src/memory/store.js';
-import { ensureV2Schema } from '../src/memory/v2/schema.js';
-import { claimEmbedText, allClaims } from '../src/memory/claims.js';
-import { hasKind, meaningOf, setEmbedder, syncMemoryVectors } from '../src/memory/vectors.js';
-import { memoryReader } from '../src/memory/recall.js';
-import { runAgent, withRecallTarget } from '../src/ai/runtime.js';
+import { memoryDb, resetTree } from '../laws/society/memory-wiki/lib/store.js';
+import { ensureV2Schema } from '../laws/society/memory-wiki/lib/v2/schema.js';
+import { claimEmbedText, allClaims } from '../laws/society/memory-wiki/lib/claims.js';
+import { hasKind, meaningOf, setEmbedder, syncMemoryVectors } from '../laws/society/memory-wiki/lib/vectors.js';
+import { memoryReader } from '../laws/society/memory-wiki/lib/recall.js';
+import { runAgent, withRecallTarget } from '../laws/society/shared/ai/runtime.js';
 
 const fail = (message) => { throw new Error(message); };
 const equal = (actual, expected, label) => {

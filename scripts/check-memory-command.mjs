@@ -13,20 +13,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import Database from 'better-sqlite3';
-import { ArticleTree } from '../src/memory/article-tree/store.ts';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.ts';
 
 process.env.MEMORY_TREE_SYSTEMD_UNIT = '';
 const originalV3StatusPath = process.env.MEMORY_V3_BUILD_STATUS_PATH;
 delete process.env.MEMORY_V3_BUILD_STATUS_PATH;
-const { db: archive } = await import('../src/archive/db.js');
-const { ensureModelBudget, reserveModelCall, finishModelCall } = await import('../src/ai/cost.js');
-const store = await import('../src/memory/store.js');
-const { runBuild, setPaused } = await import('../src/memory/build.js');
-const { memoryCommand } = await import('../src/memory/command.js');
-const { articleTreeView, handleMemoryComponent: handleMemoryV3Component } = await import('../src/memory/explore.js');
-const { articleBuildControl, waitForArticleBuildResume } = await import('../src/memory/article-tree/control.js');
-const { writeArticleOverview, articleOverviewSource } = await import('../src/memory/article-tree/root-overview.js');
-const { migrateArticleBranchLeads } = await import('../src/memory/article-tree/branch-lead.js');
+const { db: archive } = await import('../laws/society/archive/lib/db.js');
+const { ensureModelBudget, reserveModelCall, finishModelCall } = await import('../laws/society/shared/ai/cost.js');
+const store = await import('../laws/society/memory-wiki/lib/store.js');
+const { runBuild, setPaused } = await import('../laws/society/memory-wiki/lib/build.js');
+const { memoryCommand } = await import('../laws/society/memory-wiki/lib/command.js');
+const { articleTreeView, handleMemoryComponent: handleMemoryV3Component } = await import('../laws/society/memory-wiki/lib/explore.js');
+const { articleBuildControl, waitForArticleBuildResume } = await import('../laws/society/memory-wiki/lib/article-tree/control.js');
+const { writeArticleOverview, articleOverviewSource } = await import('../laws/society/memory-wiki/lib/article-tree/root-overview.js');
+const { migrateArticleBranchLeads } = await import('../laws/society/memory-wiki/lib/article-tree/branch-lead.js');
 
 const GUILD = '910000000000000001';
 const CHANNEL = '910000000000000010';
@@ -171,7 +171,7 @@ assert.equal(store.getState(`pause:${GUILD}`), null);
 setPaused(GUILD, null);
 
 // 追加したチャンネル: @everyone が見られないチャンネルとその下のスレッドを控えに入れる
-const { readableChannels } = await import('../src/memory/snapshot.js');
+const { readableChannels } = await import('../laws/society/memory-wiki/lib/snapshot.js');
 const THREAD = '910000000000000021';
 const PRIVATE_THREAD = '910000000000000022';
 const guild = { id: GUILD, channels: { cache: new Map([
@@ -479,7 +479,7 @@ assert.match(embedText(search.calls[1][1]), /統治機能を作った/);
 }
 
 // explore: メニューでたどる。部品は Discord の制限内で組み立てられる
-const { citeControl, handleMemoryComponent, rootView } = await import('../src/memory/explore.js');
+const { citeControl, handleMemoryComponent, rootView } = await import('../laws/society/memory-wiki/lib/explore.js');
 const explore = interaction({ sub: 'explore', admin: false, options: { path: '' } });
 await memoryCommand.execute(explore);
 const first = explore.calls[1][1];
@@ -738,7 +738,7 @@ assert.ok(buttonsOf(json(mine.replies[0])).some((b) => b.custom_id.startsWith('m
 // 共有する画面は合計の大きさに収める (大きいページで 40005 Message size exceeds maximum allowed になった)。
 // 本人だけの画面は削らない
 // (本番の あかり のページ: 本文 3800 字 + 出来事のメニュー 25 件の説明 100 字ずつ で 18KB)
-const { SHARED_BYTES, fitShared } = await import('../src/memory/explore.js');
+const { SHARED_BYTES, fitShared } = await import('../laws/society/memory-wiki/lib/explore.js');
 const { ActionRowBuilder, EmbedBuilder, StringSelectMenuBuilder } = await import('discord.js');
 const bytesOf = (view) => Buffer.byteLength(JSON.stringify(json(view)));
 const bigView = () => ({
@@ -826,8 +826,8 @@ await memoryCommand.execute(episodeInsider);
 assert.match(embedText(episodeInsider.calls[1][1]), /秘密の作戦会議/);
 assert.match(embedText(episodeInsider.calls[1][1]), secretLink);
 // agent の memory ツール: 依頼した人の channelScope を渡すと、その人が読めないチャンネルの原文と引用番号を出さない
-const { runMemoryTool, runMemoryToolWithMeaning } = await import('../src/memory/tool.js');
-const { RefTable } = await import('../src/agent/format.js');
+const { runMemoryTool, runMemoryToolWithMeaning } = await import('../laws/society/memory-wiki/lib/tool.js');
+const { RefTable } = await import('../laws/society/vex-bot/agent/format.js');
 const toolRefs = { entries: [], add(entry) { this.entries.push(entry); return this.entries.length; } };
 const scoped = runMemoryTool({ guildId: GUILD, refs: toolRefs, channelScope: { mode: 'exclude', ids: [ROLE_GATED] } }, { episode: `e${gatedEpisode}` });
 assert.doesNotMatch(scoped, /秘密の作戦会議/);
@@ -907,7 +907,7 @@ for (const offset of ['-5', '1e400', '99999999999999999999']) {
 
 // 選択肢の名前を切るとき、絵文字・𝕹 のようなサロゲートペアの真ん中で切らない (壊れた文字は Discord が 500 を返す: 2026-11-07)
 {
-  const { clip } = await import('../src/memory/explore.js');
+  const { clip } = await import('../laws/society/memory-wiki/lib/explore.js');
   const lone = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
   for (const name of ['𝕹𝖎𝖘𝖊𝖘𝖎𝖒𝖆𝖉𝖔𝖔'.repeat(20), '🔥'.repeat(150), `${'あ'.repeat(98)}🔥🔥`]) {
     for (const max of [10, 99, 100, 101]) assert.equal(lone.test(clip(name, max)), false, `clip(${max}) must not leave half of a surrogate pair`);
@@ -918,7 +918,7 @@ for (const offset of ['-5', '1e400', '99999999999999999999']) {
 
 // 長い本文 (v2 の人物の子ページは数十万字) は、画面に収まる大きさに割って、前後のボタンで読める
 {
-  const { splitBody, viewFor } = await import('../src/memory/explore.js');
+  const { splitBody, viewFor } = await import('../laws/society/memory-wiki/lib/explore.js');
   const sections = Array.from({ length: 40 }, (_, i) => `## 2025-${String((i % 12) + 1).padStart(2, '0')} (${i})\n${Array.from({ length: 12 }, (_, j) => `- ${i}-${j} ${'あ'.repeat(60)} [e${i * 20 + j + 1}]`).join('\n')}`);
   const long = sections.join('\n\n');
   const parts = splitBody(long);

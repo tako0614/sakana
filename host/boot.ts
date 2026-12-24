@@ -284,7 +284,9 @@ export async function syncWebPortalMetadata(options: {
     })
     .catch(() => {});
 
-  // 3. 2B Public Codebase Snapshot (`constitution/**` and `laws/**` ONLY — NEVER `host/**` or `src/**`)
+  // 3. 2B Public Codebase Snapshot (`constitution/**`, `laws/**`, `worker/src/polity/**` — NEVER `host/**` or secrets)
+  //    Hash-gated & chunked so unchanged snapshots skip redundant uploads and large trees never exceed Worker limits.
+  const storageForSnap = (options.storage ?? options.runtime.host.storage) as PolityStorage | null | undefined;
   try {
     const allowedFiles = listAllowedPublicLawFiles(repoDir);
     const filesPayload = allowedFiles.map((relPath) => {
@@ -297,14 +299,34 @@ export async function syncWebPortalMetadata(options: {
         content,
       };
     });
-    await options.cloudflare
-      .pushJson('/api/polity/code-snapshot', {
-        guildId: options.guildId,
-        commitSha: activeCommit,
-        files: filesPayload,
-        updatedAtMs: now,
-      })
-      .catch(() => {});
+    const snapDigest = createHash('sha256')
+      .update(`${activeCommit}|${filesPayload.map((f) => `${f.path}:${f.sha256}`).join('|')}`)
+      .digest('hex');
+    const prevSnapDigest = storageForSnap?.getLawKv<string>('host', `code_snapshot_hash:${options.guildId}`) ?? '';
+    if (snapDigest !== prevSnapDigest) {
+      const chunkSize = 30;
+      let allOk = true;
+      for (let i = 0; i < filesPayload.length; i += chunkSize) {
+        const chunk = filesPayload.slice(i, i + chunkSize);
+        const isLast = i + chunkSize >= filesPayload.length;
+        const res = await options.cloudflare
+          .pushJson('/api/polity/code-snapshot', {
+            guildId: options.guildId,
+            commitSha: activeCommit,
+            files: chunk,
+            updatedAtMs: now,
+            finalize: isLast,
+          })
+          .catch(() => ({ ok: false }));
+        if (!res.ok) {
+          allOk = false;
+          break;
+        }
+      }
+      if (allOk && storageForSnap) {
+        storageForSnap.setLawKv('host', `code_snapshot_hash:${options.guildId}`, snapDigest, now);
+      }
+    }
   } catch {
     // Non-fatal if repoDir unavailable in minimal test harness.
   }

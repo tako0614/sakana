@@ -5,10 +5,10 @@
 //
 // どちらも壊れても例外は出ず、静かに読みにくさと費用になるだけなので門を置く。
 
-import { browserToolDefinition } from '../src/agent/browser.js';
-import { RefTable, expandCitations, fromArchiveRow, fromRawMessage, stripTrailingSubtext } from '../src/agent/format.js';
-import * as formatModule from '../src/agent/format.js';
-import { buildSystemPrompt, buildUserContent } from '../src/agent/prompt.js';
+import { browserToolDefinition } from '../laws/society/vex-bot/agent/browser.js';
+import { RefTable, expandCitations, fromArchiveRow, fromRawMessage, stripTrailingSubtext } from '../laws/society/vex-bot/agent/format.js';
+import * as formatModule from '../laws/society/vex-bot/agent/format.js';
+import { buildSystemPrompt, buildUserContent } from '../laws/society/vex-bot/agent/prompt.js';
 
 function fail(message) {
   throw new Error(message);
@@ -196,7 +196,7 @@ const link = (no, url) => `[${no}](<${url}>)`;
 
 {
   // 長い返信を割るとき、出典リンクの途中では切らない (どちらのメッセージでも生の文字になる)
-  const { chunkForDiscord } = await import('../src/agent/format.js');
+  const { chunkForDiscord } = await import('../laws/society/vex-bot/agent/format.js');
   const url = 'https://discord.com/channels/1255359848644608035/1437420093259907175/1560816229005000815';
   const text = `${'あ'.repeat(1880)}[①](<${url}>)${'い'.repeat(300)}`;
   const chunks = chunkForDiscord(text, 1900);
@@ -373,7 +373,7 @@ console.log('caller ok (話者一覧 / 背景と返信 / 共通の引用番号 /
 // 「どの話の続きか」がここで決まるので、壊れても静かに読みにくくなるだけ。
 // discord.js の Message を作れないので、読んでいるところだけ持つ偽物で回す。
 
-const { fetchReplyChain } = await import('../src/agent/index.js');
+const { fetchReplyChain } = await import('../laws/society/vex-bot/agent/index.js');
 
 function fakeMessage({ id, content, replyTo = null, name = 'たこ', snapshots = null }) {
   return {
@@ -464,7 +464,7 @@ console.log('reply chain ok (リプ先 / 6ホップ / 削除 / 自己参照 / �
 // indicator.start() は fetchRecent より先に走るので、自分の `-# thinking …` が
 // 直近30件に入っていた。枠を食うだけでなく、自分の発言として読まれる。
 
-const { INDICATOR_PREFIX, isIndicatorMessage } = await import('../src/agent/thinking.js');
+const { INDICATOR_PREFIX, isIndicatorMessage } = await import('../laws/society/vex-bot/agent/thinking.js');
 
 {
   const self = '111';
@@ -491,7 +491,7 @@ console.log('indicator ok (経過表示を直近の会話に混ぜない)');
 // 何が貼られたのか分からない。アーカイブ側は extra に集めていたのに、
 // 生の Message 側 (直近の会話・返信の鎖) だけ抜けていた。
 
-const { fromDiscordMessage } = await import('../src/agent/format.js');
+const { fromDiscordMessage } = await import('../laws/society/vex-bot/agent/format.js');
 
 {
   const base = {
@@ -571,7 +571,7 @@ console.log('discord link ok (3つ目を取る / channel も取れる / 番号�
 // 本文なしの行になって検索に永久に引っかからない。
 
 {
-  const { toRecord } = await import('../src/archive/indexer.js');
+  const { toRecord } = await import('../laws/society/archive/lib/indexer.js');
 
   const base = {
     id: 'f1',
@@ -616,7 +616,7 @@ console.log('forward ok (転送の本文を取り込む / 印を付ける)');
 
 // --- 依頼本文と添付 ---
 
-const { stripMention } = await import('../src/agent/index.js');
+const { stripMention } = await import('../laws/society/vex-bot/agent/index.js');
 
 {
   const code = '先にこのコードを直して\n\nif ready:\n    release()\nelse:\n    wait()\n';
@@ -658,7 +658,7 @@ console.log('request ok (本文1回 / コードのインデント / 添付1回 /
 //
 // コードブロックの途中で切ると、続きのメッセージが地の文になって等幅もインデントも消える。
 
-const { chunkForDiscord } = await import('../src/agent/format.js');
+const { chunkForDiscord } = await import('../laws/society/vex-bot/agent/format.js');
 
 {
   const code = Array.from({ length: 200 }, (_, i) => `const x${i} = ${i};`).join('\n');
@@ -696,7 +696,7 @@ console.log('chunking ok (コードブロックを跨いで壊さない)');
 
 // --- 断り文を次の会話に混ぜない ---
 
-const { isAgentNotice, sendLongReply } = await import('../src/agent/index.js');
+const { isAgentNotice, sendLongReply } = await import('../laws/society/vex-bot/agent/index.js');
 
 {
   const { ChannelType } = await import('discord.js');
@@ -759,9 +759,9 @@ console.log('notice ok (断り文を直近の会話に混ぜない)');
 // 以前は「bot が書いたメッセージなら続き」と見なす保険があり、経過表示・
 // ウェルカム・上限の断り文・エラー文へのリプライでも起動していた。
 
-const { isAgentRequest } = await import('../src/agent/index.js');
-const { db } = await import('../src/db.js');
-const { isAgentReply, rememberAgentReply } = await import('../src/agent/ratelimit.js');
+const { isAgentRequest } = await import('../laws/society/vex-bot/agent/index.js');
+const { db } = await import('../laws/society/shared/db.js');
+const { isAgentReply, rememberAgentReply } = await import('../laws/society/vex-bot/agent/ratelimit.js');
 
 const ANSWER_ID = 'check-answer-1';
 const OTHER_ID = 'check-other-1';

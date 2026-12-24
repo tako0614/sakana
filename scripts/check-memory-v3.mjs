@@ -54,16 +54,16 @@ policy.close();
 
 const archive = new Database(archivePath, { readonly: true, fileMustExist: true });
 try {
-  const { initializeV3, publishV3, validateV3Draft } = await import('../src/memory/v3/store.ts');
-  const { getCursor, getEpisode, getNode, hasTree, listChildren, memoryDb, savePublicChannels } = await import('../src/memory/store.ts');
-  const { editV3Window, requestV3EditorWithRecovery } = await import('../src/memory/v3/editor.ts');
-  const { nextV3Window, smallerV3Window, isV3WindowSizeFailure } = await import('../src/memory/v3/windows.ts');
-  const { v3ResearchScope } = await import('../src/memory/v3/scope.ts');
-  const { allClaims } = await import('../src/memory/claims.ts');
-  const { setEmbedder, syncMemoryVectors } = await import('../src/memory/vectors.ts');
-  const { memoryReader } = await import('../src/memory/recall.ts');
-  const { runMemoryTool, memoryToolDefinition } = await import('../src/memory/tool.ts');
-  const { searchArchiveSnapshot } = await import('../src/archive/search.ts');
+  const { initializeV3, publishV3, validateV3Draft } = await import('../laws/society/memory-wiki/lib/v3/store.ts');
+  const { getCursor, getEpisode, getNode, hasTree, listChildren, memoryDb, savePublicChannels } = await import('../laws/society/memory-wiki/lib/store.ts');
+  const { editV3Window, requestV3EditorWithRecovery } = await import('../laws/society/memory-wiki/lib/v3/editor.ts');
+  const { nextV3Window, smallerV3Window, isV3WindowSizeFailure } = await import('../laws/society/memory-wiki/lib/v3/windows.ts');
+  const { v3ResearchScope } = await import('../laws/society/memory-wiki/lib/v3/scope.ts');
+  const { allClaims } = await import('../laws/society/memory-wiki/lib/claims.ts');
+  const { setEmbedder, syncMemoryVectors } = await import('../laws/society/memory-wiki/lib/vectors.ts');
+  const { memoryReader } = await import('../laws/society/memory-wiki/lib/recall.ts');
+  const { runMemoryTool, memoryToolDefinition } = await import('../laws/society/memory-wiki/lib/tool.ts');
+  const { searchArchiveSnapshot } = await import('../laws/society/archive/lib/search.ts');
   const channels = [primary, followup];
   const truncated = () => new Error('AI output was truncated');
   const modelCalls = [];

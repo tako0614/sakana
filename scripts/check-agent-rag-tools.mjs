@@ -13,12 +13,12 @@ Object.assign(process.env, {
   MEMORY_ARTICLE_TREE_GUILD_ID: guildId, AGENT_RAG_ENABLED: '0', AGENT_BROWSER: '0', SEMANTIC_SEARCH: '0'
 });
 
-const { db: archive } = await import('../src/archive/db.js');
-const { ArticleTree } = await import('../src/memory/article-tree/store.js');
-const { db: ragDb, setAgentRagEnabled } = await import('../src/agent/rag.js');
-const { buildToolset } = await import('../src/agent/tools.js');
-const { savePublicChannels } = await import('../src/memory/store.js');
-const { RefTable } = await import('../src/agent/format.js');
+const { db: archive } = await import('../laws/society/archive/lib/db.js');
+const { ArticleTree } = await import('../laws/society/memory-wiki/lib/article-tree/store.js');
+const { db: ragDb, setAgentRagEnabled } = await import('../laws/society/vex-bot/agent/rag.js');
+const { buildToolset } = await import('../laws/society/vex-bot/agent/tools.js');
+const { savePublicChannels } = await import('../laws/society/memory-wiki/lib/store.js');
+const { RefTable } = await import('../laws/society/vex-bot/agent/format.js');
 
 try {
   const guild = { id: guildId, roles: { everyone: { id: 'everyone' } }, members: { me: { id: 'bot' }, cache: new Map() },

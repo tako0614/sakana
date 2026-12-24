@@ -18,9 +18,9 @@ if (!guildId) throw new Error('使い方: memory-index.ts --guild ID [--minutes 
 if (!process.env.MEMORY_DB_PATH) throw new Error('MEMORY_DB_PATH を指定してください (対象の記憶の DB)');
 const minutes = Number(flag('minutes') ?? 240);
 
-const { syncMemoryVectors } = await import('../src/memory/vectors.js');
-const { shutdown } = await import('../src/embed/worker.js');
-const { memoryDb } = await import('../src/memory/store.js');
+const { syncMemoryVectors } = await import('../laws/society/memory-wiki/lib/vectors.js');
+const { shutdown } = await import('../laws/society/shared/embed/worker.js');
+const { memoryDb } = await import('../laws/society/memory-wiki/lib/store.js');
 
 const started = Date.now();
 let total = 0;

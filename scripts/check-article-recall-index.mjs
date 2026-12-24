@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import Database from 'better-sqlite3';
-import { ArticleRecallIndex } from '../src/memory/article-tree/recall-index.ts';
-import { ArticleTree } from '../src/memory/article-tree/store.ts';
+import { ArticleRecallIndex } from '../laws/society/memory-wiki/lib/article-tree/recall-index.ts';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.ts';
 
 const directory = mkdtempSync(join(tmpdir(), 'sakana-article-recall-'));
 const path = join(directory, 'article.sqlite');

@@ -9,9 +9,9 @@
 // 話者トークンを渡せているかは出力を読まないと分からない —
 // 申告と食い違うトークンを渡しても例外は出ず、静かに崩れるだけ。
 
-import { mimicConfig, roleScheme, status } from '../../src/mimic/client.js';
-import { impersonate } from '../../src/mimic/impersonate.js';
-import { learnedSpeakers, speakerTableSize } from '../../src/mimic/speakers.js';
+import { mimicConfig, roleScheme, status } from '../../laws/society/vex-bot/mimic/client.js';
+import { impersonate } from '../../laws/society/vex-bot/mimic/impersonate.js';
+import { learnedSpeakers, speakerTableSize } from '../../laws/society/vex-bot/mimic/speakers.js';
 
 const times = Number(process.argv[2] ?? 3);
 

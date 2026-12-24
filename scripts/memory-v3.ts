@@ -4,9 +4,9 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, basename, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import Database from 'better-sqlite3';
-import { DEFAULT_V3_WINDOW_CHARS, isV3WindowSizeFailure, nextV3Window, smallerV3Window } from '../src/memory/v3/windows.js';
-import type { RequestModelOptions } from '../src/ai/provider.js';
-import type { V3Evidence } from '../src/memory/v3/store.js';
+import { DEFAULT_V3_WINDOW_CHARS, isV3WindowSizeFailure, nextV3Window, smallerV3Window } from '../laws/society/memory-wiki/lib/v3/windows.js';
+import type { RequestModelOptions } from '../laws/society/shared/ai/provider.js';
+import type { V3Evidence } from '../laws/society/memory-wiki/lib/v3/store.js';
 
 const args = parseArgs({ allowPositionals: true, options: {
   guild: { type: 'string' }, db: { type: 'string' }, archive: { type: 'string' },
@@ -188,8 +188,8 @@ async function main(): Promise<void> {
     process.env.ARCHIVE_DB_PATH = paths.ledger;
     process.env.AGENT_RUNTIME_PATH = paths.journal;
     const [{ initializeV3, publishV3, invalidateV3Source, restoreV3Source }, { memoryDb, savePublicChannels, getCursor }, { syncMemoryVectors }, { memoryWorker }] = await Promise.all([
-      import('../src/memory/v3/store.js'), import('../src/memory/store.js'),
-      import('../src/memory/vectors.js'), import('../src/embed/worker.js')
+      import('../laws/society/memory-wiki/lib/v3/store.js'), import('../laws/society/memory-wiki/lib/store.js'),
+      import('../laws/society/memory-wiki/lib/vectors.js'), import('../laws/society/shared/embed/worker.js')
     ]);
     initializeV3(guild, usesOwnPolicy ? undefined : {
       legacyEpisodeCeiling: Math.max(LEGACY_ID_FLOOR, maxId(policy, 'episodes')),
@@ -221,11 +221,11 @@ async function main(): Promise<void> {
         savePublicChannels(guild, channelIds);
       }
       const [{ editV3Window, requestV3EditorWithRecovery }, { ensureV3CampaignBudget, modelBudgetStatus }, request] = await Promise.all([
-        import('../src/memory/v3/editor.js'), import('../src/ai/cost.js'),
+        import('../laws/society/memory-wiki/lib/v3/editor.js'), import('../laws/society/shared/ai/cost.js'),
         provider === 'openai'
-          ? import('../src/ai/openai-responses.js').then(({ requestOpenAIResponses }) =>
+          ? import('../laws/society/shared/ai/openai-responses.js').then(({ requestOpenAIResponses }) =>
             (options: RequestModelOptions) => requestOpenAIResponses({ ...options, model: openAIModel, apiKey: openAIKey }))
-          : import('../src/ai/provider.js').then(({ requestModel }) => requestModel)
+          : import('../laws/society/shared/ai/provider.js').then(({ requestModel }) => requestModel)
       ]);
       const modelIdentity = provider === 'openai' ? `openai-api:${model}` : model;
       const campaignBudget = ensureV3CampaignBudget(guild, maxCost);
@@ -313,7 +313,7 @@ async function main(): Promise<void> {
 async function validateCandidate(candidate: Database.Database, archive: Database.Database, guildId: string,
   channelIds: ReadonlySet<string>, untilMs: number): Promise<void> {
   const [{ v3SourceInvalidationKey }, { v3ReadScope }] = await Promise.all([
-    import('../src/memory/v3/store.js'), import('../src/memory/v3/scope.js')
+    import('../laws/society/memory-wiki/lib/v3/store.js'), import('../laws/society/memory-wiki/lib/v3/scope.js')
   ]);
   if (!table(candidate, 'v3_event_sources')) throw new Error('Candidate has no V3 data');
   const count = (name: 'nodes' | 'episodes' | 'v3_claims') => candidate.prepare<[string], { count: number }>(

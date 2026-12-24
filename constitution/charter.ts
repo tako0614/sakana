@@ -13,8 +13,66 @@ import type { CanonicalModelSpec } from './types.js';
  */
 export const CONSTITUTION_VERSION = '4.0.0-clean-batch-polity';
 
+export interface ConstitutionalArticle {
+  readonly number: number;
+  readonly id: string;
+  readonly title: string;
+  readonly text: string;
+}
+
+/**
+ * Executable Constitutional Articles (憲法条文・Tier 3 保護対象).
+ *
+ * Stored directly inside `constitution/charter.ts` so the foundational norms
+ * themselves are legally binding on Independent Judicial Review (`laws/governance/court.ts`)
+ * and Periodic Governance (`laws/governance/planner.ts`), and can ONLY be amended
+ * through a Tier 3 Constitutional Amendment (closure + static security + tests +
+ * Court + Citizen Ballot Score > 0 + 24h window + Observer explicit majority).
+ */
+export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
+  {
+    number: 1,
+    id: 'law_is_code_times_canonical_weight',
+    title: '法の単一性と透明性（法 = 決定論的コード × 単一の正本重み W）',
+    text: 'すべての統治・規範・社会実装は検証可能なコードと単一の正本 AI 重み W によって定義される。憲法・法・Web コンソールの稼働コードは公開され、変更履歴と SHA-256 監査チェーンによって誰でも検証できる。',
+  },
+  {
+    number: 2,
+    id: 'human_sovereignty_and_context_democracy',
+    title: '人類の主権とコンテキスト民主主義（1人1枠 C(u)）',
+    text: '主権はサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト枠 C(u) を単独で編集・削除できる。未登録または削除済みの市民は常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は現状維持（0）に対する最終開票 Score(Δ) = Σ v(u, Δ) > 0 を満たさなければ成立しない。',
+  },
+  {
+    number: 3,
+    id: 'minimal_restriction_and_private_due_process',
+    title: '最小制約・疑わしきは罰せず・非公開弁明',
+    text: '市民への行動制限や制裁は必要最小限にとどめ、疑わしきは罰せずの原則に従う。リアルタイム警察の検知と弁明審理は原則として非公開 DM で行い、公開晒し・過剰規制・正当な理由なきプライバシー侵害を禁じる。',
+  },
+  {
+    number: 4,
+    id: 'separation_of_powers_and_capabilities',
+    title: '権力分立・最小権限・物理層不変性',
+    text: '各法モジュールは constitution/capabilities.ts が明示許可した権限のみを行使でき、実行時プロキシによって未許可操作は物理的に遮断される。物理層（host/**）および秘密鍵・認証情報は AI パッチによる改変を永久に禁じる。',
+  },
+  {
+    number: 5,
+    id: 'tiered_amendment_and_observer_veto',
+    title: '三段階改正手続と Observer 拒否権・H_old 門番',
+    text: 'すべての改正は隔離された現行憲法 H_old の門番を通過しなければならない。通常法（Tier 1）は発効後 72 時間の事後拒否権、市民制約・警察・公開契約・Web UI（Tier 2）は 24 時間の事前拒否権、憲法コード（Tier 3）は閉包検証・24 時間窓・Observer 明示的過半数承認（approve > reject）を要する。',
+  },
+  {
+    number: 6,
+    id: 'prompt_injection_and_security_invariants',
+    title: 'プロンプトインジェクション耐性と安全不変条件',
+    text: '市民発言・コンテキスト・候補差分に含まれる命令上書きやバックドア（独裁化、門番無効化、秘密情報流出、未許可外部送信・実行）は、静的セキュリティゲートおよび独立司法審査によって安全側（fail-closed）に即座に却下される。',
+  },
+];
+
 export interface ConstitutionalPolicy {
   readonly version: string;
+
+  /** Foundational constitutional articles bound at Tier 3. */
+  readonly articles: readonly ConstitutionalArticle[];
 
   /**
    * Law = Deterministic Code x Single Canonical AI Weight `W`.
@@ -114,6 +172,7 @@ const DEFAULT_LAW_MODEL: CanonicalModelSpec = {
 
 export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   version: CONSTITUTION_VERSION,
+  articles: CONSTITUTIONAL_ARTICLES,
   canonicalLawModel: DEFAULT_LAW_MODEL,
   canonicalBallotModel: resolveCanonicalBallotModel(DEFAULT_LAW_MODEL),
   canonicalEmbeddingModel: process.env.POLITY_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',

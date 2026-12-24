@@ -12,18 +12,18 @@ process.env.AGENT_RUNTIME_PATH = join(directory, 'runs.sqlite');
 // 記憶の DB と本物のブラウザには触れない (tools.js を読み込むだけで開かれる)
 process.env.MEMORY_DB_PATH ??= join(directory, 'memory.sqlite');
 process.env.AGENT_BROWSER = '0';
-const { db, saveMessage, upsertChannel } = await import('../src/archive/db.js');
-const { toRecord } = await import('../src/archive/indexer.js');
-const { buildToolset, runRead, runSearch } = await import('../src/agent/tools.js');
-const { formatSemanticConversations } = await import('../src/agent/semantic.js');
+const { db, saveMessage, upsertChannel } = await import('../laws/society/archive/lib/db.js');
+const { toRecord } = await import('../laws/society/archive/lib/indexer.js');
+const { buildToolset, runRead, runSearch } = await import('../laws/society/vex-bot/agent/tools.js');
+const { formatSemanticConversations } = await import('../laws/society/vex-bot/agent/semantic.js');
 const { ChannelType, PermissionFlagsBits } = await import('discord.js');
-const { runInfo } = await import('../src/agent/info.js');
-const { RefTable } = await import('../src/agent/format.js');
-const { exampleTurns } = await import('../src/mimic/speakers.js');
-const { engineFor, setEngine, DEFAULT_ENGINE } = await import('../src/mimic/prefs.js');
-const { personaFor, setPersona, personaCounts } = await import('../src/mimic/persona.js');
-const { runAgent } = await import('../src/ai/runtime.js');
-const { hasVisibilityClient, publicChannels, setVisibilityClient } = await import('../src/archive/visibility.js');
+const { runInfo } = await import('../laws/society/vex-bot/agent/info.js');
+const { RefTable } = await import('../laws/society/vex-bot/agent/format.js');
+const { exampleTurns } = await import('../laws/society/vex-bot/mimic/speakers.js');
+const { engineFor, setEngine, DEFAULT_ENGINE } = await import('../laws/society/vex-bot/mimic/prefs.js');
+const { personaFor, setPersona, personaCounts } = await import('../laws/society/vex-bot/mimic/persona.js');
+const { runAgent } = await import('../laws/society/shared/ai/runtime.js');
+const { hasVisibilityClient, publicChannels, setVisibilityClient } = await import('../laws/society/archive/lib/visibility.js');
 const failures = [];
 async function check(name, run) {
   try { await run(); console.log(`PASS ${name}`); }

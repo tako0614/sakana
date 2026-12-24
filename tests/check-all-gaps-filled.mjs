@@ -15,8 +15,8 @@ import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { EVAL_BATCH_SIZE } from '../laws/democracy/index.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
-import { runAgent } from '../src/agent/llm.ts';
-import { buildSystemPrompt } from '../src/agent/prompt.ts';
+import { runAgent } from '../laws/society/vex-bot/agent/llm.ts';
+import { buildSystemPrompt } from '../laws/society/vex-bot/agent/prompt.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'gaps-filled-exclusive-watchdog-key-0123456789abcdef';

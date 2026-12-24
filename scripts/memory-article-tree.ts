@@ -4,15 +4,15 @@ import { basename, dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import Database from 'better-sqlite3';
-import type { ArticleWindow } from '../src/memory/article-tree/types.js';
-import { ArticleEditConflict, publishArticleDraft } from '../src/memory/article-tree/draft-stage.js';
-import { isTruncatedArticleOutput, requestArticleEdit } from '../src/memory/article-tree/editor-output.js';
-import { waitForArticleBuildResume } from '../src/memory/article-tree/control.js';
+import type { ArticleWindow } from '../laws/society/memory-wiki/lib/article-tree/types.js';
+import { ArticleEditConflict, publishArticleDraft } from '../laws/society/memory-wiki/lib/article-tree/draft-stage.js';
+import { isTruncatedArticleOutput, requestArticleEdit } from '../laws/society/memory-wiki/lib/article-tree/editor-output.js';
+import { waitForArticleBuildResume } from '../laws/society/memory-wiki/lib/article-tree/control.js';
 import { hasArticleDate, isDatedArticleLabel, planArticleCategories, planArticleIntroductions, planArticleOperations,
-  type ArticleCategory, type OrganizationRequest } from '../src/memory/article-tree/organization-plan.js';
-import { stablePersonPage } from '../src/memory/article-tree/organization-store.js';
-import { applyArticleCategoryChanges } from '../src/memory/article-tree/categories.js';
-import { nextV3Window } from '../src/memory/v3/windows.js';
+  type ArticleCategory, type OrganizationRequest } from '../laws/society/memory-wiki/lib/article-tree/organization-plan.js';
+import { stablePersonPage } from '../laws/society/memory-wiki/lib/article-tree/organization-store.js';
+import { applyArticleCategoryChanges } from '../laws/society/memory-wiki/lib/article-tree/categories.js';
+import { nextV3Window } from '../laws/society/memory-wiki/lib/v3/windows.js';
 
 const { values } = parseArgs({ options: {
   guild: { type: 'string' }, archive: { type: 'string' }, 'paused-v3': { type: 'string' },
@@ -148,9 +148,9 @@ async function main(): Promise<void> {
       process.env.AGENT_RUNTIME_PATH = journalPath;
       const [{ ArticleTree }, { editArticleWindow }, { articleArchive }, { requestOpenAIResponses }, { configureModelBudget, modelBudgetStatus },
         { editWikiNavigation }, { OpenAIArticleSlots }, { ArticleSourceRevisionQueue }] = await Promise.all([
-        import('../src/memory/article-tree/store.js'), import('../src/memory/article-tree/editor.js'), import('../src/memory/article-tree/archive.js'),
-        import('../src/ai/openai-responses.js'), import('../src/ai/cost.js'), import('../src/memory/article-tree/editorial.js'),
-        import('../src/memory/article-tree/openai-slots.js'), import('../src/memory/article-tree/revision-repair.js')
+        import('../laws/society/memory-wiki/lib/article-tree/store.js'), import('../laws/society/memory-wiki/lib/article-tree/editor.js'), import('../laws/society/memory-wiki/lib/article-tree/archive.js'),
+        import('../laws/society/shared/ai/openai-responses.js'), import('../laws/society/shared/ai/cost.js'), import('../laws/society/memory-wiki/lib/article-tree/editorial.js'),
+        import('../laws/society/memory-wiki/lib/article-tree/openai-slots.js'), import('../laws/society/memory-wiki/lib/article-tree/revision-repair.js')
       ]);
       const slots = new OpenAIArticleSlots(draftWorkers, (limit, retryAt) =>
         console.log(JSON.stringify({ openAIThrottle: { limit, retryAt } })), initialDraftSlots);
@@ -253,7 +253,7 @@ async function main(): Promise<void> {
         })();
       }
       const review = async (): Promise<void> => {
-        const { reviewArticleLinks } = await import('../src/memory/article-tree/review.js');
+        const { reviewArticleLinks } = await import('../laws/society/memory-wiki/lib/article-tree/review.js');
         const result = await reviewArticleLinks({ db: trial, tree, assertScope,
           send: (messages, beforeSend) => requestModel({ messages, beforeSend,
             jsonOnly: true, reasoning: { effort: 'low' }, maxOutputTokens: 2048,

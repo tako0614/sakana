@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 
 process.env.ARCHIVE_DB_PATH = ':memory:';
-const { createArticleRecallSession, articleMemoryToolDefinition } = await import('../src/memory/article-tree/chat-recall.js');
-const { prepareRecallConversation } = await import('../src/memory/article-tree/recall-conversation.js');
+const { createArticleRecallSession, articleMemoryToolDefinition } = await import('../laws/society/memory-wiki/lib/article-tree/chat-recall.js');
+const { prepareRecallConversation } = await import('../laws/society/memory-wiki/lib/article-tree/recall-conversation.js');
 const sources = new Map();
 const stored = new Map();
 const speakerA = { id: '111111111111111111', name: '同名' };

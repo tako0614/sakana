@@ -34,9 +34,9 @@ import path from 'node:path';
 import os from 'node:os';
 
 process.env.ARCHIVE_DB_PATH = path.join(os.tmpdir(), 'sakana-external-scratch.sqlite');
-const { splitIntoChunks } = await import('../../src/archive/chunks.js');
+const { splitIntoChunks } = await import('../../laws/society/archive/lib/chunks.js');
 const { ROLE_TOKENS, ROLE_OVERFLOW, assignRoles, buildPrompt, messageText } =
-  await import('../../src/mimic/serialize.js');
+  await import('../../laws/society/vex-bot/mimic/serialize.js');
 
 import { discordify } from './discordify.mjs';
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { ArticleTree } from '../src/memory/article-tree/store.ts';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.ts';
 
 const db = new Database(':memory:');
 const sources = [

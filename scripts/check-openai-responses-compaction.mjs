@@ -6,9 +6,9 @@ mkdirSync('/root/dev/tmp', { recursive: true });
 const dir = mkdtempSync('/root/dev/tmp/sakana-openai-compaction-');
 process.env.ARCHIVE_DB_PATH = join(dir, 'archive.sqlite');
 process.env.AGENT_RUNTIME_PATH = join(dir, 'runs.sqlite');
-const { db } = await import('../src/archive/db.js');
-const { requestOpenAIResponses } = await import('../src/ai/openai-responses.js');
-const { runAgent } = await import('../src/ai/runtime.js');
+const { db } = await import('../laws/society/archive/lib/db.js');
+const { requestOpenAIResponses } = await import('../laws/society/shared/ai/openai-responses.js');
+const { runAgent } = await import('../laws/society/shared/ai/runtime.js');
 
 const compactThreshold = 40_000;
 const options = { apiKey: 'fixture-key', compactThreshold, maxOutputTokens: 100 };

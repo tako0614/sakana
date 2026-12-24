@@ -106,10 +106,12 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       commitSha?: string;
       files?: Array<{ path: string; tier: string; sha256: string; sizeBytes: number; content: string }>;
       updatedAtMs?: number;
+      finalize?: boolean;
     };
     const guildId = String(body.guildId ?? '');
     const commitSha = String(body.commitSha ?? 'genesis');
-    const syncTs = Math.max(Number(body.updatedAtMs ?? 0), Date.now());
+    const syncTs = Number.isFinite(Number(body.updatedAtMs)) && Number(body.updatedAtMs) > 0 ? Number(body.updatedAtMs) : Date.now();
+    const shouldFinalize = body.finalize !== false;
     const files = Array.isArray(body.files) ? body.files : [];
     const allowed = files
       .map((f) => ({ ...f, normalized: normalizeAllowedCodePath(f.path) }))
@@ -129,10 +131,10 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         ),
       );
     }
-    if (allowed.length > 0) {
+    if (shouldFinalize && allowed.length > 0) {
       await env.LAWS.prepare(`DELETE FROM polity_code_files WHERE guild_id = ?1 AND updated_at_ms < ?2`).bind(guildId, syncTs).run();
     }
-    return jsonResponse({ ok: true, syncedFiles: allowed.length });
+    return jsonResponse({ ok: true, syncedFiles: allowed.length, finalized: shouldFinalize });
   }
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/chronicle') {

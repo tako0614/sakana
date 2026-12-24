@@ -16,7 +16,7 @@
 // env: ARCHIVE_DB_PATH (既定 data/archive.sqlite) / MEMORY_DB_PATH (既定 data/memory.sqlite) / GUILD_ID / BOT_ID /
 //      DAYS (既定 120) / SEED (既定 7) / COUNTS (既定 direct=100,implicit=100,quiet=100,active=100)
 import Database from 'better-sqlite3';
-import { isBareAck } from '../../src/agent/ack.ts';
+import { isBareAck } from '../../laws/society/vex-bot/agent/ack.ts';
 
 const archive = new Database(process.env.ARCHIVE_DB_PATH ?? 'data/archive.sqlite', { readonly: true, fileMustExist: true });
 const memory = new Database(process.env.MEMORY_DB_PATH ?? 'data/memory.sqlite', { readonly: true, fileMustExist: true });

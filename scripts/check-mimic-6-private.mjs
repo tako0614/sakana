@@ -13,13 +13,13 @@ process.env.ARCHIVE_DB_PATH = join(checkRoot, 'archive.sqlite');
 process.on('exit', () => {
   rmSync(checkRoot, { recursive: true, force: true });
 });
-const { episodeSpeaker } = await import('../src/mimic/episode.js');
-const { buildMimicPrompt } = await import('../src/mimic/respond.js');
-const { episodeImpersonatePrompt, episodeImpersonateFromExamples, canUseToken, impersonate } = await import('../src/mimic/impersonate.js');
-const { speakerPool } = await import('../src/mimic/command.js');
-const { optOut, optIn } = await import('../src/mimic/speakers.js');
-const { db } = await import('../src/db.js');
-const { db: archiveDb } = await import('../src/archive/db.js');
+const { episodeSpeaker } = await import('../laws/society/vex-bot/mimic/episode.js');
+const { buildMimicPrompt } = await import('../laws/society/vex-bot/mimic/respond.js');
+const { episodeImpersonatePrompt, episodeImpersonateFromExamples, canUseToken, impersonate } = await import('../laws/society/vex-bot/mimic/impersonate.js');
+const { speakerPool } = await import('../laws/society/vex-bot/mimic/command.js');
+const { optOut, optIn } = await import('../laws/society/vex-bot/mimic/speakers.js');
+const { db } = await import('../laws/society/shared/db.js');
+const { db: archiveDb } = await import('../laws/society/archive/lib/db.js');
 if (db.name !== process.env.DATABASE_PATH || archiveDb.name !== process.env.ARCHIVE_DB_PATH) {
   throw new Error('private mimic check opened a database outside its isolated directory');
 }

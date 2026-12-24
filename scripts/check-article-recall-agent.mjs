@@ -19,15 +19,15 @@ Object.assign(process.env, {
   SEMANTIC_SEARCH: '0'
 });
 
-const { db: archive } = await import('../src/archive/db.js');
-const { ArticleTree } = await import('../src/memory/article-tree/store.js');
-const { writeArticleOverview, articleOverviewSource } = await import('../src/memory/article-tree/root-overview.js');
-const { memoryDb, savePublicChannels } = await import('../src/memory/store.js');
-const { articleConversationContext, buildToolset } = await import('../src/agent/tools.js');
-const { buildSystemPrompt } = await import('../src/agent/prompt.js');
-const { RefTable, expandCitationsDetailed, fromDiscordMessage } = await import('../src/agent/format.js');
-const { citeControl, handleMemoryComponent } = await import('../src/memory/explore.js');
-const { sendLongReply, stripMention } = await import('../src/agent/index.js');
+const { db: archive } = await import('../laws/society/archive/lib/db.js');
+const { ArticleTree } = await import('../laws/society/memory-wiki/lib/article-tree/store.js');
+const { writeArticleOverview, articleOverviewSource } = await import('../laws/society/memory-wiki/lib/article-tree/root-overview.js');
+const { memoryDb, savePublicChannels } = await import('../laws/society/memory-wiki/lib/store.js');
+const { articleConversationContext, buildToolset } = await import('../laws/society/vex-bot/agent/tools.js');
+const { buildSystemPrompt } = await import('../laws/society/vex-bot/agent/prompt.js');
+const { RefTable, expandCitationsDetailed, fromDiscordMessage } = await import('../laws/society/vex-bot/agent/format.js');
+const { citeControl, handleMemoryComponent } = await import('../laws/society/memory-wiki/lib/explore.js');
+const { sendLongReply, stripMention } = await import('../laws/society/vex-bot/agent/index.js');
 
 try {
   const member = { id: '444444444444444441', displayName: 'Requester' };

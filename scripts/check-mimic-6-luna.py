@@ -16,7 +16,7 @@ from safetensors.torch import save_file
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("mimic_luna_server", ROOT / "src/mimic/server-6-luna.py")
+spec = importlib.util.spec_from_file_location("mimic_luna_server", ROOT / "laws/society/vex-bot/mimic/server-6-luna.py")
 server_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server_module)
 from model import Config, MicroLM  # noqa: E402

@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import Database from 'better-sqlite3';
-import { ArticleTree } from '../src/memory/article-tree/store.ts';
-import { proposeArticleLinks } from '../src/memory/article-tree/link-review.ts';
-import { articleReviewSignature, rankArticleReviewCandidates, reviewArticleLinks } from '../src/memory/article-tree/review.ts';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.ts';
+import { proposeArticleLinks } from '../laws/society/memory-wiki/lib/article-tree/link-review.ts';
+import { articleReviewSignature, rankArticleReviewCandidates, reviewArticleLinks } from '../laws/society/memory-wiki/lib/article-tree/review.ts';
 
 const page = (path, text, sourceIds = ['1']) => ({ path, title: path, summary: '', aliases: [], paragraphs: [{ id: 1, text, sourceIds }] });
 const a = page('a', 'Alpha');

@@ -1,6 +1,6 @@
 // Compact conversation source rendering: one shared speaker legend and safely quoted text.
 import assert from 'node:assert/strict';
-import { RefTable, createConversationFormatter } from '../src/agent/format.ts';
+import { RefTable, createConversationFormatter } from '../laws/society/vex-bot/agent/format.ts';
 
 const SELF = '111000111000111000';
 const base = { guildId: 'g1', channelId: 'c1', channelName: 'general', createdAt: 1_700_000_000_000, reactionCount: 0, attachmentCount: 0 };

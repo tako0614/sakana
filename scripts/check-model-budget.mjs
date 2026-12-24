@@ -24,8 +24,8 @@ async function childMode() {
   }
   let db, cost;
   try {
-    ({ db } = await import('../src/archive/db.js'));
-    cost = await import('../src/ai/cost.js');
+    ({ db } = await import('../laws/society/archive/lib/db.js'));
+    cost = await import('../laws/society/shared/ai/cost.js');
   } finally {
     closeSync(schemaHandle);
     rmSync(schemaLock,{ force:true });
@@ -84,7 +84,7 @@ async function main() {
   process.env.ARCHIVE_DB_PATH = join(directory,'archive.sqlite');
   process.env.AGENT_RUNTIME_PATH = join(directory,'runs.sqlite');
   process.env.OPENROUTER_API_KEY = 'test-key';
-  const { db } = await import('../src/archive/db.js');
+  const { db } = await import('../laws/society/archive/lib/db.js');
   // Reproduce the pre-counter schema before cost.js initializes. Its one-time
   // migration must derive cumulative values from the immutable call ledger.
   db.exec(`CREATE TABLE ai_model_calls (
@@ -103,9 +103,9 @@ async function main() {
       ('legacy-estimated',2,'g','job',NULL,'legacy/model',NULL,NULL,'estimated',0.3,'{}',NULL,NULL,0.25,'legacy-budget'),
       ('legacy-unknown',3,'g','job',NULL,'legacy/model',NULL,NULL,'unknown',0.4,'{}',NULL,NULL,NULL,'legacy-budget'),
       ('legacy-free',4,'g','job',NULL,'legacy/model',NULL,NULL,'no_charge',0.1,'{}',NULL,0,NULL,'legacy-budget');`);
-  const cost = await import('../src/ai/cost.js');
-  const providerAbsent = await import('../src/ai/provider.js');
-  const { attachMemoryDelivery, runAgent } = await import('../src/ai/runtime.js');
+  const cost = await import('../laws/society/shared/ai/cost.js');
+  const providerAbsent = await import('../laws/society/shared/ai/provider.js');
+  const { attachMemoryDelivery, runAgent } = await import('../laws/society/shared/ai/runtime.js');
   const originalFetch = globalThis.fetch;
   const close = (left, right) => Math.abs(Number(left)-Number(right)) < 1e-12;
   cost.ensureModelBudget({ id: 'memory-v3:42:1.5', guildId: '42', limitUsd: 1.5 });
@@ -172,7 +172,7 @@ async function main() {
     assertBudgetAudit('exact-ceiling');
 
     // Missing paid pricing fails closed before reserving or sending anything.
-    const providerMissing = await import(`../src/ai/provider.js?missing=${Date.now()}`);
+    const providerMissing = await import(`../laws/society/shared/ai/provider.js?missing=${Date.now()}`);
     cost.ensureModelBudget({ id:'missing-price',guildId:'g',limitUsd:30 });
     let missingFetches = 0;
     globalThis.fetch = async () => { missingFetches += 1; return jsonResponse({ data:{ endpoints:[] } }); };
@@ -207,7 +207,7 @@ async function main() {
       'a job budget records the actual reported cost');
 
     // Zero is trusted only after an exact :free route exposes all-zero endpoint pricing.
-    const providerZero = await import(`../src/ai/provider.js?zero=${Date.now()}`);
+    const providerZero = await import(`../laws/society/shared/ai/provider.js?zero=${Date.now()}`);
     cost.ensureModelBudget({ id:'verified-free',guildId:'g',limitUsd:30 });
     const freeBodies = [];
     globalThis.fetch = async (url, init) => {
@@ -226,7 +226,7 @@ async function main() {
 
     // A real free completion 429 consumes one attempt, records confirmed zero,
     // caches Retry-After, and moves once to the paid Ling route.
-    const providerLimited = await import(`../src/ai/provider.js?limited=${Date.now()}`);
+    const providerLimited = await import(`../laws/society/shared/ai/provider.js?limited=${Date.now()}`);
     cost.ensureModelBudget({ id:'limited-free',guildId:'g',limitUsd:30 });
     const limitedPosts = [], limitedConsumes = [];
     globalThis.fetch = async (url, init) => {
@@ -252,7 +252,7 @@ async function main() {
     assert.equal(limitedStatus.spentUsd,0.04);
 
     // The alternative rate-limit reset header is parsed as an absolute retry time.
-    const providerReset = await import(`../src/ai/provider.js?reset=${Date.now()}`);
+    const providerReset = await import(`../laws/society/shared/ai/provider.js?reset=${Date.now()}`);
     cost.ensureModelBudget({ id:'reset-header',guildId:'g',limitUsd:30 });
     const resetAt = Date.now()+120000;
     globalThis.fetch = async (url) => {
@@ -264,7 +264,7 @@ async function main() {
     assert.equal(cost.modelBudgetStatus('reset-header').unknownCalls,0);
 
     // Account/auth limits are terminal and never bypassed through a fallback.
-    const providerAuth = await import(`../src/ai/provider.js?auth=${Date.now()}`);
+    const providerAuth = await import(`../laws/society/shared/ai/provider.js?auth=${Date.now()}`);
     cost.ensureModelBudget({ id:'auth-stop',guildId:'g',limitUsd:30 });
     const authPosts = [];
     globalThis.fetch = async (url, init) => {
@@ -280,7 +280,7 @@ async function main() {
 
     // A busy (429) paid route hands over to the next route straight away instead of sleeping
     // through Retry-After, and the reason OpenRouter gave (with the upstream provider) is kept.
-    const providerBusy = await import(`../src/ai/provider.js?busy=${Date.now()}`);
+    const providerBusy = await import(`../laws/society/shared/ai/provider.js?busy=${Date.now()}`);
     cost.ensureModelBudget({ id:'busy-route',guildId:'g',limitUsd:30 });
     const busyPosts = [];
     globalThis.fetch = async (url, init) => {
@@ -317,7 +317,7 @@ async function main() {
     assert.deepEqual(busyPosts,['test/busy-primary'],'a 500 does not fan out to the other models');
 
     // A sent request whose response is lost remains conservatively reserved.
-    const providerAmbiguous = await import(`../src/ai/provider.js?ambiguous=${Date.now()}`);
+    const providerAmbiguous = await import(`../laws/society/shared/ai/provider.js?ambiguous=${Date.now()}`);
     cost.ensureModelBudget({ id:'ambiguous',guildId:'g',limitUsd:30 });
     globalThis.fetch = async (url) => {
       if (url.endsWith('/endpoints')) return jsonResponse({ data:{ endpoints:paidEndpoints } });

@@ -12,7 +12,7 @@ Type=simple
 WorkingDirectory=/root/sakana
 # ファイル名は pack.mjs が置く形に合わせる (ckpt.pt / tok.model / speakers.json)。
 #   LLM_CORPUS_DIR=corpus-v5 node scripts/llm/pack.mjs <ckpt-eN.pt> dist/mimic-v35
-ExecStart=/root/sakana/.venv-llm/bin/python -u src/mimic/server.py \
+ExecStart=/root/sakana/.venv-llm/bin/python -u laws/society/vex-bot/mimic/server.py \
   --ckpt /root/sakana/mimic-v35/ckpt.pt \
   --corpus /root/sakana/mimic-v35 \
   --port 8771 \

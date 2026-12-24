@@ -1,13 +1,13 @@
 import type { Client, Interaction } from 'discord.js';
 import type { LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
-import { warmArticleRecall } from '../../../src/memory/article-tree/chat-recall.js';
-import { legacyMemoryEnabled } from '../../../src/memory/article-tree/config.js';
-import { memoryCommands } from '../../../src/memory/command.js';
-import { handleMemoryComponent } from '../../../src/memory/explore.js';
-import { startMemorySnapshots } from '../../../src/memory/snapshot.js';
-import { hasVectors, sweepMemoryVectors } from '../../../src/memory/vectors.js';
-import { embedConfig } from '../../../src/embed/config.js';
-import { memoryWorker } from '../../../src/embed/worker.js';
+import { warmArticleRecall } from './lib/article-tree/chat-recall.js';
+import { legacyMemoryEnabled } from './lib/article-tree/config.js';
+import { memoryCommands } from './lib/command.js';
+import { handleMemoryComponent } from './lib/explore.js';
+import { startMemorySnapshots } from './lib/snapshot.js';
+import { hasVectors, sweepMemoryVectors } from './lib/vectors.js';
+import { embedConfig } from '../shared/embed/config.js';
+import { memoryWorker } from '../shared/embed/worker.js';
 import type { MemoryWikiLawApi } from './api.js';
 
 function wrapMemoryCommands(): LawCommandSpec[] {

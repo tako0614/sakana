@@ -45,10 +45,10 @@ import {
 // ずれるので、ここでは実装せず import する。ただしあのモジュールは読み込み時に
 // archive.sqlite を開くので、触られても困らないスクラッチのパスを向けてから import する。
 process.env.ARCHIVE_DB_PATH = path.join(os.tmpdir(), 'sakana-corpus-scratch.sqlite');
-const { splitIntoChunks } = await import('../../src/archive/chunks.js');
+const { splitIntoChunks } = await import('../../laws/society/archive/lib/chunks.js');
 const {
   ROLE_TOKENS, ROLE_OVERFLOW, assignRoles, buildPrompt, messageText
-} = await import('../../src/mimic/serialize.js');
+} = await import('../../laws/society/vex-bot/mimic/serialize.js');
 
 const src = process.argv[2] ?? 'corpus-v3';
 const dst = process.argv[3] ?? 'corpus-v4';

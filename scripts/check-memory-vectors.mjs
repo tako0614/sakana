@@ -18,12 +18,12 @@ process.env.MEMORY_AUTO_RECALL_FLOOR = '0.05';
 process.env.MEMORY_CHUNK_FLOOR = '0.05';
 process.env.MEMORY_CHUNK_GAP = '0.5';
 process.env.MEMORY_CHUNK_CHARS = '0';   // 1 行ずつ。まとめる大きさは、あとで切り替えて試す
-const store = await import('../src/memory/store.js');
-const vectors = await import('../src/memory/vectors.js');
-const recallLib = await import('../src/memory/recall.js');
+const store = await import('../laws/society/memory-wiki/lib/store.js');
+const vectors = await import('../laws/society/memory-wiki/lib/vectors.js');
+const recallLib = await import('../laws/society/memory-wiki/lib/recall.js');
 const { memoryReader, meaningLines } = recallLib;
-const { runMemoryToolWithMeaning, runMemoryTool } = await import('../src/memory/tool.js');
-const chunkLib = await import('../src/memory/chunks.js');
+const { runMemoryToolWithMeaning, runMemoryTool } = await import('../laws/society/memory-wiki/lib/tool.js');
+const chunkLib = await import('../laws/society/memory-wiki/lib/chunks.js');
 
 const DIM = 256;
 const fakeVector = (text) => {
@@ -361,8 +361,8 @@ vectors.setEmbedder(fakeEmbed);
 // the limited slots before repeat claims from the same episode.
 {
   const db = store.memoryDb();
-  (await import('../src/memory/v2/schema.js')).ensureV2Schema(db);
-  const model = (await import('../src/embed/config.js')).embedConfig.memory.modelName;
+  (await import('../laws/society/memory-wiki/lib/v2/schema.js')).ensureV2Schema(db);
+  const model = (await import('../laws/society/shared/embed/config.js')).embedConfig.memory.modelName;
   const guild = '920000000000000099';
   const sourceA = store.insertEpisode(guild, { kind: '事実', title: '赤い月', summary: '赤い月の記録', channelId: CHANNEL, atMs: at, endMs: at, sources: ['21'], importance: 2 });
   const sourceB = store.insertEpisode(guild, { kind: '事実', title: '青い星', summary: '青い星の記録', channelId: CHANNEL, atMs: at, endMs: at, sources: ['22'], importance: 2 });
@@ -443,8 +443,8 @@ assert.match(byWords, /意味が近い記憶|ダブスタ/);
 const byMeaning = await runMemoryToolWithMeaning(ctx, { query: 'PRの確認を省略して自分だけ通す' });
 assert.ok(!byMeaning.startsWith('記憶に「'), 'meaning answers when the words match nothing');
 assert.match(byMeaning, /意味が近い記憶/);
-assert.equal(await runMemoryToolWithMeaning(ctx, { path: 'people/たこ' }), (await import('../src/memory/tool.js')).runMemoryTool(ctx, { path: 'people/たこ' }), 'opening a page is unchanged');
+assert.equal(await runMemoryToolWithMeaning(ctx, { path: 'people/たこ' }), (await import('../laws/society/memory-wiki/lib/tool.js')).runMemoryTool(ctx, { path: 'people/たこ' }), 'opening a page is unchanged');
 vectors.setEmbedder(async () => { throw new Error('worker down'); });
-assert.equal(await runMemoryToolWithMeaning(ctx, { query: 'レビュー' }), (await import('../src/memory/tool.js')).runMemoryTool(ctx, { query: 'レビュー' }), 'a failing worker returns the plain result');
+assert.equal(await runMemoryToolWithMeaning(ctx, { query: 'レビュー' }), (await import('../laws/society/memory-wiki/lib/tool.js')).runMemoryTool(ctx, { query: 'レビュー' }), 'a failing worker returns the plain result');
 
 console.log('memory vectors ok (差分だけ振る / 消えたら消す / 別モデルは使わない / 近い順 / 間に合わなければ null / 旧索引からも自動想起できる / memory ツール / 本文を1行ずつに割る・書き直しても引き継ぐ・節だけ開く)');

@@ -31,7 +31,7 @@ import os from 'node:os';
 
 process.env.ARCHIVE_DB_PATH = path.join(os.tmpdir(), 'sakana-jesc-scratch.sqlite');
 const { ROLE_TOKENS, buildPrompt, messageText } =
-  await import('../../src/mimic/serialize.js');
+  await import('../../laws/society/vex-bot/mimic/serialize.js');
 
 import { discordify } from './discordify.mjs';
 

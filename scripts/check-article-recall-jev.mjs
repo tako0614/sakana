@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { selectArticleMemories } from '../src/memory/article-tree/jev.ts';
+import { selectArticleMemories } from '../laws/society/memory-wiki/lib/article-tree/jev.ts';
 
 const conversation = {
   request: '前に決めた名前と、名前を訂正した流れを教えて',

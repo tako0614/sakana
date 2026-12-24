@@ -19,7 +19,7 @@ import {
 import { PolityStorage } from '../host/physics/storage.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
-import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../src/agent/boundary.ts';
+import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../laws/society/vex-bot/agent/boundary.ts';
 import { signSession } from '../worker/src/wiki/auth.ts';
 import workerEntry from '../worker/src/index.js';
 
@@ -258,17 +258,24 @@ async function runSecurityAndMinimalConsoleTests() {
     const codeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/charter.ts' }));
     assert.equal(codeOk.tier, 'constitutional');
     assert.match(codeOk.content, /INITIAL_CONSTITUTION/);
+    assert.match(codeOk.content, /CONSTITUTIONAL_ARTICLES/);
+
+    const constMdOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/CONSTITUTION.md' }));
+    assert.equal(constMdOk.tier, 'constitutional');
+    assert.match(constMdOk.content, /Sakana 憲法/);
 
     const webCodeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'worker/src/polity/router.ts' }));
     assert.equal(webCodeOk.tier, 'restricted');
 
     const codeHostBlocked = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'host/watchdog/ipc.ts' }));
     assert.match(codeHostBlocked.error, /2Bポリシー/);
-    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'src/agent/llm.ts').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'host/boot.ts').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, '.env').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'laws/society/vex-bot/agent/llm.ts').ok, true);
 
     const casePrivacy = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'cases' }));
     assert.match(casePrivacy.privacyNotice, /非公開保護/);
-    console.log('[PASS] 4. Vexちゃん governance tool reads unified Constitution/Laws/Web code & blocks host/** and src/**');
+    console.log('[PASS] 4. Vexちゃん governance tool reads unified Constitution/Articles/Laws/Web code & blocks host/** and secrets');
 
     // 5. Minimal 3-Screen Cloudflare Worker Console (`法` / `改正` / `自分の枠`)
     const d1 = createRealSqliteD1();

@@ -14,7 +14,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "mimic"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "laws" / "society" / "vex-bot" / "mimic"))
 from http_guard import (  # noqa: E402
     MAX_BODY_BYTES, BodyError, GuardedHandler, authorized, bind_error, body_length, is_loopback
 )

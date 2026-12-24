@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 if (process.argv[2] === 'child') {
-  const { getAgentRagState } = await import('../src/agent/rag.ts');
+  const { getAgentRagState } = await import('../laws/society/vex-bot/agent/rag.ts');
   assert.deepEqual(getAgentRagState('guild-one'), { enabled: false, revision: 'guild:3' }, 'the override survives a fresh process');
   assert.equal(getAgentRagState('guild-two').enabled, true, 'a different guild keeps its own env-default state');
   process.exit(0);
@@ -17,7 +17,7 @@ process.env.DATABASE_PATH = databasePath;
 process.env.ARCHIVE_DB_PATH = join(directory, 'archive.sqlite');
 delete process.env.AGENT_RAG_ENABLED;
 
-const { assertAgentRagCurrent, getAgentRagState, ragExecutionId, setAgentRagEnabled } = await import('../src/agent/rag.ts');
+const { assertAgentRagCurrent, getAgentRagState, ragExecutionId, setAgentRagEnabled } = await import('../laws/society/vex-bot/agent/rag.ts');
 const inherited = getAgentRagState('guild-one');
 assert.deepEqual(inherited, { enabled: true, revision: 'env:on' }, 'unset env keeps legacy RAG enabled');
 assert.deepEqual(getAgentRagState('guild-two'), inherited);
@@ -46,7 +46,7 @@ assert.throws(() => getAgentRagState('guild-three'), /Invalid AGENT_RAG_ENABLED/
 delete process.env.AGENT_RAG_ENABLED;
 
 const { MessageFlags, PermissionsBitField } = await import('discord.js');
-const { agentCommands } = await import('../src/agent/commands.ts');
+const { agentCommands } = await import('../laws/society/vex-bot/agent/commands.ts');
 const command = agentCommands.find((item) => item.data.name === 'agentrag');
 assert.ok(command, '/agentrag is registered');
 assert.deepEqual(command.data.options.map((option) => option.name), ['on', 'off', 'status']);

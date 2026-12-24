@@ -32,10 +32,10 @@ function probes(): Probe[] {
 }
 const requests = probes();
 
-const { memoryReader } = await import('../src/memory/recall.js');
-const { getEpisode, loadPublicChannels, memoryDb } = await import('../src/memory/store.js');
-const { shutdown, memoryWorker } = await import('../src/embed/worker.js');
-const { isV3Memory, v3ReadScope } = await import('../src/memory/v3/scope.js');
+const { memoryReader } = await import('../laws/society/memory-wiki/lib/recall.js');
+const { getEpisode, loadPublicChannels, memoryDb } = await import('../laws/society/memory-wiki/lib/store.js');
+const { shutdown, memoryWorker } = await import('../laws/society/shared/embed/worker.js');
+const { isV3Memory, v3ReadScope } = await import('../laws/society/memory-wiki/lib/v3/scope.js');
 const archivePath = flag('archive') ?? process.env.ARCHIVE_DB_PATH;
 const v3 = isV3Memory(memoryDb(), guildId);
 if (v3 && !archivePath) throw new Error('V3 の確認には --archive または ARCHIVE_DB_PATH が要ります');

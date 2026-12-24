@@ -14,17 +14,17 @@
 // ARCHIVE_DB_PATH / MEMORY_DB_PATH を一時ファイルに向けて呼ぶこと。
 
 import { hostname } from 'node:os';
-import { db as archive } from '../src/archive/db.js';
+import { db as archive } from '../laws/society/archive/lib/db.js';
 import {
   StopRun, acquireLock, applyIntegrateResult, copiedRatio, parseModelJson, runBuild, segmentPrompt, treeConfig
-} from '../src/memory/build.js';
+} from '../laws/society/memory-wiki/lib/build.js';
 import {
   getCursor, getEpisode, getNode, memoryCounts, memoryDb, normalizePath, resetTree, savePublicChannels, segmentStats,
   setState
-} from '../src/memory/store.js';
-import { forgetNames, recallFor } from '../src/memory/recall.js';
-import { memoryRootPrompt, memoryToolDefinition, runMemoryTool } from '../src/memory/tool.js';
-import { planPack, renderSegment } from '../src/memory/transcript.js';
+} from '../laws/society/memory-wiki/lib/store.js';
+import { forgetNames, recallFor } from '../laws/society/memory-wiki/lib/recall.js';
+import { memoryRootPrompt, memoryToolDefinition, runMemoryTool } from '../laws/society/memory-wiki/lib/tool.js';
+import { planPack, renderSegment } from '../laws/society/memory-wiki/lib/transcript.js';
 
 const fail = (message) => { throw new Error(message); };
 const GUILD = '900000000000000001';
@@ -334,7 +334,7 @@ if (normalizePath('../../etc') !== 'etc') fail('.. must be dropped');
 if (normalizePath('Debates/x') !== 'debates/x') fail('ASCII top levels are lowercased');
 // 最上位は必ずどれかに分類する: 知らない最上位は others の下。最上位を増やす・消すのは管理者
 {
-  const st = await import('../src/memory/store.js');
+  const st = await import('../laws/society/memory-wiki/lib/store.js');
   const CAP = '900000000000000003';
   resetTree(CAP);
   st.ensureSeeds(CAP);

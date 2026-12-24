@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { ArticleTree } from '../src/memory/article-tree/store.js';
-import { ArticleRecallIndex } from '../src/memory/article-tree/recall-index.js';
-import { articleOverviewSource, readArticleOverview, writeArticleOverview } from '../src/memory/article-tree/root-overview.js';
-import { hasArticleDate, isDatedArticleLabel, planArticleCategories, planArticleIntroductions, planArticleOperations } from '../src/memory/article-tree/organization-plan.js';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.js';
+import { ArticleRecallIndex } from '../laws/society/memory-wiki/lib/article-tree/recall-index.js';
+import { articleOverviewSource, readArticleOverview, writeArticleOverview } from '../laws/society/memory-wiki/lib/article-tree/root-overview.js';
+import { hasArticleDate, isDatedArticleLabel, planArticleCategories, planArticleIntroductions, planArticleOperations } from '../laws/society/memory-wiki/lib/article-tree/organization-plan.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'article-organization-'));
 const path = join(dir, 'articles.sqlite');

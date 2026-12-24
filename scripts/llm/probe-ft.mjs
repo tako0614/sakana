@@ -14,12 +14,12 @@
 //   3. 空返答の率     … 3回引いても3文字未満だったもの
 //   4. 逐語コピーの率 … その人の実発言と完全一致したもの (覚えただけなら意味がない)
 
-import { db as archive } from '../../src/archive/db.js';
-import { continuationOf, endpointFor, generate, status } from '../../src/mimic/client.js';
-import { impersonate } from '../../src/mimic/impersonate.js';
-import { isUnusableReply, labelFor, labelledSpeakers } from '../../src/mimic/plain.js';
-import { buildMimicPrompt } from '../../src/mimic/respond.js';
-import { hasOptedOut } from '../../src/mimic/speakers.js';
+import { db as archive } from '../../laws/society/archive/lib/db.js';
+import { continuationOf, endpointFor, generate, status } from '../../laws/society/vex-bot/mimic/client.js';
+import { impersonate } from '../../laws/society/vex-bot/mimic/impersonate.js';
+import { isUnusableReply, labelFor, labelledSpeakers } from '../../laws/society/vex-bot/mimic/plain.js';
+import { buildMimicPrompt } from '../../laws/society/vex-bot/mimic/respond.js';
+import { hasOptedOut } from '../../laws/society/vex-bot/mimic/speakers.js';
 
 const ENGINE = 'evex-ft';
 const times = Number(process.argv[2] ?? 2);

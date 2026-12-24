@@ -52,7 +52,7 @@ def system_field(name):
 
 def verify_live(release, reader, builder, wait=60):
     invocation = system_field("InvocationID")
-    entrypoint = os.fsencode(release / "src/index.ts")
+    entrypoint = os.fsencode(release / "host/boot.ts")
     for _ in range(wait):
         if system_field("InvocationID") != invocation:
             raise RuntimeError("bot restarted before it was ready")

@@ -13,7 +13,7 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
-import { buildSystemPrompt } from '../src/agent/prompt.ts';
+import { buildSystemPrompt } from '../laws/society/vex-bot/agent/prompt.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'complete-suite-signing-key-0123456789abcdef';

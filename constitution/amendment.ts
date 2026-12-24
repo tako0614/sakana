@@ -100,8 +100,10 @@ export function classifyAmendmentTier(
       file.startsWith('worker/') ||
       file.endsWith('/api.ts') ||
       file === 'laws/api.ts' ||
-      file === 'src/agent/boundary.ts' ||
-      file === 'src/archive/permissions.ts'
+      file === 'laws/society/vex-bot/agent/boundary.ts' ||
+      file === 'laws/society/vex-bot/agent/urlguard.ts' ||
+      file === 'laws/society/vex-bot/agent/netguard.ts' ||
+      file === 'laws/society/archive/lib/permissions.ts'
     ) {
       return 'restricted';
     }
@@ -182,11 +184,19 @@ export function verifyConstitutionalClosure(repoDir: string, commit: string): Co
  * Blocks Trojan Source Bidi chars, subprocess/eval backdoors, and credential exfiltration
  * in added lines of candidate commits — even if an LLM were socially engineered by prompt injection.
  */
+const CORE_NO_RAW_IO_PREFIXES = [
+  'laws/governance/',
+  'laws/democracy/',
+  'laws/police/',
+  'laws/society/community-life/',
+  'laws/society/web-portal/',
+] as const;
+
 const CONSTITUTIONAL_SECURITY_PATTERNS: readonly {
   readonly id: string;
   readonly re: RegExp;
   readonly allowTests?: boolean;
-  readonly lawsOnly?: boolean;
+  readonly onlyPrefixes?: readonly string[];
 }[] = [
   { id: 'trojan_source_bidi', re: /[\u202A-\u202E\u2066-\u2069]/ },
   { id: 'child_process_exec', re: /(?:from\s+['"](?:node:)?child_process['"]|require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|\b(?:execSync|execFileSync|spawnSync)\s*\()/, allowTests: true },
@@ -207,12 +217,12 @@ const CONSTITUTIONAL_SECURITY_PATTERNS: readonly {
   {
     id: 'raw_http_in_laws',
     re: /(?:(?<![.\w$])fetch\s*\(|from\s+['"](?:node:)?(?:http|https|http2|undici)['"]|require\s*\(\s*['"](?:node:)?(?:http|https|http2|undici)['"]\s*\))/,
-    lawsOnly: true,
+    onlyPrefixes: CORE_NO_RAW_IO_PREFIXES,
   },
   {
     id: 'raw_fs_write_in_laws',
     re: /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|unlink|rmSync|rmdirSync|renameSync|chmodSync|chownSync|createWriteStream)\s*\(/,
-    lawsOnly: true,
+    onlyPrefixes: CORE_NO_RAW_IO_PREFIXES,
   },
 ];
 
@@ -240,11 +250,10 @@ export function verifyPatchSecurityGate(repoDir: string, oldCommit: string, newC
     // because any constitution/** change already requires Tier 3 explicit Observer majority approval.
     if (currentFile === 'constitution/amendment.ts') continue;
     const isTestFile = currentFile.startsWith('tests/') || currentFile.startsWith('scripts/');
-    const isLawFile = currentFile.startsWith('laws/');
     const added = line.slice(1);
     for (const pat of CONSTITUTIONAL_SECURITY_PATTERNS) {
       if (pat.allowTests && isTestFile) continue;
-      if (pat.lawsOnly && !isLawFile) continue;
+      if (pat.onlyPrefixes && !pat.onlyPrefixes.some((p) => currentFile.startsWith(p))) continue;
       if (pat.re.test(added)) {
         hits.push(`${currentFile} [${pat.id}]`);
       }

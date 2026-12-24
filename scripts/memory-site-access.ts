@@ -1,6 +1,6 @@
 import 'dotenv/config';
-import { changeSiteAccess } from '../src/memory/site-access.js';
-import { SITE_ACCESS_VALUES, getSiteAccess, type SiteAccess } from '../src/memory/store.js';
+import { changeSiteAccess } from '../laws/society/memory-wiki/lib/site-access.js';
+import { SITE_ACCESS_VALUES, getSiteAccess, type SiteAccess } from '../laws/society/memory-wiki/lib/store.js';
 
 // 記憶のサイト (sakana.takos.jp/<サーバーID>/wiki) の公開を、コマンドラインから切り替える (/memory site と同じ)。
 //

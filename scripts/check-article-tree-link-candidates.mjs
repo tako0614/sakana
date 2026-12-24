@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { proposeArticleLinks } from '../src/memory/article-tree/link-review.ts';
+import { proposeArticleLinks } from '../laws/society/memory-wiki/lib/article-tree/link-review.ts';
 
 const page = (path, title, aliases, paragraphs, summary = '') => ({
   path, title, aliases, summary, paragraphs: paragraphs.map(([id, text, sourceIds]) => ({ id, text, sourceIds }))

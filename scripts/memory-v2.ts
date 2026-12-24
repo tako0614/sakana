@@ -51,19 +51,19 @@ else if (!process.env.MEMORY_DB_PATH || (/memory\.sqlite$/.test(process.env.MEMO
   process.exit(2);
 }
 
-const { memoryDb } = await import('../src/memory/store.js');
-const { ensureV2Schema } = await import('../src/memory/v2/schema.js');
-const { initV2 } = await import('../src/memory/v2/init.js');
-const run = await import('../src/memory/v2/run.js');
-const { openRouterCallerV2, v2Config } = await import('../src/memory/v2/call.js');
-const { StopRun } = await import('../src/memory/build.js');
-const { resolveEntities } = await import('../src/memory/v2/resolve.js');
-const { composeArcs, composeRoot } = await import('../src/memory/v2/arcs.js');
-const { projectToV1 } = await import('../src/memory/v2/project.js');
-const validate = await import('../src/memory/v2/validate.js');
-type LabelRow = import('../src/memory/v2/validate.js').LabelRow;
-type KeyRow = import('../src/memory/v2/validate.js').KeyRow;
-const { errorMessage } = await import('../src/memory/types.js');
+const { memoryDb } = await import('../laws/society/memory-wiki/lib/store.js');
+const { ensureV2Schema } = await import('../laws/society/memory-wiki/lib/v2/schema.js');
+const { initV2 } = await import('../laws/society/memory-wiki/lib/v2/init.js');
+const run = await import('../laws/society/memory-wiki/lib/v2/run.js');
+const { openRouterCallerV2, v2Config } = await import('../laws/society/memory-wiki/lib/v2/call.js');
+const { StopRun } = await import('../laws/society/memory-wiki/lib/build.js');
+const { resolveEntities } = await import('../laws/society/memory-wiki/lib/v2/resolve.js');
+const { composeArcs, composeRoot } = await import('../laws/society/memory-wiki/lib/v2/arcs.js');
+const { projectToV1 } = await import('../laws/society/memory-wiki/lib/v2/project.js');
+const validate = await import('../laws/society/memory-wiki/lib/v2/validate.js');
+type LabelRow = import('../laws/society/memory-wiki/lib/v2/validate.js').LabelRow;
+type KeyRow = import('../laws/society/memory-wiki/lib/v2/validate.js').KeyRow;
+const { errorMessage } = await import('../laws/society/memory-wiki/lib/types.js');
 
 ensureV2Schema();
 const log = (message: string): void => console.log(`${new Date().toISOString().slice(11, 19)} ${message}`);
@@ -155,8 +155,8 @@ try {
       const n = number('n', 200);
       const sections = d.prepare<[string], { id: number; channel_id: string; from_id: string; to_id: string; from_ms: number; to_ms: number; messages: number; chars: number }>(
         "SELECT id, channel_id, from_id, to_id, from_ms, to_ms, messages, chars FROM v2_sections WHERE guild_id = ? AND state = 'done' AND error IS NOT 'tiny'").all(guild);
-      const { renderSection } = await import('../src/memory/v2/prepare.js');
-      const { NameBook } = await import('../src/memory/transcript.js');
+      const { renderSection } = await import('../laws/society/memory-wiki/lib/v2/prepare.js');
+      const { NameBook } = await import('../laws/society/memory-wiki/lib/transcript.js');
       const book = new NameBook(guild);
       const claims = d.prepare<[string], { id: number; section_id: number; episode_id: number | null; about_kind: string; about_key: string; text: string; type: string; modality: string; verdict: string; attrs: string }>(
         'SELECT id, section_id, episode_id, about_kind, about_key, text, type, modality, verdict, attrs FROM v2_claims WHERE guild_id = ?').all(guild);
@@ -208,9 +208,9 @@ try {
       if (!packPath) throw new Error('--pack が要る');
       const reasoning = text('reasoning') ?? 'low';
       const wanted = new Set(read(packPath, 'utf8').trim().split('\n').map((line) => (JSON.parse(line) as { id: string }).id));
-      const { renderSection } = await import('../src/memory/v2/prepare.js');
-      const { subjectsOf, verifySystem, verifyUser, checkVerify, normalizeVerify } = await import('../src/memory/v2/verify.js');
-      const { NameBook } = await import('../src/memory/transcript.js');
+      const { renderSection } = await import('../laws/society/memory-wiki/lib/v2/prepare.js');
+      const { subjectsOf, verifySystem, verifyUser, checkVerify, normalizeVerify } = await import('../laws/society/memory-wiki/lib/v2/verify.js');
+      const { NameBook } = await import('../laws/society/memory-wiki/lib/transcript.js');
       const book = new NameBook(guild);
       const sectionIds = d.prepare<[string], { id: number; section_id: number; ord: number }>('SELECT id, section_id, ord FROM v2_claims WHERE guild_id = ?').all(guild)
         .filter((row) => wanted.has(`c${row.id}`));

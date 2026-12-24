@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { isRecord } from '../src/ai/types.js';
+import { isRecord } from '../laws/society/shared/ai/types.js';
 
 interface Probe {
   id: string;
@@ -63,11 +63,11 @@ const untilMs = Date.parse(required('until'));
 if (!/^\d+$/.test(guildId) || !Number.isFinite(untilMs)) throw new Error('Use a Discord guild ID and an ISO timestamp for --until');
 
 async function replay(condition: Condition): Promise<Replay[]> {
-  const { memoryReader } = await import('../src/memory/recall.js');
-  const { getEpisode, loadPublicChannels, memoryDb } = await import('../src/memory/store.js');
-  const { isV3Memory, v3ReadScope } = await import('../src/memory/v3/scope.js');
-  const { memoryWorker, shutdown } = await import('../src/embed/worker.js');
-  const { runAgent, withRecallTarget } = await import('../src/ai/runtime.js');
+  const { memoryReader } = await import('../laws/society/memory-wiki/lib/recall.js');
+  const { getEpisode, loadPublicChannels, memoryDb } = await import('../laws/society/memory-wiki/lib/store.js');
+  const { isV3Memory, v3ReadScope } = await import('../laws/society/memory-wiki/lib/v3/scope.js');
+  const { memoryWorker, shutdown } = await import('../laws/society/shared/embed/worker.js');
+  const { runAgent, withRecallTarget } = await import('../laws/society/shared/ai/runtime.js');
   const db = condition === 'none' ? null : memoryDb();
   if (db && isV3Memory(db, guildId) !== (condition === 'v3')) throw new Error(`Unexpected memory generation for ${condition}`);
   const archive = condition === 'v3' ? new Database(resolve(required('archive')), { readonly: true, fileMustExist: true }) : null;

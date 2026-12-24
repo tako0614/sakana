@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { ArticleTree } from '../src/memory/article-tree/store.ts';
-import { readArticleView, recallArticleParagraphs } from '../src/memory/article-tree/reader.ts';
-import { articleOverviewSource, writeArticleOverview } from '../src/memory/article-tree/root-overview.ts';
+import { ArticleTree } from '../laws/society/memory-wiki/lib/article-tree/store.ts';
+import { readArticleView, recallArticleParagraphs } from '../laws/society/memory-wiki/lib/article-tree/reader.ts';
+import { articleOverviewSource, writeArticleOverview } from '../laws/society/memory-wiki/lib/article-tree/root-overview.ts';
 
 const db = new Database(':memory:');
 const allowed = new Set(['m100', 'm200', 'm300']);

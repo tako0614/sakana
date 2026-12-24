@@ -8,10 +8,10 @@ import Database from 'better-sqlite3';
 process.env.ARCHIVE_DB_PATH = ':memory:';
 process.env.AGENT_RUNTIME_PATH = ':memory:';
 const [{ ArticleTree }, { ArticleSourceRevisionQueue }, { articleLiveArchive }, { editArticleWindow }] = await Promise.all([
-  import('../src/memory/article-tree/store.ts'),
-  import('../src/memory/article-tree/revision-repair.ts'),
-  import('../src/memory/article-tree/archive.ts'),
-  import('../src/memory/article-tree/editor.ts')
+  import('../laws/society/memory-wiki/lib/article-tree/store.ts'),
+  import('../laws/society/memory-wiki/lib/article-tree/revision-repair.ts'),
+  import('../laws/society/memory-wiki/lib/article-tree/archive.ts'),
+  import('../laws/society/memory-wiki/lib/article-tree/editor.ts')
 ]);
 
 const directory = mkdtempSync('/root/dev/tmp/sakana-article-revisions-');

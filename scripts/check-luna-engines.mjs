@@ -8,8 +8,8 @@ const root = mkdtempSync(join(tmpdir(), 'sakana-check-luna-engines-'));
 const child = String.raw`
   import assert from 'node:assert/strict';
   const [{ AGENT_ENGINES, DEFAULT_AGENT_ENGINE, agentFallbackModels }, prefs, { agentConfig }, image, { db }] = await Promise.all([
-    import('./src/agent/engines.ts'), import('./src/mimic/prefs.ts'),
-    import('./src/agent/config.ts'), import('./src/agent/image.ts'), import('./src/db.ts')
+    import('./laws/society/vex-bot/agent/engines.ts'), import('./laws/society/vex-bot/mimic/prefs.ts'),
+    import('./laws/society/vex-bot/agent/config.ts'), import('./laws/society/vex-bot/agent/image.ts'), import('./laws/society/shared/db.ts')
   ]);
   const openai = process.env.SAKANA_AI_PROVIDER === 'openai';
   if (openai) {

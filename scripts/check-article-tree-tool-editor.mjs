@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 
 process.env.AGENT_RUNTIME_PATH = ':memory:';
-const { editArticleWindow } = await import('../src/memory/article-tree/editor.js');
-const { ArticleTree } = await import('../src/memory/article-tree/store.js');
-const { ArticleDraftStage, ArticleEditConflict, publishArticleDraft } = await import('../src/memory/article-tree/draft-stage.js');
-const { requestArticleEdit, isTruncatedArticleOutput } = await import('../src/memory/article-tree/editor-output.js');
-const { editWikiNavigation } = await import('../src/memory/article-tree/editorial.js');
-const { readArticleOverview } = await import('../src/memory/article-tree/root-overview.js');
-const { readArticleLead } = await import('../src/memory/article-tree/branch-lead.js');
-const { parseQuery } = await import('../src/archive/query.js');
+const { editArticleWindow } = await import('../laws/society/memory-wiki/lib/article-tree/editor.js');
+const { ArticleTree } = await import('../laws/society/memory-wiki/lib/article-tree/store.js');
+const { ArticleDraftStage, ArticleEditConflict, publishArticleDraft } = await import('../laws/society/memory-wiki/lib/article-tree/draft-stage.js');
+const { requestArticleEdit, isTruncatedArticleOutput } = await import('../laws/society/memory-wiki/lib/article-tree/editor-output.js');
+const { editWikiNavigation } = await import('../laws/society/memory-wiki/lib/article-tree/editorial.js');
+const { readArticleOverview } = await import('../laws/society/memory-wiki/lib/article-tree/root-overview.js');
+const { readArticleLead } = await import('../laws/society/memory-wiki/lib/article-tree/branch-lead.js');
+const { parseQuery } = await import('../laws/society/archive/lib/query.js');
 
 const initialMessages = [{ role: 'user', content: 'Keep the source material for this window.' }];
 const attempts = [];

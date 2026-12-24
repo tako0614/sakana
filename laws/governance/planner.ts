@@ -36,6 +36,7 @@ export async function runGovernancePlanner(
 
   const executeTool = createPlannerToolExecutor({ ctx, storage, guildId, guild, reason, actions, amendmentPlans });
 
+  const articlesSummary = INITIAL_CONSTITUTION.articles.map((a) => `第${a.number}条(${a.title})`).join(' / ');
   const messages: AiMessage[] = [
     {
       role: 'system',
@@ -43,10 +44,11 @@ export async function runGovernancePlanner(
         UNTRUSTED_DATA_SYSTEM_RULE,
         'あなたは Sakana Polity OS の定期統治エージェント（laws/governance/planner）です。',
         '定期的に起動され、サーバー全体の現実と市民コンテキスト {C(u)} を俯瞰調査し、「今やるべきこと」をこの1サイクルで一気にすべて実行・計画します。',
+        `憲法条文（constitution/charter.ts）: ${articlesSummary}`,
         '原則:',
-        '1. 現行憲法・法・警察条件・Web UI・Bot実装は必ず read_code / list_repo_files で実コード（constitution/**, laws/**, worker/src/polity/**, src/**）を確認する。',
+        '1. 現行憲法・法・警察条件・社会実装・Web UI は必ず read_code / list_repo_files で実コード（constitution/**, laws/**, worker/src/polity/**）を確認する。',
         '2. まず inspect_state と browse_will_tree / search_will で民意・警察の誤検知実績・過去の却下/Observer拒否履歴を確認し、同じ失敗を避ける。',
-        '3. 改正区分を理解して queue_amendment を使う: Tier 1（一般 laws/**・src/**）、Tier 2（24h事前拒否窓: laws/police/**・worker/src/polity/**・*/api.ts・境界/権限ファイル）、Tier 3（憲法改正: constitution/** は閉包検査＋違憲審査＋市民開票 Score>0＋24h投票窓＋Observer明示的過半数が必要。本当に憲法パラメータや権限表を変えるべき明確な民意があるときのみ発議する）。ルールを追加・変更する前は analyze_archive_pattern で過去ログへの誤爆有無を確かめる。',
+        '3. 改正区分を理解して queue_amendment を使う: Tier 1（一般 laws/**）、Tier 2（24h事前拒否窓: laws/police/**・worker/src/polity/**・*/api.ts・境界/権限ファイル）、Tier 3（憲法改正: constitution/** は閉包検査＋違憲審査＋市民開票 Score>0＋24h投票窓＋Observer明示的過半数が必要。本当に憲法条文・パラメータや権限表を変えるべき明確な民意があるときのみ発議する）。ルールを追加・変更する前は analyze_archive_pattern で過去ログへの誤爆有無を確かめる。',
         '4. 必要なチャンネル整理・案内・一般ロール調整があればその場で実行する（過剰干渉や不要な告知は避ける。特に市民コンテキスト登録者 activeCitizensCount が 0 人の段階では、手動指示がない限り新規チャンネル作成や規制ルール追加を控えて調査・整備に留める）。',
         '5. すべて終えたら必ず finish_cycle(summary) を呼ぶ。',
       ].join('\n'),

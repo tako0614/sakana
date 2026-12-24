@@ -28,11 +28,11 @@ process.env.AGENT_RUNTIME_PATH = join(dir, 'agents.sqlite');
 const apiKey = readFileSync(join(process.env.CREDENTIALS_DIRECTORY, 'openai-api-key'), 'utf8').trim();
 const [{ ArticleTree }, { ArticleRecallIndex }, { createArticleRecallSession, articleMemoryToolDefinition }, { articleArchive },
   { runAgent, withRecallTarget }, { requestOpenAIResponses }, { ensureModelBudget, modelBudgetStatus }, { memoryWorker, shutdown }] = await Promise.all([
-  import('../src/memory/article-tree/store.js'), import('../src/memory/article-tree/recall-index.js'),
-  import('../src/memory/article-tree/chat-recall.js'), import('../src/memory/article-tree/archive.js'),
-  import('../src/ai/runtime.js'), import('../src/ai/openai-responses.js'), import('../src/ai/cost.js'), import('../src/embed/worker.js')
+  import('../laws/society/memory-wiki/lib/article-tree/store.js'), import('../laws/society/memory-wiki/lib/article-tree/recall-index.js'),
+  import('../laws/society/memory-wiki/lib/article-tree/chat-recall.js'), import('../laws/society/memory-wiki/lib/article-tree/archive.js'),
+  import('../laws/society/shared/ai/runtime.js'), import('../laws/society/shared/ai/openai-responses.js'), import('../laws/society/shared/ai/cost.js'), import('../laws/society/shared/embed/worker.js')
 ]);
-const { buildSystemPrompt } = await import('../src/agent/prompt.js');
+const { buildSystemPrompt } = await import('../laws/society/vex-bot/agent/prompt.js');
 const guild = args.guild;
 const archive = new Database(args.archive, { fileMustExist: true, readonly: true });
 const rows = archive.prepare(`SELECT message_id AS id,channel_id AS channelId,author_id AS authorId,author_name AS authorName,

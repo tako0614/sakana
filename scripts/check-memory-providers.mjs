@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 process.env.OPENROUTER_API_KEY ||= 'check';
 process.env.MEMORY_TREE_BUDGET_USD = '1';
 process.env.MEMORY_TREE_MODELS = 'check/memory-model';
-const { avoidProvider, avoidedProviders, budgetIdFor, checkSegmentOutput, forgetProviderRecord, openRouterCaller, treeConfig } = await import('../src/memory/build.js');
+const { avoidProvider, avoidedProviders, budgetIdFor, checkSegmentOutput, forgetProviderRecord, openRouterCaller, treeConfig } = await import('../laws/society/memory-wiki/lib/build.js');
 
 // --- 予算は月 (UTC) ごとの枠。読み終えた後も新着を読み続けるので、通算だといずれ止まる ---
 assert.equal(budgetIdFor('g', Date.UTC(2026, 9, 31, 23)), 'memory-tree:g:2026-10:1');
@@ -72,7 +72,7 @@ const result = await call({ kind: 'segment', system: 's', user: 'u', check: (jso
 assert.equal(result.provider, 'Good');
 assert.equal(result.json.episodes.length, 1);
 // builder は起動し直すので DB に控える。1時間で戻す
-const { getState: savedState } = await import('../src/memory/store.js');
+const { getState: savedState } = await import('../laws/society/memory-wiki/lib/store.js');
 assert.deepEqual(Object.keys(savedState('bad-providers')), ['Empty'], 'avoided providers survive a restart');
 assert.deepEqual(avoidedProviders(Date.now() + 2 * 3_600_000), [], 'they come back after an hour');
 avoidProvider('Empty');
@@ -133,7 +133,7 @@ await assert.rejects(call({ kind: 'segment', system: 's', user: 'u', check: (jso
 assert.equal(sent.length, 3, 'two resends, then give up');
 
 // --- 空のまま「完了」になった長い区切りを読み直しに回す ---
-const { getState, insertEpisode, memoryDb, recordSegment, reopenEmptySegments, setState } = await import('../src/memory/store.js');
+const { getState, insertEpisode, memoryDb, recordSegment, reopenEmptySegments, setState } = await import('../laws/society/memory-wiki/lib/store.js');
 const G = 'check-reopen';
 const seg = (fromId, fromMs, chars) => ({ channelId: 'c1', fromId, toId: `${fromId}9`, fromMs, toMs: fromMs + 1000, messages: 50, chars });
 recordSegment(G, seg('100', 10_000, 9000), { status: 'done' });   // 出来事あり

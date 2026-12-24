@@ -6,8 +6,8 @@
 // 「記号だけ」「短すぎる」がどれだけ出るかを本番の設定で測れる。
 // 記号の禁止を入れる前は 38% が使えなかった。入れてからの実測をここで確認する。
 
-import { generate, mimicConfig, roleScheme, status } from '../../src/mimic/client.js';
-import { assignRoles, buildPrompt, messageText, nextRole, ownTurns } from '../../src/mimic/serialize.js';
+import { generate, mimicConfig, roleScheme, status } from '../../laws/society/vex-bot/mimic/client.js';
+import { assignRoles, buildPrompt, messageText, nextRole, ownTurns } from '../../laws/society/vex-bot/mimic/serialize.js';
 
 const times = Number(process.argv[2] ?? 12);
 

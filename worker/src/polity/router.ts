@@ -531,13 +531,26 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     }
 
     let pairedLawMd: string | null = null;
-    if (selectedFile && selectedFile.path.startsWith('laws/') && !selectedFile.path.endsWith('.md')) {
-      const dir = selectedFile.path.slice(0, selectedFile.path.lastIndexOf('/'));
-      if (dir && dir !== 'laws') {
+    if (selectedFile && !selectedFile.path.endsWith('.md')) {
+      if (selectedFile.path.startsWith('constitution/')) {
         const mdRow = await env.LAWS.prepare(`SELECT content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
-          .bind(guildId, `${dir}/LAW.md`)
+          .bind(guildId, 'constitution/CONSTITUTION.md')
           .first<{ content: string }>();
         pairedLawMd = mdRow?.content ?? null;
+      } else if (selectedFile.path.startsWith('laws/')) {
+        // Walk up directories under `laws/` to find the owning domain's `LAW.md`
+        let dir = selectedFile.path.slice(0, selectedFile.path.lastIndexOf('/'));
+        while (dir && dir !== 'laws') {
+          const mdRow = await env.LAWS.prepare(`SELECT content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
+            .bind(guildId, `${dir}/LAW.md`)
+            .first<{ content: string }>();
+          if (mdRow?.content) {
+            pairedLawMd = mdRow.content;
+            break;
+          }
+          const slash = dir.lastIndexOf('/');
+          dir = slash > 0 ? dir.slice(0, slash) : '';
+        }
       }
     }
 

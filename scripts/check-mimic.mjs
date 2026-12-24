@@ -17,15 +17,15 @@ process.on('exit', () => {
   rmSync(checkRoot, { recursive: true, force: true });
 });
 
-const { agentModelFor, isAgentEngine } = await import('../src/agent/engines.js');
+const { agentModelFor, isAgentEngine } = await import('../laws/society/vex-bot/agent/engines.js');
 const {
   CONTROL_TOKENS, ROLE_TOKENS, ROLE_OVERFLOW, assignRoles, buildPrompt,
   humanize, messageText, nextRole, normalize, ownTurns
-} = await import('../src/mimic/serialize.js');
-const { DEFAULT_ENGINE, ENGINES, engineFor, setEngine } = await import('../src/mimic/prefs.js');
-const { isSelfHosted } = await import('../src/mimic/client.js');
-const { db } = await import('../src/db.js');
-const { db: archiveDb } = await import('../src/archive/db.js');
+} = await import('../laws/society/vex-bot/mimic/serialize.js');
+const { DEFAULT_ENGINE, ENGINES, engineFor, setEngine } = await import('../laws/society/vex-bot/mimic/prefs.js');
+const { isSelfHosted } = await import('../laws/society/vex-bot/mimic/client.js');
+const { db } = await import('../laws/society/shared/db.js');
+const { db: archiveDb } = await import('../laws/society/archive/lib/db.js');
 if (db.name !== process.env.DATABASE_PATH || archiveDb.name !== process.env.ARCHIVE_DB_PATH) {
   throw new Error('mimic check opened a database outside its isolated directory');
 }
@@ -257,7 +257,7 @@ console.log(
 
 // --- evex-6-luna: exported episode view, private registries, one-body decode ---
 {
-  const { episodeBody, episodePrompt } = await import('../src/mimic/episode.js');
+  const { episodeBody, episodePrompt } = await import('../laws/society/vex-bot/mimic/episode.js');
   const request = { channel: '<|c0|>', target: '<|s0|>', reply_to: 'second', turns: [
     { id: 'first', speaker: '<|a|>', text: '今日ひま？', reply_to: null },
     { id: 'second', speaker: '<|s0|>', text: 'ひま', reply_to: 'first' }
@@ -276,7 +276,7 @@ const USER = 'check-model-user';
 
 // 混んだとき (429) の回し先: 選んだものを除き、優先順の2つまで (価格が一段上の deepseek は入れない)
 {
-  const { agentFallbackModels, AGENT_ENGINES } = await import('../src/agent/engines.js');
+  const { agentFallbackModels, AGENT_ENGINES } = await import('../laws/society/vex-bot/agent/engines.js');
   const fromGlm = agentFallbackModels(AGENT_ENGINES.glm);
   if (fromGlm.length !== 2 || fromGlm.includes(AGENT_ENGINES.glm)) fail(`glm の回し先: ${fromGlm}`);
   if (fromGlm.join() !== [AGENT_ENGINES.mimo, AGENT_ENGINES.qwen].join()) fail(`優先順 (mimo → qwen): ${fromGlm}`);
@@ -358,7 +358,7 @@ try {
 {
   const {
     buildPlainPrompt, channelLabel, labelFor, labelledSpeakers, plainOwnTurns, plainText
-  } = await import('../src/mimic/plain.js');
+  } = await import('../laws/society/vex-bot/mimic/plain.js');
 
   const speakers = labelledSpeakers();
 
@@ -432,8 +432,8 @@ try {
   //   B:                          ← ここを書かせていた
   // モデルから見れば「A に聞かれたのに B が喋る番」なので答えないのが正しい。
   {
-    const { buildMimicPrompt } = await import('../src/mimic/respond.js');
-    const { mimicConfig } = await import('../src/mimic/client.js');
+    const { buildMimicPrompt } = await import('../laws/society/vex-bot/mimic/respond.js');
+    const { mimicConfig } = await import('../laws/society/vex-bot/mimic/client.js');
     // evex-ft は廃止済みで endpointFor は 3.5 に落ちる。稼働中サーバーの
     // /health でこの旧平文テストの形式が変わらないよう、この区間だけ固定する。
     const previousFormat = mimicConfig.format;
@@ -521,7 +521,7 @@ try {
 {
   const {
     clearPersona, forgetPersona, personaCounts, personaFor, setPersona
-  } = await import('../src/mimic/persona.js');
+  } = await import('../laws/society/vex-bot/mimic/persona.js');
 
   const ME = 'check-persona-me';
   const YOU = 'check-persona-you';
@@ -570,7 +570,7 @@ try {
 // 実測: preview (マスク前の版) は -akku- に振ると 2/2 で "https://github.com" を
 // 返し、/as を差した意味が消えていた。evex-1 で <file> を禁止したのと同じ対処。
 {
-  const { isUnusableReply } = await import('../src/mimic/plain.js');
+  const { isUnusableReply } = await import('../laws/society/vex-bot/mimic/plain.js');
 
   const bad = [
     '[画像]', '[動画]', ' [添付] ', '[スタンプ]', '[画像]　',
@@ -602,8 +602,8 @@ try {
 {
   const {
     endpointFor, generate, mimicConfig, publicUrl, releaseSlot, status, tryAcquireSlot
-  } = await import('../src/mimic/client.js');
-  const { engineInfo } = await import('../src/mimic/prefs.js');
+  } = await import('../laws/society/vex-bot/mimic/client.js');
+  const { engineInfo } = await import('../laws/society/vex-bot/mimic/prefs.js');
 
   const realFetch = globalThis.fetch;
   const seen = [];
