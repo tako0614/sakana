@@ -46,12 +46,12 @@ export function fallbackLocalVector(text: string, dim = 64): number[] {
 }
 
 export function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
-  const len = Math.min(a.length, b.length);
-  if (len === 0) return 0;
+  // Never dot-product vectors of mismatched embedding spaces/dimensions (e.g. 64-dim local vs 1536-dim OpenAI).
+  if (a.length === 0 || a.length !== b.length) return 0;
   let dot = 0;
   let magA = 0;
   let magB = 0;
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < a.length; i++) {
     const va = a[i] ?? 0;
     const vb = b[i] ?? 0;
     dot += va * vb;
@@ -97,9 +97,25 @@ export async function syncLayer2TopicIndex(options: {
   }
 
   const existingRows = db
-    .prepare(`SELECT DISTINCT user_id, context_hash FROM will_index_chunks WHERE guild_id = ?`)
-    .all(guildId) as Array<{ user_id: string; context_hash: string }>;
-  const existingHashByUser = new Map(existingRows.map((r) => [r.user_id, r.context_hash]));
+    .prepare(`SELECT user_id, context_hash, embedding_json FROM will_index_chunks WHERE guild_id = ? AND chunk_index = 0`)
+    .all(guildId) as Array<{ user_id: string; context_hash: string; embedding_json: string }>;
+  const existingHashByUser = new Map<string, string>();
+  const existingDimByUser = new Map<string, number>();
+  const dimCounts = new Map<number, number>();
+  for (const r of existingRows) {
+    existingHashByUser.set(r.user_id, r.context_hash);
+    try {
+      const parsed = JSON.parse(r.embedding_json) as unknown;
+      const d = Array.isArray(parsed) ? parsed.length : 0;
+      existingDimByUser.set(r.user_id, d);
+      if (d > 0) dimCounts.set(d, (dimCounts.get(d) ?? 0) + 1);
+    } catch {
+      existingDimByUser.set(r.user_id, 0);
+    }
+  }
+  // If multiple embedding dimensions got mixed (e.g. temporary 64-dim fallback alongside 1536-dim OpenAI),
+  // prefer the highest-dimension vector space and schedule mismatched entries for clean re-embedding.
+  const targetExistingDim = dimCounts.size > 1 ? Math.max(...dimCounts.keys()) : 0;
 
   const deleteChunksStmt = db.prepare(`DELETE FROM will_index_chunks WHERE guild_id = ? AND user_id = ?`);
   let hasWillFts = false;
@@ -119,7 +135,9 @@ export async function syncLayer2TopicIndex(options: {
 
   const toIndex: Array<{ userId: string; hash: string; pointers: string[]; wholeText: string }> = [];
   for (const [userId, item] of activeByUser.entries()) {
-    if (existingHashByUser.get(userId) === item.hash) continue;
+    const dim = existingDimByUser.get(userId) ?? 0;
+    const dimMismatch = dim === 0 || (targetExistingDim > 0 && dim !== targetExistingDim);
+    if (existingHashByUser.get(userId) === item.hash && !dimMismatch) continue;
     toIndex.push({
       userId,
       hash: item.hash,
@@ -308,7 +326,8 @@ export async function browseLayer2WillTree(options: {
     .prepare(`SELECT user_id, embedding_json FROM will_index_chunks WHERE guild_id = ? AND chunk_index = 0`)
     .all(guildId) as Array<{ user_id: string; embedding_json: string }>;
 
-  const items: VectorCitizen[] = [];
+  const rawItems: VectorCitizen[] = [];
+  const dimFreq = new Map<number, number>();
   for (const r of rows) {
     const slot = slotByUser.get(r.user_id);
     if (!slot || !slot.effectiveText || slot.source === 'unknown') continue;
@@ -318,8 +337,16 @@ export async function browseLayer2WillTree(options: {
     } catch {
       vec = fallbackLocalVector(slot.effectiveText);
     }
-    items.push({ userId: slot.userId, source: slot.source, text: slot.effectiveText, vector: vec });
+    if (!Array.isArray(vec) || vec.length === 0) vec = fallbackLocalVector(slot.effectiveText);
+    dimFreq.set(vec.length, (dimFreq.get(vec.length) ?? 0) + 1);
+    rawItems.push({ userId: slot.userId, source: slot.source, text: slot.effectiveText, vector: vec });
   }
+  // If mixed dimensions remain (e.g. during an API outage), project all items uniformly onto
+  // deterministic local 64-dim space so centroids & cosine similarities stay mathematically valid!
+  const items: VectorCitizen[] =
+    dimFreq.size <= 1
+      ? rawItems
+      : rawItems.map((it) => ({ ...it, vector: fallbackLocalVector(it.text) }));
 
   const tree = buildDeterministicTopicTree(items);
   const node = tree.get(options.nodeId?.trim() || 'root') ?? tree.get('root') ?? null;
@@ -390,15 +417,21 @@ export async function searchLayer2Will(options: {
 
   const [queryVec] = await options.embedTexts([query]);
   const qVec = queryVec ?? fallbackLocalVector(query);
+  const localQVec = fallbackLocalVector(query);
   const chunkRows = storage.polityDb
-    .prepare(`SELECT user_id, embedding_json FROM will_index_chunks WHERE guild_id = ?`)
-    .all(guildId) as Array<{ user_id: string; embedding_json: string }>;
+    .prepare(`SELECT user_id, text_snippet, embedding_json FROM will_index_chunks WHERE guild_id = ?`)
+    .all(guildId) as Array<{ user_id: string; text_snippet: string; embedding_json: string }>;
 
   const vectorScoreByUser = new Map<string, number>();
   for (const row of chunkRows) {
-    if (!slotByUser.has(row.user_id)) continue;
+    const slot = slotByUser.get(row.user_id);
+    if (!slot) continue;
     try {
-      const sim = cosineSimilarity(qVec, JSON.parse(row.embedding_json) as number[]);
+      const storedVec = JSON.parse(row.embedding_json) as number[];
+      const sim =
+        Array.isArray(storedVec) && storedVec.length === qVec.length
+          ? cosineSimilarity(qVec, storedVec)
+          : cosineSimilarity(localQVec, fallbackLocalVector(row.text_snippet || slot.effectiveText));
       if (sim > (vectorScoreByUser.get(row.user_id) ?? -1)) vectorScoreByUser.set(row.user_id, sim);
     } catch {
       // Ignore malformed vector

@@ -48,6 +48,29 @@ function sha256Short(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 24);
 }
 
+/**
+ * Produces a balanced multi-file diff digest for Layer 3 citizen ballots so
+ * multi-file patches NEVER silently drop later files due to a flat `.slice(0, N)` cap.
+ */
+export function summarizeDiffForBallot(diffText: string, maxChars = 6_000): string {
+  const full = String(diffText ?? '');
+  if (full.length <= maxChars) return full;
+  const sections = full.split(/(?=^diff --git )/m).filter((s) => s.length > 0);
+  if (sections.length <= 1) {
+    return `${full.slice(0, maxChars)}\n... (truncated ${full.length - maxChars} chars)`;
+  }
+  const fileList = sections
+    .map((sec) => sec.match(/^diff --git a\/(.+?) b\/(.+?)$/m)?.[2] ?? 'unknown')
+    .join(', ');
+  const header = `[全${sections.length}ファイル変更: ${fileList}]\n`;
+  const budget = Math.max(400, maxChars - header.length);
+  const perFile = Math.max(250, Math.floor(budget / sections.length));
+  const parts = sections.map((sec) =>
+    sec.length <= perFile ? sec.trimEnd() : `${sec.slice(0, perFile - 36).trimEnd()}\n... (+${sec.length - (perFile - 36)} chars)`,
+  );
+  return `${header}${parts.join('\n')}`.slice(0, maxChars + 200);
+}
+
 export async function sliceWillHitsWithOracle(options: {
   readonly ctx: LawExecutionContext | null;
   readonly guildId: string;
@@ -233,7 +256,11 @@ export async function runFinalProposalBallot(options: {
         s_p2: 'この変更は現状より、市民のコンテキスト C(u) の望みや条件に強く合致する (+2)',
       };
       const state = {
-        proposal: { title: proposal.title.slice(0, 160), summary: proposal.summary.slice(0, 500), diff: proposal.diffText.slice(0, 2400) },
+        proposal: {
+          title: proposal.title.slice(0, 160),
+          summary: proposal.summary.slice(0, 500),
+          diff: summarizeDiffForBallot(proposal.diffText, 5_000),
+        },
         citizens: Object.fromEntries(items.map((it, idx) => [`u${idx}`, it.slot.effectiveText])),
       };
       const questions = Object.fromEntries(
@@ -273,8 +300,8 @@ export async function runFinalProposalBallot(options: {
     const wrappedCitizens = wrapUntrustedData('CITIZEN_SLOTS', rawCitizenBlock, 22_000);
     const wrappedProposal = wrapUntrustedData(
       'PROPOSAL_PATCH',
-      `タイトル: ${proposal.title}\n事実概要: ${proposal.summary}\n差分:\n${proposal.diffText.slice(0, 2800)}`,
-      3800,
+      `タイトル: ${proposal.title}\n事実概要: ${proposal.summary}\n差分:\n${summarizeDiffForBallot(proposal.diffText, 6_000)}`,
+      7_200,
     );
 
     const res = await ctx.host.canonicalAi({
@@ -351,10 +378,12 @@ export async function runFinalProposalBallot(options: {
           .run(guildId, proposalKey, item.slot.userId, item.contextHash, evalRes.score, evalRes.reason, now);
       }
     } catch (error) {
-      ctx?.log('warn', 'Batched citizen ballot failed; defaulting batch to neutral', { error: String(error) });
+      // Fail-closed: NEVER allow a proposal to pass when any citizen ballot batch failed!
+      consistencyChecksPassed = false;
+      ctx?.log('warn', 'Batched citizen ballot failed; failing closed (consistencyChecksPassed=false)', { error: String(error) });
       for (const item of batchObj.items) {
         if (batchObj.probeUserId === item.slot.userId) continue;
-        entriesByUser.set(item.slot.userId, { userId: item.slot.userId, score: 0, reason: '開票エラー（中立）', overriddenByHuman: false });
+        entriesByUser.set(item.slot.userId, { userId: item.slot.userId, score: 0, reason: '開票エラー（安全側否決）', overriddenByHuman: false });
       }
     }
   };

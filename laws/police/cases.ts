@@ -8,6 +8,7 @@ import type { PoliceCase, PoliceRuleStat, PoliceSanction } from './api.js';
 
 const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000;
 const STALE_CASE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+const STALE_ADJUDICATING_RECOVERY_MS = 5 * 60 * 1000;
 
 function getDiscordClient(ctx: LawExecutionContext | null): Client | null {
   const c = (ctx?.host.discord as { client?: Client } | null)?.client;
@@ -131,25 +132,43 @@ export async function applyPoliceSanction(
       now,
     );
 
+  let finalStatus: PoliceSanction['status'] = 'active';
   const client = getDiscordClient(ctx);
   if (client) {
-    const guild = await client.guilds.fetch(record.guildId).catch(() => null);
-    const member = guild ? await guild.members.fetch(record.targetUserId).catch(() => null) : null;
-    if (member) {
-      if (record.kind === 'timeout') {
-        await member.timeout(clampedDuration, `Polity OS (${record.caseId}): ${record.reason}`).catch(() => {});
-      } else if (record.kind === 'role' && record.roleId) {
-        await member.roles.add(record.roleId, `Polity OS (${record.caseId}): ${record.reason}`).catch(() => {});
+    let applied = false;
+    try {
+      const guild = await client.guilds.fetch(record.guildId).catch(() => null);
+      const member = guild ? await guild.members.fetch(record.targetUserId).catch(() => null) : null;
+      if (member) {
+        if (record.kind === 'timeout') {
+          await member.timeout(clampedDuration, `Polity OS (${record.caseId}): ${record.reason}`);
+          applied = true;
+        } else if (record.kind === 'role' && record.roleId) {
+          await member.roles.add(record.roleId, `Polity OS (${record.caseId}): ${record.reason}`);
+          applied = true;
+        }
       }
+    } catch (error) {
+      ctx.log('warn', 'Discord sanction enforcement failed (e.g. missing permission/higher role); marking sanction failed', {
+        sanctionId: record.sanctionId,
+        caseId: record.caseId,
+        error: String(error),
+      });
+    }
+    if (!applied) {
+      finalStatus = 'failed';
+      storage.polityDb
+        .prepare(`UPDATE law_sanctions SET status = 'failed', updated_at_ms = ? WHERE sanction_id = ?`)
+        .run(ctx.now(), record.sanctionId);
     }
   }
 
   ctx.host.auditAppend?.({
-    eventType: 'sanction_applied',
+    eventType: finalStatus === 'active' ? 'sanction_applied' : 'sanction_apply_failed',
     guildId: record.guildId,
-    payload: { sanctionId: record.sanctionId, caseId: record.caseId, kind: record.kind, expiresAtMs: record.expiresAtMs },
+    payload: { sanctionId: record.sanctionId, caseId: record.caseId, kind: record.kind, status: finalStatus, expiresAtMs: record.expiresAtMs },
   });
-  return record;
+  return { ...record, status: finalStatus };
 }
 
 export async function revokePoliceSanction(
@@ -209,7 +228,10 @@ export async function expireDuePoliceSanctions(ctx: LawExecutionContext | null, 
     expiredCount += 1;
   }
 
-  // Also close stale unanswered cases older than 7 days so old cases never pile up indefinitely.
+  // Recover cases stuck in `adjudicating` after an unclean process crash, and expire stale unanswered cases (>7d).
+  storage.polityDb
+    .prepare(`UPDATE law_cases SET status = 'awaiting_defense', updated_at_ms = ? WHERE status = 'adjudicating' AND updated_at_ms <= ?`)
+    .run(now, now - STALE_ADJUDICATING_RECOVERY_MS);
   storage.polityDb
     .prepare(`UPDATE law_cases SET status = 'expired', updated_at_ms = ? WHERE status = 'awaiting_defense' AND created_at_ms <= ?`)
     .run(now, now - STALE_CASE_EXPIRY_MS);
@@ -250,6 +272,15 @@ export async function adjudicatePrivateDefense(
   userId: string,
   defenseText: string,
 ): Promise<PoliceCase | null> {
+  // Atomic state transition prevents concurrent DM replies from double-adjudicating or double-sanctioning a case.
+  const claim = storage.polityDb
+    .prepare(
+      `UPDATE law_cases SET status = 'adjudicating', updated_at_ms = ?
+       WHERE case_id = ? AND target_user_id = ? AND status = 'awaiting_defense'`,
+    )
+    .run(ctx.now(), caseId, userId);
+  if (Number(claim.changes ?? 0) === 0) return null;
+
   const row = storage.polityDb
     .prepare(`SELECT * FROM law_cases WHERE case_id = ? AND target_user_id = ?`)
     .get(caseId, userId) as Record<string, unknown> | undefined;
@@ -297,8 +328,13 @@ export async function adjudicatePrivateDefense(
         recommendedTimeoutMinutes = Math.max(0, Math.min(1440, Math.round(parsed.timeoutMinutes)));
       }
       if (parsed.reason) reason = parsed.reason.slice(0, 400);
-    } catch {
+    } catch (error) {
+      ctx.log('warn', 'Private defense adjudication AI error; acquitting under benefit-of-the-doubt principle', {
+        caseId,
+        error: String(error),
+      });
       status = 'acquitted';
+      reason = '弁明審理中にAI通信エラーが発生したため、疑わしきは罰せずの原則により無罪・解除としました。';
     }
   }
 

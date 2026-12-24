@@ -107,6 +107,14 @@ export function deleteHumanContext(
          deleted_at_ms = excluded.deleted_at_ms`,
     )
     .run(guildId, userId, now, now);
+  // Immediately purge Layer 2 search pointers & cached evaluations (never wait for next periodic cycle!).
+  storage.polityDb.prepare(`DELETE FROM will_index_chunks WHERE guild_id = ? AND user_id = ?`).run(guildId, userId);
+  storage.polityDb.prepare(`DELETE FROM citizen_eval_cache WHERE guild_id = ? AND user_id = ?`).run(guildId, userId);
+  try {
+    storage.polityDb.prepare(`DELETE FROM will_fts WHERE guild_id = ? AND user_id = ?`).run(guildId, userId);
+  } catch {
+    // FTS5 optional on minimal SQLite builds.
+  }
   const slot = getCitizenContext(storage, guildId, userId);
   syncSlotToWeb(ctx, slot);
   return slot;

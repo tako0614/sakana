@@ -141,9 +141,18 @@ export function rankEvaluatedCandidates(
   return { winnerId, ranked, rationale };
 }
 
+const MUTABLE_BALLOT_STATUSES = new Set([
+  'pending_review',
+  'reviewed_approved',
+  'voting_window',
+  'awaiting_watchdog',
+  'enacted_post_veto',
+]);
+
 /**
- * Zero-cost live recalculation of a proposal's persisted `social_score_json`
+ * Zero-cost live recalculation of an OPEN proposal's persisted `social_score_json`
  * whenever a citizen submits an explicit Web/Discord score override during an open window.
+ * Closed/finalized historical proposals remain immutable.
  */
 export function recalculateProposalBallotFromOverrides(
   ctx: LawExecutionContext | null,
@@ -155,6 +164,7 @@ export function recalculateProposalBallotFromOverrides(
     .prepare(`SELECT * FROM proposals WHERE guild_id = ? AND proposal_id = ?`)
     .get(guildId, proposalId) as Record<string, unknown> | undefined;
   if (!row) return null;
+  if (!MUTABLE_BALLOT_STATUSES.has(String(row.status))) return null;
 
   let prev: Partial<DeterministicSocialScore> = {};
   try {

@@ -241,20 +241,19 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       if (!guildId) return;
 
       if (scheduleId === 'proposal-windows' || scheduleId === 'governance-housekeeping') {
-        // 1. Always check due proposal pre/post-veto windows ($0)
+        // Fast $0 housekeeping only: check due proposal pre/post-veto windows (60s timeout).
         await api.advanceOpenProposals(guildId);
-
-        // 2. If persisted pending amendment plans remain after a Watchdog slot switch,
-        //    resume draining them cleanly on top of the NEW activeCommit!
-        if (api.listPendingAmendments(guildId).length > 0) {
-          await api.drainPendingAmendments(guildId);
-        }
         return;
       }
 
       if (scheduleId === 'periodic-cycle') {
-        if (api.listPendingAmendments(guildId).length > 0) return;
-        // 3. Run the single periodic governance batch ONLY when the persisted interval has elapsed.
+        // 1. If persisted pending amendment plans remain after a Watchdog slot switch,
+        //    resume draining them cleanly inside the 15-minute `periodic-cycle` budget (never the 60s window tick!).
+        if (api.listPendingAmendments(guildId).length > 0) {
+          await api.drainPendingAmendments(guildId);
+          return;
+        }
+        // 2. Run the single periodic governance batch ONLY when the persisted interval has elapsed.
         //    On a brand-new install (`lastMs === 0`), seed the persisted clock first so the bot doesn't
         //    fire an unannounced governance cycle 60 seconds after first boot (Observers can run `/govern run` anytime).
         const now = ctx.now();

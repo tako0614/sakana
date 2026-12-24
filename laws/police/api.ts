@@ -20,7 +20,7 @@ export interface PoliceCase {
   readonly targetUserId: string;
   readonly channelId: string | null;
   readonly messageId: string | null;
-  readonly status: 'awaiting_defense' | 'sanctioned' | 'acquitted' | 'revoked';
+  readonly status: 'awaiting_defense' | 'adjudicating' | 'sanctioned' | 'acquitted' | 'revoked';
   readonly severity: 'low' | 'medium' | 'high';
   readonly evidenceSummary: string;
   readonly defenseText: string | null;
@@ -36,7 +36,7 @@ export interface PoliceSanction {
   readonly roleId: string | null;
   readonly reason: string;
   readonly expiresAtMs: number;
-  readonly status: 'active' | 'expired' | 'revoked';
+  readonly status: 'active' | 'expired' | 'revoked' | 'failed';
 }
 
 export interface PoliceRuleStat {

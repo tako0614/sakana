@@ -223,11 +223,25 @@ export class PhysicsAiClient {
     for (const [qId, qSpec] of qEntries) {
       const val = rawAnswers[qId];
       if (qSpec.type === 'choice') {
-        const chosen = typeof val === 'string' ? val : isRecord(val) && typeof val.choice === 'string' ? val.choice : Object.keys(qSpec.criteria)[0] ?? '';
-        const validChoice = Object.hasOwn(qSpec.criteria, chosen) ? chosen : Object.keys(qSpec.criteria)[0] ?? '';
-        const probs: Record<string, number> = {};
-        for (const k of Object.keys(qSpec.criteria)) probs[k] = k === validChoice ? 1 : 0;
-        answers[qId] = { type: 'choice', choice: validChoice, probabilities: probs };
+        const keys = Object.keys(qSpec.criteria);
+        const neutralFallback =
+          ['s_0', 'neutral', 'other', '0'].find((k) => Object.hasOwn(qSpec.criteria, k)) ?? undefined;
+        const chosen = typeof val === 'string' ? val : isRecord(val) && typeof val.choice === 'string' ? val.choice : '';
+        if (chosen && Object.hasOwn(qSpec.criteria, chosen)) {
+          const probs: Record<string, number> = {};
+          for (const k of keys) probs[k] = k === chosen ? 1 : 0;
+          answers[qId] = { type: 'choice', choice: chosen, probabilities: probs };
+        } else if (neutralFallback) {
+          const probs: Record<string, number> = {};
+          for (const k of keys) probs[k] = k === neutralFallback ? 1 : 0;
+          answers[qId] = { type: 'choice', choice: neutralFallback, probabilities: probs };
+        } else {
+          // No explicit neutral key: emit uniform probabilities without arbitrary first-key bias.
+          const uniform = keys.length > 0 ? 1 / keys.length : 0;
+          const probs: Record<string, number> = {};
+          for (const k of keys) probs[k] = uniform;
+          answers[qId] = { type: 'choice', probabilities: probs };
+        }
       } else {
         const p = typeof val === 'number' ? val : isRecord(val) && typeof val.noul === 'number' ? val.noul : 0.5;
         answers[qId] = { type: 'noul', noul: Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0.5)) };

@@ -26,6 +26,9 @@ export async function handleHostSyncApi(request: Request, env: PolityEnv, url: U
 async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL): Promise<Response> {
   if (request.method === 'PUT' && url.pathname === '/api/polity/proposal') {
     const body = (await request.json()) as Record<string, unknown>;
+    const hasSocialScore =
+      body.socialScore && typeof body.socialScore === 'object' && Object.keys(body.socialScore as Record<string, unknown>).length > 0;
+    const hasTally = body.tally && typeof body.tally === 'object' && Object.keys(body.tally as Record<string, unknown>).length > 0;
     await env.LAWS.prepare(`
       INSERT INTO polity_proposals (
         guild_id, proposal_id, tier, status, title, summary, base_commit, candidate_commit,
@@ -37,8 +40,10 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         candidate_commit=excluded.candidate_commit, diff_text=excluded.diff_text,
         changed_files_json=excluded.changed_files_json, test_passed=excluded.test_passed,
         test_summary=excluded.test_summary, court_approved=excluded.court_approved,
-        court_notes=excluded.court_notes, social_score_json=excluded.social_score_json,
-        tally_json=excluded.tally_json, updated_at_ms=excluded.updated_at_ms
+        court_notes=excluded.court_notes,
+        social_score_json=CASE WHEN ?19 = 1 THEN excluded.social_score_json ELSE polity_proposals.social_score_json END,
+        tally_json=CASE WHEN ?20 = 1 THEN excluded.tally_json ELSE polity_proposals.tally_json END,
+        updated_at_ms=excluded.updated_at_ms
     `)
       .bind(
         String(body.guildId),
@@ -59,6 +64,8 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         JSON.stringify(body.tally ?? {}),
         Number(body.createdAtMs ?? Date.now()),
         Date.now(),
+        hasSocialScore ? 1 : 0,
+        hasTally ? 1 : 0,
       )
       .run();
     return jsonResponse({ ok: true });

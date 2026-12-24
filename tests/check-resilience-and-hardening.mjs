@@ -19,7 +19,12 @@ import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
+import { runFinalProposalBallot, summarizeDiffForBallot } from '../laws/democracy/ballot.ts';
+import { recalculateProposalBallotFromOverrides } from '../laws/democracy/ballot-math.ts';
+import { deleteHumanContext, setHumanContext, setHumanProposalOverride } from '../laws/democracy/store.ts';
+import { browseLayer2WillTree, cosineSimilarity, searchLayer2Will, syncLayer2TopicIndex } from '../laws/democracy/topic-index.ts';
 import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governance/court.ts';
+import { adjudicatePrivateDefense, applyPoliceSanction, filePoliceCase } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
 import { PoliceRuleEngine } from '../laws/police/rules.ts';
 import { isProposalActive } from '../worker/src/polity/views.ts';
@@ -862,6 +867,222 @@ async function main() {
     const cfBridge = new CloudflarePhysicsBridge({ baseUrl: '', apiToken: '', storage });
     await cfBridge.flush(200);
     console.log('[PASS] 11. Police @通報 anti-spam/dedup, cursor-safe processed_web_actions TTL & Cloudflare flush() verified');
+
+    // 12. Ballot Fail-Closed on Batch Failure, Neutral decide() Fallback, Balanced Multi-File Diff, Vector Dim Safety & Instant Delete Erasure
+    const ballotGuild = '222222222222222222';
+    setHumanContext(null, storage, ballotGuild, 'c-1', 'コミュニティを楽しく保ちたい');
+    setHumanContext(null, storage, ballotGuild, 'c-2', '過度な制限は避けてほしい');
+    // Force ballot batch failure -> MUST fail closed (`consistencyChecksPassed === false`, `recommended === false`)!
+    const failedBallot = await runFinalProposalBallot({
+      ctx: {
+        domain: 'democracy',
+        capabilities: new Set(['ai.canonical', 'db.polity.read', 'db.polity.write']),
+        services: { get: () => undefined, listDomains: () => [] },
+        host: {
+          repoDir,
+          activeCommit: genesisCommit,
+          canonicalAi: async () => {
+            throw new Error('simulated upstream 502');
+          },
+          ballotDecide: async () => {
+            throw new Error('simulated Jev 502');
+          },
+          storage,
+          discord: null,
+          cloudflare: null,
+          watchdog: null,
+        },
+        now: () => Date.now(),
+        log: () => {},
+      },
+      storage,
+      guildId: ballotGuild,
+      proposal: { proposalId: 'p-fail-closed', title: 'Test', summary: 'Test', diffText: '+export const x = 1;' },
+    });
+    assert.equal(failedBallot.consistencyChecksPassed, false, 'Failed ballot batch MUST set consistencyChecksPassed=false');
+    assert.equal(failedBallot.recommended, false, 'Failed ballot batch MUST fail-closed (recommended=false)');
+
+    // decide() malformed/missing fallback MUST pick neutral `s_0` (NEVER `s_m2` = -2!)
+    const aiNeutral = new PhysicsAiClient({ storage: null, dailyBudgetUsd: 10 });
+    setPhysicsAiRequesterForTests(async () => ({
+      provider: 'openai',
+      model: 'gpt-6-luna',
+      text: JSON.stringify({ answers: { u0: { choice: 'bogus_key' } } }),
+      toolCalls: [],
+      finishReason: 'stop',
+      usage: { promptTokens: 1, completionTokens: 1, cachedTokens: 0, estimatedUsd: 0 },
+    }));
+    const decNeutral = await aiNeutral.decide({
+      spec: INITIAL_CONSTITUTION.canonicalLawModel,
+      state: {},
+      questions: {
+        u0: { type: 'choice', instructions: 'test', criteria: { s_m2: '-2', s_m1: '-1', s_0: '0', s_p1: '+1', s_p2: '+2' } },
+      },
+      domain: 'democracy',
+      role: 'test',
+    });
+    setPhysicsAiRequesterForTests(null);
+    assert.equal(decNeutral.answers.u0.choice, 's_0', 'Malformed decide() fallback MUST select neutral s_0, NEVER s_m2');
+
+    // Balanced multi-file ballot diff preserves later files past 6000 chars
+    const multiFileDiff =
+      'diff --git a/laws/a.ts b/laws/a.ts\n' + '+const pad = 1;\n'.repeat(450) +
+      'diff --git a/laws/b.ts b/laws/b.ts\n+export const IMPORTANT_SECOND_FILE = true;\n';
+    const ballotDigest = summarizeDiffForBallot(multiFileDiff, 4_000);
+    assert.ok(ballotDigest.includes('laws/b.ts'), 'Ballot diff digest must retain second file');
+    assert.ok(ballotDigest.includes('IMPORTANT_SECOND_FILE'), 'Ballot diff digest must retain second file hunk');
+
+    // Mixed vector dimensions (1536 vs 64) never corrupt cosineSimilarity or Layer 2 tree/search + deleteHumanContext immediately erases indexes
+    assert.equal(cosineSimilarity([1, 0, 0], [1, 0]), 0, 'Mismatched vector dimensions must return 0 instead of truncated dot product');
+    await syncLayer2TopicIndex({
+      storage,
+      guildId: ballotGuild,
+      activeSlots: [
+        { guildId: ballotGuild, userId: 'c-1', humanText: 'ゲームチャンネルを増やしたい', autoDraft: '', effectiveText: 'ゲームチャンネルを増やしたい', source: 'human', maxChars: 2000, updatedAtMs: 1 },
+        { guildId: ballotGuild, userId: 'c-2', humanText: '静かな雑談を大事にしたい', autoDraft: '', effectiveText: '静かな雑談を大事にしたい', source: 'human', maxChars: 2000, updatedAtMs: 1 },
+      ],
+      embedTexts: async (texts) => texts.map((_, i) => (i === 0 ? new Array(1536).fill(0.02) : new Array(64).fill(0.1))),
+      nowMs: Date.now(),
+    });
+    const treeSafe = await browseLayer2WillTree({
+      storage,
+      guildId: ballotGuild,
+      activeSlots: [
+        { guildId: ballotGuild, userId: 'c-1', humanText: 'ゲームチャンネルを増やしたい', autoDraft: '', effectiveText: 'ゲームチャンネルを増やしたい', source: 'human', maxChars: 2000, updatedAtMs: 1 },
+        { guildId: ballotGuild, userId: 'c-2', humanText: '静かな雑談を大事にしたい', autoDraft: '', effectiveText: '静かな雑談を大事にしたい', source: 'human', maxChars: 2000, updatedAtMs: 1 },
+      ],
+      embedTexts: async (texts) => texts.map(() => new Array(64).fill(0.1)),
+      nowMs: Date.now(),
+    });
+    assert.equal(treeSafe.totalCitizens, 2);
+    const searchSafe = await searchLayer2Will({
+      storage,
+      guildId: ballotGuild,
+      activeSlots: [
+        { guildId: ballotGuild, userId: 'c-1', humanText: 'ゲームチャンネルを増やしたい', autoDraft: '', effectiveText: 'ゲームチャンネルを増やしたい', source: 'human', maxChars: 2000, updatedAtMs: 1 },
+      ],
+      query: 'ゲームチャンネル',
+      embedTexts: async () => [new Array(1536).fill(0.02)],
+      nowMs: Date.now(),
+    });
+    assert.ok(searchSafe.length >= 1);
+    deleteHumanContext(null, storage, ballotGuild, 'c-1');
+    const leftoverChunks = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM will_index_chunks WHERE guild_id = ? AND user_id = 'c-1'`).get(ballotGuild);
+    assert.equal(leftoverChunks.c, 0, 'deleteHumanContext MUST immediately erase will_index_chunks');
+    console.log('[PASS] 12. Ballot fail-closed, neutral decide() fallback, balanced multi-file diff, vector dim safety & instant erasure verified');
+
+    // 13. Police Atomic Double-Adjudication Lock, Failed Discord 403 Sanction Status, Worker Tally Preservation & `/records` Login Redirect
+    let adjudicationCalls = 0;
+    const policeTestCtx = {
+      domain: 'police',
+      capabilities: new Set(['ai.canonical', 'db.polity.read', 'db.polity.write', 'discord.moderate']),
+      services: { get: () => undefined, listDomains: () => [] },
+      host: {
+        repoDir,
+        activeCommit: genesisCommit,
+        canonicalAi: async () => {
+          adjudicationCalls += 1;
+          await new Promise((r) => setTimeout(r, 40));
+          return {
+            provider: 'openai',
+            model: 'gpt-6-luna',
+            text: JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: 'ok' }),
+            toolCalls: [],
+            finishReason: 'stop',
+            usage: { promptTokens: 5, completionTokens: 5, cachedTokens: 0, estimatedUsd: 0 },
+          };
+        },
+        storage,
+        discord: {
+          client: {
+            isReady: () => true,
+            users: { fetch: async () => null },
+            guilds: {
+              fetch: async () => ({
+                members: {
+                  fetch: async () => ({
+                    timeout: async () => {
+                      throw new Error('Missing Permissions (403)');
+                    },
+                  }),
+                },
+              }),
+            },
+          },
+        },
+        cloudflare: null,
+        watchdog: null,
+      },
+      now: () => Date.now(),
+      log: () => {},
+    };
+    const pCase = await filePoliceCase(policeTestCtx, storage, {
+      guildId: GUILD_ID,
+      ruleId: 'police/test-lock',
+      targetUserId: 'u-race-1',
+      severity: 'low',
+      evidenceSummary: 'test',
+    });
+    const [adj1, adj2] = await Promise.all([
+      adjudicatePrivateDefense(policeTestCtx, storage, pCase.caseId, 'u-race-1', 'first dm'),
+      adjudicatePrivateDefense(policeTestCtx, storage, pCase.caseId, 'u-race-1', 'duplicate concurrent dm'),
+    ]);
+    assert.equal(adjudicationCalls, 1, 'Atomic adjudicating lock MUST prevent duplicate concurrent DM adjudication');
+    assert.equal([adj1, adj2].filter(Boolean).length, 1);
+
+    const failedSanc = await applyPoliceSanction(policeTestCtx, storage, {
+      guildId: GUILD_ID,
+      caseId: pCase.caseId,
+      targetUserId: 'u-admin-403',
+      kind: 'timeout',
+      durationMs: 300_000,
+      reason: 'test 403',
+    });
+    assert.equal(failedSanc.status, 'failed', 'Discord 403 timeout failure MUST record status=failed, not phantom active');
+
+    // Closed historical proposal is immutable under override recalculation; Worker preserves existing tally_json on partial proposal updates!
+    storage.polityDb
+      .prepare(
+        `INSERT INTO proposals (proposal_id, guild_id, tier, status, title, summary, proposer_domain, base_commit, social_score_json, created_at_ms)
+         VALUES ('p-closed-hist', ?, 'ordinary', 'finalized', 'Closed', 'Done', 'governance', 'abc', '{"netScore":5}', 1000)`,
+      )
+      .run(GUILD_ID);
+    setHumanProposalOverride(null, storage, GUILD_ID, 'p-closed-hist', 'u-late', -2, 'late');
+    assert.equal(recalculateProposalBallotFromOverrides(null, storage, GUILD_ID, 'p-closed-hist'), null, 'Closed proposal ballot MUST stay immutable');
+
+    await pushApi('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'p-tally-keep',
+      tier: 'restricted',
+      status: 'voting_window',
+      title: 'Keep tally',
+      summary: 's',
+      baseCommit: 'abc',
+      tally: { approve: 3, reject: 1 },
+      socialScore: { netScore: 4 },
+    });
+    await pushApi('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'p-tally-keep',
+      tier: 'restricted',
+      status: 'voting_window',
+      title: 'Keep tally',
+      summary: 's',
+      baseCommit: 'abc',
+      socialScore: { netScore: 2 },
+    });
+    const keptRow = d1.db.prepare(`SELECT tally_json, social_score_json FROM polity_proposals WHERE proposal_id = 'p-tally-keep'`).get();
+    assert.deepEqual(JSON.parse(keptRow.tally_json), { approve: 3, reject: 1 }, 'Partial proposal sync without tally MUST preserve existing Observer tally_json');
+    assert.deepEqual(JSON.parse(keptRow.social_score_json), { netScore: 2 });
+
+    // `/auth/login?g=<id>&next=/<id>/records` redirects cleanly to `/<id>/login` even when Memory Wiki is off
+    const recordsLoginRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/auth/login?g=${GUILD_ID}&next=${encodeURIComponent(`/${GUILD_ID}/records`)}`),
+      env,
+    );
+    assert.equal(recordsLoginRes.status, 302);
+    assert.equal(recordsLoginRes.headers.get('location'), `/${GUILD_ID}/login?next=${encodeURIComponent(`/${GUILD_ID}/records`)}`);
+    console.log('[PASS] 13. Police atomic defense lock, 403 failed-sanction guard, Worker tally preservation & /records login route verified');
 
     d1.db.close();
     storage.close();
