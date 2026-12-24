@@ -30,9 +30,8 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
 
   // Society implementation laws
   'society/archive': ['discord.read', 'discord.commands', 'discord.send', 'db.archive.read', 'db.archive.write'],
-  'society/vex-bot': ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.memory', 'db.polity.read'],
+  'society/vex-bot': ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.polity.read'],
   'society/community-life': ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
-  'society/memory-wiki': ['discord.read', 'discord.commands', 'discord.send', 'db.memory', 'db.archive.read', 'web.sync'],
   'society/web-portal': ['db.polity.read', 'web.sync'],
 };
 

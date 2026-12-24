@@ -20,5 +20,5 @@
     "noFallthroughCasesInSwitch": true,
     "useUnknownInCatchVariables": true
   },
-  "include": ["src/wiki/**/*.ts", "src/polity/**/*.ts"]
+  "include": ["src/polity/**/*.ts"]
 }

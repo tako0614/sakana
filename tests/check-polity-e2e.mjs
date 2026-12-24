@@ -11,6 +11,7 @@ import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
+import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { aggregateSocialScores } from '../laws/democracy/index.ts';
 import { handlePolityNativeRequest } from '../worker/src/polity/router.ts';
 
@@ -136,7 +137,6 @@ async function runE2E() {
     polityDbPath: join(tmpDir, 'polity.sqlite'),
     databaseDbPath: join(tmpDir, 'database.sqlite'),
     archiveDbPath: join(tmpDir, 'archive.sqlite'),
-    memoryDbPath: join(tmpDir, 'memory.sqlite'),
   });
 
   try {
@@ -166,20 +166,26 @@ async function runE2E() {
     watchdog.initializeGenesis(genesisCommit);
 
     let mockNow = now;
+    const ipcClient = createInProcessWatchdogIpc({
+      watchdog,
+      signingKey: SIGNING_KEY,
+      observerRoleId: OBSERVER_ROLE,
+      roleFetcher: async () => [OBSERVER_ROLE],
+      now: () => mockNow,
+    });
     const { runtime } = createHostPolityStack({
       repoDir,
       storage,
-      signingKey: SIGNING_KEY,
       discord: null,
       cloudflare: null,
-      watchdog,
+      ipcClient,
       now: () => mockNow,
     });
     await runtime.reconcileAll();
 
-    // 1. Verify all 8 clean Law Modules loaded (5 society + democracy + police + governance)
+    // 1. Verify all 7 clean Law Modules loaded (4 society + democracy + police + governance)
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 8);
+    assert.equal(status.loadedDomains.length, 7);
     assert.ok(status.loadedDomains.includes('democracy'));
     assert.ok(status.loadedDomains.includes('police'));
     assert.ok(status.loadedDomains.includes('governance'));
@@ -380,13 +386,13 @@ async function runE2E() {
         actorUserId: 'obs-user-1',
         actorRoleIds: [OBSERVER_ROLE],
         targetId: proposed.proposalId,
-        source: 'discord',
+        source: 'web_oauth',
         timestampMs: mockNow + 1000,
-        data: {},
+        data: { choice: 'rollback' },
       },
       SIGNING_KEY,
     );
-    storage.appendSignedHumanAction(rollbackAction);
+    await ipcClient.call('verify_web_action', { action: rollbackAction });
     const rbOutcome = await govApi.publishAndAdvanceProposal(proposed.proposalId);
     assert.equal(rbOutcome.rolledBack, true);
     assert.equal(rbOutcome.status, 'rolled_back');

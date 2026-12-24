@@ -8,8 +8,7 @@
 //
 // 使われない間はアイドルで落とすので、24時間 1GiB 常駐にはならない。
 //
-// ワーカーはモデルごとに 1 つ (createEmbedWorker)。会話ログの検索 (既定のワーカー) と記憶 (memoryWorker) で別のモデルを使える。
-// 記憶は日本語特化の ruri-v3-130m (docs/memory-v2.md の比較で、あいまい質問の hit@10 が e5-small より +13pt)。
+// ワーカーはモデルごとに 1 つ (createEmbedWorker)。会話ログの意味検索に使う。
 
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
@@ -434,17 +433,8 @@ const archiveWorker = createEmbedWorker({
   threads: embedConfig.threads, microBatch: embedConfig.microBatch, nice: embedConfig.nice
 });
 
-let memory: EmbedWorker | null = null;
-/** 記憶用のワーカー。記憶のモデルが会話ログと同じなら、同じワーカーを使う (python を二つ起こさない)。 */
-export function memoryWorker(): EmbedWorker {
-  if (embedConfig.memory.modelName === embedConfig.modelName) return archiveWorker;
-  memory ??= createEmbedWorker({ ...embedConfig.memory, idleMs: embedConfig.memoryIdleMs });
-  return memory;
-}
-
 export function shutdown(): void {
   archiveWorker.shutdown();
-  memory?.shutdown();
 }
 
 export const embedTexts: EmbedWorker['embedTexts'] = (texts, options) => archiveWorker.embedTexts(texts, options);

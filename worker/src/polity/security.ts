@@ -1,5 +1,4 @@
-import { readCookie, verifySession } from '../wiki/auth.ts';
-import type { Session } from '../wiki/types.ts';
+import { readCookie, resolveSessionSecret, verifySession, type Session } from './auth.ts';
 
 export type { Session };
 
@@ -156,7 +155,7 @@ export async function signWebAction(payload: WebActionInput, signingKey: string)
 }
 
 export async function getAuthenticatedSession(request: Request, env: PolityEnv, guildId: string): Promise<Session | null> {
-  const secret = env.SESSION_SECRET || env.MEMORY_SESSION_SECRET || env.POLITY_SIGNING_KEY;
+  const secret = resolveSessionSecret(env);
   if (!secret || !guildId) return null;
   const cookie = readCookie(request, `sk_session_${guildId}`);
   if (!cookie) return null;

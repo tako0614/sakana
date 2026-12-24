@@ -12,10 +12,9 @@ import {
   type Message,
   type RESTPostAPIChatInputApplicationCommandsJSONBody,
 } from 'discord.js';
-import type { WatchdogIpcClient } from '../watchdog/ipc.js';
-import { signHumanAction } from './signing.js';
+import type { WatchdogIpcTransport } from '../watchdog/ipc.js';
 import type { PolityStorage } from './storage.js';
-import type { HumanActionKind, HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
+import type { HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
 
 export type PhysicalEventListener = (event: PhysicalEvent) => Promise<void> | void;
 
@@ -23,9 +22,7 @@ export interface DiscordPhysicsOptions {
   readonly token: string;
   readonly clientId?: string;
   readonly allowedGuildIds: readonly string[];
-  /** Present ONLY in standalone/test mode. Omitted in OS-isolated production where Watchdog IPC owns signing.key. */
-  readonly signingKey?: string | null;
-  readonly ipcClient?: WatchdogIpcClient | null;
+  readonly ipcClient?: WatchdogIpcTransport | null;
   readonly storage: PolityStorage;
 }
 
@@ -95,9 +92,7 @@ function extractActionPayload(
 export class DiscordPhysicsGateway {
   readonly client: Client;
   private readonly allowedGuilds: ReadonlySet<string>;
-  private readonly signingKey: string | null;
-  private readonly ipcClient: WatchdogIpcClient | null;
-  private readonly storage: PolityStorage;
+  private readonly ipcClient: WatchdogIpcTransport | null;
   private readonly token: string;
   private readonly clientId: string | undefined;
   private listener: PhysicalEventListener | null = null;
@@ -106,9 +101,7 @@ export class DiscordPhysicsGateway {
     this.token = options.token;
     this.clientId = options.clientId;
     this.allowedGuilds = new Set(options.allowedGuildIds.map((id) => id.trim()).filter(Boolean));
-    this.signingKey = options.signingKey ?? null;
     this.ipcClient = options.ipcClient ?? null;
-    this.storage = options.storage;
 
     this.client = new Client({
       intents: [
@@ -146,25 +139,13 @@ export class DiscordPhysicsGateway {
 
   private async sealHumanInteraction(interaction: Interaction, roleIds: readonly string[]): Promise<SignedHumanAction | undefined> {
     const payload = extractActionPayload(interaction, roleIds);
-    if (!payload) return undefined;
-
-    // OS-isolated production path: delegate sealing to privileged Watchdog IPC,
-    // which independently verifies Discord GuildMember roles via Discord REST API!
-    if (this.ipcClient) {
-      try {
-        return await this.ipcClient.call<SignedHumanAction>('seal_discord_action', payload as unknown as Record<string, unknown>);
-      } catch (error) {
-        console.error('[physics:discord] Watchdog IPC seal_discord_action failed:', error);
-        return undefined;
-      }
+    if (!payload || !this.ipcClient) return undefined;
+    try {
+      return await this.ipcClient.call<SignedHumanAction>('seal_discord_action', payload as unknown as Record<string, unknown>);
+    } catch (error) {
+      console.error('[physics:discord] Watchdog IPC seal_discord_action failed:', error);
+      return undefined;
     }
-
-    if (this.signingKey) {
-      const signed = signHumanAction(payload, this.signingKey);
-      this.storage.appendSignedHumanAction(signed);
-      return signed;
-    }
-    return undefined;
   }
 
   private bindRawEvents(): void {

@@ -135,7 +135,6 @@ export type CapabilityPermission =
   | 'db.xp'
   | 'db.archive.read'
   | 'db.archive.write'
-  | 'db.memory'
   | 'git.sandbox'
   | 'watchdog.propose'
   | 'watchdog.rollback'

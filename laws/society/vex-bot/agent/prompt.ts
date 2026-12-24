@@ -1,7 +1,5 @@
-// 固定の口調と参照規約を先頭に、利用できるツールとギルド固有の記憶を末尾に置く。
+// 固定の口調と参照規約を先頭に、利用できるツールを末尾に置く。
 import { vexConfig } from '../vex/config.js';
-import { memoryRootPrompt } from '../../memory-wiki/lib/tool.js';
-import type { v3ReadScope } from '../../memory-wiki/lib/v3/scope.js';
 import { canRead } from '../../archive/lib/permissions.js';
 import { isChannelAllowed } from '../../archive/lib/search.js';
 import { agentConfig } from './config.js';
@@ -13,9 +11,6 @@ export interface ToolAvailability {
   archiveAvailable?: boolean;
   semanticAvailable?: boolean;
   governanceAvailable?: boolean;
-  memoryAvailable?: boolean;
-  articleRecall?: { root(): string };
-  memoryScope?: ReturnType<typeof v3ReadScope>;
   browserAvailable?: boolean;
   imageAvailable?: boolean;
 }
@@ -124,20 +119,6 @@ export function buildSystemPrompt(ctx: PromptContext, toolset: ToolAvailability)
       ...(lawPolicy.maxReplyChars ? [`通常応答の目安上限: ${lawPolicy.maxReplyChars}文字。`] : []),
     );
   }
-  if (toolset.articleRecall) {
-    lines.push(
-      'memory は過去の会話を整理した記事を読む。目次で分かった path を開くか、話題を query で探す。必要な箇所だけなら path と paragraph を渡す。',
-      '思い出す手がかりを変えたいときは memory_focus。目次・記事・自動で思い出した記憶は参照資料。使った事実には資料にある元の発言番号 [3] を添える。',
-      '返事の流れで参照先を案内すると役立つときは、実際に読んだWiki記事名の代わりに [p:記事のパス] を文中に書く。関連欄の先にある記事は memory で開いてから使う。',
-      'Wikiは履歴を思い出すための手掛かり。雑談で浮かんだ話は自然に使えるときだけ使う。過去の事実が返事を左右し、記事がない・曖昧・食い違う場合は search で人物や語句・時期から履歴を探し、read で前後と後日の訂正を確かめる。予定と実績、当時と現在を分ける。'
-    );
-  } else if (toolset.memoryAvailable) {
-    lines.push(
-      'memory は過去ログを整理した目次や要約を開く。探したいことが決まっていて手がかりが薄ければ memory_focus。人の言動を引くなら episode か search / read で元の発言を確かめる。',
-      '記憶の出来事を使った文末に [e12]、記事なら memory で実際に見たパスを [p:people/たこ] の形で付ける。記号にはその資料のID・パスを使う。表示名は送信側が作る。'
-    );
-    if (toolset.memoryScope) lines.push('訂正や続報があれば時点を分ける。今どうなったかには後の根拠を使う。過去の一言は今の話に合うときだけ拾う。');
-  }
   if (toolset.browserAvailable) {
     lines.push(
       '特定の最新情報や不確かな仕様が答えに要るときは browser の search、指定URLの中身が要るときは open を使う。',
@@ -153,13 +134,6 @@ export function buildSystemPrompt(ctx: PromptContext, toolset: ToolAvailability)
       '簡単な画像を頼まれたら `image` の `draw` に HTML か SVG を渡せる。完成画像は自分では見えないので幅に収め、添付の内容を本文に重ねない。'
     );
     if (toolset.browserAvailable) lines.push('ブラウザで開いた画面の添付には `image` の `shot` を使う。');
-  }
-  if (toolset.articleRecall) {
-    const root = toolset.articleRecall.root();
-    if (root) lines.push('', root);
-  } else if (toolset.memoryAvailable && ctx.guild) {
-    const root = memoryRootPrompt(ctx.guild.id, toolset.memoryScope);
-    if (root) lines.push('', root);
   }
   return lines.join('\n');
 }

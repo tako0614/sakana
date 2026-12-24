@@ -20,7 +20,7 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
 import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../laws/society/vex-bot/agent/boundary.ts';
-import { signSession } from '../worker/src/wiki/auth.ts';
+import { signSession } from '../worker/src/polity/auth.ts';
 import workerEntry from '../worker/src/index.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -35,7 +35,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0010_polity_native_console.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
-  db.exec(`CREATE TABLE IF NOT EXISTS memory_site_access (guild_id TEXT PRIMARY KEY, access TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);`);
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];
@@ -187,7 +187,6 @@ async function runSecurityAndMinimalConsoleTests() {
       polityDbPath,
       databaseDbPath: join(tmpDb, 'database.sqlite'),
       archiveDbPath: join(tmpDb, 'archive.sqlite'),
-      memoryDbPath: join(tmpDb, 'memory.sqlite'),
     });
 
     const { runtime } = createHostPolityStack({
@@ -195,12 +194,11 @@ async function runSecurityAndMinimalConsoleTests() {
       storage,
       discord: null,
       cloudflare: null,
-      signingKey: SIGNING_KEY,
     });
     await runtime.reconcileAll();
 
     const status = runtime.getStatus();
-    assert.equal(status.loadedDomains.length, 8, 'Clean Two-World Polity has 8 modules (5 society + democracy + police + governance)');
+    assert.equal(status.loadedDomains.length, 7, 'Clean Two-World Polity has 7 modules (4 society + democracy + police + governance)');
     assert.ok(status.loadedDomains.includes('democracy'));
     assert.ok(status.loadedDomains.includes('police'));
     assert.ok(status.loadedDomains.includes('governance'));
@@ -252,7 +250,7 @@ async function runSecurityAndMinimalConsoleTests() {
 
     // 4. Vexちゃん Unified Law Guide (code-is-constitution, public allowlist, private case privacy)
     const lawsInfo = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'laws' }));
-    assert.equal(lawsInfo.modules.length, 8);
+    assert.equal(lawsInfo.modules.length, 7);
     assert.match(lawsInfo.note, /すべてが laws\/\*\* の実行可能コードモジュール/);
 
     const codeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/charter.ts' }));
@@ -290,8 +288,6 @@ async function runSecurityAndMinimalConsoleTests() {
       DISCORD_CLIENT_ID: '1561330177924141127',
       DISCORD_CLIENT_SECRET: 'test-discord-client-secret',
     };
-    // Simulate production state where Memory Wiki is set to 'off': Polity Discord login MUST still work!
-    d1.db.prepare(`INSERT INTO memory_site_access (guild_id, access, updated_at, updated_by) VALUES (?, 'off', ?, NULL)`).run(GUILD_ID, Date.now());
 
     const localBridge = {
       isConfigured: () => true,

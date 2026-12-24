@@ -115,7 +115,7 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
       title: 'VexちゃんAI対話法',
       version: '1.0.0',
       summary: 'Vexちゃん（AI対話・自発参加・ブラウザ/検索ツール・ローカルmimicモデル）を法モジュールとして定義。',
-      capabilities: ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.memory', 'db.polity.read'],
+      capabilities: ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.polity.read'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'prune-agent-calls', intervalMs: 6 * 60 * 60_000, timeoutMs: 30_000 }],
       eventTimeoutMs: 120_000,

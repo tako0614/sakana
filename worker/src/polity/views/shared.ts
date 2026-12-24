@@ -1,4 +1,7 @@
+import { isProposalActive } from '../../../../constitution/proposal-state.ts';
 import { esc } from '../security.ts';
+
+export { isProposalActive };
 
 /**
  * Shared Polity View Row Contracts, Badges, Diff Renderer & Workspace Tree (`worker/src/polity/views/shared.ts`).
@@ -112,25 +115,6 @@ export interface ExecutiveRunRow {
 export interface WorkspaceTreeData {
   readonly files: readonly CodeFileSummary[];
   readonly docs: readonly ChronicleSummary[];
-}
-
-const CLOSED_STATUSES = new Set([
-  'enacted',
-  'finalized',
-  'rejected',
-  'rolled_back',
-  'boot_rollback',
-  'ballot_rejected',
-  'court_rejected',
-  'sandbox_failed',
-  'forbidden',
-  'stale_conflict',
-  'expired',
-  'failed',
-]);
-
-export function isProposalActive(status: string): boolean {
-  return !CLOSED_STATUSES.has(String(status || '').toLowerCase());
 }
 
 export function tierLabel(tier: string): string {

@@ -1,4 +1,4 @@
-import type { Session } from '../../wiki/types.ts';
+import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
 import { scorePill, type CitizenEvalRow } from './shared.ts';
 

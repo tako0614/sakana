@@ -7,7 +7,6 @@ export interface StoragePaths {
   readonly polityDbPath: string;
   readonly databaseDbPath: string;
   readonly archiveDbPath: string;
-  readonly memoryDbPath: string;
 }
 
 export function resolveStoragePaths(overrides: Partial<StoragePaths> = {}): StoragePaths {
@@ -15,7 +14,6 @@ export function resolveStoragePaths(overrides: Partial<StoragePaths> = {}): Stor
     polityDbPath: overrides.polityDbPath ?? process.env.POLITY_DB_PATH ?? 'polity.sqlite',
     databaseDbPath: overrides.databaseDbPath ?? process.env.DATABASE_PATH ?? 'database.sqlite',
     archiveDbPath: overrides.archiveDbPath ?? process.env.ARCHIVE_DB_PATH ?? 'archive.sqlite',
-    memoryDbPath: overrides.memoryDbPath ?? process.env.MEMORY_DB_PATH ?? 'memory.sqlite',
   };
 }
 
@@ -38,8 +36,6 @@ export class PolityStorage {
   private databaseDbCache: Database.Database | null = null;
   private archiveDbRwCache: Database.Database | null = null;
   private archiveDbRoCache: Database.Database | null = null;
-  private memoryDbRwCache: Database.Database | null = null;
-  private memoryDbRoCache: Database.Database | null = null;
 
   constructor(overrides: Partial<StoragePaths> = {}) {
     this.paths = resolveStoragePaths(overrides);
@@ -438,19 +434,6 @@ export class PolityStorage {
     return this.archiveDbRwCache;
   }
 
-  getMemoryDb(readonly = false): Database.Database {
-    if (readonly) {
-      if (!this.memoryDbRoCache) {
-        this.memoryDbRoCache = openSqlite(this.paths.memoryDbPath, true);
-      }
-      return this.memoryDbRoCache;
-    }
-    if (!this.memoryDbRwCache) {
-      this.memoryDbRwCache = openSqlite(this.paths.memoryDbPath, false);
-    }
-    return this.memoryDbRwCache;
-  }
-
   async backupPolityDb(destPath: string): Promise<void> {
     mkdirSync(dirname(destPath), { recursive: true });
     await this.polityDb.backup(destPath);
@@ -461,12 +444,8 @@ export class PolityStorage {
     this.databaseDbCache?.close();
     this.archiveDbRwCache?.close();
     this.archiveDbRoCache?.close();
-    this.memoryDbRwCache?.close();
-    this.memoryDbRoCache?.close();
     this.databaseDbCache = null;
     this.archiveDbRwCache = null;
     this.archiveDbRoCache = null;
-    this.memoryDbRwCache = null;
-    this.memoryDbRoCache = null;
   }
 }

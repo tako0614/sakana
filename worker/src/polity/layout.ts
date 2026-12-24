@@ -1,4 +1,4 @@
-import type { Session } from '../wiki/types.ts';
+import type { Session } from './auth.ts';
 import { esc } from './security.ts';
 
 export type ActiveTab = 'code' | 'changes' | 'context';
@@ -20,7 +20,6 @@ export interface PageShellOptions {
   readonly session: Session | null;
   readonly returnTo: string;
   readonly activeProposalCount?: number;
-  readonly wikiEnabled?: boolean;
 }
 
 export function renderPageShell(opts: PageShellOptions): string {
@@ -63,8 +62,6 @@ export function renderPageShell(opts: PageShellOptions): string {
   const repoFootHtml = repoUrl
     ? `<a href="${esc(opts.kernel.activeVersion ? `${repoUrl}/tree/${encodeURIComponent(opts.kernel.activeVersion)}` : repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>`
     : '';
-  const wikiTopHtml = opts.wikiEnabled ? `<a class="nav-ext" href="${base}/wiki">記憶Wiki</a>` : '';
-  const wikiFootHtml = opts.wikiEnabled ? `<a href="${base}/wiki">記憶Wiki</a>` : '';
 
   return `<!doctype html>
 <html lang="ja">
@@ -82,7 +79,6 @@ export function renderPageShell(opts: PageShellOptions): string {
       <a class="brand" href="${base}">Sakana</a>
       <nav class="nav" aria-label="メインナビゲーション">${navHtml}</nav>
       <div class="top-right">
-        ${wikiTopHtml}
         ${authHtml}
       </div>
     </div>
@@ -97,7 +93,6 @@ export function renderPageShell(opts: PageShellOptions): string {
       <div class="footer-links">
         <span class="mono">${esc(versionLabel)} · ${esc(opts.kernel.canonicalModel)}</span>
         ${repoFootHtml}
-        ${wikiFootHtml}
       </div>
       <div class="footer-right">
         <button type="button" id="theme-toggle" class="text-btn">ダーク表示</button>

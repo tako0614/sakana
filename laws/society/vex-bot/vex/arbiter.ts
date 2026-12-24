@@ -9,8 +9,6 @@
 //   continuation  直前に自分が答えた相手の、名前の無い続きの発言が、自分に向いているか
 import { AGENT_ENGINES, DEFAULT_AGENT_ENGINE, agentFallbackModels, agentProviderPrefs } from '../agent/engines.js';
 import { requestModel } from '../../shared/ai/provider.js';
-import { articleRecallConfigured, legacyMemoryEnabled } from '../../memory-wiki/lib/article-tree/config.js';
-import { getNode } from '../../memory-wiki/lib/store.js';
 
 export type ArbiterKind = 'ambient' | 'continuation';
 
@@ -56,18 +54,9 @@ const RUBRIC_CONTINUATION = [
   '出力は JSON 1 つだけ: {"ask": "向けられたと判断した根拠の発言を 30 字以内で引用 (向いていないなら空)", "join": true か false}'
 ].join('\n');
 
-const OVERVIEW_TTL_MS = 10 * 60_000;
-const overviews = new Map<string, { at: number; text: string }>();
-
-/** 記憶の概要 (根のページの本文の頭)。毎回同じ文面なのでキャッシュする。記憶が無ければ空。 */
-export function memoryOverview(guildId: string, now = Date.now()): string {
-  if (!legacyMemoryEnabled() || articleRecallConfigured(guildId)) return '';
-  const hit = overviews.get(guildId);
-  if (hit && now - hit.at < OVERVIEW_TTL_MS) return hit.text;
-  let text = '';
-  try { text = (getNode(guildId, '')?.body ?? '').trim().slice(0, 1200); } catch { /* 記憶が読めなくても審判は動く */ }
-  overviews.set(guildId, { at: now, text });
-  return text;
+/** 記憶の概要 (Memory Wiki 廃止のため常に空)。 */
+export function memoryOverview(_guildId: string, _now = Date.now()): string {
+  return '';
 }
 
 /** 審判の答え (JSON) を読む。読めない・根拠 (ask) の引用が無い入るは、「入らない」。reason は根拠の引用。 */

@@ -1,4 +1,5 @@
-import type { Session } from '../../wiki/types.ts';
+import { isPreVoteRejected } from '../../../../constitution/proposal-state.ts';
+import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
 import {
   isProposalActive,
@@ -20,10 +21,9 @@ export function renderChangesView(input: {
   readonly proposals: readonly ProposalRow[];
 }): string {
   const base = `/${esc(input.guildId)}`;
-  const PRE_VOTE_REJECTED = new Set(['sandbox_failed', 'court_rejected', 'ballot_rejected', 'forbidden', 'stale_conflict']);
   const active = input.proposals.filter((p) => isProposalActive(p.status));
-  const resolved = input.proposals.filter((p) => !isProposalActive(p.status) && !PRE_VOTE_REJECTED.has(p.status));
-  const internalRejected = input.proposals.filter((p) => PRE_VOTE_REJECTED.has(p.status));
+  const resolved = input.proposals.filter((p) => !isProposalActive(p.status) && !isPreVoteRejected(p.status));
+  const internalRejected = input.proposals.filter((p) => isPreVoteRejected(p.status));
 
   const renderRowMeta = (p: ProposalRow) => {
     const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };

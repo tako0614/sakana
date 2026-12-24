@@ -153,13 +153,6 @@ function createScopedStorage(rawStorage: unknown, domain: string, caps: Readonly
           const db = fn.call(target);
           return db && typeof db === 'object' ? createSafeDbProxy(db, domain, false) : db;
         };
-      } else if (prop === 'getMemoryDb') {
-        assertCapability(caps, domain, 'db.memory');
-        const fn = Reflect.get(target, prop) as () => unknown;
-        return () => {
-          const db = fn.call(target);
-          return db && typeof db === 'object' ? createSafeDbProxy(db, domain, false) : db;
-        };
       } else if (prop === 'getArchiveDb') {
         const fn = Reflect.get(target, prop) as (readonlyFlag?: boolean) => unknown;
         return (readonlyFlag = false) => {

@@ -1,28 +1,20 @@
 import type { Client } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import { OPEN_PROPOSAL_STATUSES } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { GateEvidence, GateVerdict, WatchdogSlotState } from '../../host/physics/types.js';
-import type { PolityWatchdog, SlotActivationResult } from '../../host/watchdog/index.js';
-import type { WatchdogIpcClient } from '../../host/watchdog/ipc.js';
+import type { SlotActivationResult } from '../../host/watchdog/index.js';
+import type { WatchdogIpcTransport } from '../../host/watchdog/ipc.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { BrakeOutcome, ProposalRecord } from './api.js';
 
 /**
  * Constitutional Gate Bridge, Watchdog A/B Enactment & Simple Reflection Notice (`laws/governance/brake.ts`).
  *
- * - Zero dead Discord voting card code: all Git diffs, ballot details, and Observer Veto live on Web (`/changes`).
- * - Zero duplicate Cloudflare polling (single poller lives in `host/boot.ts`).
+ * - Single privileged Watchdog path: ALWAYS invokes `ctx.host.watchdog.call(...)` (Watchdog IPC).
  * - Sends a crisp 2-3 line `かんたんルール反映` notice to Discord ONLY when a rule is actually enacted or rolled back.
  */
-
-interface WatchdogBridgeLike {
-  activateProposal?(newCommit: string, evidence: GateEvidence): SlotActivationResult | Promise<SlotActivationResult>;
-  evaluatePostVetoAndMaybeRollback?(evidence: GateEvidence):
-    | { rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }
-    | Promise<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>;
-  call?: WatchdogIpcClient['call'];
-}
 
 export function observerRoleIdFor(): string | null {
   return (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
@@ -246,31 +238,24 @@ async function syncProposalStatus(
 }
 
 const WATCHDOG_ENACT_IPC_TIMEOUT_MS = 240_000;
-const OPEN_PROPOSAL_STATUSES = new Set(['reviewed_approved', 'voting_window', 'enacted_post_veto', 'awaiting_watchdog']);
 
 async function callWatchdogActivate(ctx: LawExecutionContext, newCommit: string, evidence: GateEvidence): Promise<SlotActivationResult | null> {
-  const wd = ctx.host.watchdog as WatchdogBridgeLike | null | undefined;
-  if (!wd) return null;
-  if (typeof wd.activateProposal === 'function') return await (wd as PolityWatchdog).activateProposal(newCommit, evidence);
-  if (typeof wd.call === 'function') return await wd.call<SlotActivationResult>('activate_proposal', { newCommit, evidence }, WATCHDOG_ENACT_IPC_TIMEOUT_MS);
-  return null;
+  const wd = ctx.host.watchdog as WatchdogIpcTransport | null | undefined;
+  if (!wd || typeof wd.call !== 'function') return null;
+  return await wd.call<SlotActivationResult>('activate_proposal', { newCommit, evidence }, WATCHDOG_ENACT_IPC_TIMEOUT_MS);
 }
 
 async function callWatchdogPostVeto(
   ctx: LawExecutionContext,
   evidence: GateEvidence,
 ): Promise<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState } | null> {
-  const wd = ctx.host.watchdog as WatchdogBridgeLike | null | undefined;
-  if (!wd) return null;
-  if (typeof wd.evaluatePostVetoAndMaybeRollback === 'function') return await (wd as PolityWatchdog).evaluatePostVetoAndMaybeRollback(evidence);
-  if (typeof wd.call === 'function') {
-    return await wd.call<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>(
-      'evaluate_post_veto',
-      { evidence },
-      WATCHDOG_ENACT_IPC_TIMEOUT_MS,
-    );
-  }
-  return null;
+  const wd = ctx.host.watchdog as WatchdogIpcTransport | null | undefined;
+  if (!wd || typeof wd.call !== 'function') return null;
+  return await wd.call<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>(
+    'evaluate_post_veto',
+    { evidence },
+    WATCHDOG_ENACT_IPC_TIMEOUT_MS,
+  );
 }
 
 export async function advanceSingleProposal(

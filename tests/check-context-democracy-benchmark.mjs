@@ -321,7 +321,6 @@ async function runBenchmarkSuite() {
       polityDbPath: join(tmpDir, 'polity.sqlite'),
       databaseDbPath: join(tmpDir, 'database.sqlite'),
       archiveDbPath: join(tmpDir, 'archive.sqlite'),
-      memoryDbPath: join(tmpDir, 'memory.sqlite'),
     });
     setPhysicsEmbedderForTests(async (texts) => texts.map((t) => deterministicLocalEmbed(t)));
 
@@ -366,8 +365,7 @@ async function runBenchmarkSuite() {
       storage,
       discord: null,
       cloudflare: null,
-      watchdog: null,
-      signingKey: SIGNING_KEY,
+      ipcClient: null,
     });
     await runtime.reconcileAll();
 

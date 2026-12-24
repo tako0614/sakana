@@ -273,7 +273,6 @@ try {
       polityDbPath: ':memory:',
       databaseDbPath: ':memory:',
       archiveDbPath: ':memory:',
-      memoryDbPath: ':memory:',
     });
     const mod = createDemocracyLaw();
     const ctx = {

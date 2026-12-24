@@ -11,6 +11,7 @@ import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
+import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
 import { buildSystemPrompt } from '../laws/society/vex-bot/agent/prompt.ts';
@@ -208,7 +209,6 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       polityDbPath: join(tmpDir, 'polity.sqlite'),
       databaseDbPath: join(tmpDir, 'database.sqlite'),
       archiveDbPath: join(tmpDir, 'archive.sqlite'),
-      memoryDbPath: join(tmpDir, 'memory.sqlite'),
     });
 
     // Seed archive messages for auto-draft helper test
@@ -229,13 +229,19 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     watchdog.initializeGenesis(genesis);
 
     let mockNow = now;
+    const ipcClient = createInProcessWatchdogIpc({
+      watchdog,
+      signingKey: SIGNING_KEY,
+      observerRoleId: OBSERVER_ROLE,
+      roleFetcher: async () => [OBSERVER_ROLE],
+      now: () => mockNow,
+    });
     const { runtime } = createHostPolityStack({
       repoDir,
       storage,
-      signingKey: SIGNING_KEY,
       discord: null,
       cloudflare: null,
-      watchdog,
+      ipcClient,
       now: () => mockNow,
     });
     await runtime.reconcileAll();
@@ -576,16 +582,13 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     };
     await syncWebPortalMetadata({ guildId: GUILD_ID, cloudflare: mockBridge, runtime });
     assert.ok(metaStore.has('charter'));
-    assert.equal(metaStore.get('laws').modules.length, 8);
+    assert.equal(metaStore.get('laws').modules.length, 7);
     await pollAndDispatchWebActions({
       guildId: GUILD_ID,
       sinceMs: 0,
       cloudflare: mockBridge,
       storage,
       runtime,
-      signingKey: SIGNING_KEY,
-      discord: null,
-      observerRoleId: OBSERVER_ROLE,
     });
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
     // Simulate later Discord edit + process restart (`sinceMs: 0`) -> persisted dedupe MUST NOT replay old Web action!
@@ -596,9 +599,6 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       cloudflare: mockBridge,
       storage,
       runtime,
-      signingKey: SIGNING_KEY,
-      discord: null,
-      observerRoleId: OBSERVER_ROLE,
     });
     assert.equal(
       contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText,
@@ -748,10 +748,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const { runtime: runtime8 } = createHostPolityStack({
       repoDir,
       storage,
-      signingKey: SIGNING_KEY,
       discord: null,
       cloudflare: null,
-      watchdog,
+      ipcClient,
       now: () => mockNow,
     });
     process.env.POLITY_ACTIVE_COMMIT = activeHeadBefore8;

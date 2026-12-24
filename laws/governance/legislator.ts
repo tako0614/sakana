@@ -116,7 +116,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'run_check',
-      description: '秘密情報を完全に遮断した隔離開発環境で個別チェックまたはスマート全体検証を実行する（typecheck / typecheck_worker / health_check / closure_check / security_scan / test_constitution / test_security / test_democracy / test_e2e / test_complete / test_gaps / test_lawsite / test_wiki / test_agent / full_verify）。',
+      description: '秘密情報を完全に遮断した隔離開発環境で個別チェックまたはスマート全体検証を実行する（typecheck / typecheck_worker / health_check / closure_check / security_scan / test_constitution / test_security / test_democracy / test_e2e / test_complete / test_gaps / test_lawsite / test_agent / full_verify）。',
       parameters: {
         type: 'object',
         properties: {

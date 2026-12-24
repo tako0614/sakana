@@ -32,7 +32,7 @@ import { PoliceRuleEngine } from '../laws/police/rules.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
 import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
 import { isProposalActive } from '../worker/src/polity/views.ts';
-import { signSession } from '../worker/src/wiki/auth.ts';
+import { signSession } from '../worker/src/polity/auth.ts';
 import workerEntry from '../worker/src/index.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -53,7 +53,6 @@ function createSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0011_autonomous_governance.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
-  db.exec(`CREATE TABLE IF NOT EXISTS memory_site_access (guild_id TEXT PRIMARY KEY, access TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT);`);
   const bindStmt = (sql, params = []) => {
     const ordered = [];
     const normalizedSql = sql.replace(/\?(\d+)/g, (_m, n) => {
@@ -279,7 +278,6 @@ async function main() {
       polityDbPath: join(tmpRoot, 'polity.sqlite'),
       databaseDbPath: join(tmpRoot, 'database.sqlite'),
       archiveDbPath: join(tmpRoot, 'archive.sqlite'),
-      memoryDbPath: join(tmpRoot, 'memory.sqlite'),
     });
     const sockPath = join(tmpRoot, 'wd-resilience.sock');
     let mockRestRoles = [];
@@ -551,7 +549,7 @@ async function main() {
       )
       .run(GUILD_ID, Date.now() - 3600_000);
 
-    const { runtime } = createHostPolityStack({ repoDir: REPO_ROOT, storage, discord: null, cloudflare: null, signingKey: SIGNING_KEY });
+    const { runtime } = createHostPolityStack({ repoDir: REPO_ROOT, storage, discord: null, cloudflare: null });
     await runtime.reconcileAll();
     const recoveredRun = storage.polityDb.prepare(`SELECT status FROM executive_runs WHERE run_id = 'stale-run-1'`).get();
     assert.equal(recoveredRun.status, 'failed', 'Stale running cycle must auto-recover to failed on reconcile');
@@ -1635,7 +1633,6 @@ async function main() {
       polityDbPath: join(tmpRoot, 'ro-polity.sqlite'),
       databaseDbPath: join(tmpRoot, 'ro-database.sqlite'),
       archiveDbPath: join(tmpRoot, 'ro-archive.sqlite'),
-      memoryDbPath: join(tmpRoot, 'ro-memory.sqlite'),
     });
     const rwInit = roStorage.getArchiveDb(false);
     rwInit.exec(`CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)`);

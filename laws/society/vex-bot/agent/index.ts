@@ -19,10 +19,6 @@ import {
   type MessageReplyOptions
 } from 'discord.js';
 import { canBotAttach, canBotSpeak, canManageIndex, getChannelScope, getPublicChannelScope } from '../../archive/lib/permissions.js';
-import { memoryReader } from '../../memory-wiki/lib/recall.js';
-import { citeControl } from '../../memory-wiki/lib/explore.js';
-import { getEpisode, getNode, nameOf } from '../../memory-wiki/lib/store.js';
-import type { AgentMemory } from '../../shared/ai/runtime.js';
 import { db as archiveDb } from '../../archive/lib/db.js';
 import { isChannelAllowed } from '../../archive/lib/search.js';
 import { isSelfHosted } from '../mimic/client.js';
@@ -69,7 +65,7 @@ import type { AmbientJoin } from '../vex/ambient.js';
 import { isBareNameCall, nameHandling } from '../vex/call.js';
 import { vexConfig } from '../vex/config.js';
 import { AMBIENT_HINT, CONTINUE_HINT, isPassAnswer } from '../vex/pass.js';
-import { articleConversationContext, buildToolset } from './tools.js';
+import { buildToolset } from './tools.js';
 import {
   errorCode,
   errorMessage,
@@ -584,37 +580,7 @@ export async function handleAgentRequest(
     runContext.thread = replyChain;
 
     const request = stripMention(message.content, client.user.id);
-    const bareCall = !ambient && replyChain.length === 0 && vexConfig.call && isBareNameCall(request);
     const requestMessage = { ...fromDiscordMessage(message), referenceState: replyChain.referenceState };
-    const canBorrowContext = requestMessage.structure?.reference.kind === 'none'
-      && isChannelAllowed(message.channelId, runContext.channelScope);
-    const recallContext = {
-      request: bareCall ? '' : request,
-      reply: replyChain.at(-1)?.content ?? '',
-      recent: canBorrowContext ? recent.filter((entry) => !entry.isBot && !entry.structure?.webhookId && !entry.deleted
-        && entry.createdAt <= requestMessage.createdAt && entry.createdAt > requestMessage.createdAt - 15 * 60_000)
-        .slice(-3).map((entry) => entry.content) : []
-    };
-    const { articleRecall } = toolset;
-    if (articleRecall) runContext.requestMessage = { ...requestMessage, content: recallContext.request };
-    const recall: AgentMemory['read'] = articleRecall
-      ? ({ thought, reasoning, readTarget }) => articleRecall.auto({
-        conversation: articleConversationContext(runContext),
-        thought,
-        localThought: reasoning,
-        readTarget,
-        onTrace: traceRecall
-      })
-      : toolset.memoryAvailable ? memoryReader(guild.id, {
-        ...recallContext,
-        callNames: vexConfig.call ? vexConfig.names : [],
-        scope: toolset.memoryScope,
-        onTrace: ({ status, embedMs, searchMs, candidateCounts, selectedCounts }) => {
-          traceRecall({ status, embedMs, searchMs,
-            candidates: candidateCounts.episode + candidateCounts.claim + candidateCounts.chunk,
-            selected: selectedCounts.episode + selectedCounts.claim + selectedCounts.chunk });
-        }
-      }) : undefined;
     const userContent = buildUserContent({
       ctx: runContext,
       requestText: request,
@@ -630,12 +596,6 @@ export async function handleAgentRequest(
     const result = await runAgent({
       model,
       guildId: guild.id,
-      // 初回も途中も runtime がモデルを呼ぶ前に同じ検索を使う。
-      ...(recall ? { memory: { read: async (query) => {
-        const memory = await measure('recall', async () => recall(query));
-        if (memory) recallShown++;
-        return memory;
-      } } } : {}),
       // Discord input identity survives a process restart, so an unfinished
       // run resumes from its checkpoint instead of starting over. Completed
       // runs still use the runtime's default reuseCompleted=false behavior if
@@ -708,15 +668,10 @@ export async function handleAgentRequest(
         labels: {
           below: true,
           message: (entry) => citedMessageLabel(guild, entry),
-          ...(articleRecall ? { article: (path: string) => articleRecall.citation(path) } : toolset.memoryAvailable ? {
-            episode: (id: number) => toolset.memoryScope?.allowEpisode(id) === false ? null : memoryEpisodeLabel(guild.id, id),
-            page: (path: string) => toolset.memoryScope?.allowPage(path) === false ? null : memoryPageLabel(guild.id, path)
-          } : {})
         }
       }) : null;
-      const evidence = expanded ? citeControl(guild.id, expanded, toolset.memoryScope) : null;
       const rendered = expanded?.text ?? 'うまく答えをまとめられませんでした。条件を絞ってもう一度聞いてください。';
-      return { content: rendered + imageNotice, ...(evidence ? { components: [evidence] } : {}) };
+      return { content: rendered + imageNotice };
     };
 
     // 送る直前にもう一度。調べている間に誰かが話し始めていたら割り込まない
@@ -780,19 +735,6 @@ export async function handleAgentRequest(
     // 隔離タブは実行ごとに捨てる。残すと次の人が中身を読める。
     if (ctx) await closeBrowserSandbox(ctx).catch(() => {});
   }
-}
-
-/** 記憶の出来事 (e12) のラベル (出来事の題)。実在しない番号 (モデルの作り話) は null。 */
-function memoryEpisodeLabel(guildId: string, id: number): string | null {
-  if (!Number.isSafeInteger(id) || id <= 0) return null;
-  return getEpisode(guildId, id)?.title ?? null;
-}
-
-/** 記憶の記事 ([p:people/たこ]) の id とラベル「たこの記事」。中身のある実在の記事だけ (モデルの作り話・空の記事は null)。 */
-function memoryPageLabel(guildId: string, path: string): { id: number; label: string } | null {
-  const node = getNode(guildId, path);
-  if (!node || !node.path || !(node.body || node.summary)) return null;
-  return { id: node.id, label: `${nameOf(node.path)}の記事` };
 }
 
 /** 発言 ([3]) のラベル「たこのメッセージ」。名前は今のサーバーでの表示名、無ければアーカイブの名前。 */

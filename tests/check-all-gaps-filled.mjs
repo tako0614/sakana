@@ -71,7 +71,6 @@ process.on('SIGTERM', () => process.exit(0));
       polityDbPath: join(tmpDir, 'polity.sqlite'),
       databaseDbPath: join(tmpDir, 'database.sqlite'),
       archiveDbPath: join(tmpDir, 'archive.sqlite'),
-      memoryDbPath: join(tmpDir, 'memory.sqlite'),
     });
 
     // Seed multi-year archive messages using REAL production archive.sqlite schema (message_id, is_bot, channels.is_private)
@@ -224,7 +223,7 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now,
     });
     await runtime.reconcileAll();
-    assert.equal(runtime.getStatus().loadedDomains.length, 8);
+    assert.equal(runtime.getStatus().loadedDomains.length, 7);
 
     // Gap 1: Stratified full-log Chronicle + Topic Dossiers + Post-Enactment Sunset Review
     let evalBatchCalls = 0;

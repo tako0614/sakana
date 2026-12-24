@@ -17,10 +17,9 @@ export function buildPolityCommandData(): RESTPostAPIChatInputApplicationCommand
     polityDbPath: ':memory:',
     databaseDbPath: ':memory:',
     archiveDbPath: ':memory:',
-    memoryDbPath: ':memory:',
   });
   try {
-    const { runtime } = createHostPolityStack({ storage, discord: null, cloudflare: null, watchdog: null });
+    const { runtime } = createHostPolityStack({ storage, discord: null, cloudflare: null, ipcClient: null });
     return runtime.getCommandJsonList() as unknown as RESTPostAPIChatInputApplicationCommandsJSONBody[];
   } finally {
     storage.close();

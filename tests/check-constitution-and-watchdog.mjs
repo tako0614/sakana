@@ -122,7 +122,6 @@ async function runTests() {
         polityDbPath: join(tmpDbDir, 'polity.sqlite'),
         databaseDbPath: join(tmpDbDir, 'database.sqlite'),
         archiveDbPath: join(tmpDbDir, 'archive.sqlite'),
-        memoryDbPath: join(tmpDbDir, 'memory.sqlite'),
       });
 
       const cleaned = sanitizeToolConversation([

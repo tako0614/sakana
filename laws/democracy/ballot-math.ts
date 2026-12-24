@@ -1,3 +1,4 @@
+import { MUTABLE_BALLOT_STATUSES } from '../../constitution/proposal-state.js';
 import type { DecisionAnswer, LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
@@ -158,14 +159,6 @@ export function rankEvaluatedCandidates(
 
   return { winnerId, ranked, rationale };
 }
-
-const MUTABLE_BALLOT_STATUSES = new Set([
-  'pending_review',
-  'reviewed_approved',
-  'voting_window',
-  'awaiting_watchdog',
-  'enacted_post_veto',
-]);
 
 /**
  * Zero-cost live recalculation of an OPEN proposal's persisted `social_score_json`

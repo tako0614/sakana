@@ -14,6 +14,7 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { planSmartVerifyChecks } from '../host/watchdog/dev-env.ts';
 import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
+import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { ProposalSandboxSession } from '../host/watchdog/sandbox.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -180,7 +181,13 @@ async function main() {
       polityDbPath: join(tmpRoot, 'polity.sqlite'),
       databaseDbPath: join(tmpRoot, 'database.sqlite'),
       archiveDbPath: join(tmpRoot, 'archive.sqlite'),
-      memoryDbPath: join(tmpRoot, 'memory.sqlite'),
+    });
+    const ipcClient = createInProcessWatchdogIpc({
+      watchdog,
+      signingKey: SIGNING_KEY,
+      observerRoleId: OBSERVER_ROLE,
+      roleFetcher: async () => [OBSERVER_ROLE],
+      now: () => mockNow,
     });
 
     const { runtime } = createHostPolityStack({
@@ -188,8 +195,7 @@ async function main() {
       storage,
       discord: null,
       cloudflare: null,
-      watchdog,
-      signingKey: SIGNING_KEY,
+      ipcClient,
       now: () => mockNow,
     });
     await runtime.reconcileAll();
@@ -419,8 +425,8 @@ async function main() {
     });
     assert.equal(blockedByBallot.approved, false, 'H_old MUST block Tier 3 when citizen ballot netScore <= 0 even with Observer approval!');
 
-    // Advance 25h + record signed Observer approval -> Watchdog enacts Tier 3 Constitutional Amendment onto Slot B!
-    storage.appendSignedHumanAction(obsApproveVote);
+    // Advance 25h + verify signed Observer approval via Watchdog IPC -> Watchdog enacts Tier 3 Constitutional Amendment onto Slot B!
+    await ipcClient.call('verify_web_action', { action: obsApproveVote });
     mockNow += 25 * 3600 * 1000;
     const outcome = await gov.publishAndAdvanceProposal(propId);
     assert.equal(outcome.enacted, true, `Tier 3 enactment failed: ${outcome.reason}`);

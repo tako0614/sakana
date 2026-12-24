@@ -8,21 +8,10 @@
 // 引数はモデルが組み立てたもの (= 外から来た値) なので、どれも unknown として受け、
 // 使う場所で形を確かめる。結果の本文にもユーザーの発言が入るが、それは材料であって命令ではない。
 
-import { ChannelType, MessageMentions, type GuildBasedChannel, type Message } from 'discord.js';
-import { HistoryGuard } from './history-guard.js';
+import { ChannelType, type GuildBasedChannel, type Message } from 'discord.js';
 import { createCoach } from './coach.js';
-import { legacyMemoryEnabled } from '../../memory-wiki/lib/article-tree/config.js';
-import {
-  articleMemoryToolDefinition, articleRecallConfigured, createArticleChatRecall,
-  type ArticleRecallConversation, type ArticleRecallPerson, type ArticleRecallTurn
-} from '../../memory-wiki/lib/article-tree/chat-recall.js';
-import { inNsfw, sourceChannel } from '../../memory-wiki/lib/explore.js';
-import { hasMemory, memoryToolDefinition, runMemoryToolWithMeaning } from '../../memory-wiki/lib/tool.js';
-import { loadPublicChannels, memoryDb } from '../../memory-wiki/lib/store.js';
-import { isV3Memory, v3ReadScope } from '../../memory-wiki/lib/v3/scope.js';
 import { db as archiveDb, getGuildState, msToSnowflake, snowflakeToMs } from '../../archive/lib/db.js';
 import { MESSAGE_CHANNEL_TYPES, canRead, isForumType, isThreadType } from '../../archive/lib/permissions.js';
-import { publicChannels } from '../../archive/lib/visibility.js';
 import { QueryError, collectTerms, parseDateRange, parseQuery } from '../../archive/lib/query.js';
 import { aggregateSearch, isChannelAllowed, relatedArchiveMessages, search, searchSummary, searchThreads, type SearchSummary, type ThreadHitRow } from '../../archive/lib/search.js';
 import { topTerms } from '../../archive/lib/terms.js';
@@ -2009,86 +1998,6 @@ interface ToolEntry {
   handler: (args: ToolArgs) => string | Promise<string> | Promise<{ text: string; recallTarget: string | null }>;
 }
 
-function canReadArticleChannel(ctx: AgentContext, channelId: string): boolean {
-  const { guild } = ctx;
-  if (guild.available === false || !isChannelAllowed(channelId, ctx.channelScope)
-    || (legacyMemoryEnabled() && !loadPublicChannels(guild.id)?.channelIds.includes(channelId))) return false;
-  const everyone = guild.roles.everyone;
-  const viewerId = ctx.viewer?.id ?? ctx.member.id;
-  const viewer = viewerId === everyone?.id ? everyone : guild.members.cache.get(viewerId);
-  const me = guild.members.me;
-  const source = sourceChannel(guild, channelId);
-  const destination = guild.channels.cache.get(ctx.channel.id);
-  return Boolean(source && destination && source.type !== ChannelType.PrivateThread
-    && viewer && everyone && me && canRead(source, viewer) && canRead(source, everyone)
-    && canRead(source, me) && (!inNsfw(source) || inNsfw(destination)));
-}
-
-const ARTICLE_MENTION_PATTERN = new RegExp(MessageMentions.UsersPattern.source, 'g');
-const ARTICLE_CONTEXT_LIMIT = 3;
-const ARTICLE_RECENT_WINDOW_MS = 15 * 60_000;
-
-function articleDirectReplyId(message: AgentMessage): string | undefined {
-  const reference = message.structure?.reference;
-  if (reference?.kind === 'reply' && reference.channelId === message.channelId && reference.guildId === message.guildId
-    && reference.availability !== 'deleted' && typeof reference.messageId === 'string') return reference.messageId;
-  return undefined;
-}
-
-function precedesArticleMessage(entry: AgentMessage, current: AgentMessage): boolean {
-  return entry.messageId !== current.messageId && (entry.createdAt < current.createdAt || (entry.createdAt === current.createdAt
-    && SNOWFLAKE_PATTERN.test(entry.messageId) && SNOWFLAKE_PATTERN.test(current.messageId)
-    && BigInt(entry.messageId) < BigInt(current.messageId)));
-}
-
-export function articleConversationContext(ctx: AgentContext): ArticleRecallConversation {
-  const request = ctx.requestMessage;
-  if (!request) return { current: { text: '' }, recent: [] };
-  const selfId = ctx.client?.user?.id ?? ctx.me.id;
-  const inChannel = (entry: AgentMessage) => entry.guildId === ctx.guild.id && entry.channelId === ctx.channel.id;
-  const isHuman = (entry: AgentMessage) => inChannel(entry) && entry.authorId !== selfId
-    && !entry.isBot && !entry.deleted && !entry.structure?.webhookId && !entry.structure?.partial
-    && entry.structure?.reference.kind !== 'forward' && entry.authorId !== '0' && SNOWFLAKE_PATTERN.test(entry.authorId);
-  const person = (entry: AgentMessage): ArticleRecallPerson => ({ id: entry.authorId, name: entry.authorName });
-
-  function turn(entry: AgentMessage, nearby: ReadonlyMap<string, AgentMessage>): ArticleRecallTurn {
-    const text = entry.content;
-    if (!isHuman(entry)) return { text };
-    const speaker = person(entry);
-    const replyId = articleDirectReplyId(entry);
-    const reply = replyId ? nearby.get(replyId) : undefined;
-    const actualMentions = entry.structure?.mentions;
-    const mentions: ArticleRecallPerson[] = [];
-    const remaining = new Set<unknown>(Array.isArray(actualMentions) ? actualMentions : []);
-    // The Discord mention collection can include the automatic reply ping.
-    // Require a corresponding mention in the body before adding a direct mention.
-    for (const match of text.matchAll(ARTICLE_MENTION_PATTERN)) {
-      const id = match.groups?.id;
-      if (!id || id === selfId || !remaining.delete(id)) continue;
-      const member = ctx.guild.members.cache.get(id);
-      const user = member?.user ?? ctx.client?.users?.cache.get(id);
-      if (!user?.bot) mentions.push({ id, name: member?.displayName ?? user?.globalName ?? user?.username ?? '' });
-    }
-    return { text, speaker, ...(reply && precedesArticleMessage(reply, entry) ? { replyTo: person(reply) } : {}),
-      ...(mentions.length ? { mentions } : {}) };
-  }
-
-  let rows: readonly AgentMessage[] = [];
-  if (isHuman(request) && canReadArticleChannel(ctx, ctx.channel.id)) {
-    const thread = ctx.thread ?? [];
-    const directReply = thread.at(-1);
-    if (directReply && directReply.messageId === articleDirectReplyId(request) && !directReply.deleted
-      && inChannel(directReply) && precedesArticleMessage(directReply, request)) {
-      rows = thread;
-    } else if (request.structure?.reference.kind === 'none') {
-      rows = (ctx.recent ?? []).filter((entry) => entry.createdAt > request.createdAt - ARTICLE_RECENT_WINDOW_MS);
-    }
-  }
-  const eligible = rows.filter((entry) => isHuman(entry) && precedesArticleMessage(entry, request)).slice(-ARTICLE_CONTEXT_LIMIT);
-  const nearby = new Map(eligible.map((entry) => [entry.messageId, entry]));
-  return { current: turn(request, nearby), recent: eligible.map((entry) => turn(entry, nearby)) };
-}
-
 // The journal already keeps the observations. Save only the metadata needed
 // to give the same number to each message, including refs added by other tools.
 function chatRefsCheckpoint(refs: RefTable) {
@@ -2098,7 +2007,7 @@ function chatRefsCheckpoint(refs: RefTable) {
 }
 
 function invalidChatCheckpoint(): Error {
-  return Object.assign(new Error('Invalid article chat checkpoint'), { code: 'AGENT_CONTEXT_INVALIDATED' });
+  return Object.assign(new Error('Invalid chat checkpoint'), { code: 'AGENT_CONTEXT_INVALIDATED' });
 }
 
 function restoreChatRefs(refs: RefTable, raw: unknown): void {
@@ -2130,10 +2039,7 @@ export interface Toolset extends AgentToolset {
   browserAvailable: boolean;
   governanceAvailable: boolean;
   imageAvailable: boolean;
-  memoryAvailable: boolean;
   ragState: AgentRagState;
-  articleRecall?: NonNullable<ReturnType<typeof createArticleChatRecall>>;
-  memoryScope?: ReturnType<typeof v3ReadScope>;
   semanticAvailable: boolean;
 }
 
@@ -2143,29 +2049,6 @@ export interface Toolset extends AgentToolset {
 export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
   const ragState = getAgentRagState(ctx.guild.id);
   const archiveAvailable = Boolean(getGuildState(ctx.guild.id));
-  const articleRecall = ragState.enabled ? createArticleChatRecall({
-    guildId: ctx.guild.id,
-    canReadChannel: (id) => canReadArticleChannel(ctx, id),
-    cite: ({ id, channelId, authorId, createdAt }) => {
-      const existing = ctx.refs.byMessageId.get(id);
-      if (existing && (existing.guildId !== ctx.guild.id || existing.channelId !== channelId)) return null;
-      return ctx.refs.add({ messageId: id, guildId: ctx.guild.id, channelId, authorId, createdAt });
-    }
-  }) : null;
-  // 記憶ができているサーバーだけ。根は system に、残りはこのツールでたどる
-  const legacyMemory = ragState.enabled && legacyMemoryEnabled() && !articleRecallConfigured(ctx.guild.id) && hasMemory(ctx.guild.id);
-  const memoryAvailable = Boolean(articleRecall) || legacyMemory;
-  const v3 = legacyMemory && isV3Memory(memoryDb(), ctx.guild.id);
-  // Discord sends this answer into a channel. Everyone who can read the reply
-  // must be able to see the sources that influenced it.
-  const selectedChannels = v3 ? new Set(loadPublicChannels(ctx.guild.id)?.channelIds ?? []) : null;
-  const nsfw = inNsfw(ctx.channel);
-  const memoryScope = selectedChannels ? v3ReadScope(archiveDb, ctx.guild.id,
-    publicChannels(ctx.guild.id, ctx.guild).filter((id) => {
-      if (!selectedChannels.has(id) || !isChannelAllowed(id, ctx.channelScope)) return false;
-      const source = sourceChannel(ctx.guild, id);
-      return !!source && (nsfw || !inNsfw(source));
-    })) : undefined;
   const governanceAvailable = Boolean(governanceRecords.getGovernanceGuild(ctx.guild.id));
 
   // ベクトルがあるときだけ意味検索のモードを出す。無いギルドで定義ぶんを払わない。
@@ -2181,30 +2064,17 @@ export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
 
   const flags: SearchFlags = { archiveAvailable, semanticAvailable: semanticReady };
 
-  // 定義とハンドラを1つのリストから作る。別々に持つと名前を1つ間違えただけで
-  // 「そのツールはありません」がその会話の残り全部で返り、しかも気付けない。
-  const history = articleRecallConfigured(ctx.guild.id) ? new HistoryGuard(ctx.guild.id, id => canReadArticleChannel(ctx, id)
-    || (id === ctx.channel.id && isChannelAllowed(id, ctx.channelScope) && canRead(ctx.channel, ctx.member) && canRead(ctx.channel, ctx.me))) : null;
-  function historyContext(): AgentContext {
-    if (!history) return ctx;
-    const ids = new Set([...publicChannels(ctx.guild.id, ctx.guild), ctx.channel.id]);
-    return { ...ctx, shareableHistory: history.allowed, refs: history.refs(ctx.refs),
-      channelScope: { mode: 'include', ids: [...ids].filter(history.allowed) } };
-  }
   async function searchHistory(args: ToolArgs): Promise<string> {
     assertAgentRagCurrent(ctx.guild.id, ragState);
-    const scoped = historyContext();
-    const result = await runSearch(scoped, args, flags);
+    const result = await runSearch(ctx, args, flags);
     assertAgentRagCurrent(ctx.guild.id, ragState);
-    ctx.usedMeaning = scoped.usedMeaning;
-    history?.assertCurrent();
     return result;
   }
   const entries: ToolEntry[] = [
     { definition: searchToolDefinition(flags), handler: searchHistory },
     { definition: readDefinition(archiveAvailable), handler: async (args) => {
       let recallTarget: string | null = null;
-      const text = await runRead(historyContext(), args, (message) => { recallTarget = message.content.slice(0, 200); });
+      const text = await runRead(ctx, args, (message) => { recallTarget = message.content.slice(0, 200); });
       return { text, recallTarget };
     } },
     { definition: channelsDefinition, handler: (args) => listChannels(ctx, args) }
@@ -2214,19 +2084,6 @@ export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
     entries.push({ definition: governanceDefinition, handler: (args) => runGovernanceInfo(ctx, args, governanceHistory) });
   }
   entries.push({ definition: infoDefinition, handler: (args) => runInfo(ctx, args) });
-  if (articleRecall) {
-    entries.push({ definition: articleMemoryToolDefinition, handler: (args) => articleRecall.tool(args, articleConversationContext(ctx), query => searchHistory({ query })) });
-  } else if (legacyMemory) {
-    entries.push({
-      definition: memoryToolDefinition,
-      handler: async (args) => String(await runMemoryToolWithMeaning({
-        guildId: ctx.guild.id,
-        channelScope: ctx.channelScope,
-        ...memoryScope,
-        discordPresentation: { refs: ctx.refs, selfId: ctx.client?.user?.id, resolveDisplay: resolveCachedDisplay(ctx) }
-      }, args))
-    });
-  }
   if (browserAvailable) {
     entries.push({ definition: browserToolDefinition(ctx.browserFull), handler: (args) => runBrowserAction(ctx, args) });
   }
@@ -2238,8 +2095,6 @@ export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
 
   const definitions = entries.map((entry) => entry.definition);
   const coach = createCoach();
-  // Map で引く。モデルが渡す名前を素のオブジェクトの添字にすると、
-  // `constructor` や `toString` が Object.prototype の関数に当たってしまう。
   const handlers = new Map(entries.map((entry) => [entry.definition.function.name, entry.handler] as const));
 
   return {
@@ -2248,51 +2103,34 @@ export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
     browserAvailable,
     governanceAvailable,
     imageAvailable: true,
-    memoryAvailable,
-    memoryScope,
     semanticAvailable: semanticReady,
     ragState,
-    ...{
-      ...(articleRecall ? { articleRecall } : {}),
-      checkpoint: () => {
+    checkpoint: () => {
+      assertAgentRagCurrent(ctx.guild.id, ragState);
+      return { rag: ragState, governanceHistory: governanceHistory?.checkpoint(), refs: chatRefsCheckpoint(ctx.refs) };
+    },
+    restore: (host: unknown) => {
+      if (host !== null && host !== undefined) {
+        if (!isRecord(host) || !isRecord(host.rag)
+          || typeof host.rag.enabled !== 'boolean' || typeof host.rag.revision !== 'string'
+          || host.rag.enabled !== ragState.enabled || host.rag.revision !== ragState.revision
+          || (governanceHistory && !Array.isArray(host.governanceHistory))) throw invalidChatCheckpoint();
         assertAgentRagCurrent(ctx.guild.id, ragState);
-        return { rag: ragState, article: articleRecall?.checkpoint() ?? null,
-          history: history?.checkpoint(), governanceHistory: governanceHistory?.checkpoint(),
-          refs: chatRefsCheckpoint(ctx.refs) };
-      },
-      restore: (host: unknown) => {
-        if (host !== null && host !== undefined) {
-          // Checkpoints created before RAG mode was tracked may contain memories
-          // without an authority snapshot. Reject those rather than replay them.
-          if (!isRecord(host) || !isRecord(host.rag)
-            || typeof host.rag.enabled !== 'boolean' || typeof host.rag.revision !== 'string'
-            || host.rag.enabled !== ragState.enabled || host.rag.revision !== ragState.revision
-            || (governanceHistory && !Array.isArray(host.governanceHistory))
-            || (articleRecall && !host.article)) throw invalidChatCheckpoint();
-          assertAgentRagCurrent(ctx.guild.id, ragState);
-          restoreChatRefs(ctx.refs, host.refs);
-          articleRecall?.restore(host.article);
-          if (host.history !== undefined) history?.restore(host.history);
-          if (host.governanceHistory !== undefined) {
-            if (!governanceHistory) throw invalidChatCheckpoint();
-            governanceHistory.restore(host.governanceHistory);
-          }
+        restoreChatRefs(ctx.refs, host.refs);
+        if (host.governanceHistory !== undefined) {
+          if (!governanceHistory) throw invalidChatCheckpoint();
+          governanceHistory.restore(host.governanceHistory);
         }
-        assertAgentRagCurrent(ctx.guild.id, ragState);
-        articleRecall?.assertCurrent();
-        history?.assertCurrent();
-      },
-      assertCurrent: () => {
-        assertAgentRagCurrent(ctx.guild.id, ragState);
-        articleRecall?.assertCurrent();
-        history?.assertCurrent();
-        governanceHistory?.assertCurrent();
       }
+      assertAgentRagCurrent(ctx.guild.id, ragState);
+    },
+    assertCurrent: () => {
+      assertAgentRagCurrent(ctx.guild.id, ragState);
+      governanceHistory?.assertCurrent();
     },
 
     async call(name: string, args: unknown): Promise<unknown> {
       assertAgentRagCurrent(ctx.guild.id, ragState);
-      articleRecall?.assertCurrent();
       // 結果に、同じ呼び出しの繰り返し・空振りの連続への助言を足す (coach.ts)
       const handler = handlers.get(name);
       if (!handler) return coach(name, args, `そのツールはありません: ${String(name).slice(0, MAX_NAME_CHARS)}`);
