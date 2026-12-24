@@ -1,6 +1,7 @@
 import { appendFileSync, chmodSync, chownSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
+import { POLITY_CONFIG } from '../../config.js';
 import { signHumanAction, verifyHumanAction } from '../physics/signing.js';
 import type { PolityStorage } from '../physics/storage.js';
 import type { GateEvidence, HumanActionPayload, SignedHumanAction } from '../physics/types.js';
@@ -9,6 +10,7 @@ import type { PolityWatchdog } from './index.js';
 export type WatchdogIpcOp =
   | 'ping'
   | 'seal_discord_action'
+  | 'verify_discord_observer_vote'
   | 'verify_web_action'
   | 'import_proposal_bundle'
   | 'activate_proposal'
@@ -36,6 +38,16 @@ export interface WatchdogIpcTransport {
 }
 
 export type LiveDiscordRoleFetcher = (guildId: string, userId: string) => Promise<string[] | null>;
+export type LiveDiscordInteractionVerifier = (
+  interactionId: string,
+  interactionToken: string,
+  applicationId: string,
+) => Promise<{ readonly userId: string; readonly messageId?: string } | null>;
+export type LiveDiscordInteractionResponder = (
+  applicationId: string,
+  interactionToken: string,
+  content: string,
+) => Promise<void>;
 
 export interface WatchdogIpcCoreOptions {
   readonly watchdog?: PolityWatchdog | null;
@@ -43,8 +55,11 @@ export interface WatchdogIpcCoreOptions {
   readonly signingKey: string;
   readonly verifiedActionsPath?: string;
   readonly discordToken?: string;
+  readonly applicationId?: string;
   readonly observerRoleId?: string | null;
   readonly roleFetcher?: LiveDiscordRoleFetcher;
+  readonly interactionVerifier?: LiveDiscordInteractionVerifier;
+  readonly interactionResponder?: LiveDiscordInteractionResponder;
   readonly now?: () => number;
 }
 
@@ -55,6 +70,8 @@ const OBSERVER_ACTION_KINDS = new Set([
   'observer_executive_approve',
   'observer_executive_veto',
 ]);
+
+const DISCORD_VOTE_ACTION_KINDS = new Set(['observer_vote_approve', 'observer_vote_reject', 'observer_rollback']);
 
 async function fetchDiscordMemberRolesRest(guildId: string, userId: string, discordToken: string): Promise<string[] | null> {
   if (!discordToken) return null;
@@ -72,6 +89,75 @@ async function fetchDiscordMemberRolesRest(guildId: string, userId: string, disc
   }
 }
 
+async function verifyDiscordInteractionRest(
+  interactionId: string,
+  interactionToken: string,
+  applicationId: string,
+  discordToken: string,
+): Promise<{ readonly userId: string; readonly messageId?: string } | null> {
+  if (!discordToken || !applicationId || !interactionId || !interactionToken) return null;
+  try {
+    // Ephemerally acknowledge the button directly from Watchdog using `with_response=true`
+    // so Discord itself proves the interaction token is real and returns the true clicking userId.
+    const cbRes = await fetch(
+      `https://discord.com/api/v10/interactions/${encodeURIComponent(interactionId)}/${encodeURIComponent(interactionToken)}/callback?with_response=true`,
+      {
+        method: 'POST',
+        signal: AbortSignal.timeout(8_000),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 5, data: { flags: 64 } }),
+      },
+    );
+    if (cbRes.ok) {
+      const body = (await cbRes.json().catch(() => ({}))) as {
+        resource?: {
+          message?: {
+            id?: string;
+            interaction_metadata?: { user?: { id?: string }; interacted_message_id?: string };
+          };
+        };
+      };
+      const meta = body.resource?.message?.interaction_metadata;
+      if (meta?.user?.id) {
+        return { userId: String(meta.user.id), messageId: meta.interacted_message_id ? String(meta.interacted_message_id) : undefined };
+      }
+    }
+    // Fallback: fetch the original deferred message directly from Discord webhooks endpoint
+    const origRes = await fetch(
+      `https://discord.com/api/v10/webhooks/${encodeURIComponent(applicationId)}/${encodeURIComponent(interactionToken)}/messages/@original`,
+      {
+        method: 'GET',
+        signal: AbortSignal.timeout(8_000),
+      },
+    );
+    if (!origRes.ok) return null;
+    const orig = (await origRes.json()) as {
+      interaction_metadata?: { user?: { id?: string }; interacted_message_id?: string };
+    };
+    const uid = orig.interaction_metadata?.user?.id;
+    if (!uid) return null;
+    return {
+      userId: String(uid),
+      messageId: orig.interaction_metadata?.interacted_message_id ? String(orig.interaction_metadata.interacted_message_id) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function editDiscordInteractionReplyRest(applicationId: string, interactionToken: string, content: string): Promise<void> {
+  if (!applicationId || !interactionToken) return;
+  await fetch(
+    `https://discord.com/api/v10/webhooks/${encodeURIComponent(applicationId)}/${encodeURIComponent(interactionToken)}/messages/@original`,
+    {
+      method: 'PATCH',
+      signal: AbortSignal.timeout(8_000),
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: content.slice(0, 1900), allowed_mentions: { parse: [] } }),
+    },
+  ).catch(() => {});
+}
+
 /**
  * Core Privileged Watchdog RPC Handler (`WatchdogIpcDispatcher`).
  * Owns `signingKey`, live Discord REST role verification, Watchdog-only `0600`
@@ -83,8 +169,11 @@ export class WatchdogIpcDispatcher {
   private readonly storage: PolityStorage | null;
   private readonly signingKey: string;
   private readonly discordToken: string;
+  private readonly applicationId: string;
   private readonly observerRoleId: string | null;
   private readonly roleFetcher: LiveDiscordRoleFetcher;
+  private readonly interactionVerifier: LiveDiscordInteractionVerifier;
+  private readonly interactionResponder: LiveDiscordInteractionResponder;
   private readonly now: () => number;
   private readonly memoryActions: SignedHumanAction[] = [];
 
@@ -93,12 +182,19 @@ export class WatchdogIpcDispatcher {
     this.storage = options.storage ?? null;
     this.signingKey = options.signingKey;
     this.discordToken = options.discordToken ?? process.env.DISCORD_TOKEN?.trim() ?? '';
+    this.applicationId = options.applicationId ?? (process.env.DISCORD_CLIENT_ID?.trim() || POLITY_CONFIG.discord.clientId);
     this.observerRoleId =
       options.observerRoleId !== undefined
         ? options.observerRoleId
         : (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
     this.roleFetcher =
       options.roleFetcher ?? ((guildId, userId) => fetchDiscordMemberRolesRest(guildId, userId, this.discordToken));
+    this.interactionVerifier =
+      options.interactionVerifier ??
+      ((interactionId, interactionToken, appId) =>
+        verifyDiscordInteractionRest(interactionId, interactionToken, appId, this.discordToken));
+    this.interactionResponder =
+      options.interactionResponder ?? ((appId, token, content) => editDiscordInteractionReplyRest(appId, token, content));
     this.now = options.now ?? (() => Date.now());
     this.verifiedActionsPath =
       options.verifiedActionsPath ?? (this.watchdog ? join(this.watchdog.runtimeRootDir, 'verified-actions.jsonl') : null);
@@ -196,6 +292,71 @@ export class WatchdogIpcDispatcher {
             this.signingKey,
           );
           this.appendPrivilegedAction(sealed);
+          return { id, ok: true, result: sealed };
+        }
+
+        case 'verify_discord_observer_vote': {
+          const interactionId = String(payload.interactionId ?? '').trim();
+          const interactionToken = String(payload.interactionToken ?? '').trim();
+          const guildId = String(payload.guildId ?? '').trim();
+          const proposalId = String(payload.proposalId ?? '').trim();
+          const kind = String(payload.kind ?? '').trim() as HumanActionPayload['kind'];
+          if (!interactionId || !interactionToken || !guildId || !proposalId || !DISCORD_VOTE_ACTION_KINDS.has(kind)) {
+            return { id, ok: false, error: 'Missing or invalid fields for verify_discord_observer_vote' };
+          }
+          const verifiedIx = await this.interactionVerifier(interactionId, interactionToken, this.applicationId);
+          if (!verifiedIx?.userId) {
+            return { id, ok: false, error: 'Failed to independently verify Discord interaction via Discord REST API' };
+          }
+          const fetchedRoles = await this.roleFetcher(guildId, verifiedIx.userId);
+          if (fetchedRoles === null) {
+            await this.interactionResponder(
+              this.applicationId,
+              interactionToken,
+              'Discord API から Observer ロールを確認できなかったため投票を保留しました。時間をおいて再度お試しください。',
+            );
+            return { id, ok: false, error: 'Failed to independently verify Observer roles via Discord REST API' };
+          }
+          const requiredRole = this.resolveAuthoritativeObserverRoleId();
+          if (requiredRole && !fetchedRoles.includes(requiredRole)) {
+            await this.interactionResponder(
+              this.applicationId,
+              interactionToken,
+              'Observer ロールを持つメンバーのみ投票できます。',
+            );
+            return { id, ok: false, error: 'User does not hold required Observer role' };
+          }
+          const sealed = signHumanAction(
+            {
+              actionId: `discord-vote:${interactionId}`,
+              kind,
+              guildId,
+              actorUserId: verifiedIx.userId,
+              actorRoleIds: fetchedRoles,
+              targetId: proposalId,
+              source: 'discord',
+              timestampMs: this.now(),
+              data: {
+                liveDiscordRoleVerified: true,
+                liveDiscordInteractionVerified: true,
+                interactionId,
+                ...(verifiedIx.messageId ? { messageId: verifiedIx.messageId } : {}),
+              },
+            },
+            this.signingKey,
+          );
+          this.appendPrivilegedAction(sealed);
+          const label =
+            kind === 'observer_vote_approve'
+              ? '✅ 【賛成】'
+              : kind === 'observer_rollback'
+                ? '↩️ 【拒否・ロールバック】'
+                : '❌ 【反対（拒否）】';
+          await this.interactionResponder(
+            this.applicationId,
+            interactionToken,
+            `${label}としてあなたの Observer 票を署名記録しました（改正案: \`${proposalId}\`）。集計と議案状態へ即時反映されます。`,
+          );
           return { id, ok: true, result: sealed };
         }
 

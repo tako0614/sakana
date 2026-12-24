@@ -93,6 +93,7 @@ export class DiscordPhysicsGateway {
   readonly client: Client;
   private readonly allowedGuilds: ReadonlySet<string>;
   private readonly ipcClient: WatchdogIpcTransport | null;
+  private readonly storage: PolityStorage;
   private readonly token: string;
   private readonly clientId: string | undefined;
   private listener: PhysicalEventListener | null = null;
@@ -100,6 +101,7 @@ export class DiscordPhysicsGateway {
   constructor(options: DiscordPhysicsOptions) {
     this.token = options.token;
     this.clientId = options.clientId;
+    this.storage = options.storage;
     this.allowedGuilds = new Set(options.allowedGuildIds.map((id) => id.trim()).filter(Boolean));
     this.ipcClient = options.ipcClient ?? null;
 
@@ -318,6 +320,49 @@ export class DiscordPhysicsGateway {
         : 'customId' in interaction
           ? interaction.customId
           : '';
+
+      // Direct Discord Observer voting buttons (`polity:vote:<approve|reject|rollback>:<proposalId>`)
+      // are cryptographically verified & acknowledged directly by the privileged Watchdog parent!
+      if (interaction.isButton() && interaction.customId.startsWith('polity:vote:') && interaction.guildId) {
+        const parts = interaction.customId.split(':');
+        const choice = parts[2] ?? '';
+        const proposalId = parts.slice(3).join(':').trim();
+        const voteKind =
+          choice === 'approve'
+            ? 'observer_vote_approve'
+            : choice === 'reject'
+              ? 'observer_vote_reject'
+              : choice === 'rollback'
+                ? 'observer_rollback'
+                : null;
+        if (voteKind && proposalId) {
+          if (!this.ipcClient) {
+            await interaction.reply({ content: 'Watchdog IPC 未接続のため投票を受け付けられません。Web 画面から投票してください。', flags: 64 }).catch(() => {});
+            return;
+          }
+          try {
+            const sealed = await this.ipcClient.call<SignedHumanAction>('verify_discord_observer_vote', {
+              interactionId: interaction.id,
+              interactionToken: interaction.token,
+              guildId: interaction.guildId,
+              proposalId,
+              kind: voteKind,
+            });
+            try {
+              this.storage.appendSignedHumanAction(sealed);
+            } catch {
+              // Best-effort child DB mirror; Watchdog's 0600 verified-actions.jsonl is authoritative.
+            }
+            this.emit({ type: 'webAction', action: sealed });
+          } catch (err) {
+            console.warn('[physics:discord] Observer button vote rejected or failed:', String(err));
+            if (!interaction.replied && !interaction.deferred) {
+              await interaction.reply({ content: 'Observer 投票の処理に失敗しました。権限を確認するか Web 画面から投票してください。', flags: 64 }).catch(() => {});
+            }
+          }
+          return;
+        }
+      }
 
       // Seal citizen context modal asynchronously so Discord's 3-second ack deadline is never blocked on IPC.
       if (kind === 'modal') {

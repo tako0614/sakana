@@ -17,6 +17,7 @@ import {
   restorePoliceSanctionsOnJoin,
   revokePoliceSanction,
 } from './cases.js';
+import { findCourtThreadCase } from './court-channel.js';
 import { runPolicePatrol } from './patrol.js';
 import { computeEscalatedTimeout, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
 
@@ -389,6 +390,13 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             });
           }
           return;
+        }
+
+        // 1b. Direct appeal reply inside an open `#裁判所` case thread by the accused citizen
+        const courtBinding = findCourtThreadCase(getStorage(), snap.channelId);
+        if (courtBinding && courtBinding.guildId === snap.guildId && courtBinding.targetUserId === snap.authorId && content.trim().length >= 2) {
+          const adjudicated = await adjudicatePrivateDefense(ctx, getStorage(), courtBinding.caseId, snap.authorId, content.trim());
+          if (adjudicated) return;
         }
 
         // 2. Optional citizen report (`@通報` / report role)

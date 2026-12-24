@@ -12,6 +12,7 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
+import { syncProposalPublicChannels } from './channels.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
 import { draftPatchInSandbox } from './legislator.js';
@@ -179,10 +180,16 @@ export async function finalizeVerifiedPatch(
     },
   });
 
-  // [3d] Advance through isolated H_old Constitutional Gate
+  // [3d] Advance through isolated H_old Constitutional Gate (or publish rejected/court review thread transparently)
   if (status === 'reviewed_approved') {
     const outcome = await advanceSingleProposal(ctx, storage, input.proposalId);
     return { ...record, status: outcome.status };
+  }
+  const freshRow = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(input.proposalId) as Record<string, unknown> | undefined;
+  if (freshRow) {
+    await syncProposalPublicChannels(ctx, storage, freshRow, {
+      eventNote: status === 'court_rejected' ? courtNotes : status === 'ballot_rejected' ? '市民最終開票で過半数未達のため不成立となりました。' : undefined,
+    });
   }
   return record;
 }

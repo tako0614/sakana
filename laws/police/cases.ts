@@ -7,6 +7,7 @@ import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physic
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceCase, PoliceRuleStat, PoliceSanction } from './api.js';
+import { syncPoliceCaseCourtThread } from './court-channel.js';
 import { computeEscalatedTimeout, POLICE_SANCTION_LADDER } from './rules.js';
 
 const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000;
@@ -307,8 +308,11 @@ export async function filePoliceCase(
       now,
     );
 
-  // Strictly private DM notification on sanctioned cases (never publicly shame, never harass acquitted targets).
-  // Accused citizens can contest any sanction for acquittal via DM reply, `/appeal submit`, or Web Court (`/court`).
+  // Open public `#裁判所` trial thread for enforced sanctions AND notify target via DM
+  // (DM + `/appeal submit` + Web `/court` always remain available even while timed out!).
+  const courtThreadUrl =
+    initialStatus === 'sanctioned' ? await syncPoliceCaseCourtThread(ctx, storage, record, { appealed: false }) : null;
+
   let dmDelivered = false;
   if (initialStatus === 'sanctioned') {
     const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
@@ -319,9 +323,10 @@ export async function filePoliceCase(
     if (client && client.users?.fetch) {
       const user = await client.users.fetch(record.targetUserId).catch(() => null);
       if (user) {
+        const threadNote = courtThreadUrl ? `\n公開裁判所スレッド: ${courtThreadUrl}` : '';
         dmDelivered = await user
           .send(
-            `【違反通知・処罰適用】ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）違反として処理しました。\n内容:\n${record.evidenceSummary}\n誤検知や不服がある場合は、このDMへの返信・\`/appeal submit\`・または Web 裁判所（本人非公開: ${courtUrl} ）から7日以内に異議申し立て（無罪を求める再審請求）ができます。無罪と認められれば処罰は即時解除されます。`,
+            `【違反通知・処罰適用】ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）違反として処理しました。\n内容:\n${record.evidenceSummary}${threadNote}\n誤検知や不服がある場合は、このDMへの返信・\`/appeal submit\`・Web 裁判所（${courtUrl}）・または裁判所スレッドへの返信から7日以内に異議申し立て（無罪を求める再審請求）ができます。無罪と認められれば処罰は即時解除されます。`,
           )
           .then(() => true)
           .catch(() => false);
@@ -744,7 +749,7 @@ export async function adjudicatePrivateDefense(
   });
   syncPoliceCaseToWeb(ctx, storage, caseId);
 
-  return {
+  const adjudicatedCase: PoliceCase = {
     caseId,
     guildId: String(row.guild_id),
     ruleId: String(row.rule_id),
@@ -757,6 +762,8 @@ export async function adjudicatePrivateDefense(
     defenseText: defenseText.slice(0, 2000),
     verdictReason: reason,
   };
+  await syncPoliceCaseCourtThread(ctx, storage, adjudicatedCase, { appealed: true, recommendedTimeoutMinutes });
+  return adjudicatedCase;
 }
 
 export function getPoliceCaseStats(storage: PolityStorage, guildId: string): PoliceRuleStat[] {

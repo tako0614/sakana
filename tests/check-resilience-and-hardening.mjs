@@ -37,6 +37,8 @@ import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
 import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
 import { postGovernanceChannelNotice } from '../laws/governance/brake.ts';
+import { buildProposalVoteComponents, syncProposalPublicChannels } from '../laws/governance/channels.ts';
+import { findCourtThreadCase, syncPoliceCaseCourtThread } from '../laws/police/court-channel.ts';
 import { buildRuleGuidePayload, syncRulesChannelGuide } from '../laws/governance/rule-guide.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
 import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
@@ -2936,6 +2938,269 @@ async function main() {
       }
       archDb21.close();
       console.log('[PASS] 21. Deep initial auto-context (96-msg history), one-time shallow upgrade, 14d/20-msg incremental refresh, decoupled weekly sweep & equal-weight planner state verified');
+    }
+
+    // 22. Watchdog-Verified Discord Observer Vote Buttons + Public #議会 / #裁判所 / #投票 / #記録 Channel Sync
+    {
+      // 22a. Watchdog IPC `verify_discord_observer_vote`: fail-closed on unverified interaction & non-Observer, seals on verified Observer!
+      const p22Sock = join(tmpRoot, 'wd-p22-votes.sock');
+      const p22Replies = [];
+      let mockIxUser = 'u-obs-22';
+      let mockIxRoles = [OBSERVER_ROLE];
+      const p22Server = new WatchdogIpcServer({
+        socketPath: p22Sock,
+        watchdog: null,
+        storage,
+        signingKey: SIGNING_KEY,
+        observerRoleId: OBSERVER_ROLE,
+        applicationId: 'app-22',
+        interactionVerifier: async (ixId, tok) => (tok === 'valid-tok' ? { userId: mockIxUser, messageId: `msg-${ixId}` } : null),
+        roleFetcher: async () => mockIxRoles,
+        interactionResponder: async (_appId, _tok, content) => {
+          p22Replies.push(content);
+        },
+        now: () => 1_760_000_000_000,
+      });
+      const p22Client = new WatchdogIpcClient(p22Sock);
+      try {
+        // Forged interaction token -> fail-closed!
+        await assert.rejects(
+          () =>
+            p22Client.call('verify_discord_observer_vote', {
+              interactionId: 'ix-bad',
+              interactionToken: 'forged-tok',
+              guildId: GUILD_ID,
+              proposalId: 'p-22-vote',
+              kind: 'observer_vote_approve',
+            }),
+          /Failed to independently verify Discord interaction/,
+        );
+        // Non-Observer user -> rejected & Watchdog itself replies!
+        mockIxUser = 'u-non-obs-22';
+        mockIxRoles = ['some-other-role'];
+        await assert.rejects(
+          () =>
+            p22Client.call('verify_discord_observer_vote', {
+              interactionId: 'ix-nonobs',
+              interactionToken: 'valid-tok',
+              guildId: GUILD_ID,
+              proposalId: 'p-22-vote',
+              kind: 'observer_vote_approve',
+            }),
+          /does not hold required Observer role/,
+        );
+        assert.match(p22Replies.at(-1) ?? '', /Observer ロールを持つメンバーのみ/);
+
+        // Verified Observer click -> sealed with live roles & Watchdog sends ephemeral confirmation!
+        mockIxUser = 'u-obs-22';
+        mockIxRoles = [OBSERVER_ROLE];
+        const sealedVote = await p22Client.call('verify_discord_observer_vote', {
+          interactionId: 'ix-ok-1',
+          interactionToken: 'valid-tok',
+          guildId: GUILD_ID,
+          proposalId: 'p-22-vote',
+          kind: 'observer_vote_approve',
+        });
+        assert.equal(sealedVote.actorUserId, 'u-obs-22');
+        assert.equal(sealedVote.kind, 'observer_vote_approve');
+        assert.equal(sealedVote.source, 'discord');
+        assert.deepEqual(sealedVote.actorRoleIds, [OBSERVER_ROLE]);
+        assert.match(p22Replies.at(-1) ?? '', /賛成.*Observer 票を署名記録/);
+      } finally {
+        await p22Server.close();
+      }
+
+      // 22b. Public #議会 (Forum) + #裁判所 (Forum) + #投票 (Card with live buttons) + #記録 (Archival log)
+      const prevEnv22 = {
+        parl: process.env.POLITY_PARLIAMENT_CHANNEL_ID,
+        court: process.env.POLITY_COURT_CHANNEL_ID,
+        vote: process.env.POLITY_VOTE_CHANNEL_ID,
+        rec: process.env.POLITY_RECORD_CHANNEL_ID,
+        obs: process.env.POLITY_OBSERVER_ROLE_ID,
+      };
+      process.env.POLITY_PARLIAMENT_CHANNEL_ID = 'ch-parl-22';
+      process.env.POLITY_COURT_CHANNEL_ID = 'ch-court-22';
+      process.env.POLITY_VOTE_CHANNEL_ID = 'ch-vote-22';
+      process.env.POLITY_RECORD_CHANNEL_ID = 'ch-rec-22';
+      process.env.POLITY_OBSERVER_ROLE_ID = OBSERVER_ROLE;
+      try {
+        const createdThreads = [];
+        const sentByCh = new Map();
+        const editedMsgs = [];
+        const threadMap = new Map();
+        const msgMap = new Map();
+
+        const makeForum = (id, tagNames) => ({
+          id,
+          type: 15,
+          availableTags: tagNames.map((name, i) => ({ id: `${id}-tag-${i}`, name })),
+          threads: {
+            create: async (opts) => {
+              const tid = `${id}-th-${createdThreads.length + 1}`;
+              const starterId = `${tid}-start`;
+              const starter = {
+                id: starterId,
+                content: opts.message.content,
+                components: opts.message.components,
+                edit: async (next) => {
+                  editedMsgs.push({ id: starterId, ...next });
+                  starter.content = next.content;
+                  starter.components = next.components;
+                  return starter;
+                },
+              };
+              msgMap.set(starterId, starter);
+              const th = {
+                id: tid,
+                appliedTags: opts.appliedTags ?? [],
+                isThread: () => true,
+                setAppliedTags: async (t) => {
+                  th.appliedTags = t;
+                },
+                fetchStarterMessage: async () => starter,
+                messages: { fetch: async (mid) => msgMap.get(mid) ?? null },
+                send: async (p) => {
+                  const arr = sentByCh.get(tid) ?? [];
+                  arr.push(p);
+                  sentByCh.set(tid, arr);
+                  return { id: `${tid}-m-${arr.length}` };
+                },
+              };
+              threadMap.set(tid, th);
+              createdThreads.push({ forumId: id, thread: th, opts });
+              return th;
+            },
+          },
+        });
+        const makeTextCh = (id) => ({
+          id,
+          type: 0,
+          isTextBased: () => true,
+          isDMBased: () => false,
+          messages: { fetch: async (mid) => msgMap.get(mid) ?? null },
+          send: async (p) => {
+            const arr = sentByCh.get(id) ?? [];
+            const mid = `${id}-m-${arr.length + 1}`;
+            const m = {
+              id: mid,
+              ...p,
+              edit: async (next) => {
+                editedMsgs.push({ id: mid, ...next });
+                m.content = next.content;
+                m.components = next.components;
+                return m;
+              },
+            };
+            arr.push(m);
+            sentByCh.set(id, arr);
+            msgMap.set(mid, m);
+            return m;
+          },
+        });
+
+        const chRegistry = new Map([
+          ['ch-parl-22', makeForum('ch-parl-22', ['議題', '議論中', '投票中', '成立', '不成立'])],
+          ['ch-court-22', makeForum('ch-court-22', ['処分中', '処分確定', '責任なし', '合憲', '違憲'])],
+          ['ch-vote-22', makeTextCh('ch-vote-22')],
+          ['ch-rec-22', makeTextCh('ch-rec-22')],
+        ]);
+        const pubChCtx = {
+          domain: 'governance',
+          capabilities: new Set(['discord.read', 'discord.send', 'discord.channels', 'db.polity.read', 'db.polity.write']),
+          services: { get: () => undefined, listDomains: () => [] },
+          host: {
+            repoDir,
+            activeCommit: genesisCommit,
+            canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }),
+            storage,
+            discord: {
+              client: {
+                isReady: () => true,
+                channels: { fetch: async (id) => chRegistry.get(id) ?? threadMap.get(id) ?? null },
+              },
+            },
+            cloudflare: null,
+            watchdog: null,
+          },
+          now: () => 1_760_000_000_000,
+          log: () => {},
+        };
+
+        const row22 = {
+          proposal_id: 'p-22-vote',
+          guild_id: GUILD_ID,
+          tier: 'restricted',
+          status: 'voting_window',
+          title: '公開議会と投票ボタンの検証案',
+          summary: '議論スレッドと投票ボタンが正しく連動することを検証します。',
+          changed_files_json: JSON.stringify(['laws/governance/channels.ts']),
+          test_passed: 1,
+          court_approved: 1,
+          court_notes: '合憲：透明な立法手続とObserver拒否権に合致。',
+          social_score_json: JSON.stringify({ totalActiveCitizens: 67, approvalRatePct: 72.5, supportCount: 15, opposeCount: 3, abstainCount: 49 }),
+          window_ends_at_ms: 1_760_086_400_000,
+        };
+
+        // First sync: creates #議会 thread (投票中), #裁判所 thread (合憲), and #投票 card (with interactive buttons & live tally=1!)
+        const res22 = await syncProposalPublicChannels(pubChCtx, storage, row22);
+        assert.ok(res22.parliamentThreadUrl?.includes('ch-parl-22-th-1'));
+        assert.ok(res22.courtThreadUrl?.includes('ch-court-22-th-2'));
+        const parlTh = createdThreads.find((t) => t.forumId === 'ch-parl-22');
+        const courtTh = createdThreads.find((t) => t.forumId === 'ch-court-22');
+        assert.deepEqual(parlTh.thread.appliedTags, ['ch-parl-22-tag-2'], '#議会 thread must auto-apply 投票中 tag');
+        assert.deepEqual(courtTh.thread.appliedTags, ['ch-court-22-tag-3'], '#裁判所 thread must auto-apply 合憲 tag');
+        const voteCards = sentByCh.get('ch-vote-22') ?? [];
+        assert.equal(voteCards.length, 1, '#投票 must receive exactly 1 interactive voting card');
+        const btnJson = voteCards[0].components[0].toJSON().components;
+        assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:approve:p-22-vote' && b.label === '賛成 (1)'), true, 'Vote card must include live interactive approve button reflecting Watchdog-verified vote');
+        assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:reject:p-22-vote'), true, 'Vote card must include interactive reject button');
+        assert.equal((sentByCh.get('ch-rec-22') ?? []).length, 0, '#記録 must not log before enactment/finalization');
+
+        // Transition to finalized: updates #議会 tag -> 成立, edits in place without duplicate thread/card, removes voting buttons, and logs once to #記録!
+        await syncProposalPublicChannels(pubChCtx, storage, { ...row22, status: 'finalized' }, { eventNote: '24時間事前拒否権期間満了により成立。', emitRecordLog: true });
+        assert.equal(createdThreads.length, 2, 'Status update must NOT create duplicate #議会 or #裁判所 threads');
+        assert.equal((sentByCh.get('ch-vote-22') ?? []).length, 1, 'Status update must edit #投票 card in place (no duplicate)');
+        assert.deepEqual(parlTh.thread.appliedTags, ['ch-parl-22-tag-3'], 'Finalized #議会 thread must switch tag to 成立');
+        assert.equal((sentByCh.get('ch-rec-22') ?? []).length, 1, 'Finalized bill must log once to #記録');
+        const closedBtnJson = buildProposalVoteComponents({ proposalId: 'p-22-vote', status: 'finalized', tally: { approve: 1, reject: 0 }, webUrl: 'https://sakana.takos.jp' })[0].toJSON().components;
+        assert.equal(closedBtnJson.some((b) => Boolean(b.custom_id)), false, 'Closed proposal must remove interactive vote buttons');
+
+        // 22c. Police public #裁判所 trial thread creation + tag transition on acquittal + thread-reply lookup binding
+        const policeCase22 = {
+          caseId: 'case-22-trial',
+          guildId: GUILD_ID,
+          ruleId: 'police/spam-flood',
+          targetUserId: 'u-accused-22',
+          channelId: 'ch-general',
+          messageId: 'm-spam-22',
+          status: 'sanctioned',
+          severity: 'medium',
+          evidenceSummary: '10秒間に連続投稿を検知',
+          defenseText: null,
+          verdictReason: '自動ルール違反により30分タイムアウト',
+        };
+        const courtCaseUrl = await syncPoliceCaseCourtThread({ ...pubChCtx, domain: 'police' }, storage, policeCase22, { appealed: false });
+        assert.ok(courtCaseUrl, 'Sanctioned police case must open a public #裁判所 thread');
+        const caseTh = createdThreads.at(-1);
+        assert.equal(caseTh.forumId, 'ch-court-22');
+        assert.deepEqual(caseTh.thread.appliedTags, ['ch-court-22-tag-0'], 'Open sanctioned case must be tagged 処分中');
+        const binding = findCourtThreadCase(storage, caseTh.thread.id);
+        assert.equal(binding?.caseId, 'case-22-trial', 'Must persist threadId -> caseId binding for direct appeal replies');
+        await syncPoliceCaseCourtThread(
+          { ...pubChCtx, domain: 'police' },
+          storage,
+          { ...policeCase22, status: 'acquitted', defenseText: '誤爆です', verdictReason: '正当な事情を認め無罪・即時解除' },
+          { appealed: true },
+        );
+        assert.deepEqual(caseTh.thread.appliedTags, ['ch-court-22-tag-2'], 'Acquitted appeal must switch #裁判所 tag to 責任なし');
+      } finally {
+        if (prevEnv22.parl === undefined) delete process.env.POLITY_PARLIAMENT_CHANNEL_ID; else process.env.POLITY_PARLIAMENT_CHANNEL_ID = prevEnv22.parl;
+        if (prevEnv22.court === undefined) delete process.env.POLITY_COURT_CHANNEL_ID; else process.env.POLITY_COURT_CHANNEL_ID = prevEnv22.court;
+        if (prevEnv22.vote === undefined) delete process.env.POLITY_VOTE_CHANNEL_ID; else process.env.POLITY_VOTE_CHANNEL_ID = prevEnv22.vote;
+        if (prevEnv22.rec === undefined) delete process.env.POLITY_RECORD_CHANNEL_ID; else process.env.POLITY_RECORD_CHANNEL_ID = prevEnv22.rec;
+        if (prevEnv22.obs === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID; else process.env.POLITY_OBSERVER_ROLE_ID = prevEnv22.obs;
+      }
+      console.log('[PASS] 22. Watchdog-verified Discord Observer vote buttons & public #議会 / #裁判所 / #投票 / #記録 channel sync verified');
     }
 
     d1.db.close();
