@@ -9,7 +9,7 @@ import type { CapabilityPermission, LawModuleManifest } from './types.js';
  */
 export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly CapabilityPermission[]>> = {
   // Polity Core (clean 3-block separation of powers)
-  democracy: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
+  democracy: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
   police: ['discord.read', 'discord.send', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'ai.canonical', 'audit.append'],
   governance: [
     'discord.read',

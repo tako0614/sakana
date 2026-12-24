@@ -215,11 +215,14 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const arch = storage.getArchiveDb(false);
     arch.exec(`CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT, author_id TEXT, author_bot INTEGER DEFAULT 0, content TEXT, created_at INTEGER, deleted INTEGER DEFAULT 0);`);
     const now = Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
     for (let i = 0; i < 4; i++) {
       arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-auto', 0, ?, ?, 0)`).run(`ma-${i}`, GUILD_ID, `Rustと型安全の雑談をしたい ${i}`, now - 1000 * i);
       arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-human', 0, ?, ?, 0)`).run(`mh-${i}`, GUILD_ID, `自由な議論が好き ${i}`, now - 1000 * i);
       arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-deleted', 0, ?, ?, 0)`).run(`md-${i}`, GUILD_ID, `削除予定の発言テスト ${i}`, now - 1000 * i);
       arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-noise', 0, ?, ?, 0)`).run(`mn-${i}`, GUILD_ID, `おはよう挨拶テスト ${i}`, now - 1000 * i);
+      // Dormant user who only spoke 60 days ago (outside 30-day active window!)
+      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-dormant', 0, ?, ?, 0)`).run(`mold-${i}`, GUILD_ID, `昔よく喋っていた話題 ${i}`, now - 60 * DAY_MS - 1000 * i);
     }
 
     const watchdog = new PolityWatchdog({ repoDir, runtimeRootDir, signingKey: SIGNING_KEY });
@@ -372,26 +375,97 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(watchdog.readState().activeCommit, prop.candidateCommit);
     console.log('[PASS] 3. Multi-turn tool-assisted Legislator self-healed verify failure and enacted patch');
 
-    // 4. Auto-generated active C(u) slots: active for voting/tree, skips noise-only users,
-    //    and strictly respects human edits & delete opt-out at any time!
+    // 4. Active-User-Only Context Democracy:
+    //    - Auto-generates ONLY for active 30-day speakers (ignores 60-day dormant `u-dormant`!)
+    //    - Dormant auto_draft & 120-day stale manual slots are excluded from active voters & ballots
+    //    - 2-tier ballot weighting: `auto_draft` ∈ [-1, +1], `human` & direct override ∈ [-2, +2]
+    //    - Prioritized Auto-Update button works from both manual & opt-out states!
     const contextApi = runtime.getService('democracy');
     contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（絶対優先）');
     contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
+    // Pre-seed a dormant auto_draft (60d ago) & a stale manual slot (120d ago) to confirm both stay excluded!
+    storage.polityDb
+      .prepare(`INSERT OR REPLACE INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms) VALUES (?, ?, '', ?, NULL, ?, NULL)`)
+      .run(GUILD_ID, 'u-dormant-auto', '60日前の自動生成枠', now - 60 * DAY_MS);
+    storage.polityDb
+      .prepare(`INSERT OR REPLACE INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms) VALUES (?, ?, ?, '', ?, NULL, NULL)`)
+      .run(GUILD_ID, 'u-stale-manual', '120日前に書いて放置した枠', now - 120 * DAY_MS);
+
     const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
-    assert.equal(draftedCount, 1, 'Only u-auto with real substantive context should produce an active auto_draft');
+    assert.equal(draftedCount, 1, 'Only active 30-day speaker u-auto with substantive messages should generate auto_draft (u-dormant excluded)');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-dormant').source, 'unknown', '60-day dormant speaker must NEVER be auto-generated');
     const autoSlot = contextApi.getCitizenContext(GUILD_ID, 'u-auto');
     assert.ok(autoSlot.autoDraft.length > 0);
-    assert.equal(autoSlot.source, 'auto_draft', 'Auto-generated C(u) must be active immediately for Context Democracy');
+    assert.equal(autoSlot.source, 'auto_draft', 'Auto-generated C(u) must be active immediately for active speaker');
     assert.match(autoSlot.effectiveText, /Rustや型安全な技術雑談/);
-    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'u-auto'), true);
+    const activeIds = contextApi.listActiveContexts(GUILD_ID).map((s) => s.userId);
+    assert.equal(activeIds.includes('u-auto'), true);
+    assert.equal(activeIds.includes('u-human'), true);
+    assert.equal(activeIds.includes('u-dormant-auto'), false, 'Dormant auto_draft must be excluded from active voters');
+    assert.equal(activeIds.includes('u-stale-manual'), false, '120-day inactive manual slot must be excluded from active voters');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').source, 'human');
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容/);
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-deleted').source, 'unknown', 'Deleted citizen must stay opted-out');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-noise').source, 'unknown', 'No-opinion citizen must stay unknown');
+
+    // Verify 2-tier ballot weighting & dormant exclusion in actual Final Ballot:
+    // Give u-auto (auto_draft) raw +2 (-> scaled +1.0) and u-human (human) raw -2 (-> full -2.0).
+    // Net score MUST be +1 + (-2) = -1 <= 0 (explicit human objection outweighs single auto inference),
+    // and dormant accounts must NOT appear in evaluated entries!
+    const prevRequester = setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'citizen_slot_eval') {
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({
+            scores: [
+              { userId: 'u-auto', score: 2, reason: '自動枠から賛成推定' },
+              { userId: 'u-human', score: -2, reason: '本人枠で強い反対' },
+            ],
+          }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'optional_auto_draft') {
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({ hasClearContext: true, context: 'Rustや型安全な技術雑談を好む傾向。' }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      return {
+        provider: 'openai',
+        model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+        text: JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: '正当な事情を認め無罪・制裁解除。' }),
+        toolCalls: [],
+        finishReason: 'stop',
+        usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+      };
+    });
+    const weightedBallot = await contextApi.evaluateProposal(GUILD_ID, {
+      proposalId: 'prop-weight-check',
+      title: 'Weight check',
+      summary: 'Verify auto [-1,+1] vs human [-2,+2] and dormant exclusion',
+      diffText: '+const test = 1;',
+    });
+    assert.equal(weightedBallot.totalActiveCitizens, 2, 'Only active u-auto and u-human may vote (dormant & deleted excluded)');
+    const autoVote = weightedBallot.entries.find((e) => e.userId === 'u-auto');
+    const humanVote = weightedBallot.entries.find((e) => e.userId === 'u-human');
+    assert.equal(autoVote?.score, 1, 'auto_draft raw +2 must scale to +1.0 ([-1, +1] range)');
+    assert.equal(humanVote?.score, -2, 'human raw -2 must remain full -2.0 ([-2, +2] range)');
+    assert.equal(weightedBallot.netScore, -1);
+    assert.equal(weightedBallot.recommended, false, 'Explicit human -2 must outweigh single auto +1');
+    void prevRequester;
+
     // Re-running immediately with no new messages skips for $0!
     const secondDraftCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
     assert.equal(secondDraftCount, 0, 'Unchanged active authors must be skipped without redundant regeneration');
-    // Verify Web UI pre-fills active auto-generated slot and clearly labels it for 1-click edit/delete
+    // Verify Web UI pre-fills active auto-generated slot and clearly labels prioritized Auto-Update button
     const { renderContextView } = await import('../worker/src/polity/views/context.ts');
     const autoViewHtml = renderContextView({
       guildId: GUILD_ID,
@@ -415,7 +489,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const reactivated = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-deleted');
     assert.equal(reactivated.source, 'auto_draft', 'Auto-Update button can re-enable auto-generation even after opt-out');
     contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
-    console.log('[PASS] 4. Auto-generated active C(u) works end-to-end with prioritized Auto-Update button, noise guard & anytime manual edit/opt-out');
+    console.log('[PASS] 4. Active-user-only C(u) auto-gen, dormant exclusion, ±1/±2 ballot weighting & prioritized Auto-Update verified');
 
     // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
     const policeApi = runtime.getService('police');

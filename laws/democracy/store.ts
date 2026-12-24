@@ -154,7 +154,65 @@ export function updateAutoDraftHelper(
   syncSlotToWeb(ctx, getCitizenContext(storage, guildId, userId));
 }
 
-export function listActiveContexts(storage: PolityStorage, guildId: string, limit = 2000): CitizenContextSlot[] {
+export interface ActiveCitizenFilterOptions {
+  readonly nowMs?: number;
+  readonly archive?: ArchiveLawApi | null;
+  /** Optional live Discord guild member IDs; departed members are excluded when non-empty. */
+  readonly currentMemberIds?: ReadonlySet<string> | null;
+}
+
+function resolveActiveSpeakerSet(
+  archive: ArchiveLawApi | null | undefined,
+  guildId: string,
+  nowMs: number,
+): { readonly archiveHasMessages: boolean; readonly speakerIds: ReadonlySet<string> } {
+  if (!archive) return { archiveHasMessages: false, speakerIds: new Set() };
+  try {
+    const atlas = archive.getArchiveAtlas(guildId, nowMs);
+    if (!atlas || atlas.totalMessages <= 0) {
+      return { archiveHasMessages: false, speakerIds: new Set() };
+    }
+    const sinceMs = Math.max(0, nowMs - INITIAL_CONSTITUTION.activeCitizenWindowMs);
+    if (typeof archive.listActivePublicAuthors === 'function') {
+      // Any member with >= 1 substantive public message in the last 30 days is active (not dormant).
+      const authors = archive.listActivePublicAuthors(guildId, {
+        sinceMs,
+        minMessages: 1,
+        maxAuthors: 1000,
+      });
+      return { archiveHasMessages: true, speakerIds: new Set(authors.map((a) => a.authorId)) };
+    }
+    const recent = archive.getRecentPublicMessages(guildId, { sinceMs, limit: 500, excludeBots: true });
+    const activeIds = new Set<string>();
+    for (const m of recent) {
+      if (m.content.trim().length < 6) continue;
+      activeIds.add(m.authorId);
+    }
+    return { archiveHasMessages: true, speakerIds: activeIds };
+  } catch {
+    return { archiveHasMessages: false, speakerIds: new Set() };
+  }
+}
+
+/**
+ * Lists ONLY currently active citizens U_active:
+ * 1. Excludes departed Discord members (when `currentMemberIds` is known).
+ * 2. Active `auto_draft` slots require recent public speech within `activeCitizenWindowMs` (30d)
+ *    whenever archive messages exist (otherwise `auto_updated_at_ms` within 30d).
+ *    Dormant accounts stay preserved in SQLite and automatically reactivate if they speak again.
+ * 3. Active `human` slots qualify if the user is either an active speaker (30d) OR edited their
+ *    context manually within `activeManualContextWindowMs` (90d) so quiet ROM citizens still have a voice.
+ */
+export function listActiveContexts(
+  storage: PolityStorage,
+  guildId: string,
+  limit = 2000,
+  filter: ActiveCitizenFilterOptions = {},
+): CitizenContextSlot[] {
+  const nowMs = filter.nowMs ?? Date.now();
+  const memberIds = filter.currentMemberIds && filter.currentMemberIds.size > 0 ? filter.currentMemberIds : null;
+  const { archiveHasMessages, speakerIds } = resolveActiveSpeakerSet(filter.archive, guildId, nowMs);
+
   const rows = storage.polityDb
     .prepare(
       `SELECT * FROM citizen_contexts
@@ -163,11 +221,33 @@ export function listActiveContexts(storage: PolityStorage, guildId: string, limi
            LENGTH(TRIM(human_text)) > 0
            OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0)
          )
-       ORDER BY user_id ASC
-       LIMIT ?`,
+       ORDER BY user_id ASC`,
     )
-    .all(guildId, limit) as Array<Record<string, unknown>>;
-  return rows.map((r) => rowToCitizenSlot(guildId, String(r.user_id), r)).filter((s) => s.effectiveText.length > 0);
+    .all(guildId) as Array<Record<string, unknown>>;
+
+  const active: CitizenContextSlot[] = [];
+  for (const r of rows) {
+    const slot = rowToCitizenSlot(guildId, String(r.user_id), r);
+    if (!slot.effectiveText) continue;
+    if (memberIds && !memberIds.has(slot.userId)) continue;
+
+    const isRecentSpeaker = speakerIds.has(slot.userId);
+    if (slot.source === 'human') {
+      const withinManualWindow =
+        slot.updatedAtMs === null || nowMs - slot.updatedAtMs <= INITIAL_CONSTITUTION.activeManualContextWindowMs;
+      if (!isRecentSpeaker && !withinManualWindow) continue;
+      active.push(slot);
+    } else if (slot.source === 'auto_draft') {
+      const qualifies = archiveHasMessages
+        ? isRecentSpeaker
+        : slot.updatedAtMs === null || nowMs - slot.updatedAtMs <= INITIAL_CONSTITUTION.activeCitizenWindowMs;
+      if (!qualifies) continue;
+      active.push(slot);
+    }
+
+    if (active.length >= limit) break;
+  }
+  return active;
 }
 
 export function setHumanProposalOverride(
@@ -206,7 +286,6 @@ export function setHumanProposalOverride(
 }
 
 const AUTO_DRAFT_CONCURRENCY = 4;
-const AUTO_DRAFT_MIN_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 function parseAutoContextOutput(rawText: string): { readonly hasClearContext: boolean; readonly context: string } {
   const trimmed = String(rawText ?? '').trim();
@@ -303,22 +382,26 @@ export async function enableAutoContextAndRefresh(
 
 /**
  * Automatic Citizen Context Generation & Refresh (`runOptionalAutoDraftBatch`).
- * - Scans active non-bot citizens across public channels in `archive.sqlite` (not just the last 800 msgs).
- * - Automatically generates/refreshes living `auto_draft` C(u) slots for citizens who have not yet
- *   edited or opted-out, using bounded concurrency and $0 skip when no new messages arrived.
- * - NEVER touches citizens who edited (`human_text`) or explicitly deleted (`deleted_at_ms IS NOT NULL`).
+ * - Strictly restricted to currently ACTIVE users (public speech within `activeCitizenWindowMs` [30d]
+ *   with >= `activeCitizenMinMessages`, excluding departed members).
+ * - Never-generated active users are generated immediately; already-generated users are refreshed ONLY
+ *   when BOTH `autoContextRefreshIntervalMs` (7d) elapsed AND >= `autoContextRefreshMinNewMessages` (10)
+ *   new substantive public messages arrived ($0 skip otherwise).
+ * - NEVER touches citizens who manually locked (`human_text`) or opted out (`deleted_at_ms IS NOT NULL`).
  */
 export async function runOptionalAutoDraftBatch(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
   maxUsers = 120,
+  currentMemberIds?: ReadonlySet<string> | null,
 ): Promise<number> {
   if (!ctx.host.canonicalAi) return 0;
   const archive = ctx.services.get<ArchiveLawApi>('society/archive');
   if (!archive) return 0;
 
   const now = ctx.now();
+  const memberIds = currentMemberIds && currentMemberIds.size > 0 ? currentMemberIds : null;
   const existingRows = storage.polityDb
     .prepare(`SELECT user_id, human_text, auto_draft, deleted_at_ms, auto_updated_at_ms FROM citizen_contexts WHERE guild_id = ?`)
     .all(guildId) as Array<{
@@ -347,26 +430,38 @@ export async function runOptionalAutoDraftBatch(
   }
 
   const candidates: CandidateAuthor[] = [];
-  const sinceMs = Math.max(0, now - 90 * 24 * 60 * 60 * 1000);
+  const sinceMs = Math.max(0, now - INITIAL_CONSTITUTION.activeCitizenWindowMs);
+  const minMsgs = INITIAL_CONSTITUTION.activeCitizenMinMessages;
+  const refreshIntervalMs = INITIAL_CONSTITUTION.autoContextRefreshIntervalMs;
+  const refreshMinNewMsgs = INITIAL_CONSTITUTION.autoContextRefreshMinNewMessages;
+
+  const shouldRefreshExisting = (userId: string, latestAtMs: number, lastAutoMs: number, fallbackNewCount?: number): boolean => {
+    if (lastAutoMs <= 0) return true;
+    if (latestAtMs <= lastAutoMs) return false;
+    if (now - lastAutoMs < refreshIntervalMs) return false;
+    const newCount =
+      typeof archive.countAuthorPublicMessagesSince === 'function'
+        ? archive.countAuthorPublicMessagesSince(guildId, userId, lastAutoMs)
+        : (fallbackNewCount ?? 0);
+    return newCount >= refreshMinNewMsgs;
+  };
 
   if (typeof archive.sampleActiveAuthorMessages === 'function') {
     const sampled = archive.sampleActiveAuthorMessages(guildId, {
       sinceMs,
-      minMessages: 3,
+      minMessages: minMsgs,
       maxAuthors: Math.max(maxUsers * 2, 160),
       samplesPerAuthor: 24,
       excludeAuthorIds: skipAuthorIds,
     });
     for (const s of sampled) {
+      if (memberIds && !memberIds.has(s.authorId)) continue;
       const row = existingByUser.get(s.authorId);
       if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
       const lastAutoMs = Number(row?.auto_updated_at_ms ?? 0);
-      // Skip for $0 if already generated and either no new public messages arrived or refreshed <24h ago.
-      if (lastAutoMs > 0 && (s.latestAtMs <= lastAutoMs || now - lastAutoMs < AUTO_DRAFT_MIN_REFRESH_INTERVAL_MS)) {
-        continue;
-      }
+      if (!shouldRefreshExisting(s.authorId, s.latestAtMs, lastAutoMs)) continue;
       const snippets = s.messages.map((m) => m.content.trim().slice(0, 200)).filter(Boolean);
-      if (snippets.length < 3) continue;
+      if (snippets.length < minMsgs) continue;
       candidates.push({
         userId: s.authorId,
         snippets,
@@ -378,27 +473,28 @@ export async function runOptionalAutoDraftBatch(
   } else {
     // Graceful fallback for minimal test stubs implementing only `getRecentPublicMessages`.
     const recent = archive.getRecentPublicMessages(guildId, {
-      sinceMs: Math.max(0, now - 30 * 24 * 60 * 60 * 1000),
+      sinceMs,
       limit: 800,
       excludeBots: true,
     });
-    const byAuthor = new Map<string, { snippets: string[]; latestAtMs: number }>();
+    const byAuthor = new Map<string, { snippets: string[]; timestamps: number[]; latestAtMs: number }>();
     for (const msg of recent) {
       const text = msg.content.trim();
       if (!text) continue;
-      const cur = byAuthor.get(msg.authorId) ?? { snippets: [], latestAtMs: 0 };
+      const cur = byAuthor.get(msg.authorId) ?? { snippets: [], timestamps: [], latestAtMs: 0 };
       cur.snippets.push(text.slice(0, 200));
+      cur.timestamps.push(msg.createdAtMs);
       cur.latestAtMs = Math.max(cur.latestAtMs, msg.createdAtMs);
       byAuthor.set(msg.authorId, cur);
     }
     for (const [userId, info] of byAuthor.entries()) {
-      if (info.snippets.length < 3) continue;
+      if (memberIds && !memberIds.has(userId)) continue;
+      if (info.snippets.length < minMsgs) continue;
       const row = existingByUser.get(userId);
       if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
       const lastAutoMs = Number(row?.auto_updated_at_ms ?? 0);
-      if (lastAutoMs > 0 && (info.latestAtMs <= lastAutoMs || now - lastAutoMs < AUTO_DRAFT_MIN_REFRESH_INTERVAL_MS)) {
-        continue;
-      }
+      const newCount = info.timestamps.filter((ts) => ts > lastAutoMs).length;
+      if (!shouldRefreshExisting(userId, info.latestAtMs, lastAutoMs, newCount)) continue;
       candidates.push({
         userId,
         snippets: info.snippets,

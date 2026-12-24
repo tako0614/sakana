@@ -33,9 +33,9 @@ export function renderContextView(input: {
         <div class="surface login-preview">
           <div class="empty-title">メンバー全員に、同じ ${formattedLimit} 文字の枠があります</div>
           <ul class="preview-points">
-            <li><strong>全員等しい発言枠</strong>発言の多い人も静かな人も、等しく最大 ${formattedLimit} 文字で自分の考えを伝えられます。</li>
-            <li><strong>公開発言から自動生成・いつでも上書き</strong>未記入のメンバーは普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
-            <li><strong>削除すれば即・棄権＆自動生成オフ</strong>空に戻すと自動生成も止まり、常に未知（棄権）として扱われます。本人の操作が常に最優先です。</li>
+            <li><strong>今のアクティブメンバー限定</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、休眠・脱退アカウントは自動で棄権になります。</li>
+            <li><strong>公開発言から自動更新（推定票 ±1）</strong>普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
+            <li><strong>手動保存・直接投票はフル票（±2）</strong>自分で書いた枠や改正案への直接投票は最優先（±2）で反映され、空にすれば即・棄権＆自動更新オフにできます。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
@@ -76,7 +76,7 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>自分の枠</h1>
-        <p class="page-lead">ここに置かれた内容が、今後の法コード改正の方向性と最終開票に直接使われます。公開発言から自動生成された枠も、いつでも自由に書き換えたり空に戻したりできます。</p>
+        <p class="page-lead">アクティブメンバーの枠が今後の法改正の方向性と採決に直接使われます。自動更新枠は推定票（±1）、手動保存・直接投票はフル票（±2）として扱われ、いつでも切り替えられます。</p>
       </div>
 
       ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}

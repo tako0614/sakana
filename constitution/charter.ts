@@ -40,7 +40,7 @@ export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
     number: 2,
     id: 'human_sovereignty_and_context_democracy',
     title: '人類の主権とコンテキスト民主主義（1人1枠 C(u)）',
-    text: '主権はサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト枠 C(u) を持つ。公開発言から自動生成された枠は市民本人がいつでも編集・削除（自動生成停止・棄権化）でき、本人の編集・削除が常に最優先される。発言記録がなく未生成、または本人が削除した市民は常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は現状維持（0）に対する最終開票 Score(Δ) = Σ v(u, Δ) > 0 を満たさなければ成立しない。',
+    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト枠 C(u) を持つ。直近のアクティブ発言者には公開発言から枠が自動生成・更新され（推定票 [-1, +1]）、本人が手動編集または直接投票した枠はフル票 [-2, +2] として常に最優先される。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は現状維持（0）に対する最終開票 Score(Δ) = Σ v(u, Δ) > 0 を満たさなければ成立しない。',
   },
   {
     number: 3,
@@ -104,10 +104,25 @@ export interface ConstitutionalPolicy {
 
   /**
    * Equal Context Bandwidth `B` per citizen slot `C(u)` (in characters).
-   * Human edits/deletes always supersede optional auto-drafts; empty/deleted
-   * slots remain unknown and are never inferred as consent.
+   * Active citizens get automatic context generation/updates; human edits/deletes
+   * always supersede auto-drafts; dormant/departed/deleted slots remain unknown.
    */
   readonly maxCitizenContextChars: number;
+
+  /** Recency window for automatic active-speaker citizenship (ms). Default: 30 days. */
+  readonly activeCitizenWindowMs: number;
+
+  /** Recency window for quiet/ROM citizens who manually edited their C(u) (ms). Default: 90 days. */
+  readonly activeManualContextWindowMs: number;
+
+  /** Minimum substantive public messages within `activeCitizenWindowMs` to count as an active speaker. */
+  readonly activeCitizenMinMessages: number;
+
+  /** Minimum interval between automatic refreshes for already-generated active users (ms). Default: 7 days. */
+  readonly autoContextRefreshIntervalMs: number;
+
+  /** Minimum new public messages since last auto-generation before refreshing an existing auto slot. */
+  readonly autoContextRefreshMinNewMessages: number;
 
   /** Tier 1 (ordinary code improvements): auto-enact + 72h post-veto window (`reject > approve` rolls back; 0 votes keeps). */
   readonly ordinaryPostVetoWindowMs: number;
@@ -180,6 +195,11 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   maxWillSliceCallsPerCycle: 2,
   governanceCycleIntervalMs: Number(process.env.POLITY_GOVERNANCE_INTERVAL_MS) || 6 * 60 * 60 * 1000,
   maxCitizenContextChars: 2000,
+  activeCitizenWindowMs: 30 * 24 * 60 * 60 * 1000,
+  activeManualContextWindowMs: 90 * 24 * 60 * 60 * 1000,
+  activeCitizenMinMessages: 3,
+  autoContextRefreshIntervalMs: 7 * 24 * 60 * 60 * 1000,
+  autoContextRefreshMinNewMessages: 10,
   ordinaryPostVetoWindowMs: 72 * 60 * 60 * 1000,
   restrictedPreVetoWindowMs: 24 * 60 * 60 * 1000,
   constitutionalApprovalWindowMs: 24 * 60 * 60 * 1000,

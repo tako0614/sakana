@@ -317,15 +317,18 @@ export function createPlannerToolExecutor(input: {
       const whitepaper = listChronicleDocs(storage, guildId, 'whitepaper')[0];
       const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 8);
       const dossierDocs = listChronicleDocs(storage, guildId, 'dossier').slice(0, 6);
+      const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
+      const activeHumanCount = activeSlots.filter((s) => s.source === 'human').length;
+      const activeAutoCount = activeSlots.filter((s) => s.source === 'auto_draft').length;
       const ctxStatsRow = storage.polityDb
         .prepare(
           `SELECT
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS humanCount,
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS autoDraftCount,
+             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS totalHumanRows,
+             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS totalAutoRows,
              SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedCount
            FROM citizen_contexts WHERE guild_id = ?`,
         )
-        .get(guildId) as { humanCount?: number; autoDraftCount?: number; deletedCount?: number } | undefined;
+        .get(guildId) as { totalHumanRows?: number; totalAutoRows?: number; deletedCount?: number } | undefined;
       return wrapUntrustedData(
         'GUILD_GOVERNANCE_STATE',
         JSON.stringify({
@@ -333,10 +336,11 @@ export function createPlannerToolExecutor(input: {
           memberCount: guild?.memberCount ?? null,
           publicChannels,
           communityRoles,
-          activeCitizensCount: willRoot?.totalCitizens ?? 0,
+          activeCitizensCount: willRoot?.totalCitizens ?? activeSlots.length,
           citizenContextStats: {
-            humanCount: Number(ctxStatsRow?.humanCount ?? 0),
-            autoDraftCount: Number(ctxStatsRow?.autoDraftCount ?? 0),
+            activeHumanCount,
+            activeAutoDraftCount: activeAutoCount,
+            dormantCount: Math.max(0, Number(ctxStatsRow?.totalHumanRows ?? 0) + Number(ctxStatsRow?.totalAutoRows ?? 0) - activeSlots.length),
             deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
           },
           willTreeOverview: willRoot

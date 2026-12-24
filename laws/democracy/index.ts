@@ -6,12 +6,14 @@ import {
   TextInputBuilder,
   TextInputStyle,
   type ChatInputCommandInteraction,
+  type Client,
   type ModalSubmitInteraction,
 } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
+import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { CandidateComparisonInput, DemocracyLawApi } from './api.js';
 import {
@@ -58,12 +60,54 @@ const contextCommandBuilder = new SlashCommandBuilder()
  */
 export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
   let ctxRef: LawExecutionContext | null = null;
+  const memberCacheByGuild = new Map<string, { readonly ids: Set<string>; readonly fetchedAtMs: number }>();
+  const MEMBER_CACHE_TTL_MS = 5 * 60 * 1000;
 
   const getStorage = (): PolityStorage => {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
     if (!s) throw new Error('PolityStorage not bound to democracy');
     return s;
   };
+
+  const getArchive = (): ArchiveLawApi | null => ctxRef?.services.get<ArchiveLawApi>('society/archive') ?? null;
+
+  const getCachedMemberIds = (guildId: string): ReadonlySet<string> | null => {
+    const entry = memberCacheByGuild.get(guildId);
+    return entry && entry.ids.size > 0 ? entry.ids : null;
+  };
+
+  const refreshMemberIds = async (guildId: string): Promise<ReadonlySet<string> | null> => {
+    const now = ctxRef?.now() ?? Date.now();
+    const cached = memberCacheByGuild.get(guildId);
+    if (cached && now - cached.fetchedAtMs < MEMBER_CACHE_TTL_MS && cached.ids.size > 0) {
+      return cached.ids;
+    }
+    const client = (ctxRef?.host.discord as { client?: Client } | null)?.client;
+    if (!client?.isReady()) return getCachedMemberIds(guildId);
+    try {
+      const guild = await client.guilds.fetch(guildId).catch(() => null);
+      if (!guild) return getCachedMemberIds(guildId);
+      const members = await guild.members.fetch().catch(() => guild.members.cache);
+      const ids = new Set<string>();
+      for (const m of members.values()) {
+        if (!m.user.bot) ids.add(m.id);
+      }
+      if (ids.size > 0) {
+        memberCacheByGuild.set(guildId, { ids, fetchedAtMs: now });
+        return ids;
+      }
+    } catch {
+      // Non-fatal; fall back to cached roster if any.
+    }
+    return getCachedMemberIds(guildId);
+  };
+
+  const getActiveSlots = (guildId: string, limit = 2000, memberIds?: ReadonlySet<string> | null) =>
+    listActiveContexts(getStorage(), guildId, limit, {
+      nowMs: ctxRef?.now() ?? Date.now(),
+      archive: getArchive(),
+      currentMemberIds: memberIds !== undefined ? memberIds : getCachedMemberIds(guildId),
+    });
 
   const getEmbedFn = (): EmbedTextsFn => {
     const bridge = ctxRef?.host.embedTexts;
@@ -82,7 +126,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     },
     deleteHumanContext: (guildId, userId) => deleteHumanContext(ctxRef, getStorage(), guildId, userId),
     updateAutoDraftHelper: (guildId, userId, draft) => updateAutoDraftHelper(ctxRef, getStorage(), guildId, userId, draft),
-    listActiveContexts: (guildId, limit = 2000) => listActiveContexts(getStorage(), guildId, limit),
+    listActiveContexts: (guildId, limit = 2000) => getActiveSlots(guildId, limit),
     setHumanProposalOverride: (guildId, proposalId, userId, score, reason = '') => {
       setHumanProposalOverride(ctxRef, getStorage(), guildId, proposalId, userId, score, reason);
       recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId);
@@ -93,17 +137,19 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
     async runAutoDraftBatch(guildId, maxUsers = 120) {
       if (!ctxRef) return 0;
-      const updated = await runOptionalAutoDraftBatch(ctxRef, getStorage(), guildId, maxUsers);
+      const memberIds = await refreshMemberIds(guildId);
+      const updated = await runOptionalAutoDraftBatch(ctxRef, getStorage(), guildId, maxUsers, memberIds);
       if (updated > 0) await api.syncWillTopicIndex(guildId).catch(() => {});
       return updated;
     },
 
     async syncWillTopicIndex(guildId) {
       const storage = getStorage();
+      const memberIds = await refreshMemberIds(guildId);
       return await syncLayer2TopicIndex({
         storage,
         guildId,
-        activeSlots: listActiveContexts(storage, guildId, 2000),
+        activeSlots: getActiveSlots(guildId, 2000, memberIds),
         embedTexts: getEmbedFn(),
         nowMs: ctxRef?.now() ?? Date.now(),
       });
@@ -111,10 +157,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
     async browseWillTree(guildId, nodeId) {
       const storage = getStorage();
+      const memberIds = await refreshMemberIds(guildId);
       return await browseLayer2WillTree({
         storage,
         guildId,
-        activeSlots: listActiveContexts(storage, guildId, 2000),
+        activeSlots: getActiveSlots(guildId, 2000, memberIds),
         embedTexts: getEmbedFn(),
         nowMs: ctxRef?.now() ?? Date.now(),
         nodeId,
@@ -123,10 +170,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
     async searchWill(guildId, query, limit = 30) {
       const storage = getStorage();
+      const memberIds = await refreshMemberIds(guildId);
       return await searchLayer2Will({
         storage,
         guildId,
-        activeSlots: listActiveContexts(storage, guildId, 2000),
+        activeSlots: getActiveSlots(guildId, 2000, memberIds),
         query,
         embedTexts: getEmbedFn(),
         nowMs: ctxRef?.now() ?? Date.now(),
@@ -140,7 +188,14 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     },
 
     async evaluateProposal(guildId, proposal) {
-      return await runFinalProposalBallot({ ctx: ctxRef, storage: getStorage(), guildId, proposal });
+      const memberIds = await refreshMemberIds(guildId);
+      return await runFinalProposalBallot({
+        ctx: ctxRef,
+        storage: getStorage(),
+        guildId,
+        proposal,
+        currentMemberIds: memberIds,
+      });
     },
 
     async compareCandidates(guildId, candidates: readonly CandidateComparisonInput[]) {
@@ -166,8 +221,8 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
       domain: 'democracy',
       title: 'コンテキスト民主主義（3層民意・最終開票）',
       version: '4.0.0',
-      summary: '1人1枠の生C(u)正本（Layer 1）・話題インデックス（Layer 2）・最終賛否開票オラクル（Layer 3）を提供。',
-      capabilities: ['db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
+      summary: 'アクティブ市民限定の1人1枠C(u)（Layer 1）・話題インデックス（Layer 2）・最終賛否開票（Layer 3）を提供。',
+      capabilities: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
       dependsOn: ['society/archive'],
       schedules: [],
       eventTimeoutMs: 15_000,

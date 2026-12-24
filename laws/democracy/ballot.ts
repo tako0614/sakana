@@ -7,6 +7,7 @@ import {
   wrapUntrustedData,
 } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type {
   CitizenContextSlot,
@@ -23,6 +24,7 @@ import {
   expectedScoreFromJevChoice,
   rankEvaluatedCandidates,
   recalculateProposalBallotFromOverrides,
+  scaleScoreForSlotSource,
 } from './ballot-math.js';
 import { listActiveContexts } from './store.js';
 
@@ -31,6 +33,7 @@ export {
   expectedScoreFromJevChoice,
   rankEvaluatedCandidates,
   recalculateProposalBallotFromOverrides,
+  scaleScoreForSlotSource,
 };
 
 /**
@@ -162,15 +165,20 @@ export async function runFinalProposalBallot(options: {
   readonly storage: PolityStorage;
   readonly guildId: string;
   readonly proposal: { readonly proposalId: string; readonly title: string; readonly summary: string; readonly diffText: string };
+  readonly currentMemberIds?: ReadonlySet<string> | null;
 }): Promise<DeterministicSocialScore> {
   const { ctx, storage, guildId, proposal } = options;
   const now = ctx?.now() ?? Date.now();
   const proposalKey = sha256Short(`${proposal.proposalId}|${proposal.title}|${proposal.diffText}`);
-  const active = listActiveContexts(storage, guildId, 2000);
+  const archive = ctx?.services.get<ArchiveLawApi>('society/archive') ?? null;
+  const memberIds = options.currentMemberIds && options.currentMemberIds.size > 0 ? options.currentMemberIds : null;
+  const active = listActiveContexts(storage, guildId, 2000, { nowMs: now, archive, currentMemberIds: memberIds });
   const overrideRows = storage.polityDb
     .prepare(`SELECT user_id, score, reason FROM citizen_overrides WHERE guild_id = ? AND proposal_id = ?`)
     .all(guildId, proposal.proposalId) as Array<{ user_id: string; score: number; reason: string }>;
-  const overrides = new Map(overrideRows.map((r) => [r.user_id, r]));
+  const overrides = new Map(
+    overrideRows.filter((r) => !memberIds || memberIds.has(r.user_id)).map((r) => [r.user_id, r]),
+  );
 
   const allUserIds = [...new Set<string>([...active.map((c) => c.userId), ...overrides.keys()])].sort();
   const totalActiveCitizens = allUserIds.length;
@@ -192,14 +200,16 @@ export async function runFinalProposalBallot(options: {
     const slot = contextByUser.get(userId);
     if (!slot || !slot.effectiveText) continue;
 
-    const contextHash = sha256Short(slot.effectiveText);
+    // Include `slot.source` in the cache key so switching `auto_draft` -> `human`
+    // immediately upgrades the vote from `[-1, +1]` inference weight to full `[-2, +2]`.
+    const contextHash = sha256Short(`${slot.source}|${slot.effectiveText}`);
     const cached = storage.polityDb
       .prepare(`SELECT score, reason FROM citizen_eval_cache WHERE guild_id = ? AND proposal_key = ? AND user_id = ? AND context_hash = ?`)
       .get(guildId, proposalKey, userId, contextHash) as { score?: number; reason?: string } | undefined;
     if (cached && typeof cached.score === 'number') {
       entriesByUser.set(userId, {
         userId,
-        score: clampContinuousScore(cached.score),
+        score: scaleScoreForSlotSource(cached.score, 'human'),
         reason: String(cached.reason ?? 'キャッシュ評価'),
         overriddenByHuman: false,
       });
@@ -360,13 +370,14 @@ export async function runFinalProposalBallot(options: {
       const map = await evaluateBatchDirect(batchObj.items);
       for (const item of batchObj.items) {
         const evalRes = map.get(item.slot.userId) ?? { score: 0, reason: '未言及（未知・中立）' };
+        const weightedScore = scaleScoreForSlotSource(evalRes.score, item.slot.source);
         if (probeTarget && item.slot.userId === probeTarget.slot.userId) {
           probeScores.push(evalRes.score);
           if (batchObj.probeUserId === item.slot.userId) continue;
         }
         entriesByUser.set(item.slot.userId, {
           userId: item.slot.userId,
-          score: clampContinuousScore(evalRes.score),
+          score: weightedScore,
           reason: evalRes.reason,
           overriddenByHuman: false,
         });
@@ -375,7 +386,7 @@ export async function runFinalProposalBallot(options: {
             `INSERT OR REPLACE INTO citizen_eval_cache (guild_id, proposal_key, user_id, context_hash, score, reason, evaluated_at_ms)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(guildId, proposalKey, item.slot.userId, item.contextHash, evalRes.score, evalRes.reason, now);
+          .run(guildId, proposalKey, item.slot.userId, item.contextHash, weightedScore, evalRes.reason, now);
       }
     } catch (error) {
       // Fail-closed: NEVER allow a proposal to pass when any citizen ballot batch failed!
@@ -410,7 +421,7 @@ export async function runFinalProposalBallot(options: {
       if (r1 && Math.abs(r1.score - (r2?.score ?? 0)) < 1.5) {
         entriesByUser.set(probeTarget.slot.userId, {
           userId: probeTarget.slot.userId,
-          score: clampContinuousScore(r1.score),
+          score: scaleScoreForSlotSource(r1.score, probeTarget.slot.source),
           reason: `${r1.reason}（再検証済）`.slice(0, 180),
           overriddenByHuman: false,
         });

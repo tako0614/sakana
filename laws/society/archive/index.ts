@@ -13,6 +13,7 @@ import {
 } from './lib/indexer.js';
 import { setVisibilityClient } from './lib/visibility.js';
 import type {
+  ActivePublicAuthorSummary,
   ArchiveAtlas,
   ArchivedPublicMessage,
   ArchiveLawApi,
@@ -350,9 +351,82 @@ function queryHistoricalStrata(
 }
 
 /**
- * Samples active non-bot human authors across public channels so Context Democracy
- * can auto-generate & refresh living citizen C(u) slots for the whole active community
- * (not just the last few hundred messages) without leaking private channels.
+ * Lists currently active non-bot human authors strictly within `[sinceMs, now]`
+ * in public channels (never widening to dormant historical accounts).
+ */
+function queryActivePublicAuthors(
+  storage: PolityStorage | null,
+  guildId: string,
+  options: { readonly sinceMs: number; readonly minMessages?: number; readonly maxAuthors?: number },
+): ActivePublicAuthorSummary[] {
+  const db = openMessagesDb(storage);
+  if (!db) return [];
+  try {
+    const schema = inspectSchema(db);
+    const minMessages = Math.max(1, Math.min(50, options.minMessages ?? 3));
+    const maxAuthors = Math.max(1, Math.min(1000, options.maxAuthors ?? 500));
+    const sinceMs = Math.max(0, options.sinceMs);
+    const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
+    const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
+    const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+    const timeClause = sinceMs > 0 ? 'AND m.created_at >= ?' : '';
+    const params: unknown[] = sinceMs > 0 ? [guildId, sinceMs, minMessages, maxAuthors] : [guildId, minMessages, maxAuthors];
+
+    const rows = db
+      .prepare(
+        `SELECT m.author_id, COUNT(*) AS cnt, MAX(m.created_at) AS latest
+         FROM messages m
+         ${joinClause}
+         WHERE m.guild_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
+           AND LENGTH(TRIM(m.content)) >= 6 ${timeClause}
+         GROUP BY m.author_id
+         HAVING COUNT(*) >= ?
+         ORDER BY latest DESC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<{ author_id: string; cnt: number; latest: number }>;
+
+    return rows.map((r) => ({
+      authorId: String(r.author_id),
+      messageCount: Number(r.cnt ?? 0),
+      latestAtMs: Number(r.latest ?? 0),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function queryCountAuthorPublicMessagesSince(
+  storage: PolityStorage | null,
+  guildId: string,
+  authorId: string,
+  sinceMs: number,
+): number {
+  const db = openMessagesDb(storage);
+  if (!db || !authorId) return 0;
+  try {
+    const schema = inspectSchema(db);
+    const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
+    const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
+    const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM messages m
+         ${joinClause}
+         WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
+           AND LENGTH(TRIM(m.content)) >= 6 AND m.created_at > ?`,
+      )
+      .get(guildId, authorId, Math.max(0, sinceMs)) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Samples ONLY currently active non-bot human authors strictly within `sinceMs`
+ * (e.g. last 30 days) in public channels — NEVER pulls dormant old accounts.
  */
 function queryActiveAuthorMessageSamples(
   storage: PolityStorage | null,
@@ -373,38 +447,17 @@ function queryActiveAuthorMessageSamples(
     const maxAuthors = Math.max(1, Math.min(400, options.maxAuthors ?? 150));
     const samplesPerAuthor = Math.max(3, Math.min(50, options.samplesPerAuthor ?? 24));
     const excludeSet = new Set(options.excludeAuthorIds ?? []);
+    const sinceMs = Math.max(0, options.sinceMs ?? 0);
 
     const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
     const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
     const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
 
-    const runAuthorQuery = (sinceMs: number): Array<{ author_id: string; cnt: number; latest: number }> => {
-      const timeClause = sinceMs > 0 ? 'AND m.created_at >= ?' : '';
-      const params: unknown[] = sinceMs > 0 ? [guildId, sinceMs, minMessages, maxAuthors + excludeSet.size] : [guildId, minMessages, maxAuthors + excludeSet.size];
-      return db
-        .prepare(
-          `SELECT m.author_id, COUNT(*) AS cnt, MAX(m.created_at) AS latest
-           FROM messages m
-           ${joinClause}
-           WHERE m.guild_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
-             AND LENGTH(TRIM(m.content)) >= 6 ${timeClause}
-           GROUP BY m.author_id
-           HAVING COUNT(*) >= ?
-           ORDER BY latest DESC
-           LIMIT ?`,
-        )
-        .all(...params) as Array<{ author_id: string; cnt: number; latest: number }>;
-    };
-
-    const requestedSince = options.sinceMs ?? 0;
-    let authorRows = runAuthorQuery(requestedSince);
-    // If a newly imported or quiet guild has very few authors in the recent window, widen to all-time history
-    if (requestedSince > 0 && authorRows.length < 10) {
-      const allTimeRows = runAuthorQuery(0);
-      if (allTimeRows.length > authorRows.length) {
-        authorRows = allTimeRows;
-      }
-    }
+    const activeAuthors = queryActivePublicAuthors(storage, guildId, {
+      sinceMs,
+      minMessages,
+      maxAuthors: maxAuthors + excludeSet.size,
+    });
 
     const msgStmt = db.prepare(
       `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
@@ -417,15 +470,14 @@ function queryActiveAuthorMessageSamples(
     );
 
     const out: AuthorPublicMessageSample[] = [];
-    for (const row of authorRows) {
-      const authorId = String(row.author_id);
-      if (!authorId || excludeSet.has(authorId)) continue;
-      const rawMsgs = msgStmt.all(guildId, authorId, samplesPerAuthor) as Array<Record<string, unknown>>;
+    for (const row of activeAuthors) {
+      if (!row.authorId || excludeSet.has(row.authorId)) continue;
+      const rawMsgs = msgStmt.all(guildId, row.authorId, samplesPerAuthor) as Array<Record<string, unknown>>;
       if (rawMsgs.length === 0) continue;
       out.push({
-        authorId,
-        totalMessages: Number(row.cnt ?? rawMsgs.length),
-        latestAtMs: Number(row.latest ?? 0),
+        authorId: row.authorId,
+        totalMessages: row.messageCount,
+        latestAtMs: row.latestAtMs,
         messages: mapRows(rawMsgs).reverse(),
       });
       if (out.length >= maxAuthors) break;
@@ -481,6 +533,9 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
     getChannelActivity: (guildId, sinceMs, limit = 20) => queryChannelActivity(storageRef, guildId, sinceMs, limit),
     getArchiveAtlas: (guildId, nowMs) => queryArchiveAtlas(storageRef, guildId, nowMs),
     sampleHistoricalStrata: (guildId, options) => queryHistoricalStrata(storageRef, guildId, options),
+    listActivePublicAuthors: (guildId, options) => queryActivePublicAuthors(storageRef, guildId, options),
+    countAuthorPublicMessagesSince: (guildId, authorId, sinceMs) =>
+      queryCountAuthorPublicMessagesSince(storageRef, guildId, authorId, sinceMs),
     sampleActiveAuthorMessages: (guildId, options) => queryActiveAuthorMessageSamples(storageRef, guildId, options),
     getAuthorPublicMessages: (guildId, authorId, limit) => querySingleAuthorPublicMessages(storageRef, guildId, authorId, limit),
   };

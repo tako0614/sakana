@@ -41,6 +41,12 @@ export interface AuthorPublicMessageSample {
   readonly messages: readonly ArchivedPublicMessage[];
 }
 
+export interface ActivePublicAuthorSummary {
+  readonly authorId: string;
+  readonly messageCount: number;
+  readonly latestAtMs: number;
+}
+
 export interface ArchiveLawApi {
   getArchiveDbPath(): string;
   getRecentPublicMessages(
@@ -60,6 +66,11 @@ export interface ArchiveLawApi {
     guildId: string,
     options?: { readonly epochCount?: number; readonly samplesPerEpoch?: number; readonly epochIndex?: number },
   ): HistoricalStratumSample[];
+  listActivePublicAuthors?(
+    guildId: string,
+    options: { readonly sinceMs: number; readonly minMessages?: number; readonly maxAuthors?: number },
+  ): ActivePublicAuthorSummary[];
+  countAuthorPublicMessagesSince?(guildId: string, authorId: string, sinceMs: number): number;
   sampleActiveAuthorMessages?(
     guildId: string,
     options?: {

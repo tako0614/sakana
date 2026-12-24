@@ -19,6 +19,24 @@ export function clampContinuousScore(value: number): number {
   return Math.round(Math.max(-2, Math.min(2, value)) * 10_000) / 10_000;
 }
 
+/**
+ * 2-tier citizen ballot weighting:
+ * - Human-authored C(u) (`human`) and direct human overrides carry full `[-2, +2]` resolution.
+ * - Auto-generated active-user C(u) (`auto_draft`) carry bounded `[-1, +1]` inference weight
+ *   (scaled by 0.5) so AI inference reflects active community direction without steamrolling
+ *   explicit human convictions.
+ */
+export function scaleScoreForSlotSource(
+  rawScore: number,
+  source: 'human' | 'auto_draft' | 'unknown',
+): number {
+  const clamped = clampContinuousScore(rawScore);
+  if (source === 'auto_draft') {
+    return Math.round(Math.max(-1, Math.min(1, clamped * 0.5)) * 10_000) / 10_000;
+  }
+  return clamped;
+}
+
 export function expectedScoreFromJevChoice(answer: DecisionAnswer | undefined): { score: number; reason: string } {
   const scoreMap: Record<string, number> = { s_m2: -2, s_m1: -1, s_0: 0, s_p1: 1, s_p2: 2 };
   if (!answer || answer.type !== 'choice') return { score: 0, reason: '未言及（中立）' };
