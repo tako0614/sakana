@@ -1,6 +1,6 @@
 import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
-import { scorePill, type CitizenEvalRow } from './shared.ts';
+import { approvalPill, type CitizenEvalRow } from './shared.ts';
 
 /**
  * Tab 3 View (`worker/src/polity/views/context.ts`):
@@ -35,8 +35,8 @@ export function renderContextView(input: {
           <div class="empty-title">メンバー全員に、同じ ${formattedLimit} 文字の枠があります</div>
           <ul class="preview-points">
             <li><strong>今のアクティブメンバー限定</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、休眠・脱退アカウントは自動で棄権になります。</li>
-            <li><strong>公開発言から自動更新（推定票 ±1）</strong>普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
-            <li><strong>手動保存・直接投票はフル票（±2）</strong>自分で書いた枠や改正案への直接投票は最優先（±2）で反映され、空にすれば即・棄権＆自動更新オフにできます。</li>
+            <li><strong>公開発言から自動更新（重み 0.5）</strong>普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
+            <li><strong>手動保存は最優先（重み 1.0）・賛成率 0%〜100% 採決</strong>自分で書いた枠はフル重みで反映され、各改正案は関係ある市民の賛成率が 50% を超えた場合のみ可決されます（無関係は棄権）。空にすれば即・棄権＆自動更新オフにできます。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
@@ -66,7 +66,7 @@ export function renderContextView(input: {
             ${input.myEvals
               .map(
                 (e) => `<a class="list-row" href="${base}/changes/${esc(e.proposal_id)}">
-                  <div class="prop-top"><span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>${scorePill(e.score)}</div>
+                  <div class="prop-top"><span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>${approvalPill(e.score)}</div>
                   <div class="prop-summary">${esc(e.reason)}</div>
                 </a>`,
               )
@@ -79,7 +79,7 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>自分の枠</h1>
-        <p class="page-lead">アクティブメンバーの枠が今後の法改正の方向性と採決に直接使われます。自動更新枠は推定票（±1）、手動保存・直接投票はフル票（±2）として扱われ、いつでも切り替えられます。</p>
+        <p class="page-lead">アクティブメンバーの枠から各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新枠は重み 0.5、手動保存枠は重み 1.0 として扱われ、いつでも切り替えられます。</p>
       </div>
 
       ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}

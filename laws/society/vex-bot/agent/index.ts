@@ -43,7 +43,6 @@ import {
 } from './format.js';
 import { hasUnifiedSocietyAiBridge, runAgent } from './llm.js';
 import { buildSystemPrompt, buildUserContent } from './prompt.js';
-import { ragExecutionId } from './rag.js';
 import {
   finalizeCall,
   getTunable,
@@ -602,8 +601,7 @@ export async function handleAgentRequest(
       // the event is handled again.
       // The runtime fingerprints the prompt and tool schema. An unfinished
       // pre-history chat has a different fingerprint and must not be replayed.
-      runId: ragExecutionId(chatRunId({ guildId: guild.id, channelId: message.channelId,
-        memberId: member.id, messageId: message.id }), toolset.ragState)
+      runId: chatRunId({ guildId: guild.id, channelId: message.channelId, memberId: member.id, messageId: message.id })
         + (toolset.governanceAvailable ? ':governance-history-v1' : ''),
       system,
       userContent,

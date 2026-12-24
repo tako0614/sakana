@@ -407,7 +407,7 @@ export class PolityWatchdog {
       `Commit: ${current.activeCommit.slice(0, 7)} -> ${effectiveCommit.slice(0, 7)}`,
       `Observer Tally: approve=${verdict.tally.approve}, reject=${verdict.tally.reject}`,
       ...(evidence.socialBallot
-        ? [`Citizen Ballot: netScore=${evidence.socialBallot.netScore} (+${evidence.socialBallot.supportCount}/-${evidence.socialBallot.opposeCount}/=${evidence.socialBallot.neutralCount})`]
+        ? [`Citizen Ballot: approval=${evidence.socialBallot.approvalRatePct}% (support=${evidence.socialBallot.supportCount}, oppose=${evidence.socialBallot.opposeCount}, abstain=${evidence.socialBallot.abstainCount})`]
         : []),
       ...(evidence.summary ? ['', evidence.summary.slice(0, 600)] : []),
       ...(verdict.changedFiles.length > 0 ? ['', `Files: ${verdict.changedFiles.slice(0, 20).join(', ')}`] : []),

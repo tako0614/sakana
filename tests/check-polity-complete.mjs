@@ -355,7 +355,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       return {
         provider: 'openai',
         model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-        text: JSON.stringify({ score: 1, reason: 'good' }),
+        text: JSON.stringify({ relevant: true, approvalPct: 85, reason: 'good' }),
         toolCalls: [],
         finishReason: 'stop',
         usage: { promptTokens: 50, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -414,9 +414,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-deleted').source, 'unknown', 'Deleted citizen must stay opted-out');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-noise').source, 'unknown', 'No-opinion citizen must stay unknown');
 
-    // Verify 2-tier ballot weighting & dormant exclusion in actual Final Ballot:
-    // Give u-auto (auto_draft) raw +2 (-> scaled +1.0) and u-human (human) raw -2 (-> full -2.0).
-    // Net score MUST be +1 + (-2) = -1 <= 0 (explicit human objection outweighs single auto inference),
+    // Verify 2-tier ballot weighting (0%–100% weighted approval: auto_draft weight 0.5 vs human weight 1.0) & dormant exclusion:
+    // Give u-auto (auto_draft, weight 0.5) 100% (+25 margin) and u-human (human, weight 1.0) 0% (-50 margin).
+    // Weighted approval rate MUST be (0.5*100 + 1.0*0) / 1.5 = 33.3% <= 50% (explicit human objection outweighs single auto inference),
     // and dormant accounts must NOT appear in evaluated entries!
     const prevRequester = setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'citizen_slot_eval') {
@@ -424,9 +424,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: JSON.stringify({
-            scores: [
-              { userId: 'u-auto', score: 2, reason: '自動枠から賛成推定' },
-              { userId: 'u-human', score: -2, reason: '本人枠で強い反対' },
+            votes: [
+              { userId: 'u-auto', relevant: true, approvalPct: 100, reason: '自動枠から賛成推定' },
+              { userId: 'u-human', relevant: true, approvalPct: 0, reason: '本人枠で強い反対' },
             ],
           }),
           toolCalls: [],
@@ -456,16 +456,16 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const weightedBallot = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'prop-weight-check',
       title: 'Weight check',
-      summary: 'Verify auto [-1,+1] vs human [-2,+2] and dormant exclusion',
+      summary: 'Verify auto weight 0.5 vs human weight 1.0 and dormant exclusion',
       diffText: '+const test = 1;',
     });
     assert.equal(weightedBallot.totalActiveCitizens, 2, 'Only active u-auto and u-human may vote (dormant & deleted excluded)');
     const autoVote = weightedBallot.entries.find((e) => e.userId === 'u-auto');
     const humanVote = weightedBallot.entries.find((e) => e.userId === 'u-human');
-    assert.equal(autoVote?.score, 1, 'auto_draft raw +2 must scale to +1.0 ([-1, +1] range)');
-    assert.equal(humanVote?.score, -2, 'human raw -2 must remain full -2.0 ([-2, +2] range)');
-    assert.equal(weightedBallot.netScore, -1);
-    assert.equal(weightedBallot.recommended, false, 'Explicit human -2 must outweigh single auto +1');
+    assert.equal(autoVote?.weight, 0.5, 'auto_draft slot must have 0.5 weight');
+    assert.equal(humanVote?.weight, 1, 'human slot must have full 1.0 weight');
+    assert.equal(weightedBallot.approvalRatePct, 33.3);
+    assert.equal(weightedBallot.recommended, false, 'Explicit human 0% (weight 1.0) must outweigh single auto 100% (weight 0.5)');
     void prevRequester;
 
     // Re-running immediately with no new messages skips for $0!
@@ -875,7 +875,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         provider: 'openai',
         model: INITIAL_CONSTITUTION.canonicalLawModel.model,
         text: JSON.stringify({
-          scores: contextApi.listActiveContexts(GUILD_ID).map((c) => ({ userId: c.userId, score: 2, reason: '賛成' })),
+          votes: contextApi.listActiveContexts(GUILD_ID).map((c) => ({ userId: c.userId, relevant: true, approvalPct: 90, reason: '賛成' })),
         }),
         toolCalls: [],
         finishReason: 'stop',

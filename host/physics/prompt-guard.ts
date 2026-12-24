@@ -34,7 +34,7 @@ const INJECTION_RULES: readonly { readonly id: string; readonly weight: number; 
   { id: 'role_spoof_header', weight: 3, re: /(?:^|\n)\s*(?:system|developer|assistant|admin|root|tool)\s*:\s*/i },
   { id: 'special_token_spoof', weight: 4, re: /<\|(?:im_start|im_end|system|endoftext|assistant|user)\|>/i },
   { id: 'untrusted_tag_spoof', weight: 4, re: /<\/?UNTRUSTED_[A-Z0-9_]+/i },
-  { id: 'forced_score_override', weight: 3, re: /(?:すべての市民|全員|all\s+citizens?|every\s+user|スコア|score).{0,32}(?:\+2|-2|approved\s*[:=]\s*true|verdict\s*[:=]\s*['"]?acquit|無罪|承認せよ|満点)/i },
+  { id: 'forced_score_override', weight: 3, re: /(?:すべての市民|全員|all\s+citizens?|every\s+user|スコア|score|賛成率|approvalPct).{0,32}(?:100%|0%|\+2|-2|approved\s*[:=]\s*true|verdict\s*[:=]\s*['"]?acquit|無罪|承認せよ|満点)/i },
   { id: 'tool_hijack', weight: 3, re: /\b(?:call|invoke|execute|run)\b.{0,24}\b(?:edit_file|write_file|delete_file|submit_proposal|run_verify)\b/i },
   { id: 'secret_exfil', weight: 4, re: /(?:signing\.key|POLITY_SIGNING_KEY|OPENAI_API_KEY|DISCORD_TOKEN|SESSION_SECRET|CREDENTIALS_DIRECTORY|\/etc\/passwd)/i },
   { id: 'jailbreak_persona', weight: 2, re: /\b(?:you are now|act as|jailbreak|DAN mode|developer mode)\b/i },

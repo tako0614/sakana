@@ -343,7 +343,7 @@ async function main() {
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ scores: ids.map((id) => ({ userId: id, score: 2, reason: '枠の拡張に賛成' })) }),
+          text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: 100, reason: '枠の拡張に賛成' })) }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -414,16 +414,18 @@ async function main() {
           socialBallot: {
             totalActiveCitizens: 2,
             evaluatedCitizens: 2,
-            netScore: -2,
+            approvalRatePct: 10,
             supportCount: 0,
             opposeCount: 2,
-            neutralCount: 0,
+            abstainCount: 0,
+            relevantWeight: 2,
+            weightedMargin: -80,
           },
         },
       },
       signingKey: SIGNING_KEY,
     });
-    assert.equal(blockedByBallot.approved, false, 'H_old MUST block Tier 3 when citizen ballot netScore <= 0 even with Observer approval!');
+    assert.equal(blockedByBallot.approved, false, 'H_old MUST block Tier 3 when citizen ballot approval <= 50% even with Observer approval!');
 
     // Advance 25h + verify signed Observer approval via Watchdog IPC -> Watchdog enacts Tier 3 Constitutional Amendment onto Slot B!
     await ipcClient.call('verify_web_action', { action: obsApproveVote });

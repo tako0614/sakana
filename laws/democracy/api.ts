@@ -11,22 +11,28 @@ export interface CitizenContextSlot {
 
 export interface CitizenEvaluationEntry {
   readonly userId: string;
-  /** Equal-weight bounded vote v(u, Δ) ∈ [-2, +2] relative to Status Quo (0). */
-  readonly score: number;
+  /** Whether the proposal touches anything in this citizen's C(u); false = abstention. */
+  readonly relevant: boolean;
+  /** Approval percentage in [0, 100] (50 = neutral, >50 = support, <50 = oppose), or null when irrelevant/abstain. */
+  readonly approvalPct: number | null;
+  /** Ballot weight: 1.0 for human-authored C(u), 0.5 for auto-generated active-user C(u). */
+  readonly weight: number;
   readonly reason: string;
-  readonly overriddenByHuman: boolean;
 }
 
 export interface DeterministicSocialScore {
   readonly totalActiveCitizens: number;
   readonly evaluatedCitizens: number;
-  /** Generalized majority sum: Score(Δ) = Σ v(u, Δ). Passes iff > 0 when active citizens > 0. */
-  readonly netScore: number;
-  readonly meanScore: number;
+  /** Weighted approval rate across relevant active citizens (0..100%). Passes iff > 50% when active citizens > 0. */
+  readonly approvalRatePct: number;
+  readonly relevantCount: number;
   readonly supportCount: number;
   readonly opposeCount: number;
-  readonly neutralCount: number;
-  readonly severeHarmCount: number;
+  readonly abstainCount: number;
+  readonly strongOpposeCount: number;
+  readonly relevantWeight: number;
+  /** Σ weight(u) * (approvalPct(u) - 50) over relevant citizens. Strictly > 0 iff approvalRatePct > 50%. */
+  readonly weightedMargin: number;
   readonly recommended: boolean;
   readonly earlyStopped?: boolean;
   readonly consistencyChecksPassed?: boolean;
@@ -102,20 +108,17 @@ export interface DemocracyLawApi {
   updateAutoDraftHelper(guildId: string, userId: string, draft: string): void;
   runAutoDraftBatch(guildId: string, maxUsers?: number): Promise<number>;
   listActiveContexts(guildId: string, limit?: number): CitizenContextSlot[];
-  setHumanProposalOverride(guildId: string, proposalId: string, userId: string, score: -2 | -1 | 0 | 1 | 2, reason?: string): void;
 
   // Layer 2: Topic Index (pure topic locality, zero stance judgment)
   syncWillTopicIndex(guildId: string): Promise<{ indexedCitizens: number; embeddedChunks: number }>;
   browseWillTree(guildId: string, nodeId?: string): Promise<WillTreeBrowseResult>;
   searchWill(guildId: string, query: string, limit?: number): Promise<WillSearchHit[]>;
 
-  // Layer 3: Agentic Slicer (>20 hits only) & Final Approval Ballot Oracle
+  // Layer 3: Agentic Slicer (>20 hits only) & Final Approval Ballot Oracle (0%–100%, >50% passes)
   sliceWill(guildId: string, query: string, categories: readonly string[], options?: { readonly maxHits?: number }): Promise<WillSliceResult>;
   evaluateProposal(
     guildId: string,
     proposal: { readonly proposalId: string; readonly title: string; readonly summary: string; readonly diffText: string },
   ): Promise<DeterministicSocialScore>;
-  /** Zero-cost live recalculation of a proposal's persisted ballot when a citizen overrides their score. */
-  recalculateProposalFromOverrides(guildId: string, proposalId: string): DeterministicSocialScore | null;
   compareCandidates(guildId: string, candidates: readonly CandidateComparisonInput[]): Promise<CandidateComparisonResult>;
 }

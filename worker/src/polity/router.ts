@@ -412,7 +412,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
       session
         ? env.LAWS.prepare(
-            `SELECT proposal_id, score, reason, overridden_by_human, updated_at_ms
+            `SELECT proposal_id, score, reason, updated_at_ms
              FROM polity_proposal_citizen_evals WHERE guild_id = ?1 AND proposal_id = ?2 AND user_id = ?3`,
           )
             .bind(guildId, proposalId, session.uid)
@@ -430,7 +430,6 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         isObserver,
         myEval,
         voted: url.searchParams.get('voted') === '1',
-        overridden: url.searchParams.get('overridden') === '1',
         returnTo: url.pathname,
       }),
     );
@@ -445,7 +444,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
             .bind(guildId, session.uid)
             .first<{ human_text: string; auto_draft: string; max_chars: number; updated_at_ms: number }>(),
           env.LAWS.prepare(`
-            SELECT e.proposal_id, e.score, e.reason, e.overridden_by_human, e.updated_at_ms, p.title AS proposal_title
+            SELECT e.proposal_id, e.score, e.reason, e.updated_at_ms, p.title AS proposal_title
             FROM polity_proposal_citizen_evals e
             LEFT JOIN polity_proposals p ON p.guild_id = e.guild_id AND p.proposal_id = e.proposal_id
             WHERE e.guild_id = ?1 AND e.user_id = ?2

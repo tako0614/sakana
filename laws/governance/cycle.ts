@@ -114,7 +114,7 @@ export async function finalizeVerifiedPatch(
           courtNotes =
             socialScore.consistencyChecksPassed === false
               ? `${courtNotes} ／ 開票ブレ検知により安全側否決`
-              : `${courtNotes} ／ 市民最終開票で否決 (Score=${socialScore.netScore} <= 0)`;
+              : `${courtNotes} ／ 市民最終開票で否決 (賛成率 ${socialScore.approvalRatePct}% <= 50%)`;
         } else {
           status = 'reviewed_approved';
         }
@@ -168,7 +168,15 @@ export async function finalizeVerifiedPatch(
     guildId: input.guildId,
     oldCommit: input.baseCommit,
     newCommit: sandbox.candidateCommit,
-    payload: { proposalId: input.proposalId, tier, status, changedFiles: sandbox.changedFiles, testPassed: sandbox.testPassed, courtApproved, netScore: socialScore?.netScore ?? null },
+    payload: {
+      proposalId: input.proposalId,
+      tier,
+      status,
+      changedFiles: sandbox.changedFiles,
+      testPassed: sandbox.testPassed,
+      courtApproved,
+      approvalRatePct: socialScore?.approvalRatePct ?? null,
+    },
   });
 
   // [3d] Advance through isolated H_old Constitutional Gate

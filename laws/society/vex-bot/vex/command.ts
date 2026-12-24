@@ -64,7 +64,7 @@ async function requireAdmin(interaction: ChatInputCommandInteraction): Promise<b
     : (await interaction.guild?.members.fetch(interaction.user.id).catch(() => null)) ?? null;
   if (canManageIndex(member)) return true;
   await interaction.reply({
-    content: 'vex の設定を変えられるのは「サーバー管理」権限を持つ人か、`ARCHIVE_ADMIN_USERS` に登録された人だけです。',
+    content: 'vex の設定を変えられるのは Observer ロール保持者・「サーバー管理」権限を持つ人・`ARCHIVE_ADMIN_USERS` 登録者だけです。',
     allowedMentions: { parse: [] },
     flags: MessageFlags.Ephemeral
   });

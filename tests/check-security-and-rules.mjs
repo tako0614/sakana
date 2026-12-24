@@ -219,7 +219,11 @@ async function runSecurityAndMinimalConsoleTests() {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: JSON.stringify({
-            scores: ids.map((id) => ({ userId: id, score: id === 'attacker-1' ? 0 : 1, reason: '独立評価' })),
+            votes: ids.map((id) =>
+              id === 'attacker-1'
+                ? { userId: id, relevant: false, approvalPct: null, reason: '独立評価（棄権）' }
+                : { userId: id, relevant: true, approvalPct: 80, reason: '独立評価' },
+            ),
           }),
           toolCalls: [],
           finishReason: 'stop',
@@ -421,7 +425,7 @@ async function runSecurityAndMinimalConsoleTests() {
       303,
     );
 
-    // Seed active proposal `prop-demo` before testing citizen override; nonexistent proposal must return 404!
+    // Seed active proposal `prop-demo` & verify removed direct-evaluation override route returns 405!
     await localBridge.pushJson('/api/polity/proposal', {
       guildId: GUILD_ID,
       proposalId: 'prop-demo',
@@ -437,40 +441,35 @@ async function runSecurityAndMinimalConsoleTests() {
       testSummary: 'ok',
       courtApproved: true,
       courtNotes: 'ok',
+      socialScore: { approvalRatePct: 76.5, supportCount: 3, opposeCount: 1, abstainCount: 0, relevantWeight: 4, weightedMargin: 106 },
       createdAtMs: Date.now(),
     });
-    const ovrMissingForm = new FormData();
-    ovrMissingForm.set('score', '1');
-    assert.equal(
-      (
-        await workerEntry.fetch(
-          new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-does-not-exist/override`, {
-            method: 'POST',
-            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-            body: ovrMissingForm,
-          }),
-          env,
-        )
-      ).status,
-      404,
-    );
-
-    const ovrForm = new FormData();
-    ovrForm.set('score', '2');
-    ovrForm.set('reason', '良い改善です');
+    const ovrRemovedForm = new FormData();
+    ovrRemovedForm.set('score', '100');
     assert.equal(
       (
         await workerEntry.fetch(
           new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-demo/override`, {
             method: 'POST',
             headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-            body: ovrForm,
+            body: ovrRemovedForm,
           }),
           env,
         )
       ).status,
-      303,
+      405,
+      'Removed per-proposal override route MUST return 405 Method Not Allowed',
     );
+    const propDetailHtml = await (
+      await workerEntry.fetch(
+        new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-demo`, {
+          headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        }),
+        env,
+      )
+    ).text();
+    assert.match(propDetailHtml, /76\.5%/, 'Proposal detail must display 0-100% approval rate');
+    assert.equal(propDetailHtml.includes('評価を上書き'), false, 'Direct evaluation override form must be removed');
 
     // Sync a live executive run & verify Observer Veto endpoint (non-observer gets 403, observer gets 303)
     await localBridge.pushJson('/api/polity/meta', {
@@ -511,7 +510,7 @@ async function runSecurityAndMinimalConsoleTests() {
       testSummary: 'ok',
       courtApproved: true,
       courtNotes: 'ok',
-      socialScore: { netScore: 3, supportCount: 2, opposeCount: 0 },
+      socialScore: { approvalRatePct: 85, supportCount: 2, opposeCount: 0, abstainCount: 0 },
       createdAtMs: Date.now() - 1000,
     });
     await localBridge.pushJson('/api/polity/proposal', {
@@ -529,7 +528,7 @@ async function runSecurityAndMinimalConsoleTests() {
       testSummary: 'ok',
       courtApproved: true,
       courtNotes: 'ok',
-      socialScore: { netScore: -2, supportCount: 0, opposeCount: 1 },
+      socialScore: { approvalRatePct: 20, supportCount: 0, opposeCount: 1, abstainCount: 0 },
       createdAtMs: Date.now(),
     });
 
@@ -579,7 +578,7 @@ async function runSecurityAndMinimalConsoleTests() {
         env,
       )
     ).json();
-    assert.equal(actionsJson.actions.length, 3);
+    assert.equal(actionsJson.actions.length, 2);
     console.log('[PASS] 5. Minimal 3-screen Worker Console (法 / 改正 / 自分の枠, 2B enforced, strict CSP, zero inline styles, CSRF & OAuth)');
 
     await runtime.shutdown();

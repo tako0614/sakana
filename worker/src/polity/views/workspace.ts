@@ -199,12 +199,15 @@ export function renderRecordsWorkspaceView(input: {
                   : run.status === 'running'
                     ? '<span class="pill pill-accent">実行中</span>'
                     : '<span class="pill pill-ok">完了</span>';
+              const renderActionLi = (a: (typeof actions)[number]) =>
+                `<li><code>${esc(a.tool)}</code> ${a.reverted ? '<span class="muted">[取消済]</span> ' : ''}${esc(a.detail ?? '')}</li>`;
               const actionsHtml =
                 actions.length > 0
-                  ? `<ul class="exec-actions">${actions
-                      .slice(0, 6)
-                      .map((a) => `<li><code>${esc(a.tool)}</code> ${a.reverted ? '<span class="muted">[取消済]</span> ' : ''}${esc(a.detail ?? '')}</li>`)
-                      .join('')}</ul>`
+                  ? `<ul class="exec-actions">${actions.slice(0, 6).map(renderActionLi).join('')}</ul>${
+                      actions.length > 6
+                        ? `<details class="mt-xs"><summary class="faint">ほか ${actions.length - 6} 件の措置を表示</summary><ul class="exec-actions mt-xs">${actions.slice(6).map(renderActionLi).join('')}</ul></details>`
+                        : ''
+                    }`
                   : '';
               const vetoFormHtml =
                 input.isObserver && hasReversible && !isReverted

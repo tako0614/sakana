@@ -1,4 +1,4 @@
-import type { Client } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -111,13 +111,18 @@ function buildGateEvidence(
   try {
     const parsed = JSON.parse(String(row.social_score_json || '{}')) as Record<string, unknown>;
     if (typeof parsed.totalActiveCitizens === 'number') {
+      const approvalRatePct = typeof parsed.approvalRatePct === 'number' ? parsed.approvalRatePct : 50;
+      const relevantWeight = typeof parsed.relevantWeight === 'number' ? parsed.relevantWeight : 0;
+      const weightedMargin = typeof parsed.weightedMargin === 'number' ? parsed.weightedMargin : 0;
       socialBallot = {
         totalActiveCitizens: parsed.totalActiveCitizens,
         evaluatedCitizens: typeof parsed.evaluatedCitizens === 'number' ? parsed.evaluatedCitizens : parsed.totalActiveCitizens,
-        netScore: typeof parsed.netScore === 'number' ? parsed.netScore : Number(parsed.meanScore ?? 0) * parsed.totalActiveCitizens,
+        approvalRatePct,
         supportCount: Number(parsed.supportCount ?? 0),
         opposeCount: Number(parsed.opposeCount ?? 0),
-        neutralCount: Number(parsed.neutralCount ?? 0),
+        abstainCount: Number(parsed.abstainCount ?? 0),
+        relevantWeight,
+        weightedMargin,
         earlyStopped: Boolean(parsed.earlyStopped),
         ...(typeof parsed.consistencyChecksPassed === 'boolean' ? { consistencyChecksPassed: parsed.consistencyChecksPassed } : {}),
       };
@@ -173,9 +178,19 @@ async function sendSimpleRuleNotice(
   const lines = [
     `**[${prefix}] ${String(row.title)}**`,
     summaryLine,
-    url ? `詳細・コード差分・投票: ${url}` : '',
+    url ? `詳細・コード差分・Observer 投票: ${url}` : '',
   ].filter(Boolean);
-  await ch.send({ content: lines.join('\n') }).catch(() => null);
+  const components = url
+    ? [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setStyle(ButtonStyle.Link)
+            .setLabel(kind === 'voting' ? '差分確認・Observer 投票へ' : '詳細・コード差分を見る')
+            .setURL(url),
+        ),
+      ]
+    : undefined;
+  await ch.send({ content: lines.join('\n'), ...(components ? { components } : {}) }).catch(() => null);
 }
 
 async function syncProposalStatus(

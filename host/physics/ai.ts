@@ -258,7 +258,7 @@ export class PhysicsAiClient {
       if (qSpec.type === 'choice') {
         const keys = Object.keys(qSpec.criteria);
         const neutralFallback =
-          ['s_0', 'neutral', 'other', '0'].find((k) => Object.hasOwn(qSpec.criteria, k)) ?? undefined;
+          ['irrelevant', 's_0', 'neutral', 'other', '0'].find((k) => Object.hasOwn(qSpec.criteria, k)) ?? undefined;
         const chosen = typeof val === 'string' ? val : isRecord(val) && typeof val.choice === 'string' ? val.choice : '';
         if (chosen && Object.hasOwn(qSpec.criteria, chosen)) {
           const probs: Record<string, number> = {};

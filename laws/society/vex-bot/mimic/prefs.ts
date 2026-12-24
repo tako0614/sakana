@@ -47,7 +47,7 @@ const countStmt = db.prepare<[string]>('SELECT engine, COUNT(*) n FROM agent_eng
 const OPENAI_ENGINES: Record<string, EngineInfo> = {
   luna: {
     label: 'gpt-6-luna',
-    summary: 'OpenAI 公式 gpt-6-luna を使う、検索・read・web・記憶・引用つきのエージェント'
+    summary: 'OpenAI 公式 gpt-6-luna を使う、過去ログ検索・read・web・引用つきのエージェント'
   },
   'evex-3.5': {
     label: 'evex-3.5',
@@ -60,10 +60,10 @@ const OPENAI_ENGINES: Record<string, EngineInfo> = {
 };
 
 const LEGACY_ENGINES: Record<string, EngineInfo> = {
-  // 道具を持ったエージェント (検索・read・web・記憶・引用)。モデルだけが違う
+  // 道具を持ったエージェント (過去ログ検索・read・web・引用)。モデルだけが違う
   glm: {
     label: AGENT_ENGINES.glm!,
-    summary: '検索・read・web・記憶・引用つきのエージェント (既定)。日本語と道具の使い方が安定していて、日付や固有名に強い'
+    summary: '過去ログ検索・read・web・引用つきのエージェント (既定)。日本語と道具の使い方が安定していて、日付や固有名に強い'
   },
   ling: {
     label: AGENT_ENGINES.ling!,

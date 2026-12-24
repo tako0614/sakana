@@ -45,16 +45,6 @@ export const OPEN_PROPOSAL_STATUSES: ReadonlySet<string> = new Set(OPEN_PROPOSAL
 export const CLOSED_PROPOSAL_STATUSES: ReadonlySet<string> = new Set(CLOSED_PROPOSAL_STATUSES_LIST);
 export const PRE_VOTE_REJECTED_STATUSES: ReadonlySet<string> = new Set(PRE_VOTE_REJECTED_STATUSES_LIST);
 
-/** Statuses where a citizen ballot override may still update live `social_score_json`. */
-export const MUTABLE_BALLOT_STATUSES: ReadonlySet<string> = new Set([
-  'proposed',
-  'pending_review',
-  'reviewed_approved',
-  'voting_window',
-  'enacted_post_veto',
-  'awaiting_watchdog',
-]);
-
 export function isProposalOpen(status: string): boolean {
   return OPEN_PROPOSAL_STATUSES.has(String(status || '').toLowerCase());
 }

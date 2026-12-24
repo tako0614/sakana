@@ -15,7 +15,8 @@ import type { CommunityLifeLawApi, CommunityLifePolicy, XpLeaderboardEntry } fro
 
 /**
  * Self-amendable Society Policy for daily community life.
- * Parliament may evolve wording, XP rates, welcome channel, or add daily perks via Tier 1 Law Patches.
+ * Genesis defaults contain ZERO private server or personal hardcodes; configure via env
+ * or evolve wording, XP rates, welcome channel, and perks via Tier 1 Law Patches.
  */
 export const COMMUNITY_LIFE_POLICY: CommunityLifePolicy = {
   textXpCooldownMs: 60_000,
@@ -23,14 +24,16 @@ export const COMMUNITY_LIFE_POLICY: CommunityLifePolicy = {
   textXpMax: 25,
   voiceXpMinPerMin: 15,
   voiceXpMaxPerMin: 25,
-  welcomeGuildId: process.env.WELCOME_GUILD_ID ?? '1255359848644608035',
-  welcomeChannelId: process.env.WELCOME_CHANNEL_ID ?? '1487488490697658408',
-  welcomeIntroChannelUrl:
-    process.env.WELCOME_INTRO_URL ?? 'https://discord.com/channels/1255359848644608035/1445478071221223515',
-  ossTargetUsername: process.env.OSS_TARGET_USERNAME ?? 'kurage.1',
-  ossTriggerText: process.env.OSS_TRIGGER_TEXT ?? 'oss',
-  ossResponseText: process.env.OSS_RESPONSE_TEXT ?? 'oss!',
+  welcomeGuildId: (process.env.WELCOME_GUILD_ID ?? '').trim(),
+  welcomeChannelId: (process.env.WELCOME_CHANNEL_ID ?? '').trim(),
+  welcomeIntroChannelUrl: (process.env.WELCOME_INTRO_URL ?? '').trim(),
+  welcomeMessage: (process.env.WELCOME_MESSAGE ?? '').trim(),
+  ossTargetUsername: (process.env.OSS_TARGET_USERNAME ?? '').trim(),
+  ossTriggerText: (process.env.OSS_TRIGGER_TEXT ?? 'oss').trim(),
+  ossResponseText: (process.env.OSS_RESPONSE_TEXT ?? 'oss!').trim(),
 };
+
+const MAX_VOICE_SESSION_MINUTES = 24 * 60;
 
 function ensureXpTables(storage: PolityStorage): void {
   const db = storage.getDatabaseDb();
@@ -50,7 +53,57 @@ function ensureXpTables(storage: PolityStorage): void {
       amount INTEGER,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS community_voice_sessions (
+      guild_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      joined_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS community_life_kv (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
   `);
+}
+
+function getPersistedKv(storage: PolityStorage, key: string): string | null {
+  const row = storage.getDatabaseDb().prepare(`SELECT value FROM community_life_kv WHERE key = ?`).get(key) as
+    | { value?: string }
+    | undefined;
+  return typeof row?.value === 'string' ? row.value : null;
+}
+
+function setPersistedKv(storage: PolityStorage, key: string, value: string, nowMs: number): void {
+  storage
+    .getDatabaseDb()
+    .prepare(
+      `INSERT INTO community_life_kv (key, value, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(key, value, nowMs);
+}
+
+function getPersistedVoiceSession(storage: PolityStorage, guildId: string, userId: string): number | null {
+  const row = storage
+    .getDatabaseDb()
+    .prepare(`SELECT joined_at_ms FROM community_voice_sessions WHERE guild_id = ? AND user_id = ?`)
+    .get(guildId, userId) as { joined_at_ms?: number } | undefined;
+  return typeof row?.joined_at_ms === 'number' && Number.isFinite(row.joined_at_ms) ? row.joined_at_ms : null;
+}
+
+function setPersistedVoiceSession(storage: PolityStorage, guildId: string, userId: string, joinedAtMs: number): void {
+  storage
+    .getDatabaseDb()
+    .prepare(
+      `INSERT INTO community_voice_sessions (guild_id, user_id, joined_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(guild_id, user_id) DO UPDATE SET joined_at_ms = excluded.joined_at_ms`,
+    )
+    .run(guildId, userId, joinedAtMs);
+}
+
+function deletePersistedVoiceSession(storage: PolityStorage, guildId: string, userId: string): void {
+  storage.getDatabaseDb().prepare(`DELETE FROM community_voice_sessions WHERE guild_id = ? AND user_id = ?`).run(guildId, userId);
 }
 
 function periodFilter(period: string): string {
@@ -151,9 +204,7 @@ const topCommandBuilder = new SlashCommandBuilder()
 
 export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
   const textCooldowns = new Map<string, number>();
-  const voiceSessions = new Map<string, number>();
   let storageRef: PolityStorage | null = null;
-  let lastLeaderboardDay = '';
 
   const api: CommunityLifeLawApi = {
     getPolicy: () => COMMUNITY_LIFE_POLICY,
@@ -168,8 +219,8 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
     manifest: {
       domain: 'society/community-life',
       title: '社会生活法（XP・歓迎・日常応答）',
-      version: '1.0.0',
-      summary: 'Text/Voice XP、/topランキング、日次通知、新規歓迎、oss!・きもち・よっきゅう応答を定義。',
+      version: '1.1.0',
+      summary: 'Text/Voice XP（再起動耐性付き）、/topランキング、日次通知、新規歓迎、日常応答を定義。',
       capabilities: ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
       schedules: [{ id: 'daily-leaderboard-check', intervalMs: 60_000, timeoutMs: 30_000 }],
       eventTimeoutMs: 45_000,
@@ -276,6 +327,8 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
             return;
           }
           if (
+            COMMUNITY_LIFE_POLICY.ossTargetUsername &&
+            COMMUNITY_LIFE_POLICY.ossTriggerText &&
             snap.authorUsername === COMMUNITY_LIFE_POLICY.ossTargetUsername &&
             snap.content.trim().toLowerCase() === COMMUNITY_LIFE_POLICY.ossTriggerText.toLowerCase() &&
             'send' in rawMsg.channel
@@ -294,14 +347,13 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
         const newCh = (event.newChannelId as string | null) ?? null;
         if (!guildId || !userId || isBot || !storage) return;
 
-        const key = `${guildId}-${userId}`;
-        if ((!oldCh && newCh) || (oldCh && newCh && oldCh !== newCh && !voiceSessions.has(key))) {
-          voiceSessions.set(key, ctx.now());
+        if ((!oldCh && newCh) || (oldCh && newCh && oldCh !== newCh && getPersistedVoiceSession(storage, guildId, userId) === null)) {
+          setPersistedVoiceSession(storage, guildId, userId, ctx.now());
         } else if (oldCh && !newCh) {
-          const joinedAt = voiceSessions.get(key);
-          voiceSessions.delete(key);
-          if (joinedAt) {
-            const mins = Math.floor((ctx.now() - joinedAt) / 60_000);
+          const joinedAt = getPersistedVoiceSession(storage, guildId, userId);
+          deletePersistedVoiceSession(storage, guildId, userId);
+          if (joinedAt !== null) {
+            const mins = Math.min(MAX_VOICE_SESSION_MINUTES, Math.floor((ctx.now() - joinedAt) / 60_000));
             if (mins > 0) {
               let xp = 0;
               for (let i = 0; i < mins; i++) {
@@ -316,12 +368,18 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
 
       if (event.type === 'guildMemberAdd') {
         const member = event.raw as GuildMember | undefined;
-        if (!member || Boolean(event.isBot) || member.user?.bot || member.guild?.id !== COMMUNITY_LIFE_POLICY.welcomeGuildId) return;
+        if (!member || Boolean(event.isBot) || member.user?.bot) return;
+        if (!COMMUNITY_LIFE_POLICY.welcomeChannelId) return;
+        if (COMMUNITY_LIFE_POLICY.welcomeGuildId && member.guild?.id !== COMMUNITY_LIFE_POLICY.welcomeGuildId) return;
         const ch = await member.guild.channels.fetch(COMMUNITY_LIFE_POLICY.welcomeChannelId).catch(() => null);
         if (ch && ch.isTextBased()) {
+          const customMsg = COMMUNITY_LIFE_POLICY.welcomeMessage
+            ? COMMUNITY_LIFE_POLICY.welcomeMessage.replace(/\{user\}/g, `<@${member.id}>`)
+            : `<@${member.id}> さん、ようこそ！`;
+          const lines = [customMsg, COMMUNITY_LIFE_POLICY.welcomeIntroChannelUrl].filter(Boolean);
           await ch
             .send({
-              content: `<@${member.id}> さん\nEvex Developersへようこそ！\nここで自己紹介してって言ってほしいかも\n${COMMUNITY_LIFE_POLICY.welcomeIntroChannelUrl}`,
+              content: lines.join('\n'),
               allowedMentions: { users: [member.id] },
             })
             .catch(() => {});
@@ -341,16 +399,18 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
       const storage = ctx.host.storage as PolityStorage | null;
       if (!channelId || !client?.isReady() || !storage) return;
 
-      // Fire once per JST day in the 00:00..00:14 JST window (explicit UTC+9, resilient to 1-min tick jitter).
-      const jst = new Date(ctx.now() + 9 * 60 * 60_000);
+      // Fire once per JST day in the 00:00..00:14 JST window, persisted in SQLite so slot switches never double-post.
+      const jst = new Date(nowMs + 9 * 60 * 60_000);
       if (jst.getUTCHours() !== 0 || jst.getUTCMinutes() >= 15) return;
       const dayKey = jst.toISOString().slice(0, 10);
-      if (dayKey === lastLeaderboardDay) return;
-      lastLeaderboardDay = dayKey;
 
       const ch = await client.channels.fetch(channelId).catch(() => null);
       if (!ch || !ch.isTextBased() || ch.isDMBased()) return;
       ensureXpTables(storage);
+      const kvKey = `last_leaderboard_day:${ch.guildId}`;
+      if (getPersistedKv(storage, kvKey) === dayKey) return;
+      setPersistedKv(storage, kvKey, dayKey, nowMs);
+
       const topText = queryTopXp(storage, ch.guildId, 'text', 'day', 5);
       const topVoice = queryTopXp(storage, ch.guildId, 'voice', 'day', 5);
       const fmt = (list: XpLeaderboardEntry[]) =>

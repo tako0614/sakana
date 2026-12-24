@@ -18,12 +18,13 @@ import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { CandidateComparisonInput, DemocracyLawApi } from './api.js';
 import {
   aggregateSocialScores,
+  approvalFromJevChoice,
+  clampApprovalPct,
   EVAL_BATCH_SIZE,
-  expectedScoreFromJevChoice,
   rankEvaluatedCandidates,
-  recalculateProposalBallotFromOverrides,
   runFinalProposalBallot,
   sliceWillHitsWithOracle,
+  weightForSlotSource,
 } from './ballot.js';
 import {
   deleteHumanContext,
@@ -32,7 +33,6 @@ import {
   listActiveContexts,
   runOptionalAutoDraftBatch,
   setHumanContext,
-  setHumanProposalOverride,
   updateAutoDraftHelper,
 } from './store.js';
 import {
@@ -44,7 +44,15 @@ import {
   type EmbedTextsFn,
 } from './topic-index.js';
 
-export { aggregateSocialScores, buildDeterministicTopicTree, EVAL_BATCH_SIZE, expectedScoreFromJevChoice, rankEvaluatedCandidates };
+export {
+  aggregateSocialScores,
+  approvalFromJevChoice,
+  buildDeterministicTopicTree,
+  clampApprovalPct,
+  EVAL_BATCH_SIZE,
+  rankEvaluatedCandidates,
+  weightForSlotSource,
+};
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
@@ -131,46 +139,6 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     deleteHumanContext: (guildId, userId) => deleteHumanContext(ctxRef, getStorage(), guildId, userId),
     updateAutoDraftHelper: (guildId, userId, draft) => updateAutoDraftHelper(ctxRef, getStorage(), guildId, userId, draft),
     listActiveContexts: (guildId, limit = 2000) => getActiveSlots(guildId, limit),
-    setHumanProposalOverride: (guildId, proposalId, userId, score, reason = '') => {
-      setHumanProposalOverride(ctxRef, getStorage(), guildId, proposalId, userId, score, reason);
-      const updated = recalculateProposalBallotFromOverrides(
-        ctxRef,
-        getStorage(),
-        guildId,
-        proposalId,
-        getCachedMemberIds(guildId),
-      );
-      // If an override broke the mathematical early-stop lock on an open proposal, complete full recount asynchronously!
-      if (
-        updated &&
-        updated.earlyStopped &&
-        updated.evaluatedCitizens < updated.totalActiveCitizens &&
-        updated.netScore > 0 &&
-        !updated.recommended
-      ) {
-        const row = getStorage()
-          .polityDb.prepare(`SELECT title, summary, diff_text FROM proposals WHERE guild_id = ? AND proposal_id = ?`)
-          .get(guildId, proposalId) as { title?: string; summary?: string; diff_text?: string } | undefined;
-        if (row?.title) {
-          void api
-            .evaluateProposal(guildId, {
-              proposalId,
-              title: String(row.title),
-              summary: String(row.summary ?? ''),
-              diffText: String(row.diff_text ?? ''),
-            })
-            .then((fullScore) => {
-              getStorage()
-                .polityDb.prepare(`UPDATE proposals SET social_score_json = ? WHERE guild_id = ? AND proposal_id = ?`)
-                .run(JSON.stringify(fullScore), guildId, proposalId);
-            })
-            .catch(() => {});
-        }
-      }
-    },
-
-    recalculateProposalFromOverrides: (guildId, proposalId) =>
-      recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId, getCachedMemberIds(guildId)),
 
     async runAutoDraftBatch(guildId, maxUsers = 120) {
       if (!ctxRef) return 0;
@@ -396,9 +364,6 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           }
         } else if (action.kind === 'citizen_context_delete') {
           api.deleteHumanContext(action.guildId, action.actorUserId);
-        } else if (action.kind === 'citizen_proposal_override') {
-          const score = Math.max(-2, Math.min(2, Math.round(Number(action.data.score ?? 0)))) as -2 | -1 | 0 | 1 | 2;
-          api.setHumanProposalOverride(action.guildId, action.targetId, action.actorUserId, score, String(action.data.reason ?? ''));
         }
       }
     },

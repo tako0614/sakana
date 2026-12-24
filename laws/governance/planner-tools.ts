@@ -296,6 +296,10 @@ function isPublicTextChannel(guild: Guild, channelId: string): boolean {
   return Boolean(ch.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel));
 }
 
+export const MAX_DIRECT_NOTICES_PER_CYCLE = 2;
+export const MAX_CHANNEL_MUTATIONS_PER_CYCLE = 3;
+export const MAX_ROLE_MUTATIONS_PER_CYCLE = 5;
+
 export function createPlannerToolExecutor(input: {
   readonly ctx: LawExecutionContext;
   readonly storage: PolityStorage;
@@ -307,6 +311,9 @@ export function createPlannerToolExecutor(input: {
 }): (name: string, args: Record<string, unknown>) => Promise<string> {
   const { ctx, storage, guildId, guild, reason, actions, amendmentPlans } = input;
   let sliceWillCalls = 0;
+  let noticeCalls = 0;
+  let channelMutationCalls = 0;
+  let roleMutationCalls = 0;
 
   return async (name: string, args: Record<string, unknown>): Promise<string> => {
     const now = ctx.now();
@@ -332,9 +339,6 @@ export function createPlannerToolExecutor(input: {
         .all(guildId);
       const vetoedRuns = storage.polityDb
         .prepare(`SELECT run_id, trigger_id, summary, started_at_ms FROM executive_runs WHERE guild_id = ? AND status = 'vetoed_reverted' ORDER BY started_at_ms DESC LIMIT 8`)
-        .all(guildId);
-      const negativeOverrides = storage.polityDb
-        .prepare(`SELECT proposal_id, score, reason FROM citizen_overrides WHERE guild_id = ? AND score < 0 ORDER BY updated_at_ms DESC LIMIT 10`)
         .all(guildId);
       const whitepaper = listChronicleDocs(storage, guildId, 'whitepaper')[0];
       const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 8);
@@ -382,7 +386,6 @@ export function createPlannerToolExecutor(input: {
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
           recentProposals,
           vetoedGovernanceRuns: vetoedRuns,
-          negativeCitizenOverrides: negativeOverrides,
           whitepaperExcerpt: whitepaper?.contentMd.slice(0, 2200) ?? '（白書未作成）',
           historicalEpochs: epochDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 240) })),
           topicDossiers: dossierDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 220) })),
@@ -522,6 +525,10 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'post_notice') {
+      if (noticeCalls >= MAX_DIRECT_NOTICES_PER_CYCLE) {
+        actions.push({ tool: name, target: String(args.channelId ?? ''), ok: false, detail: `1サイクルの投稿上限（${MAX_DIRECT_NOTICES_PER_CYCLE}件）超過`, atMs: now });
+        return JSON.stringify({ ok: false, error: `1サイクルあたりの公開投稿は最大 ${MAX_DIRECT_NOTICES_PER_CYCLE} 件までです。` });
+      }
       const channelId = String(args.channelId ?? '').trim();
       const content = sanitizeNoticeText(String(args.content ?? ''));
       if (!channelId || !content || !guild || !isPublicTextChannel(guild, channelId)) {
@@ -530,6 +537,7 @@ export function createPlannerToolExecutor(input: {
       }
       const ch = guild.channels.cache.get(channelId);
       if (ch && ch.isTextBased() && 'send' in ch) {
+        noticeCalls += 1;
         const sent = await ch.send({ content });
         if (args.pin && 'pin' in sent) await sent.pin().catch(() => {});
         actions.push({ tool: name, target: channelId, ok: true, detail: content.slice(0, 140), atMs: now, undo: { kind: 'delete_message', channelId, messageId: sent.id } });
@@ -539,6 +547,10 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'manage_channel') {
+      if (channelMutationCalls >= MAX_CHANNEL_MUTATIONS_PER_CYCLE) {
+        actions.push({ tool: name, target: String(args.channelId ?? args.name ?? ''), ok: false, detail: `1サイクルのチャンネル操作上限（${MAX_CHANNEL_MUTATIONS_PER_CYCLE}件）超過`, atMs: now });
+        return JSON.stringify({ ok: false, error: `1サイクルあたりのチャンネル作成・変更は最大 ${MAX_CHANNEL_MUTATIONS_PER_CYCLE} 件までです。` });
+      }
       const action = String(args.action ?? '');
       const reasonText = String(args.reason ?? '定期統治による整理').slice(0, 200);
       if (!guild) return JSON.stringify({ ok: false, error: 'Discord unavailable' });
@@ -559,6 +571,7 @@ export function createPlannerToolExecutor(input: {
           }
           safeParentId = parentCh!.id;
         }
+        channelMutationCalls += 1;
         const created = await guild.channels.create({
           name: chName,
           type: ChannelType.GuildText,
@@ -574,6 +587,7 @@ export function createPlannerToolExecutor(input: {
       const targetCh = guild.channels.cache.get(channelId);
       if (!targetCh || !('edit' in targetCh)) return JSON.stringify({ ok: false, error: 'channel not editable' });
       if (action === 'update_topic') {
+        channelMutationCalls += 1;
         const previousTopic = 'topic' in targetCh ? String(targetCh.topic ?? '') : '';
         const topic = String(args.topic ?? '').slice(0, 400);
         await targetCh.edit({ topic, reason: reasonText } as never);
@@ -581,6 +595,7 @@ export function createPlannerToolExecutor(input: {
         return JSON.stringify({ ok: true });
       }
       if (action === 'rename') {
+        channelMutationCalls += 1;
         const previousName = targetCh.name;
         const newName = String(args.name ?? '').trim().toLowerCase().replace(/[^a-z0-9ぁ-んァ-ヶ一-龠_-]+/g, '-').slice(0, 48);
         if (!newName) return JSON.stringify({ ok: false, error: 'name required' });
@@ -592,6 +607,10 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'manage_community_role') {
+      if (roleMutationCalls >= MAX_ROLE_MUTATIONS_PER_CYCLE) {
+        actions.push({ tool: name, target: String(args.roleId ?? ''), ok: false, detail: `1サイクルのロール操作上限（${MAX_ROLE_MUTATIONS_PER_CYCLE}件）超過`, atMs: now });
+        return JSON.stringify({ ok: false, error: `1サイクルあたりのコミュニティロール調整は最大 ${MAX_ROLE_MUTATIONS_PER_CYCLE} 件までです。` });
+      }
       const userId = String(args.userId ?? '').trim();
       const roleId = String(args.roleId ?? '').trim();
       const action = String(args.action ?? '');
@@ -604,6 +623,7 @@ export function createPlannerToolExecutor(input: {
       }
       const member = await guild.members.fetch(userId).catch(() => null);
       if (!member) return JSON.stringify({ ok: false, error: 'member not found' });
+      roleMutationCalls += 1;
       if (action === 'add') await member.roles.add(roleId, reasonText);
       else if (action === 'remove') await member.roles.remove(roleId, reasonText);
       else return JSON.stringify({ ok: false, error: 'invalid role action' });

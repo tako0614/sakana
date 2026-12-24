@@ -12,9 +12,9 @@ export interface WebPortalSyncApi {
     readonly proposalId: string;
     readonly entries: readonly {
       readonly userId: string;
-      readonly score: number;
+      readonly relevant: boolean;
+      readonly approvalPct: number | null;
       readonly reason: string;
-      readonly overriddenByHuman: boolean;
     }[];
   }): Promise<boolean>;
   syncChronicle(payload: Record<string, unknown>): Promise<boolean>;

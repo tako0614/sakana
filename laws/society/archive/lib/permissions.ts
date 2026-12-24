@@ -176,7 +176,19 @@ const ARCHIVE_ADMIN_USERS = String(process.env.ARCHIVE_ADMIN_USERS ?? '')
  * 権限を判定できるメンバー。キャッシュ済みなら GuildMember、未キャッシュの interaction なら
  * API の形 (permissions が10進の文字列) で届く。
  */
-export type PermissionHolder = Pick<GuildMember, 'id' | 'permissions'> | APIInteractionGuildMember;
+export type PermissionHolder =
+  | (Pick<GuildMember, 'id' | 'permissions'> & { readonly roles?: GuildMember['roles'] | readonly string[] })
+  | APIInteractionGuildMember;
+
+function hasPolityObserverRole(member: PermissionHolder): boolean {
+  const obsRoleId = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim();
+  if (!obsRoleId || !('roles' in member) || !member.roles) return false;
+  if (Array.isArray(member.roles)) return member.roles.includes(obsRoleId);
+  if (typeof member.roles === 'object' && 'cache' in member.roles && member.roles.cache) {
+    return member.roles.cache.has(obsRoleId);
+  }
+  return false;
+}
 
 function memberId(member: PermissionHolder): string | undefined {
   return 'user' in member ? member.user.id : member.id;
@@ -195,6 +207,7 @@ function memberPermissions(member: PermissionHolder): Readonly<PermissionsBitFie
 
 export function canManageIndex(member: PermissionHolder | null | undefined): boolean {
   if (!member) return false;
+  if (hasPolityObserverRole(member)) return true;
   const id = memberId(member);
   if (id && ARCHIVE_ADMIN_USERS.includes(id)) return true;
   const permissions = memberPermissions(member);

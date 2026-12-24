@@ -33,7 +33,6 @@ import {
 } from './ratelimit.js';
 import { officialOpenAI } from './engines.js';
 import { ENGINES } from '../mimic/prefs.js';
-import { getAgentRagState, setAgentRagEnabled } from './rag.js';
 
 const KEY_LABELS: Record<TunableKey, string> = {
   user_daily_usd: '1人あたり/日 ($)',
@@ -94,8 +93,8 @@ function usageEmbed(userId: string): EmbedBuilder {
   }
 
   embed.setFooter({
-    text: '未初期化サーバーの管理者は金額上限を通りません。統治初期化後はManageGuildを信頼根拠にせず、設定した特別有権者ロールの回数枠を別に適用します。'
-      + (officialOpenAI ? 'OpenAI の請求額と差が出る場合があります。' : '実費の返らなかった古い記録は単価と重みで見積もっています。')
+    text: 'Observer ロール保持者・サーバー管理者・AGENT_EXEMPT_USERS は個人上限を通りません。'
+      + (officialOpenAI ? 'OpenAI の使用額は概算です。' : '実費の返らなかった古い記録は単価と重みで見積もっています。')
   });
 
   return embed;
@@ -110,7 +109,7 @@ async function requireAdmin(interaction: ChatInputCommandInteraction, what = '�
   if (canManageIndex(member)) return true;
 
   await interaction.reply({
-    content: `${what}のは「サーバー管理」権限を持つ人か、\`ARCHIVE_ADMIN_USERS\` に登録された人だけです。`,
+    content: `${what}のは Observer ロール保持者・「サーバー管理」権限を持つ人・\`ARCHIVE_ADMIN_USERS\` 登録者だけです。`,
     allowedMentions: { parse: [] },
     flags: MessageFlags.Ephemeral
   });
@@ -302,43 +301,6 @@ export const agentCommands = [
       await say(fresh
         ? `${target} はこのサーバーで AI エージェントを使えなくしました。呼びかけには何も返しません (メッセージも出ません)。戻すときは \`/agentban remove\`。`
         : `${target} はすでに使えなくしています。理由のメモを更新しました。`);
-    }
-  },
-  {
-    data: new SlashCommandBuilder()
-      .setName('agentrag')
-      .setDescription('このサーバーの記憶検索を切り替えます')
-      .setContexts(InteractionContextType.Guild)
-      .addSubcommand((sub) => sub.setName('on').setDescription('記憶検索を有効にします'))
-      .addSubcommand((sub) => sub.setName('off').setDescription('記憶検索を無効にします'))
-      .addSubcommand((sub) => sub.setName('status').setDescription('記憶検索の状態を表示します')),
-
-    async execute(interaction: ChatInputCommandInteraction): Promise<void> {
-      const guildId = interaction.guildId;
-      if (!guildId) {
-        await interaction.reply({ content: 'サーバーの中で使ってください。', flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      const sub = interaction.options.getSubcommand();
-      if (sub === 'status') {
-        const state = getAgentRagState(guildId);
-        await interaction.reply({
-          content: `このサーバーのRAGは **${state.enabled ? 'ON' : 'OFF'}** です。`,
-          allowedMentions: { parse: [] },
-          flags: MessageFlags.Ephemeral
-        });
-        return;
-      }
-
-      if (!await requireAdmin(interaction, 'RAG設定を変えられる')) return;
-      const enabled = sub === 'on';
-      const state = setAgentRagEnabled(guildId, enabled, interaction.user.id);
-      await interaction.reply({
-        content: `このサーバーのRAGを **${state.enabled ? 'ON' : 'OFF'}** にしました。`,
-        allowedMentions: { parse: [] },
-        flags: MessageFlags.Ephemeral
-      });
     }
   }
 ];

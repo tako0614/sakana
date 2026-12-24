@@ -110,22 +110,25 @@ export async function filePoliceCase(
     );
 
   // Strictly private DM notification (never publicly shame a citizen).
+  // Citizens with DMs disabled can check & submit private defenses anytime via `/appeal`.
+  let dmDelivered = false;
   const client = getDiscordClient(ctx);
   if (client) {
     const user = await client.users.fetch(record.targetUserId).catch(() => null);
     if (user) {
-      await user
+      dmDelivered = await user
         .send(
-          `【非公開確認】警察ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）を検知しました。\n内容: ${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま返信してください（非公開で審理され、暫定制限が付いている場合は無罪判定で即時解除されます）。`,
+          `【非公開確認】警察ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）を検知しました。\n内容:\n${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま返信するか、サーバー内で非公開コマンド \`/appeal submit\` を実行してください（暫定制限が付いている場合は無罪判定で即時解除されます）。`,
         )
-        .catch(() => {});
+        .then(() => true)
+        .catch(() => false);
     }
   }
 
   ctx.host.auditAppend?.({
     eventType: 'rule_case_filed',
     guildId: record.guildId,
-    payload: { caseId: record.caseId, ruleId: record.ruleId, severity: record.severity },
+    payload: { caseId: record.caseId, ruleId: record.ruleId, severity: record.severity, dmDelivered },
   });
   return record;
 }

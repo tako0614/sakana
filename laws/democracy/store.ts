@@ -254,41 +254,6 @@ export function listActiveContexts(
   return active;
 }
 
-export function setHumanProposalOverride(
-  ctx: LawExecutionContext | null,
-  storage: PolityStorage,
-  guildId: string,
-  proposalId: string,
-  userId: string,
-  score: -2 | -1 | 0 | 1 | 2,
-  reason = '',
-): void {
-  const now = ctx?.now() ?? Date.now();
-  const clamped = Math.max(-2, Math.min(2, Math.round(score))) as -2 | -1 | 0 | 1 | 2;
-  const boundedReason = reason.slice(0, 300);
-  storage.polityDb
-    .prepare(
-      `INSERT INTO citizen_overrides (guild_id, proposal_id, user_id, score, reason, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
-         score = excluded.score,
-         reason = excluded.reason,
-         updated_at_ms = excluded.updated_at_ms`,
-    )
-    .run(guildId, proposalId, userId, clamped, boundedReason, now);
-
-  const portal = ctx?.services.get<WebPortalSyncApi>('society/web-portal');
-  if (portal?.isConfigured()) {
-    void portal
-      .syncProposalCitizenEvals({
-        guildId,
-        proposalId,
-        entries: [{ userId, score: clamped, reason: boundedReason || '本人による直接評価上書き', overriddenByHuman: true }],
-      })
-      .catch(() => {});
-  }
-}
-
 const AUTO_DRAFT_CONCURRENCY = 4;
 
 function parseAutoContextOutput(rawText: string): { readonly hasClearContext: boolean; readonly context: string } {

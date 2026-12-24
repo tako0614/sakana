@@ -332,7 +332,7 @@ const indexCommand = {
     const member = await commandMember(interaction);
     if (!canManageIndex(member)) {
       await interaction.reply({
-        content: 'このコマンドは「サーバー管理」権限を持つ人か、`ARCHIVE_ADMIN_USERS` に登録された人だけが使えます。',
+        content: 'このコマンドは Observer ロール保持者・「サーバー管理」権限を持つ人・`ARCHIVE_ADMIN_USERS` 登録者だけが使えます。',
         flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS
       });
@@ -1037,13 +1037,13 @@ const searchStatsCommand = {
   }
 };
 
-// ---------------------------------------------------------------- /context
+// ---------------------------------------------------------------- /around
 
 const CONTEXT_MAX_RANGE = 10;
 
 const contextCommand = {
   data: new SlashCommandBuilder()
-    .setName('context')
+    .setName('around')
     .setDescription('【ログ検索】指定メッセージ前後の会話ログを並べて表示します')
     .setContexts(InteractionContextType.Guild)
     .addStringOption((option) => option
@@ -1236,7 +1236,7 @@ const searchHelpCommand = {
           name: '関連コマンド',
           value: [
             '`/searchstats` … 同じ条件で「誰が/どこで/いつ」を集計',
-            '`/context` … ヒットしたメッセージの前後を表示',
+            '`/around` … ヒットしたメッセージの前後を表示',
             '`/archivestats` … リアクション・ドメインの傾向'
           ].join('\n')
         }

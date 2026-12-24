@@ -12,6 +12,7 @@ export interface CommunityLifePolicy {
   readonly welcomeGuildId: string;
   readonly welcomeChannelId: string;
   readonly welcomeIntroChannelUrl: string;
+  readonly welcomeMessage: string;
   readonly ossTargetUsername: string;
   readonly ossTriggerText: string;
   readonly ossResponseText: string;

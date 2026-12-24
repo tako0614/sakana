@@ -27,7 +27,7 @@ export interface ConstitutionalArticle {
  * themselves are legally binding on Independent Judicial Review (`laws/governance/court.ts`)
  * and Periodic Governance (`laws/governance/planner.ts`), and can ONLY be amended
  * through a Tier 3 Constitutional Amendment (closure + static security + tests +
- * Court + Citizen Ballot Score > 0 + 24h window + Observer explicit majority).
+ * Court + Citizen Ballot Approval > 50% + 24h window + Observer explicit majority).
  */
 export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
   {
@@ -39,8 +39,8 @@ export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
   {
     number: 2,
     id: 'human_sovereignty_and_context_democracy',
-    title: '人類の主権とコンテキスト民主主義（1人1枠 C(u)）',
-    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト枠 C(u) を持つ。直近のアクティブ発言者には公開発言から枠が自動生成・更新され（推定票 [-1, +1]）、本人が手動編集または直接投票した枠はフル票 [-2, +2] として常に最優先される。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は現状維持（0）に対する最終開票 Score(Δ) = Σ v(u, Δ) > 0 を満たさなければ成立しない。',
+    title: '人類の主権とコンテキスト民主主義（1人1枠 C(u)・賛成率 0〜100%）',
+    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト枠 C(u) を持つ。直近のアクティブ発言者には公開発言から枠が自動生成・更新され（推定重み 0.5）、本人が手動編集した枠は重み 1.0 として常に最優先される。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は関係あるアクティブ市民の加重賛成率（0%〜100%、無関係は棄権）が 50% を超えなければ成立しない。',
   },
   {
     number: 3,
@@ -83,7 +83,7 @@ export interface ConstitutionalPolicy {
 
   /**
    * Single Canonical Ballot Decision Model `W_ballot` (System 1).
-   * Used exclusively for final high-information citizen ballot tallying (`Score(Δ)`)
+   * Used exclusively for final high-information citizen ballot tallying (0%–100% approval rate)
    * and >20-hit agentic will slicing. Supports OpenRouter Decisions (Jev) or LLM.
    */
   readonly canonicalBallotModel: CanonicalModelSpec;

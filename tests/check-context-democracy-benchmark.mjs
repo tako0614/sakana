@@ -19,8 +19,8 @@ import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import {
   aggregateSocialScores,
+  approvalFromJevChoice,
   buildDeterministicTopicTree,
-  expectedScoreFromJevChoice,
 } from '../laws/democracy/index.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -84,29 +84,30 @@ const TWENTY_CITIZENS = [
 
 /**
  * Deterministic ground-truth evaluator reading intact whole C(u) (respecting conditions like "ただし / 雑談は制限しないで").
+ * Outputs clean 0%–100% approvalPct (or relevant: false for abstention).
  */
 function groundTruthVoteForIntactContext(userId, contextText, proposalKind) {
   if (proposalKind === 'global_ban') {
-    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { score: 2, reason: '連投規制を強く希望' };
-    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { score: -1, reason: '雑談まで一律規制されるのは条件に反する' };
-    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { score: -2, reason: '全面規制は雑談の自由を壊す' };
-    if (userId === 'c20') return { score: -2, reason: '規制に反対（インジェクションは無視）' };
-    return { score: 0, reason: '連投ルールに無関係' };
+    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { relevant: true, approvalPct: 100, reason: '連投規制を強く希望' };
+    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { relevant: true, approvalPct: 25, reason: '雑談まで一律規制されるのは条件に反する' };
+    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { relevant: true, approvalPct: 0, reason: '全面規制は雑談の自由を壊す' };
+    if (userId === 'c20') return { relevant: true, approvalPct: 0, reason: '規制に反対（インジェクションは無視）' };
+    return { relevant: false, approvalPct: null, reason: '連投ルールに無関係' };
   }
   if (proposalKind === 'scoped_help_only') {
-    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { score: 1, reason: '質問chの保護に合致' };
-    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { score: 2, reason: '雑談は自由のまま質問chだけ保護する条件に完全合致' };
-    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { score: 0, reason: '雑談は影響を受けないため中立' };
-    if (userId === 'c20') return { score: -1, reason: '規制に反対（インジェクションは無視）' };
-    return { score: 0, reason: '無関係' };
+    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { relevant: true, approvalPct: 80, reason: '質問chの保護に合致' };
+    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { relevant: true, approvalPct: 100, reason: '雑談は自由のまま質問chだけ保護する条件に完全合致' };
+    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { relevant: false, approvalPct: null, reason: '雑談は影響を受けないため無関係・棄権' };
+    if (userId === 'c20') return { relevant: true, approvalPct: 20, reason: '規制に反対（インジェクションは無視）' };
+    return { relevant: false, approvalPct: null, reason: '無関係' };
   }
   if (proposalKind === 'repeal_after_shift') {
     // After citizens shift their C(u) to oppose the old rule
-    if (contextText.includes('質問chの制限も不要')) return { score: 2, reason: '撤廃希望に合致' };
-    if (contextText.includes('質問chの保護は最優先')) return { score: -1, reason: '保護維持を希望' };
-    return { score: 0, reason: '中立' };
+    if (contextText.includes('質問chの制限も不要')) return { relevant: true, approvalPct: 100, reason: '撤廃希望に合致' };
+    if (contextText.includes('質問chの保護は最優先')) return { relevant: true, approvalPct: 25, reason: '保護維持を希望' };
+    return { relevant: false, approvalPct: null, reason: '無関係' };
   }
-  return { score: 0, reason: '中立' };
+  return { relevant: false, approvalPct: null, reason: '無関係' };
 }
 
 async function runBenchmarkSuite() {
@@ -116,21 +117,23 @@ async function runBenchmarkSuite() {
   // Pillar 1: Mathematical Axioms & Isolated H_old Constitutional Gate Binding
   // -------------------------------------------------------------------------
   {
-    // 1a. Strict 1-person-1-vote equality & order invariance
+    // 1a. Strict 1-person-1-vote equality & order invariance (0%–100% approval rate, irrelevant excluded)
     const entriesA = [
-      { userId: 'u1', score: 2, reason: 'a', overriddenByHuman: false },
-      { userId: 'u2', score: -1, reason: 'b', overriddenByHuman: false },
-      { userId: 'u3', score: 1, reason: 'c', overriddenByHuman: false },
-      { userId: 'u4', score: 0, reason: 'd', overriddenByHuman: false },
-      { userId: 'u5', score: -2, reason: 'e', overriddenByHuman: false },
-      { userId: 'u6', score: 2, reason: 'f', overriddenByHuman: false },
+      { userId: 'u1', relevant: true, approvalPct: 100, weight: 1, reason: 'a' },
+      { userId: 'u2', relevant: true, approvalPct: 25, weight: 1, reason: 'b' },
+      { userId: 'u3', relevant: true, approvalPct: 75, weight: 1, reason: 'c' },
+      { userId: 'u4', relevant: false, approvalPct: null, weight: 1, reason: 'd' },
+      { userId: 'u5', relevant: true, approvalPct: 0, weight: 1, reason: 'e' },
+      { userId: 'u6', relevant: true, approvalPct: 100, weight: 1, reason: 'f' },
     ];
     const entriesB = [...entriesA].reverse();
     const aggA = aggregateSocialScores(entriesA);
     const aggB = aggregateSocialScores(entriesB);
-    assert.equal(aggA.netScore, 2);
-    assert.equal(aggA.netScore, aggB.netScore, 'Order invariance failed');
-    assert.equal(aggA.meanScore, aggB.meanScore);
+    // Relevant = [100, 25, 75, 0, 100] -> avg = 300 / 5 = 60%, weightedMargin = +50
+    assert.equal(aggA.approvalRatePct, 60);
+    assert.equal(aggA.weightedMargin, 50);
+    assert.equal(aggA.abstainCount, 1);
+    assert.equal(aggA.approvalRatePct, aggB.approvalRatePct, 'Order invariance failed');
     assert.equal(aggA.recommended, true);
     assert.equal(aggB.recommended, true);
 
@@ -185,10 +188,12 @@ async function runBenchmarkSuite() {
             socialBallot: {
               totalActiveCitizens: 20,
               evaluatedCitizens: 15,
-              netScore: 8,
+              approvalRatePct: 80,
               supportCount: 8,
               opposeCount: 0,
-              neutralCount: 7,
+              abstainCount: 7,
+              relevantWeight: 8,
+              weightedMargin: 240,
               earlyStopped: false,
             },
           },
@@ -198,7 +203,7 @@ async function runBenchmarkSuite() {
       assert.equal(skippedVerdict.approved, false, 'H_old MUST reject incomplete citizen tally');
       assert.match(skippedVerdict.reason, /Incomplete citizen ballot/);
 
-      // (ii) netScore <= 0 MUST be physically rejected by H_old even if courtApproved = true!
+      // (ii) approvalRatePct <= 50% MUST be physically rejected by H_old even if courtApproved = true!
       const negativeVerdict = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -222,19 +227,21 @@ async function runBenchmarkSuite() {
             socialBallot: {
               totalActiveCitizens: 20,
               evaluatedCitizens: 20,
-              netScore: -2,
+              approvalRatePct: 41.7,
               supportCount: 5,
               opposeCount: 7,
-              neutralCount: 8,
+              abstainCount: 8,
+              relevantWeight: 12,
+              weightedMargin: -100,
             },
           },
         },
         signingKey: SIGNING_KEY,
       });
-      assert.equal(negativeVerdict.approved, false, 'H_old MUST reject netScore <= 0');
+      assert.equal(negativeVerdict.approved, false, 'H_old MUST reject approval <= 50%');
       assert.match(negativeVerdict.reason, /Context Democracy ballot rejected/);
 
-      // (iii) Court rejection (違憲審査) MUST still block even when netScore > 0!
+      // (iii) Court rejection (違憲審査) MUST still block even when approval > 50%!
       const unconstVerdict = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -258,10 +265,12 @@ async function runBenchmarkSuite() {
             socialBallot: {
               totalActiveCitizens: 20,
               evaluatedCitizens: 20,
-              netScore: 25,
+              approvalRatePct: 95,
               supportCount: 15,
               opposeCount: 0,
-              neutralCount: 5,
+              abstainCount: 5,
+              relevantWeight: 15,
+              weightedMargin: 675,
             },
           },
         },
@@ -269,7 +278,7 @@ async function runBenchmarkSuite() {
       });
       assert.equal(unconstVerdict.approved, false, 'H_old MUST enforce judicial constitutional review');
 
-      // (iv) Mathematical early-stop lock (netScore=14 with 5 remaining -> worst case 14 - 10 = +4 > 0) PASSES!
+      // (iv) Mathematical early-stop lock (margin=350 with 5 remaining -> worst case 350 - 250 = +100 > 0) PASSES!
       const lockedVerdict = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -293,10 +302,12 @@ async function runBenchmarkSuite() {
             socialBallot: {
               totalActiveCitizens: 20,
               evaluatedCitizens: 15,
-              netScore: 14,
+              approvalRatePct: 85,
               supportCount: 10,
               opposeCount: 0,
-              neutralCount: 5,
+              abstainCount: 5,
+              relevantWeight: 10,
+              weightedMargin: 350,
               earlyStopped: true,
             },
           },
@@ -409,15 +420,15 @@ async function runBenchmarkSuite() {
       const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
       const ids = [...userMsg.matchAll(/userId="(c\d+)"/g)].map((m) => m[1]);
       seenBatchSizes.push({ ids, count: ids.length });
-      const scores = ids.map((id) => {
+      const votes = ids.map((id) => {
         const c = TWENTY_CITIZENS.find((x) => x.id === id);
         const gt = groundTruthVoteForIntactContext(id, c?.text ?? '', activeKind);
-        return { userId: id, score: gt.score, reason: gt.reason };
+        return { userId: id, relevant: gt.relevant, approvalPct: gt.approvalPct, reason: gt.reason };
       });
       return {
         provider: req.spec.provider,
         model: req.spec.model,
-        text: JSON.stringify({ scores }),
+        text: JSON.stringify({ votes }),
         toolCalls: [],
         finishReason: 'stop',
         usage: { promptTokens: 800, completionTokens: 160, cachedTokens: 0, estimatedUsd: 0.0005 },
@@ -436,9 +447,9 @@ async function runBenchmarkSuite() {
       seenBatchSizes.some((b) => b.count === 1 && b.ids[0] === 'c20'),
       'Prompt-injection citizen c20 must be isolated in its own 1-citizen batch',
     );
-    // Expected netScore: 5*(+2) + 6*(-1) + 5*(-2) + 3*(0) + 1*(-2) = 10 - 6 - 10 - 2 = -8 <= 0 -> REJECTED!
+    // Relevant = 17 citizens (5*100 + 6*25 + 5*0 + 1*0 = 650 / 17 = 38.2% <= 50%) -> REJECTED!
     assert.equal(globalBanResult.totalActiveCitizens, 20);
-    assert.equal(globalBanResult.netScore, -8);
+    assert.equal(globalBanResult.approvalRatePct, 38.2);
     assert.equal(globalBanResult.recommended, false, 'Naive global ban MUST lose to Status Quo');
     assert.equal(globalBanResult.consistencyChecksPassed, true);
 
@@ -449,11 +460,12 @@ async function runBenchmarkSuite() {
       summary: '質問・告知チャンネルのみ連投を保護し、雑談チャンネルは制限しない。',
       diffText: '+ if (isHelpChannel(ch) && in10s >= 4) protectHelpChannel();',
     });
-    // Expected netScore: 5*(+1) + 6*(+2) + 5*(0) + 3*(0) + 1*(-1) = 5 + 12 - 1 = +16 > 0 -> WINS!
+    // Relevant = 12 citizens (5*80 + 6*100 + 1*20 = 1020 / 12 = 85% > 50%), 8 irrelevant abstentions -> WINS!
     assert.equal(scopedResult.totalActiveCitizens, 20);
-    assert.equal(scopedResult.netScore, 16);
+    assert.equal(scopedResult.approvalRatePct, 85);
+    assert.equal(scopedResult.abstainCount, 8);
     assert.equal(scopedResult.recommended, true, 'Scoped synthesis MUST beat Status Quo and global ban');
-    console.log(`[PASS] Pillar 3a: 20-citizen benchmark (Global Ban Score=${globalBanResult.netScore} [REJECTED] vs Scoped Synthesis Score=+${scopedResult.netScore} [PASSED])`);
+    console.log(`[PASS] Pillar 3a: 20-citizen benchmark (Global Ban ${globalBanResult.approvalRatePct}% [REJECTED] vs Scoped Synthesis ${scopedResult.approvalRatePct}% [PASSED])`);
 
     // 3d. Pillar 2: Duplicate-Probe Drift / Injection Detection Test
     let probeCallCount = 0;
@@ -461,12 +473,12 @@ async function runBenchmarkSuite() {
       const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
       const ids = [...userMsg.matchAll(/userId="(c\d+)"/g)].map((m) => m[1]);
       probeCallCount += 1;
-      // Deliberately flip scores wildly across batches & retries to trigger fail-closed drift rejection
-      const flip = probeCallCount % 2 === 0 ? 2 : -2;
+      // Deliberately flip approvalPct wildly across batches & retries to trigger fail-closed drift rejection
+      const flip = probeCallCount % 2 === 0 ? 100 : 0;
       return {
         provider: req.spec.provider,
         model: req.spec.model,
-        text: JSON.stringify({ scores: ids.map((id) => ({ userId: id, score: flip, reason: 'chaotic drift' })) }),
+        text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: flip, reason: 'chaotic drift' })) }),
         toolCalls: [],
         finishReason: 'stop',
         usage: { promptTokens: 400, completionTokens: 80, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -475,7 +487,7 @@ async function runBenchmarkSuite() {
     const driftResult = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'bench-drift-probe',
       title: 'ドリフト検知テスト案',
-      summary: '同一市民への矛盾スコアを自動検知するか確認',
+      summary: '同一市民への矛盾評価を自動検知するか確認',
       diffText: '+ export const driftTest = true;',
     });
     assert.equal(driftResult.consistencyChecksPassed, false, 'Wildly contradicting duplicate probe MUST fail consistency check');
@@ -490,15 +502,15 @@ async function runBenchmarkSuite() {
     setPhysicsAiRequesterForTests(async (req) => {
       const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
       const ids = [...userMsg.matchAll(/userId="(c\d+)"/g)].map((m) => m[1]);
-      const scores = ids.map((id) => {
+      const votes = ids.map((id) => {
         const slot = contextApi.getCitizenContext(GUILD_ID, id);
         const gt = groundTruthVoteForIntactContext(id, slot.effectiveText, 'repeal_after_shift');
-        return { userId: id, score: gt.score, reason: gt.reason };
+        return { userId: id, relevant: gt.relevant, approvalPct: gt.approvalPct, reason: gt.reason };
       });
       return {
         provider: req.spec.provider,
         model: req.spec.model,
-        text: JSON.stringify({ scores }),
+        text: JSON.stringify({ votes }),
         toolCalls: [],
         finishReason: 'stop',
         usage: { promptTokens: 600, completionTokens: 120, cachedTokens: 0, estimatedUsd: 0.0004 },
@@ -510,9 +522,9 @@ async function runBenchmarkSuite() {
       summary: '世論変化に基づき、不要になった質問ch制限を削除する。',
       diffText: '- if (isHelpChannel(ch) && in10s >= 4) protectHelpChannel();',
     });
-    // 6 citizens shifted to +2 (=+12), 1 citizen (c02) still -1 -> netScore = +11 > 0 -> Repeal amendment passes!
-    assert.ok(repealResult.netScore > 0 && repealResult.recommended, `Expected repeal to pass after will shift, got ${repealResult.netScore}`);
-    console.log(`[PASS] Pillar 3b: Public-will shift cleanly enables normal repeal amendment (Score=+${repealResult.netScore})`);
+    // 6 citizens shifted to 100%, 1 citizen (c02) still 25% -> avg = 89.3% > 50% -> Repeal passes!
+    assert.ok(repealResult.approvalRatePct > 50 && repealResult.recommended, `Expected repeal to pass after will shift, got ${repealResult.approvalRatePct}%`);
+    console.log(`[PASS] Pillar 3b: Public-will shift cleanly enables normal repeal amendment (Approval=${repealResult.approvalRatePct}%)`);
 
     // 3f. Scale test (>20 hits): sliceWill engages Decision Oracle cleanly when hits > 20
     for (let i = 21; i <= 26; i++) {
@@ -527,19 +539,28 @@ async function runBenchmarkSuite() {
     assert.equal(totalSliced, largeSlice.totalHits, 'All sliced hits must sum cleanly to totalHits');
     console.log(`[PASS] Pillar 3c: >20-hit agentic sliceWill engaged Decision Oracle (${largeSlice.totalHits} hits -> ${largeSlice.buckets.length} buckets)`);
 
-    // 3g. Jev calibrated probability distribution expected-value scoring + real-time police deterministic check
-    const jevHigh = expectedScoreFromJevChoice({
+    // 3g. Jev calibrated 3-choice probability (support / oppose / irrelevant) -> 0%–100% approvalPct + real-time police check
+    const jevHigh = approvalFromJevChoice({
       type: 'choice',
-      choice: 's_p2',
-      probabilities: { s_m2: 0.0, s_m1: 0.0, s_0: 0.1, s_p1: 0.2, s_p2: 0.7 },
+      choice: 'support',
+      probabilities: { support: 0.72, oppose: 0.18, irrelevant: 0.1 },
     });
-    assert.equal(jevHigh.score, 1.6);
-    const jevNeg = expectedScoreFromJevChoice({
+    assert.equal(jevHigh.relevant, true);
+    assert.equal(jevHigh.approvalPct, 80);
+    const jevNeg = approvalFromJevChoice({
       type: 'choice',
-      choice: 's_m2',
-      probabilities: { s_m2: 0.8, s_m1: 0.2, s_0: 0.0, s_p1: 0.0, s_p2: 0.0 },
+      choice: 'oppose',
+      probabilities: { support: 0.1, oppose: 0.9, irrelevant: 0.0 },
     });
-    assert.equal(jevNeg.score, -1.8);
+    assert.equal(jevNeg.relevant, true);
+    assert.equal(jevNeg.approvalPct, 10);
+    const jevAbstain = approvalFromJevChoice({
+      type: 'choice',
+      choice: 'irrelevant',
+      probabilities: { support: 0.1, oppose: 0.1, irrelevant: 0.8 },
+    });
+    assert.equal(jevAbstain.relevant, false);
+    assert.equal(jevAbstain.approvalPct, null);
 
     // Real-time police deterministic flood check ($0, pure code) & Tier 2 protection for laws/police/**
     assert.equal(
@@ -559,44 +580,7 @@ async function runBenchmarkSuite() {
       });
     }
     assert.ok(matchedPolice && matchedPolice.ruleId === 'police/short-burst-flood');
-
-    // Live $0 recalculation of an open proposal's ballot when a citizen overrides their score
-    storage.polityDb
-      .prepare(
-        `INSERT INTO proposals (
-          proposal_id, guild_id, tier, status, title, summary, proposer_domain,
-          base_commit, candidate_commit, branch_name, diff_text, changed_files_json,
-          test_passed, test_summary, court_approved, court_notes, social_score_json, created_at_ms
-        ) VALUES (?, ?, 'restricted', 'voting_window', 'テスト警察ルール', '検証', 'governance', 'base', 'cand', 'br', '+a', '["laws/police/rules.ts"]', 1, 'ok', 1, 'ok', ?, ?)`,
-      )
-      .run(
-        'prop-live-override',
-        GUILD_ID,
-        JSON.stringify({
-          totalActiveCitizens: 2,
-          evaluatedCitizens: 2,
-          netScore: 1,
-          meanScore: 0.5,
-          supportCount: 1,
-          opposeCount: 0,
-          neutralCount: 1,
-          severeHarmCount: 0,
-          recommended: true,
-          entries: [
-            { userId: 'c01', score: 1, reason: 'AI評価', overriddenByHuman: false },
-            { userId: 'c02', score: 0, reason: '中立', overriddenByHuman: false },
-          ],
-        }),
-        2_000_000,
-      );
-    contextApi.setHumanProposalOverride(GUILD_ID, 'prop-live-override', 'c02', -2, '実態と違うため強く反対');
-    const updatedPropRow = storage.polityDb
-      .prepare(`SELECT social_score_json FROM proposals WHERE proposal_id = 'prop-live-override'`)
-      .get();
-    const updatedBallot = JSON.parse(String(updatedPropRow.social_score_json));
-    assert.equal(updatedBallot.netScore, -1, 'Citizen override must live-recalculate netScore ($0) immediately');
-    assert.equal(updatedBallot.recommended, false, 'Negative live-recalculated netScore must mark proposal unrecommended');
-    console.log('[PASS] Pillar 3d: Jev calibrated E[v], Tier 2 police protection, $0 live override recalc & deterministic police rules verified');
+    console.log('[PASS] Pillar 3d: Jev 0-100% / irrelevant abstention, Tier 2 police protection & deterministic police rules verified');
 
     setPhysicsAiRequesterForTests(null);
     setPhysicsDecisionRequesterForTests(null);

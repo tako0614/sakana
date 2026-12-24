@@ -2,9 +2,9 @@ import { isPreVoteRejected } from '../../../../constitution/proposal-state.ts';
 import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
 import {
+  approvalPill,
   isProposalActive,
   renderDiffBlocks,
-  scorePill,
   statusPill,
   tierLabel,
   type CitizenEvalRow,
@@ -27,11 +27,14 @@ export function renderChangesView(input: {
 
   const renderRowMeta = (p: ProposalRow) => {
     const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
+    const score = JSON.parse(p.social_score_json || '{}') as { approvalRatePct?: number; supportCount?: number; opposeCount?: number };
     const files = JSON.parse(p.changed_files_json || '[]') as string[];
+    const approvalText = typeof score.approvalRatePct === 'number' ? `賛成率 ${score.approvalRatePct}%` : null;
     return `<div class="prop-meta">
       <span>${esc(tierLabel(p.tier))}</span>
       <span>テスト ${p.test_passed ? '通過' : '失敗'}</span>
       <span>違憲審査 ${p.court_approved ? '適合' : '却下'}</span>
+      ${approvalText ? `<span class="num">${esc(approvalText)}</span>` : ''}
       <span>Observer拒否権 +${tally.approve ?? 0} / -${tally.reject ?? 0}</span>
       ${files.length > 0 ? `<span class="num">変更 ${files.length} ファイル</span>` : ''}
       <span>${formatJst(p.created_at_ms)}</span>
@@ -98,7 +101,7 @@ export function renderChangesView(input: {
     <div class="wrap-home">
       <div class="page-header">
         <h1>改正</h1>
-        <p class="page-lead">コード改正案の一覧と Observer 拒否権・市民評価の投票ページです。</p>
+        <p class="page-lead">コード改正案の一覧と市民賛成率（0%〜100%）・Observer 拒否権の確認ページです。</p>
       </div>
       ${proposalsBlock}
     </div>
@@ -112,57 +115,38 @@ export function renderProposalDetailView(input: {
   readonly isObserver: boolean;
   readonly myEval: CitizenEvalRow | null;
   readonly voted?: boolean;
-  readonly overridden?: boolean;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const p = input.proposal;
   const active = isProposalActive(p.status);
   const score = JSON.parse(p.social_score_json || '{}') as {
-    netScore?: number;
-    meanScore?: number;
+    approvalRatePct?: number;
     supportCount?: number;
     opposeCount?: number;
-    severeHarmCount?: number;
+    abstainCount?: number;
+    strongOpposeCount?: number;
   };
   const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
   const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
-  const currentScore = input.myEval ? Math.max(-2, Math.min(2, Math.round(Number(input.myEval.score) || 0))) : 0;
-  const existingReason = input.myEval?.overridden_by_human ? input.myEval.reason : '';
-
-  const scoreOption = (val: number, label: string) =>
-    `<option value="${val}"${currentScore === val ? ' selected' : ''}>${label}</option>`;
 
   const myEvalCard = input.session
     ? `<div class="surface surface-pad-sm">
-        <h3>自分の評価</h3>
+        <h3>自分の枠からの評価</h3>
         ${
           input.myEval
             ? `<div class="mt-sm">
-                <div class="prop-top">${scorePill(input.myEval.score)}<span class="faint">${input.myEval.overridden_by_human ? '本人上書き済み' : '枠からの自動評価'}</span></div>
+                <div class="prop-top">${approvalPill(input.myEval.score)}<span class="faint">あなたの枠 C(u) から算出</span></div>
                 <p class="muted mt-xs">${esc(input.myEval.reason)}</p>
               </div>`
-            : '<p class="muted mt-xs">この案への個別評価はまだありません。必要なら下から直接指定できます。</p>'
+            : '<p class="muted mt-xs">この改正案に対するあなたの枠からの評価記録はまだありません（棄権または未評価）。</p>'
         }
-        ${
-          active
-            ? `<form method="POST" action="${base}/changes/${esc(p.proposal_id)}/override" class="field-stack">
-                <select name="score" class="select" aria-label="評価スコア">
-                  ${scoreOption(2, '+2 強く賛成')}
-                  ${scoreOption(1, '+1 賛成寄り')}
-                  ${scoreOption(0, '0 中立')}
-                  ${scoreOption(-1, '-1 反対寄り')}
-                  ${scoreOption(-2, '-2 強く反対')}
-                </select>
-                <input type="text" name="reason" class="input" value="${esc(existingReason)}" placeholder="理由（任意・300字以内）" maxlength="300">
-                <button type="submit" class="btn btn-sm btn-block">評価を上書き</button>
-              </form>`
-            : '<p class="faint mt-sm">この改正案は終了しているため、評価の上書きは締め切られています。</p>'
-        }
+        <p class="faint mt-sm">解釈が意図と異なる場合は、今後の採決に反映されるよう「自分の枠」を更新してください。</p>
+        <div class="mt-sm"><a class="btn btn-secondary btn-sm btn-block" href="${base}/context">自分の枠を確認・編集する</a></div>
       </div>`
     : `<div class="surface surface-pad-sm">
-        <h3>自分の評価</h3>
-        <p class="muted mt-xs">Discord でログインすると、自分の枠に対する評価を確認したり、直接スコアを上書きできます。</p>
+        <h3>自分の枠からの評価</h3>
+        <p class="muted mt-xs">Discord でログインすると、あなたのコンテキスト枠がこの改正案にどう反応したか確認できます。</p>
         <div class="mt-sm"><a class="btn btn-secondary btn-sm btn-block" href="${esc(loginUrl)}">Discord でログイン</a></div>
       </div>`;
 
@@ -198,7 +182,6 @@ export function renderProposalDetailView(input: {
         </div>
       </div>
       ${input.voted ? '<div class="notice ok">Observer 投票を記録しました。ホストへ同期され次第、開票・確認結果に反映されます。</div>' : ''}
-      ${input.overridden ? '<div class="notice ok">自分の直接評価を保存しました。ホストへ同期後、市民開票へ即時反映されます。</div>' : ''}
       <div class="review-grid">
         <div>
           ${p.court_notes ? `<div class="surface surface-pad-sm"><h3>憲法審査の所見</h3><p class="mt-xs">${esc(p.court_notes)}</p></div>` : ''}
@@ -213,9 +196,9 @@ export function renderProposalDetailView(input: {
             <ul class="check-list">
               <li><span class="check-label">自動テスト・安全検証</span><span class="check-val">${p.test_passed ? '<span class="pill pill-ok">通過</span>' : '<span class="pill pill-danger">失敗</span>'}</span></li>
               <li><span class="check-label">憲法適合審査</span><span class="check-val">${p.court_approved ? '<span class="pill pill-ok">適合</span>' : '<span class="pill pill-danger">却下</span>'}</span></li>
-              <li><span class="check-label">市民開票 Score(Δ)</span><span class="check-val num">${typeof score.netScore === 'number' ? (score.netScore > 0 ? `+${score.netScore}` : `${score.netScore}`) : (score.meanScore ?? '—')} (+${score.supportCount ?? 0} / -${score.opposeCount ?? 0})</span></li>
-              ${(score.severeHarmCount ?? 0) > 0 ? `<li><span class="check-label">深刻な不利益の検出</span><span class="check-val"><span class="pill pill-danger num">${score.severeHarmCount}件</span></span></li>` : ''}
-              <li><span class="check-label">Observer 投票</span><span class="check-val num">賛成 ${tally.approve ?? 0} / 反対 ${tally.reject ?? 0}</span></li>
+              <li><span class="check-label">市民賛成率（50%超可決）</span><span class="check-val num">${typeof score.approvalRatePct === 'number' ? `${score.approvalRatePct}%` : '—'} (賛成 ${score.supportCount ?? 0} / 反対 ${score.opposeCount ?? 0} / 棄権 ${score.abstainCount ?? 0})</span></li>
+              ${(score.strongOpposeCount ?? 0) > 0 ? `<li><span class="check-label">強い反対（15%以下）</span><span class="check-val"><span class="pill pill-danger num">${score.strongOpposeCount}名</span></span></li>` : ''}
+              <li><span class="check-label">Observer 拒否権</span><span class="check-val num">賛成 ${tally.approve ?? 0} / 反対 ${tally.reject ?? 0}</span></li>
             </ul>
           </div>
           ${myEvalCard}

@@ -1,8 +1,9 @@
-import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
 import { compileGovernanceChronicle, listChronicleDocs } from './chronicle.js';
@@ -177,6 +178,8 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             const lastMs = readLastCycleMs(interaction.guildId);
             const intervalHours = Number((INITIAL_CONSTITUTION.governanceCycleIntervalMs / 3_600_000).toFixed(1));
             const runs = api.listCycleRuns(interaction.guildId, 5);
+            const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+            const rulesUrl = portal?.rulesUrl(interaction.guildId);
             const lines = [
               `**定期統治ステータス**（周期: ${intervalHours}時間ごと / 前回: ${lastMs > 0 ? new Date(lastMs).toISOString() : '未実行'}）`,
               `直近のサイクル (${runs.length}件):`,
@@ -184,7 +187,15 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
                 ? runs.map((r) => `- \`${r.runId}\` (${r.status}, 措置${r.actions.length}件, 拒否権 +${r.vetoTally.approve}/-${r.vetoTally.reject}): ${r.summary.slice(0, 90)}`)
                 : ['- まだ実行記録はありません']),
             ];
-            await interaction.reply({ content: lines.join('\n'), flags: MessageFlags.Ephemeral });
+            const components = rulesUrl
+              ? [
+                  new ActionRowBuilder<ButtonBuilder>().addComponents(
+                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正・Observer 投票').setURL(`${rulesUrl}/changes`),
+                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会記録・拒否権').setURL(`${rulesUrl}/records`),
+                  ),
+                ]
+              : undefined;
+            await interaction.reply({ content: lines.join('\n'), ...(components ? { components } : {}), flags: MessageFlags.Ephemeral });
             return;
           }
 

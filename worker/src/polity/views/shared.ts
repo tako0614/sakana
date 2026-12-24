@@ -92,9 +92,9 @@ export interface AuditRow {
 
 export interface CitizenEvalRow {
   readonly proposal_id: string;
+  /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). */
   readonly score: number;
   readonly reason: string;
-  readonly overridden_by_human: number;
   readonly updated_at_ms: number;
   readonly proposal_title?: string;
 }
@@ -148,11 +148,14 @@ export function statusPill(status: string): string {
   return `<span class="pill pill-accent">${esc(status || '審査中')}</span>`;
 }
 
-export function scorePill(score: number): string {
-  const label = `${score > 0 ? '+' : ''}${score}`;
-  if (score > 0) return `<span class="pill pill-ok mono">${label}</span>`;
-  if (score < 0) return `<span class="pill pill-danger mono">${label}</span>`;
-  return `<span class="pill mono">${label}</span>`;
+export function approvalPill(approvalPct: number | null): string {
+  if (approvalPct === null || !Number.isFinite(approvalPct) || approvalPct < 0) {
+    return '<span class="pill">無関係（棄権）</span>';
+  }
+  const pct = Math.round(Math.max(0, Math.min(100, approvalPct)) * 10) / 10;
+  if (pct > 50) return `<span class="pill pill-ok num">賛成 ${pct}%</span>`;
+  if (pct < 50) return `<span class="pill pill-danger num">賛成 ${pct}%</span>`;
+  return '<span class="pill num">中立 50%</span>';
 }
 
 export function docKindLabel(kind: string): string {
@@ -288,7 +291,17 @@ export function renderUnifiedTreeHtml(
     return `${renderFileLinks(rootFiles, 'laws/')}${groupHtml}`;
   };
 
+  const hasPoliceRules = tree.files.some((f) => f.path === 'laws/police/rules.ts');
+  const hasCharter = tree.files.some((f) => f.path === 'constitution/charter.ts');
+
   return `
+    <div class="tree-section">
+      ${hasCharter ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'constitution/charter.ts' ? ' active' : ''}" href="${base}/blob/constitution/charter.ts"><span>現行憲法</span><span class="faint">charter</span></a>` : ''}
+      ${hasPoliceRules ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'laws/police/rules.ts' ? ' active' : ''}" href="${base}/blob/laws/police/rules.ts"><span>警察・禁止条件</span><span class="faint">rules</span></a>` : ''}
+      <a class="tree-root-link" href="${base}/changes"><span>改正案・投票</span></a>
+      <a class="tree-root-link" href="${base}/context"><span>自分の民意枠</span></a>
+    </div>
+
     <div class="tree-section">
       <details class="tree-folder"${openConstitution ? ' open' : ''}>
         <summary><span>constitution/</span><span class="faint num">${constitutionFiles.length}</span></summary>

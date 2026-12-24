@@ -29,7 +29,6 @@ import { looksLikeSentence } from './sentence.js';
 import { runSemanticSearch, semanticAvailable } from './semantic.js';
 import { cdpAvailable } from './cdp.js';
 import { agentConfig } from './config.js';
-import { assertAgentRagCurrent, getAgentRagState, type AgentRagState } from './rag.js';
 import { resolveCachedDisplay } from './prompt.js';
 import {
   formatMessageLines,
@@ -2039,7 +2038,6 @@ export interface Toolset extends AgentToolset {
   browserAvailable: boolean;
   governanceAvailable: boolean;
   imageAvailable: boolean;
-  ragState: AgentRagState;
   semanticAvailable: boolean;
 }
 
@@ -2047,13 +2045,12 @@ export interface Toolset extends AgentToolset {
  * この実行で使えるツールだけを集める。
  */
 export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
-  const ragState = getAgentRagState(ctx.guild.id);
   const archiveAvailable = Boolean(getGuildState(ctx.guild.id));
   const governanceAvailable = Boolean(governanceRecords.getGovernanceGuild(ctx.guild.id));
 
   // ベクトルがあるときだけ意味検索のモードを出す。無いギルドで定義ぶんを払わない。
   const [browserAvailable, semanticReady] = await Promise.all([
-    cdpAvailable(), ragState.enabled && archiveAvailable ? semanticAvailable(ctx.guild.id) : Promise.resolve(false)
+    cdpAvailable(), archiveAvailable ? semanticAvailable(ctx.guild.id) : Promise.resolve(false)
   ]);
 
   if (semanticReady) {
@@ -2064,14 +2061,8 @@ export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
 
   const flags: SearchFlags = { archiveAvailable, semanticAvailable: semanticReady };
 
-  async function searchHistory(args: ToolArgs): Promise<string> {
-    assertAgentRagCurrent(ctx.guild.id, ragState);
-    const result = await runSearch(ctx, args, flags);
-    assertAgentRagCurrent(ctx.guild.id, ragState);
-    return result;
-  }
   const entries: ToolEntry[] = [
-    { definition: searchToolDefinition(flags), handler: searchHistory },
+    { definition: searchToolDefinition(flags), handler: (args) => runSearch(ctx, args, flags) },
     { definition: readDefinition(archiveAvailable), handler: async (args) => {
       let recallTarget: string | null = null;
       const text = await runRead(ctx, args, (message) => { recallTarget = message.content.slice(0, 200); });
@@ -2104,40 +2095,28 @@ export async function buildToolset(ctx: AgentContext): Promise<Toolset> {
     governanceAvailable,
     imageAvailable: true,
     semanticAvailable: semanticReady,
-    ragState,
-    checkpoint: () => {
-      assertAgentRagCurrent(ctx.guild.id, ragState);
-      return { rag: ragState, governanceHistory: governanceHistory?.checkpoint(), refs: chatRefsCheckpoint(ctx.refs) };
-    },
+    checkpoint: () => ({ governanceHistory: governanceHistory?.checkpoint(), refs: chatRefsCheckpoint(ctx.refs) }),
     restore: (host: unknown) => {
       if (host !== null && host !== undefined) {
-        if (!isRecord(host) || !isRecord(host.rag)
-          || typeof host.rag.enabled !== 'boolean' || typeof host.rag.revision !== 'string'
-          || host.rag.enabled !== ragState.enabled || host.rag.revision !== ragState.revision
-          || (governanceHistory && !Array.isArray(host.governanceHistory))) throw invalidChatCheckpoint();
-        assertAgentRagCurrent(ctx.guild.id, ragState);
+        if (!isRecord(host) || (governanceHistory && !Array.isArray(host.governanceHistory))) throw invalidChatCheckpoint();
         restoreChatRefs(ctx.refs, host.refs);
         if (host.governanceHistory !== undefined) {
           if (!governanceHistory) throw invalidChatCheckpoint();
           governanceHistory.restore(host.governanceHistory);
         }
       }
-      assertAgentRagCurrent(ctx.guild.id, ragState);
     },
     assertCurrent: () => {
-      assertAgentRagCurrent(ctx.guild.id, ragState);
       governanceHistory?.assertCurrent();
     },
 
     async call(name: string, args: unknown): Promise<unknown> {
-      assertAgentRagCurrent(ctx.guild.id, ragState);
       // 結果に、同じ呼び出しの繰り返し・空振りの連続への助言を足す (coach.ts)
       const handler = handlers.get(name);
       if (!handler) return coach(name, args, `そのツールはありません: ${String(name).slice(0, MAX_NAME_CHARS)}`);
 
       try {
         const result = await handler(isRecord(args) ? args : {});
-        assertAgentRagCurrent(ctx.guild.id, ragState);
         if (name === 'read' && isRecord(result) && typeof result.text === 'string') {
           return withRecallTarget(coach(name, args, result.text),
             typeof result.recallTarget === 'string' ? result.recallTarget : null);

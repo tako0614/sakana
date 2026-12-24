@@ -220,14 +220,14 @@ try {
     assert.ok(ephemeral(privately) && has(json(privately), gone));
   });
 
-  await check('R3 /context of a private-channel message answers only the invoker', async () => {
-    const run = command('context', { options: { message: hidden } });
+  await check('R3 /around of a private-channel message answers only the invoker', async () => {
+    const run = command('around', { options: { message: hidden } });
     await run.run();
     assert.ok(!/hidden note/.test(publicText(run.calls)) && !has(publicText(run.calls), hidden));
     assert.ok(run.calls.some(([kind, payload]) => kind === 'followUp' && ephemeral(payload) && /hidden note/.test(json(payload))));
-    const open = command('context', { options: { message: shared } });
+    const open = command('around', { options: { message: shared } });
     await open.run();
-    assert.match(publicText(open.calls), /shared note/, 'a public-channel context stays public');
+    assert.match(publicText(open.calls), /shared note/, 'a public-channel around stays public');
   });
 
   await check('R3 the random-result button posts publicly only shareable rows', async () => {

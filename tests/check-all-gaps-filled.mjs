@@ -283,15 +283,17 @@ process.on('SIGTERM', () => process.exit(0));
         const userText = req.messages.map((m) => m.content ?? '').join('\n');
         const ids = [...userText.matchAll(/userId="([^"]+)"/g)].map((m) => m[1]);
         const isBadApproach = userText.includes('restrictive-bad');
-        const scores = ids.map((id, idx) => ({
-          userId: id,
-          score: isBadApproach && idx === 0 ? -2 : isBadApproach ? 0 : 2,
-          reason: isBadApproach ? '厳格すぎる制約' : '市民の方向性に合致',
-        }));
+        const votes = ids.map((id, idx) =>
+          isBadApproach
+            ? idx === 0
+              ? { userId: id, relevant: true, approvalPct: 0, reason: '厳格すぎる制約' }
+              : { userId: id, relevant: false, approvalPct: null, reason: '無関係' }
+            : { userId: id, relevant: true, approvalPct: 100, reason: '市民の方向性に合致' },
+        );
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ scores }),
+          text: JSON.stringify({ votes }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 200, completionTokens: 80, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -383,7 +385,7 @@ process.on('SIGTERM', () => process.exit(0));
       diffText: '+ export const friendly = true;',
     });
     assert.equal(evalBatchCalls, Math.ceil(25 / EVAL_BATCH_SIZE)); // 0 new LLM calls (100% SQLite cache hit!)
-    assert.equal(scoreCached.meanScore, scoreFirst.meanScore);
+    assert.equal(scoreCached.approvalRatePct, scoreFirst.approvalRatePct);
 
     // Full Linear Governance Amendment Pipeline:
     //   1st draft (restrictive-bad -> negative ballot) is rejected at final ballot!
@@ -527,7 +529,7 @@ process.on('SIGTERM', () => process.exit(0));
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ scores: ids.map((id) => ({ userId: id, score: 2, reason: '賛成' })) }),
+          text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: 95, reason: '賛成' })) }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0001 },

@@ -22,13 +22,15 @@ import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
 import { runFinalProposalBallot, summarizeDiffForBallot } from '../laws/democracy/ballot.ts';
-import { recalculateProposalBallotFromOverrides } from '../laws/democracy/ballot-math.ts';
-import { deleteHumanContext, setHumanContext, setHumanProposalOverride } from '../laws/democracy/store.ts';
+import { deleteHumanContext, setHumanContext } from '../laws/democracy/store.ts';
 import { browseLayer2WillTree, cosineSimilarity, searchLayer2Will, syncLayer2TopicIndex } from '../laws/democracy/topic-index.ts';
 import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governance/court.ts';
+import { createPlannerToolExecutor, MAX_CHANNEL_MUTATIONS_PER_CYCLE, MAX_DIRECT_NOTICES_PER_CYCLE, MAX_ROLE_MUTATIONS_PER_CYCLE } from '../laws/governance/planner-tools.ts';
 import { adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
 import { PoliceRuleEngine } from '../laws/police/rules.ts';
+import { canManageIndex } from '../laws/society/archive/lib/permissions.ts';
+import { createCommunityLifeLaw } from '../laws/society/community-life/index.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
 import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
 import { isProposalActive } from '../worker/src/polity/views.ts';
@@ -1061,16 +1063,7 @@ async function main() {
     });
     assert.equal(failedSanc.status, 'failed', 'Discord 403 timeout failure MUST record status=failed, not phantom active');
 
-    // Closed historical proposal is immutable under override recalculation; Worker preserves existing tally_json on partial proposal updates!
-    storage.polityDb
-      .prepare(
-        `INSERT INTO proposals (proposal_id, guild_id, tier, status, title, summary, proposer_domain, base_commit, social_score_json, created_at_ms)
-         VALUES ('p-closed-hist', ?, 'ordinary', 'finalized', 'Closed', 'Done', 'governance', 'abc', '{"netScore":5}', 1000)`,
-      )
-      .run(GUILD_ID);
-    setHumanProposalOverride(null, storage, GUILD_ID, 'p-closed-hist', 'u-late', -2, 'late');
-    assert.equal(recalculateProposalBallotFromOverrides(null, storage, GUILD_ID, 'p-closed-hist'), null, 'Closed proposal ballot MUST stay immutable');
-
+    // Worker preserves existing tally_json on partial proposal updates!
     await pushApi('/api/polity/proposal', {
       guildId: GUILD_ID,
       proposalId: 'p-tally-keep',
@@ -1080,7 +1073,7 @@ async function main() {
       summary: 's',
       baseCommit: 'abc',
       tally: { approve: 3, reject: 1 },
-      socialScore: { netScore: 4 },
+      socialScore: { approvalRatePct: 75, supportCount: 3, opposeCount: 1, abstainCount: 0 },
     });
     await pushApi('/api/polity/proposal', {
       guildId: GUILD_ID,
@@ -1090,11 +1083,11 @@ async function main() {
       title: 'Keep tally',
       summary: 's',
       baseCommit: 'abc',
-      socialScore: { netScore: 2 },
+      socialScore: { approvalRatePct: 68, supportCount: 2, opposeCount: 1, abstainCount: 1 },
     });
     const keptRow = d1.db.prepare(`SELECT tally_json, social_score_json FROM polity_proposals WHERE proposal_id = 'p-tally-keep'`).get();
     assert.deepEqual(JSON.parse(keptRow.tally_json), { approve: 3, reject: 1 }, 'Partial proposal sync without tally MUST preserve existing Observer tally_json');
-    assert.deepEqual(JSON.parse(keptRow.social_score_json), { netScore: 2 });
+    assert.deepEqual(JSON.parse(keptRow.social_score_json), { approvalRatePct: 68, supportCount: 2, opposeCount: 1, abstainCount: 1 });
 
     // `/auth/login?g=<id>&next=/<id>/records` redirects cleanly to `/<id>/login` even when Memory Wiki is off
     const recordsLoginRes = await workerEntry.fetch(
@@ -1399,10 +1392,12 @@ async function main() {
           socialBallot: {
             totalActiveCitizens: 3,
             evaluatedCitizens: 3,
-            netScore: 4,
+            approvalRatePct: 80,
             supportCount: 2,
             opposeCount: 0,
-            neutralCount: 1,
+            abstainCount: 1,
+            relevantWeight: 2,
+            weightedMargin: 60,
             consistencyChecksPassed: false,
           },
         },
@@ -1832,7 +1827,7 @@ async function main() {
       'Repeated Web /context action=auto within 5 min MUST return 429',
     );
 
-    // Closed proposal override returns 409; malformed %ZZ URL returns 400!
+    // Removed per-proposal override route MUST return 405; malformed %ZZ URL returns 400!
     await pushApi('/api/polity/proposal', {
       guildId: GUILD_ID,
       proposalId: 'p-closed-web',
@@ -1843,7 +1838,7 @@ async function main() {
       baseCommit: 'abc',
     });
     const closedOvrForm = new FormData();
-    closedOvrForm.set('score', '1');
+    closedOvrForm.set('score', '80');
     assert.equal(
       (
         await workerEntry.fetch(
@@ -1855,8 +1850,8 @@ async function main() {
           env,
         )
       ).status,
-      409,
-      'Closed proposal override MUST return 409',
+      405,
+      'Removed proposal override endpoint MUST return 405',
     );
     assert.equal(
       (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/blob/%E0%A4%A`), env)).status,
@@ -1864,7 +1859,7 @@ async function main() {
       'Malformed percent-encoding MUST return 400 instead of unhandled URIError 500',
     );
 
-    // Sync API monotonic guards: stale context cannot overwrite newer edit; non-override eval cannot clobber human override!
+    // Sync API monotonic guards: stale context cannot overwrite newer edit; stale proposal-eval cannot overwrite newer eval!
     await pushApi('/api/polity/context', {
       guildId: GUILD_ID,
       userId: 'u-mono',
@@ -1889,18 +1884,17 @@ async function main() {
     await pushApi('/api/polity/proposal-evals', {
       guildId: GUILD_ID,
       proposalId: 'p-tally-keep',
-      entries: [{ userId: 'u-ovr-guard', score: 2, reason: 'human override', overriddenByHuman: true, updatedAtMs: 50_000 }],
+      entries: [{ userId: 'u-eval-mono', relevant: true, approvalPct: 82.5, reason: 'newer eval', updatedAtMs: 60_000 }],
     });
     await pushApi('/api/polity/proposal-evals', {
       guildId: GUILD_ID,
       proposalId: 'p-tally-keep',
-      entries: [{ userId: 'u-ovr-guard', score: -1, reason: 'auto overwrite attempt', overriddenByHuman: false, updatedAtMs: 60_000 }],
+      entries: [{ userId: 'u-eval-mono', relevant: true, approvalPct: 10, reason: 'stale older eval', updatedAtMs: 50_000 }],
     });
-    const ovrGuardRow = d1.db
-      .prepare(`SELECT score, overridden_by_human FROM polity_proposal_citizen_evals WHERE proposal_id = 'p-tally-keep' AND user_id = 'u-ovr-guard'`)
+    const evalMonoRow = d1.db
+      .prepare(`SELECT score FROM polity_proposal_citizen_evals WHERE proposal_id = 'p-tally-keep' AND user_id = 'u-eval-mono'`)
       .get();
-    assert.equal(ovrGuardRow.score, 2, 'Non-override sync MUST NOT clobber overridden_by_human=1');
-    assert.equal(ovrGuardRow.overridden_by_human, 1);
+    assert.equal(evalMonoRow.score, 82.5, 'Stale /api/polity/proposal-evals sync MUST NOT overwrite newer evaluation');
 
     // Client TS syntax highlighter does NOT turn code after `'constitution/**'` into block comments!
     const makeCell = (text) => {
@@ -1931,7 +1925,225 @@ async function main() {
     assert.ok(cell1.children.some((n) => n.className === 'tok-str' && n.textContent === "'constitution/**'"), 'String glob must be highlighted as tok-str');
     assert.equal(cell2.children.some((n) => n.className === 'tok-com'), false, 'Line after string glob must NOT be highlighted as a block comment');
     assert.ok(cell2.children.some((n) => n.className === 'tok-kw' && n.textContent === 'export'), 'Line after string glob must retain keyword highlighting');
-    console.log('[PASS] 18. Worker delete flash, auto cooldown, closed 409, malformed URI 400, sync guards, safe markdown & client TS lexer verified');
+    console.log('[PASS] 18. Worker delete flash, auto cooldown, removed override 405, malformed URI 400, sync guards, safe markdown & client TS lexer verified');
+
+    // 19. Feature Cohesion & UX Hardening:
+    //     - Police @通報 captures referenced message body (`ref.content`) into evidenceSummary
+    //     - Police `/appeal status` & `/appeal submit` work privately for DM-disabled citizens
+    //     - Planner per-cycle caps enforce MAX_DIRECT_NOTICES / MAX_CHANNEL_MUTATIONS / MAX_ROLE_MUTATIONS
+    //     - Community-life persists voice sessions & daily leaderboard across module restarts (zero hardcodes)
+    //     - Unified Observer role recognized by `canManageIndex`, `/around` replaces `/context`, `/agentrag` removed
+    //     - `/records` exposes >6 actions via expandable `<details>` (zero silent truncation)
+    {
+      // 19a. Police @通報 captures ref.content AND `/appeal` resolves cases privately
+      const police19 = createPoliceLaw();
+      const rt19Host = {
+        repoDir,
+        activeCommit: genesisCommit,
+        canonicalAi: async () => ({
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: '元発言を確認し誤解と認定、無罪。' }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        }),
+        storage,
+        discord: null,
+        cloudflare: null,
+        watchdog: null,
+      };
+      const rt19 = new ConstitutionalRuntime({
+        modules: [police19],
+        host: rt19Host,
+        now: () => 50_000_000,
+      });
+      await rt19.reconcileAll();
+      await rt19.dispatchEvent({
+        type: 'messageCreate',
+        message: {
+          id: 'rep-msg-19',
+          guildId: GUILD_ID,
+          channelId: 'ch-pub-19',
+          authorId: 'u-reporter-19',
+          authorIsBot: false,
+          content: '@通報 暴言がありました',
+          referenceMessageId: 'orig-msg-19',
+          raw: {
+            id: 'rep-msg-19',
+            reference: { messageId: 'orig-msg-19' },
+            channel: {
+              messages: {
+                fetch: async (id) =>
+                  id === 'orig-msg-19'
+                    ? { id: 'orig-msg-19', author: { id: 'u-target-19', bot: false }, content: '問題発言の本文サンプルXYZ', attachments: { size: 0 } }
+                    : null,
+              },
+            },
+            react: async () => {},
+          },
+        },
+      });
+      const filedRow19 = storage.polityDb
+        .prepare(`SELECT case_id, evidence_summary FROM law_cases WHERE guild_id = ? AND target_user_id = 'u-target-19' ORDER BY created_at_ms DESC LIMIT 1`)
+        .get(GUILD_ID);
+      assert.ok(filedRow19, 'Report must create a police case');
+      assert.match(String(filedRow19.evidence_summary), /問題発言の本文サンプルXYZ/, '@通報 MUST include the actual reported message content in evidenceSummary');
+
+      let appealStatusText = '';
+      await rt19.dispatchEvent({
+        type: 'interaction',
+        kind: 'command',
+        nameOrId: 'appeal',
+        raw: {
+          guildId: GUILD_ID,
+          user: { id: 'u-target-19' },
+          options: { getSubcommand: () => 'status' },
+          reply: async (p) => {
+            appealStatusText = String(p.content ?? '');
+          },
+        },
+      });
+      assert.match(appealStatusText, new RegExp(filedRow19.case_id));
+
+      let appealVerdictText = '';
+      await rt19.dispatchEvent({
+        type: 'interaction',
+        kind: 'command',
+        nameOrId: 'appeal',
+        raw: {
+          guildId: GUILD_ID,
+          user: { id: 'u-target-19' },
+          options: {
+            getSubcommand: () => 'submit',
+            getString: (k) => (k === 'defense' ? '文脈上の引用でした' : null),
+          },
+          deferReply: async () => {},
+          editReply: async (p) => {
+            appealVerdictText = String(p.content ?? '');
+          },
+        },
+      });
+      assert.match(appealVerdictText, /無罪・解除/, '/appeal submit must adjudicate private defense even without DM');
+
+      // 19b. Planner per-cycle caps on direct Discord actions
+      const fakeGuild19 = {
+        id: GUILD_ID,
+        roles: {
+          everyone: { id: GUILD_ID },
+          cache: new Map([
+            ['r-comm', { id: 'r-comm', name: 'community', managed: false, permissions: { has: () => false } }],
+          ]),
+        },
+        channels: {
+          cache: new Map([
+            [
+              'ch-open',
+              {
+                id: 'ch-open',
+                name: 'general',
+                isTextBased: () => true,
+                permissionsFor: () => ({ has: () => true }),
+                send: async () => ({ id: 'sent-1' }),
+                edit: async () => {},
+              },
+            ],
+          ]),
+          create: async (opts) => ({ id: `created-${opts.name}`, name: opts.name }),
+        },
+        members: { fetch: async () => ({ roles: { add: async () => {}, remove: async () => {} } }) },
+      };
+      const actions19 = [];
+      const plannerCtx19 = {
+        domain: 'governance',
+        capabilities: new Set(['discord.read', 'discord.send', 'discord.channels', 'discord.roles', 'db.polity.read', 'db.polity.write']),
+        services: { get: () => undefined, listDomains: () => [] },
+        host: rt19Host,
+        now: () => 50_000_000,
+        log: () => {},
+      };
+      const exec19 = createPlannerToolExecutor({
+        ctx: plannerCtx19,
+        storage,
+        guildId: GUILD_ID,
+        guild: fakeGuild19,
+        reason: 'cap-test',
+        actions: actions19,
+        amendmentPlans: [],
+      });
+      for (let i = 0; i < MAX_DIRECT_NOTICES_PER_CYCLE; i++) {
+        assert.equal(JSON.parse(await exec19('post_notice', { channelId: 'ch-open', content: `notice ${i}` })).ok, true);
+      }
+      assert.equal(JSON.parse(await exec19('post_notice', { channelId: 'ch-open', content: 'overflow' })).ok, false, 'post_notice must cap per-cycle spam');
+      for (let i = 0; i < MAX_CHANNEL_MUTATIONS_PER_CYCLE; i++) {
+        assert.equal(JSON.parse(await exec19('manage_channel', { action: 'update_topic', channelId: 'ch-open', topic: `t${i}`, reason: 'r' })).ok, true);
+      }
+      assert.equal(JSON.parse(await exec19('manage_channel', { action: 'update_topic', channelId: 'ch-open', topic: 'overflow', reason: 'r' })).ok, false, 'manage_channel must cap per-cycle mutations');
+      for (let i = 0; i < MAX_ROLE_MUTATIONS_PER_CYCLE; i++) {
+        assert.equal(JSON.parse(await exec19('manage_community_role', { userId: 'u1', roleId: 'r-comm', action: 'add', reason: 'r' })).ok, true);
+      }
+      assert.equal(JSON.parse(await exec19('manage_community_role', { userId: 'u1', roleId: 'r-comm', action: 'add', reason: 'r' })).ok, false, 'manage_community_role must cap per-cycle mutations');
+
+      // 19c. Community-life SQLite voice session persistence across Watchdog slot restart + zero personal hardcodes in genesis source
+      const communityLifeSrc = readFileSync(join(REPO_ROOT, 'laws/society/community-life/index.ts'), 'utf8');
+      assert.equal(communityLifeSrc.includes('kurage.1'), false, 'Genesis community-life source must not hardcode personal usernames');
+      assert.equal(communityLifeSrc.includes('Evex Developers'), false, 'Genesis community-life source must not hardcode private guild welcome copy');
+      const clSlotA = createCommunityLifeLaw();
+      const rtA = new ConstitutionalRuntime({
+        modules: [clSlotA],
+        host: rt19Host,
+        now: () => 1_000_000,
+      });
+      await rtA.reconcileAll();
+      await rtA.dispatchEvent({ type: 'voiceStateUpdate', guildId: GUILD_ID, userId: 'u-voice-19', isBot: false, oldChannelId: null, newChannelId: 'vc-1' });
+      // Simulate Watchdog slot switch: brand new module instance reads persisted voice session from SQLite!
+      const clSlotB = createCommunityLifeLaw();
+      const rtB = new ConstitutionalRuntime({
+        modules: [clSlotB],
+        host: rt19Host,
+        now: () => 1_000_000 + 5 * 60_000,
+      });
+      await rtB.reconcileAll();
+      await rtB.dispatchEvent({ type: 'voiceStateUpdate', guildId: GUILD_ID, userId: 'u-voice-19', isBot: false, oldChannelId: 'vc-1', newChannelId: null });
+      const topVoice = clSlotB.api.getTopXp(GUILD_ID, 'voice', 'all', 5);
+      assert.ok(topVoice.some((e) => e.userId === 'u-voice-19' && e.xp >= 75), 'Voice XP session MUST survive Watchdog slot restart via SQLite');
+
+      // 19d. Unified Observer auth (`canManageIndex`), `/records` >6 actions expandable `<details>`, and command cleanup
+      const prevObsEnv = process.env.POLITY_OBSERVER_ROLE_ID;
+      process.env.POLITY_OBSERVER_ROLE_ID = 'obs-unified-19';
+      try {
+        assert.equal(canManageIndex({ id: 'u-obs', permissions: '0', roles: ['obs-unified-19'] }), true, 'Polity Observer role MUST satisfy canManageIndex');
+        assert.equal(canManageIndex({ id: 'u-reg', permissions: '0', roles: ['role-other'] }), false);
+      } finally {
+        if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
+        else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;
+      }
+
+      const fullStack19 = createHostPolityStack({ storage, discord: null, cloudflare: null, ipcClient: null });
+      const cmdNames19 = fullStack19.runtime.getCommandJsonList().map((c) => c.name);
+      assert.equal(cmdNames19.includes('appeal'), true, '/appeal must be registered');
+      assert.equal(cmdNames19.includes('around'), true, '/around must replace /context');
+      assert.equal(cmdNames19.includes('context'), false, 'Ambiguous /context command must be renamed to /around');
+      assert.equal(cmdNames19.includes('agentrag'), false, 'Obsolete /agentrag command must be removed');
+
+      await pushApi('/api/polity/executive-run', {
+        guildId: GUILD_ID,
+        runId: 'exec-many-19',
+        triggerId: 'periodic_governance_cycle',
+        triggerReason: '9 actions test',
+        status: 'completed',
+        summary: '9件の操作を実施',
+        actions: Array.from({ length: 9 }, (_, i) => ({ tool: 'post_notice', ok: true, detail: `action-item-${i + 1}` })),
+        initiatedProposalId: null,
+        vetoTally: { approve: 0, reject: 0 },
+        startedAtMs: Date.now(),
+        finishedAtMs: Date.now(),
+      });
+      const recordsHtml19 = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`), env)).text();
+      assert.match(recordsHtml19, /ほか 3 件の措置を表示/, '/records must expose actions beyond 6 inside expandable <details>');
+      assert.match(recordsHtml19, /action-item-9/, '9th action must be rendered and never silently truncated');
+      console.log('[PASS] 19. Police ref.content evidence + /appeal, Planner caps, SQLite voice persistence, unified Observer auth, command cleanup & /records full actions verified');
+    }
 
     d1.db.close();
     storage.close();

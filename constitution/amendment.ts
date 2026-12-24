@@ -359,7 +359,7 @@ export function evaluateGateRequest(
   if (evidence.socialBallot && evidence.socialBallot.totalActiveCitizens > 0) {
     const b = evidence.socialBallot;
     const remaining = Math.max(0, b.totalActiveCitizens - b.evaluatedCitizens);
-    const worstCaseGuaranteedPass = Boolean(b.earlyStopped) && b.netScore - 2 * remaining > 0;
+    const worstCaseGuaranteedPass = Boolean(b.earlyStopped) && b.weightedMargin - 50 * remaining > 0;
     const completeOk = b.evaluatedCitizens >= b.totalActiveCitizens || worstCaseGuaranteedPass;
     checks.push({
       name: 'context_democracy_completeness',
@@ -368,9 +368,13 @@ export function evaluateGateRequest(
     });
     if (!completeOk) return reject(`Incomplete citizen ballot tally (${b.evaluatedCitizens}/${b.totalActiveCitizens} evaluated without mathematical lock)`);
 
-    const scoreOk = b.netScore > 0;
-    checks.push({ name: 'context_democracy_mandate', passed: scoreOk, detail: `netScore=${b.netScore} (+${b.supportCount}/-${b.opposeCount}/=${b.neutralCount})` });
-    if (!scoreOk) return reject(`Context Democracy ballot rejected patch (netScore=${b.netScore} <= 0 against Status Quo)`);
+    const approvedOk = b.relevantWeight > 0 && b.weightedMargin > 0 && b.approvalRatePct > 50;
+    checks.push({
+      name: 'context_democracy_mandate',
+      passed: approvedOk,
+      detail: `approval=${b.approvalRatePct}% (support=${b.supportCount}, oppose=${b.opposeCount}, abstain=${b.abstainCount}, margin=${b.weightedMargin})`,
+    });
+    if (!approvedOk) return reject(`Context Democracy ballot rejected patch (approval=${b.approvalRatePct}% <= 50% against Status Quo)`);
   }
 
   if (tier === 'constitutional') {
