@@ -6,13 +6,14 @@ import type { PoliceLawApi } from './api.js';
 import {
   adjudicatePrivateDefense,
   applyPoliceSanction,
+  escalateSevereCaseToNoticeChannel,
   expireDuePoliceSanctions,
   filePoliceCase,
   getPoliceCaseStats,
   restorePoliceSanctionsOnJoin,
   revokePoliceSanction,
 } from './cases.js';
-import { POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
+import { computeEscalatedTimeout, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
 
 const appealCommand = new SlashCommandBuilder()
   .setName('appeal')
@@ -244,13 +245,19 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           nowMs: ctx.now(),
         });
         if (match) {
-          // Check whether the user already ignored a recent police DM case (repeat offender escalation)
+          // Immediately remove the offending spam/banned message when possible so the channel stays clean.
+          const offendingRawMsg = snap.raw as Message | undefined;
+          if (offendingRawMsg && typeof offendingRawMsg.delete === 'function') {
+            await offendingRawMsg.delete().catch(() => {});
+          }
+
+          // Count prior recent offenses/unanswered cases within 7 days for graduated sanction escalation.
           const storage = getStorage();
-          const recentOpenCount = (
+          const priorRecentCount = (
             storage.polityDb
               .prepare(
                 `SELECT COUNT(*) AS c FROM law_cases
-                 WHERE guild_id = ? AND target_user_id = ? AND status = 'awaiting_defense' AND created_at_ms >= ?`,
+                 WHERE guild_id = ? AND target_user_id = ? AND status IN ('awaiting_defense', 'sanctioned') AND created_at_ms >= ?`,
               )
               .get(snap.guildId, snap.authorId, ctx.now() - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
           )?.c ?? 0;
@@ -265,18 +272,25 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             evidenceSummary: match.evidenceSummary,
           });
 
-          // Apply a brief provisional timeout ONLY for high severity, explicit banned-word, or repeat spam while ignoring DM.
-          // Acquittal via private DM defense immediately revokes this sanction (and `applyPoliceSanction` guards against acquitted cases).
-          const needsProvisionalCooldown =
-            match.severity === 'high' || match.ruleId === 'police/banned-word' || recentOpenCount > 0;
-          if (needsProvisionalCooldown) {
-            await api.applySanction({
-              guildId: snap.guildId,
+          // Enforce graduated timeout immediately (30m -> 6h -> 24h -> 7d -> 28d).
+          // False positives can still clear instantaneously via private DM reply or `/appeal submit`.
+          const escalated = computeEscalatedTimeout(match.severity, priorRecentCount);
+          const mins = Math.round(escalated.durationMs / 60_000);
+          await api.applySanction({
+            guildId: snap.guildId,
+            caseId: filed.caseId,
+            targetUserId: snap.authorId,
+            kind: 'timeout',
+            durationMs: escalated.durationMs,
+            reason: `段階的制限 第${escalated.strike}段階（${match.ruleId} / ${mins}分・無罪ならDM返信または /appeal submit で即時解除）`,
+          });
+
+          if (escalated.escalateToObservers) {
+            await escalateSevereCaseToNoticeChannel(ctx, snap.guildId, {
               caseId: filed.caseId,
               targetUserId: snap.authorId,
-              kind: 'timeout',
-              durationMs: POLICE_THRESHOLDS.provisionalTimeoutMs,
-              reason: `暫定クールダウン（${match.ruleId}・DM返信または /appeal submit で無罪なら即時解除）`,
+              ruleId: match.ruleId,
+              reason: `7日以内の繰り返し違反（第${escalated.strike}回目・${match.evidenceSummary}）のため 28 日間タイムアウトを適用しました。`,
             });
           }
           return;
@@ -384,7 +398,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           reportedMessageSnippet || '【通報対象の発言】（メッセージ本文未特定）',
           `【通報メモ】${trimmed.slice(0, 300)}`,
         ];
-        await api.fileCase({
+        const filedReport = await api.fileCase({
           guildId: snap.guildId,
           ruleId: 'police/member-report',
           targetUserId,
@@ -393,6 +407,27 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           severity: 'medium',
           evidenceSummary: evidenceParts.join('\n').slice(0, 950),
         });
+        // If the reported user already has a confirmed violation within 7 days, apply an immediate provisional timeout
+        // to stop repeat harassment (never on clean first-timers so false reports cannot silence innocent members).
+        const priorConfirmed = (
+          storage.polityDb
+            .prepare(
+              `SELECT COUNT(*) AS c FROM law_cases
+               WHERE guild_id = ? AND target_user_id = ? AND status = 'sanctioned' AND created_at_ms >= ?`,
+            )
+            .get(snap.guildId, targetUserId, nowMs - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
+        )?.c ?? 0;
+        if (priorConfirmed > 0) {
+          const esc = computeEscalatedTimeout('medium', priorConfirmed);
+          await api.applySanction({
+            guildId: snap.guildId,
+            caseId: filedReport.caseId,
+            targetUserId,
+            kind: 'timeout',
+            durationMs: esc.durationMs,
+            reason: `再犯通報による暫定制限（直近確定違反 ${priorConfirmed}件・無罪ならDM返信または /appeal submit で即時解除）`,
+          });
+        }
         if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
       }
     },

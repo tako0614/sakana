@@ -6,7 +6,6 @@ import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constit
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
-import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS } from '../police/rules.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
@@ -200,17 +199,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             .all(interaction.guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as Array<{ proposal_id: string; title: string; status: string }>;
           const activeCitizenCount = democracy ? democracy.listActiveContexts(interaction.guildId, 2000).length : 0;
 
-          const guideLines = SERVER_RULE_GUIDE_ITEMS.map((item) => `- **${item.title}**: ${item.lines[0] ?? ''}`);
-          const policeLines = [
-            `- 禁止ワード: ${BANNED_WORDS.length > 0 ? BANNED_WORDS.map((w) => `\`${w}\``).join(' / ') : '現在なし'}`,
-            `- 短時間連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.shortBurstCount} 件以上`,
-            `- 同一文連投: ${POLICE_THRESHOLDS.duplicateWindowMs / 1000}秒に ${POLICE_THRESHOLDS.duplicateCount} 回以上`,
-            `- 全体メンション連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.massMentionCount} 件以上`,
-            ...(FLOOD_EXEMPT_CHANNEL_IDS.length > 0
-              ? [`- 連投対象外チャンネル: ${FLOOD_EXEMPT_CHANNEL_IDS.map((id) => `<#${id}>`).join(' ')}`]
-              : []),
-            `- 暫定クールダウン: 重度・再発・禁止語一致時のみ最大 ${Math.round(POLICE_THRESHOLDS.provisionalTimeoutMs / 60_000)} 分`,
-          ];
+          const guideLines = SERVER_RULE_GUIDE_ITEMS.map((item) => `- **${item.title}**: ${item.lines.join(' ')}`);
           const supportLines = [
             `- 迷惑行為の通報: 対象メッセージに返信して \`@通報\``,
             `- 誤検知・異議申し立て: 非公開 DM に返信 または \`/appeal submit\`（問題なければ即時解除）`,
@@ -227,10 +216,9 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           const embed = new EmbedBuilder()
             .setColor('#111827')
             .setTitle('📜 サーバールール')
-            .setDescription('現在このサーバーで有効なルールです。稼働中のコードと連動し、改正されると自動で更新されます。')
+            .setDescription('現在このサーバーで有効なルールです。改正されると自動で更新されます。')
             .addFields(
               ...(guideLines.length > 0 ? [{ name: '📌 かんたんルール', value: guideLines.join('\n').slice(0, 1024) }] : []),
-              { name: '🛡️ 自動検知ルール（リアルタイム警察）', value: policeLines.join('\n') },
               { name: '📣 通報と異議申し立て', value: supportLines.join('\n') },
               { name: `⚖️ 進行中の改正案 (${openProps.length}件)`, value: proposalLines.join('\n') },
               { name: '✏️ ルールへの要望・コンテキスト編集', value: contextGuideLines.join('\n') },

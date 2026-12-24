@@ -28,7 +28,7 @@ import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governa
 import { createPlannerToolExecutor, MAX_CHANNEL_MUTATIONS_PER_CYCLE, MAX_DIRECT_NOTICES_PER_CYCLE, MAX_ROLE_MUTATIONS_PER_CYCLE } from '../laws/governance/planner-tools.ts';
 import { adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
-import { PoliceRuleEngine } from '../laws/police/rules.ts';
+import { computeEscalatedTimeout, PoliceRuleEngine } from '../laws/police/rules.ts';
 import { canManageIndex } from '../laws/society/archive/lib/permissions.ts';
 import { createCommunityLifeLaw } from '../laws/society/community-life/index.ts';
 import { createArchiveLaw } from '../laws/society/archive/index.ts';
@@ -2408,6 +2408,9 @@ async function main() {
         },
       });
       assert.ok(rulesEmbed && /サーバールール/.test(rulesEmbed.title), '/rules command must render current server rules embed');
+      const rulesEmbedStr = JSON.stringify(rulesEmbed);
+      assert.equal(rulesEmbedStr.includes('10秒に 8'), false, '/rules must NOT expose exact detection thresholds');
+      assert.equal(rulesEmbedStr.includes('30秒に 4'), false, '/rules must NOT expose exact duplicate thresholds');
       const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
       assert.ok(lastField && /コンテキスト編集/.test(lastField.name), '/rules embed must end with context editing guidance');
 
@@ -2480,9 +2483,20 @@ async function main() {
         assert.deepEqual(guideSent[0].allowedMentions, { parse: [] });
         assert.ok(guideSent[0].content.includes('## かんたんルール'));
         assert.ok(guideSent[0].content.includes('/context'), 'Rules channel guide must end with context editor CTA');
+        assert.equal(guideSent[0].content.includes('10秒に 8'), false, '#ルール guide must NOT expose exact detection thresholds');
+        assert.equal(guideSent[0].content.includes('30秒に 4'), false, '#ルール guide must NOT expose exact duplicate thresholds');
         assert.equal(guideSent[0].components.length, 1, 'Rules channel guide must include link buttons');
         assert.equal(guideSent[0].content.includes('自分の枠'), false);
         assert.ok(buildRuleGuidePayload(GUILD_ID).content.length <= 1980);
+
+        // 20i. Graduated police sanction ladder (30m -> 6h high -> 24h -> 7d -> 28d + Observer kick/ban escalation)
+        assert.equal(computeEscalatedTimeout('medium', 0).durationMs, 30 * 60_000);
+        assert.equal(computeEscalatedTimeout('high', 0).durationMs, 6 * 60 * 60_000);
+        assert.equal(computeEscalatedTimeout('medium', 1).durationMs, 24 * 60 * 60_000);
+        assert.equal(computeEscalatedTimeout('medium', 2).durationMs, 7 * 24 * 60 * 60_000);
+        const strike4 = computeEscalatedTimeout('medium', 3);
+        assert.equal(strike4.durationMs, 28 * 24 * 60 * 60_000);
+        assert.equal(strike4.escalateToObservers, true);
 
         const r2 = await syncRulesChannelGuide(guideCtx, storage, GUILD_ID);
         assert.equal(r2.status, 'unchanged', 'Second sync with unchanged rules must not double-post or edit');

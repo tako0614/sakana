@@ -10,7 +10,6 @@ import {
 import { POLITY_CONFIG } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS } from '../police/rules.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 
 /**
@@ -77,6 +76,14 @@ export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = [
       '問題のある指示の引用や、仕組みへの批判・改善提案は OK です。',
     ],
   },
+  {
+    id: 'anti-spam-harassment',
+    title: '荒らし・スパム行為',
+    lines: [
+      '連投・同一内容の繰り返し・無意味な全体メンション・禁止表現などの迷惑行為は禁止です。',
+      '違反は自動削除・制限の対象となり、悪質な行為や繰り返し違反には段階的に重い処罰（長期タイムアウトや追放・BAN 対応）が行われます。',
+    ],
+  },
 ];
 
 export function rulesChannelIdFor(): string | null {
@@ -102,24 +109,10 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
     (item) => `**${item.title}**\n${item.lines.join('\n')}`,
   );
 
-  const burstSec = Math.round(POLICE_THRESHOLDS.shortBurstWindowMs / 1000);
-  const dupSec = Math.round(POLICE_THRESHOLDS.duplicateWindowMs / 1000);
-  const timeoutMin = Math.round(POLICE_THRESHOLDS.provisionalTimeoutMs / 60_000);
-  const autoPoliceLines = [
-    `- 短時間連投（${burstSec}秒に ${POLICE_THRESHOLDS.shortBurstCount}件以上）・同一文連投（${dupSec}秒に ${POLICE_THRESHOLDS.duplicateCount}回以上）・全体メンション乱用（${burstSec}秒に ${POLICE_THRESHOLDS.massMentionCount}回以上）は自動検知されます。`,
-    ...(BANNED_WORDS.length > 0
-      ? [`- 禁止ワード: ${BANNED_WORDS.map((w) => `\`${w}\``).join(' / ')}`]
-      : []),
-    ...(FLOOD_EXEMPT_CHANNEL_IDS.length > 0
-      ? [`- 連投検知の対象外: ${FLOOD_EXEMPT_CHANNEL_IDS.map((id) => `<#${id}>`).join(' ')}`]
-      : []),
-    `- 重度・再発時のみ最大 ${timeoutMin}分の暫定クールダウンが入りますが、誤検知は弁明で即時解除されます。`,
-  ];
-
   const helpBlock = [
     '### 困ったとき',
     '- **違反を通報する**：該当メッセージに返信して `@通報`',
-    '- **誤検知・異議申し立て**：Bot からの非公開 DM に返信、または `/appeal submit`',
+    '- **誤検知・異議申し立て**：Bot からの非公開 DM に返信、または `/appeal submit`（問題なければ制限を即時解除）',
   ].join('\n');
 
   const contextCtaBlock = [
@@ -132,15 +125,14 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
   const sections = [
     RULE_GUIDE_HEADING,
     ...itemBlocks,
-    `**スパム・連投の自動検知**\n${autoPoliceLines.join('\n')}`,
     helpBlock,
     contextCtaBlock,
   ];
 
   let content = sections.join('\n\n');
   if (content.length > 1980) {
-    // Keep heading, police summary, help, and context CTA intact if many items are added in the future.
-    const fixedTail = `\n\n**スパム・連投の自動検知**\n${autoPoliceLines.join('\n')}\n\n${helpBlock}\n\n${contextCtaBlock}`;
+    // Keep heading, help, and context CTA intact if many items are added in the future.
+    const fixedTail = `\n\n${helpBlock}\n\n${contextCtaBlock}`;
     const maxBody = Math.max(200, 1960 - RULE_GUIDE_HEADING.length - fixedTail.length);
     const trimmedBody = itemBlocks.join('\n\n').slice(0, maxBody);
     content = `${RULE_GUIDE_HEADING}\n\n${trimmedBody}${fixedTail}`;

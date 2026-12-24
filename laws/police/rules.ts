@@ -18,12 +18,50 @@ export const POLICE_THRESHOLDS = {
   /** Repeated `@everyone`/`@here` attempts within `shortBurstWindowMs`. */
   massMentionCount: 2,
   /** Per-user cooldown between automatic police cases (ms). */
-  perUserCooldownMs: 3 * 60_000,
-  /** Short provisional timeout (ms) for high-severity / banned-word / repeat ignored-DM spam. */
-  provisionalTimeoutMs: 5 * 60_000,
-  /** Window (ms) in which an unanswered `awaiting_defense` case escalates repeat spam to provisional timeout. */
-  repeatEscalationWindowMs: 30 * 60_000,
+  perUserCooldownMs: 30_000,
+  /** Base provisional timeout (ms) on first medium-severity automatic detection. */
+  provisionalTimeoutMs: 30 * 60_000,
+  /** Lookback window (ms) for repeat-offender sanction escalation (7 days). */
+  repeatEscalationWindowMs: 7 * 24 * 60 * 60 * 1000,
 } as const;
+
+/**
+ * Graduated Sanction Ladder (`POLICE_SANCTION_LADDER`).
+ * First offense already deters raiders immediately (while innocent false positives can clear instantly via DM / `/appeal`);
+ * repeat offenses escalate rapidly up to Discord's 28-day maximum timeout + Observer kick/ban escalation.
+ */
+export const POLICE_SANCTION_LADDER = {
+  firstMediumMs: 30 * 60_000, // 30 min
+  firstHighMs: 6 * 60 * 60_000, // 6 hours
+  secondOffenseMs: 24 * 60 * 60_000, // 24 hours
+  thirdOffenseMs: 7 * 24 * 60 * 60_000, // 7 days
+  fourthPlusOffenseMs: 28 * 24 * 60 * 60_000, // 28 days (Discord max)
+  maxAdjudicatedTimeoutMinutes: 28 * 24 * 60, // 40,320 min (28 days)
+  minGuiltyTimeoutMinutes: 30,
+  observerEscalationOffenseCount: 3, // >= 3 prior recent offenses (4th strike) alerts Observers for kick/ban
+} as const;
+
+export function computeEscalatedTimeout(
+  severity: 'low' | 'medium' | 'high',
+  priorRecentOffenseCount: number,
+): { readonly durationMs: number; readonly escalateToObservers: boolean; readonly strike: number } {
+  const prior = Math.max(0, Math.floor(priorRecentOffenseCount));
+  const strike = prior + 1;
+  if (prior >= POLICE_SANCTION_LADDER.observerEscalationOffenseCount) {
+    return { durationMs: POLICE_SANCTION_LADDER.fourthPlusOffenseMs, escalateToObservers: true, strike };
+  }
+  if (prior === 2) {
+    return { durationMs: POLICE_SANCTION_LADDER.thirdOffenseMs, escalateToObservers: false, strike };
+  }
+  if (prior === 1) {
+    return { durationMs: POLICE_SANCTION_LADDER.secondOffenseMs, escalateToObservers: false, strike };
+  }
+  return {
+    durationMs: severity === 'high' ? POLICE_SANCTION_LADDER.firstHighMs : POLICE_SANCTION_LADDER.firstMediumMs,
+    escalateToObservers: false,
+    strike,
+  };
+}
 
 /**
  * Banned words / prohibited phrases (empty at Genesis — amendable by periodic governance).
