@@ -476,16 +476,22 @@ export class PhysicsAiClient {
     this.dailyBudgetUsd = options.dailyBudgetUsd ?? Number(process.env.POLITY_DAILY_AI_BUDGET_USD ?? 5.0);
   }
 
-  async complete(req: AiRequest): Promise<AiResponse> {
-    if (this.storage && this.dailyBudgetUsd > 0) {
-      const spent = this.storage.getDailyAiSpendUsd();
-      if (spent >= this.dailyBudgetUsd) {
-        throw new PhysicsAiError(
-          `Daily AI budget exceeded ($${spent.toFixed(4)} / $${this.dailyBudgetUsd.toFixed(2)})`,
-          { provider: req.spec.provider, model: req.spec.model, retryable: false },
-        );
-      }
+  private assertWithinDailyBudget(role: string, provider: AiProviderKind, model: string): void {
+    if (!this.storage || this.dailyBudgetUsd <= 0) return;
+    const spent = this.storage.getDailyAiSpendUsd();
+    // Reserve a +20% emergency grace budget exclusively for citizen DM defense adjudication
+    // so an innocent citizen contesting a provisional timeout is never starved by background cycles.
+    const cap = role === 'case_adjudication' ? this.dailyBudgetUsd * 1.2 : this.dailyBudgetUsd;
+    if (spent >= cap) {
+      throw new PhysicsAiError(
+        `Daily AI budget exceeded ($${spent.toFixed(4)} / $${cap.toFixed(2)})`,
+        { status: 429, provider, model, retryable: false },
+      );
     }
+  }
+
+  async complete(req: AiRequest): Promise<AiResponse> {
+    this.assertWithinDailyBudget(req.role, req.spec.provider, req.spec.model);
 
     if (testRequester) {
       const res = await testRequester(req);
@@ -586,7 +592,8 @@ export class PhysicsAiClient {
     }
 
     const apiKey = readCredential('OPENAI_API_KEY', 'openai-api-key');
-    const localOnly = process.env.POLITY_LOCAL_EMBEDDINGS === '1' || !apiKey;
+    const overBudget = Boolean(this.storage && this.dailyBudgetUsd > 0 && this.storage.getDailyAiSpendUsd() >= this.dailyBudgetUsd);
+    const localOnly = process.env.POLITY_LOCAL_EMBEDDINGS === '1' || !apiKey || overBudget;
     if (localOnly) {
       return texts.map((t) => deterministicLocalEmbed(t));
     }
@@ -641,15 +648,7 @@ export class PhysicsAiClient {
    * - Otherwise executes as a single structured JSON call on `spec`, returning the exact same shape.
    */
   async decide(req: DecisionRequest): Promise<DecisionResponse> {
-    if (this.storage && this.dailyBudgetUsd > 0) {
-      const spent = this.storage.getDailyAiSpendUsd();
-      if (spent >= this.dailyBudgetUsd) {
-        throw new PhysicsAiError(
-          `Daily AI budget exceeded ($${spent.toFixed(4)} / $${this.dailyBudgetUsd.toFixed(2)})`,
-          { provider: req.spec.provider, model: req.spec.model, retryable: false },
-        );
-      }
-    }
+    this.assertWithinDailyBudget(req.role, req.spec.provider, req.spec.model);
 
     if (testDecisionRequester) {
       const res = await testDecisionRequester(req);
@@ -689,22 +688,41 @@ export class PhysicsAiClient {
       }
       const endpoint = req.spec.baseUrl?.trim() || 'https://openrouter.ai/api/alpha/decisions';
       const bodyStr = JSON.stringify({ model: req.spec.model, state: req.state, questions: req.questions });
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          'content-type': 'application/json',
-        },
-        body: bodyStr,
-        signal: AbortSignal.timeout(Math.max(2000, req.timeoutMs ?? 20_000)),
-      });
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new PhysicsAiError(`OpenRouter Decisions HTTP ${res.status}: ${errBody.slice(0, 240)}`, {
-          status: res.status,
-          provider: 'openrouter-decisions',
-          model: req.spec.model,
-        });
+      let res: Response | null = null;
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= 2; attempt++) {
+        try {
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${apiKey}`,
+              'content-type': 'application/json',
+            },
+            body: bodyStr,
+            signal: AbortSignal.timeout(Math.max(2000, req.timeoutMs ?? 20_000)),
+          });
+          if (res.ok) break;
+          const errBody = await res.text().catch(() => '');
+          const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+          const retryMs = retryAfterMsFrom(res);
+          lastErr = new PhysicsAiError(`OpenRouter Decisions HTTP ${res.status}: ${errBody.slice(0, 240)}`, {
+            status: res.status,
+            provider: 'openrouter-decisions',
+            model: req.spec.model,
+            retryable,
+            retryAfterMs: retryMs,
+          });
+          if (!retryable || attempt === 2) throw lastErr;
+          await new Promise((r) => setTimeout(r, Math.min(8_000, Math.max(retryMs, 400 * 2 ** attempt))));
+        } catch (err) {
+          if (err instanceof PhysicsAiError && !err.retryable) throw err;
+          lastErr = err;
+          if (attempt === 2) throw err;
+          await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
+        }
+      }
+      if (!res || !res.ok) {
+        throw lastErr ?? new PhysicsAiError('OpenRouter Decisions request failed', { provider: 'openrouter-decisions', model: req.spec.model });
       }
       const raw = (await res.json()) as { answers?: Record<string, Record<string, unknown>> };
       const answers: Record<string, DecisionAnswer> = {};

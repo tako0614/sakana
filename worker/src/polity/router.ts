@@ -99,6 +99,17 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
   if (!isHostApiAuthorized(request, env)) {
     return jsonResponse({ error: 'unauthorized' }, 401);
   }
+  try {
+    return await handleHostSyncApiInner(request, env, url);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return jsonResponse({ error: 'invalid json payload' }, 400);
+    }
+    return jsonResponse({ error: err instanceof Error ? err.message : 'internal error' }, 500);
+  }
+}
+
+async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL): Promise<Response> {
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/proposal') {
     const body = (await request.json()) as Record<string, unknown>;
@@ -151,17 +162,20 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
     const entries = Array.isArray(body.entries) ? body.entries : [];
     const now = Date.now();
     if (guildId && proposalId && entries.length > 0) {
-      await env.LAWS.batch(
-        entries.slice(0, 500).map((e) =>
-          env.LAWS.prepare(`
-            INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, reason, overridden_by_human, updated_at_ms)
-            VALUES (?1,?2,?3,?4,?5,?6,?7)
-            ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
-              score=excluded.score, reason=excluded.reason,
-              overridden_by_human=excluded.overridden_by_human, updated_at_ms=excluded.updated_at_ms
-          `).bind(guildId, proposalId, String(e.userId), Number(e.score ?? 0), String(e.reason ?? '').slice(0, 300), e.overriddenByHuman ? 1 : 0, now),
-        ),
-      );
+      for (let i = 0; i < entries.length; i += 50) {
+        const chunk = entries.slice(i, i + 50);
+        await env.LAWS.batch(
+          chunk.map((e) =>
+            env.LAWS.prepare(`
+              INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, reason, overridden_by_human, updated_at_ms)
+              VALUES (?1,?2,?3,?4,?5,?6,?7)
+              ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
+                score=excluded.score, reason=excluded.reason,
+                overridden_by_human=excluded.overridden_by_human, updated_at_ms=excluded.updated_at_ms
+            `).bind(guildId, proposalId, String(e.userId), Number(e.score ?? 0), String(e.reason ?? '').slice(0, 300), e.overriddenByHuman ? 1 : 0, now),
+          ),
+        );
+      }
     }
     return jsonResponse({ ok: true, synced: entries.length });
   }
@@ -175,13 +189,13 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
     };
     const guildId = String(body.guildId ?? '');
     const commitSha = String(body.commitSha ?? 'genesis');
-    const updatedAtMs = Number(body.updatedAtMs ?? Date.now());
+    const syncTs = Math.max(Number(body.updatedAtMs ?? 0), Date.now());
     const files = Array.isArray(body.files) ? body.files : [];
     const allowed = files
       .map((f) => ({ ...f, normalized: normalizeAllowedCodePath(f.path) }))
       .filter((f): f is typeof f & { normalized: string } => Boolean(f.normalized));
 
-    await env.LAWS.prepare(`DELETE FROM polity_code_files WHERE guild_id = ?1`).bind(guildId).run();
+    // Zero-downtime atomic snapshot sync: UPSERT all files FIRST, then prune deleted files ONLY after all writes succeed!
     for (let i = 0; i < allowed.length; i += 25) {
       const chunk = allowed.slice(i, i + 25);
       await env.LAWS.batch(
@@ -189,9 +203,15 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
           env.LAWS.prepare(`
             INSERT INTO polity_code_files (guild_id, path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-          `).bind(guildId, f.normalized, commitSha, String(f.tier ?? 'ordinary'), String(f.sha256 ?? ''), Number(f.sizeBytes ?? 0), String(f.content ?? ''), updatedAtMs),
+            ON CONFLICT(guild_id, path) DO UPDATE SET
+              commit_sha=excluded.commit_sha, tier=excluded.tier, sha256=excluded.sha256,
+              size_bytes=excluded.size_bytes, content=excluded.content, updated_at_ms=excluded.updated_at_ms
+          `).bind(guildId, f.normalized, commitSha, String(f.tier ?? 'ordinary'), String(f.sha256 ?? ''), Number(f.sizeBytes ?? 0), String(f.content ?? ''), syncTs),
         ),
       );
+    }
+    if (allowed.length > 0) {
+      await env.LAWS.prepare(`DELETE FROM polity_code_files WHERE guild_id = ?1 AND updated_at_ms < ?2`).bind(guildId, syncTs).run();
     }
     return jsonResponse({ ok: true, syncedFiles: allowed.length });
   }
@@ -238,6 +258,33 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
       )
       .run();
     return jsonResponse({ ok: true });
+  }
+
+  if (request.method === 'PUT' && url.pathname === '/api/polity/audit-batch') {
+    const body = (await request.json()) as { blocks?: Array<Record<string, unknown>> };
+    const blocks = Array.isArray(body.blocks) ? body.blocks.slice(0, 100) : [];
+    if (blocks.length > 0) {
+      await env.LAWS.batch(
+        blocks.map((b) =>
+          env.LAWS.prepare(`
+            INSERT OR IGNORE INTO polity_audit_chain (
+              seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+          `).bind(
+            Number(b.seq),
+            b.guildId ? String(b.guildId) : null,
+            Number(b.createdAtMs ?? Date.now()),
+            String(b.eventType),
+            b.oldCommit ? String(b.oldCommit) : null,
+            b.newCommit ? String(b.newCommit) : null,
+            JSON.stringify(b.payload ?? {}),
+            String(b.prevHash),
+            String(b.entryHash),
+          ),
+        ),
+      );
+    }
+    return jsonResponse({ ok: true, synced: blocks.length });
   }
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/context') {
@@ -307,7 +354,7 @@ async function handleHostSyncApi(request: Request, env: PolityEnv, url: URL): Pr
     const targetGuild = url.searchParams.get('guildId') || resolveDefaultGuildId(env);
     const since = Number(url.searchParams.get('since') || 0);
     const { results } = await env.LAWS.prepare(
-      `SELECT * FROM polity_signed_web_actions WHERE guild_id = ?1 AND timestamp_ms > ?2 ORDER BY timestamp_ms ASC LIMIT 200`,
+      `SELECT * FROM polity_signed_web_actions WHERE guild_id = ?1 AND timestamp_ms > ?2 ORDER BY timestamp_ms ASC, action_id ASC LIMIT 200`,
     )
       .bind(targetGuild, since)
       .all<Record<string, unknown>>();
@@ -421,12 +468,26 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     });
   }
 
-  // Public Audit Chain JSON API for client-side Web Crypto SHA-256 verification
+  // Public Audit Chain JSON API for client-side Web Crypto SHA-256 verification.
+  // Default returns the latest 500 contiguous blocks (ordered ASC) so verification stays current even after thousands of blocks;
+  // optional `?afterSeq=N` enables full historical pagination from block #1.
   if (isRead && subPath === '/api/audit-chain') {
-    const { results } = await env.LAWS.prepare(
-      `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
-       FROM polity_audit_chain ORDER BY seq ASC LIMIT 500`,
-    ).all<AuditRow>();
+    const afterSeqRaw = url.searchParams.get('afterSeq');
+    const hasAfterSeq = afterSeqRaw !== null && /^\d+$/.test(afterSeqRaw);
+    const { results } = hasAfterSeq
+      ? await env.LAWS.prepare(
+          `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
+           FROM polity_audit_chain WHERE seq > ?1 ORDER BY seq ASC LIMIT 500`,
+        )
+          .bind(Number(afterSeqRaw))
+          .all<AuditRow>()
+      : await env.LAWS.prepare(
+          `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
+           FROM (
+             SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
+             FROM polity_audit_chain ORDER BY seq DESC LIMIT 500
+           ) ORDER BY seq ASC`,
+        ).all<AuditRow>();
     return jsonResponse({
       blocks: (results ?? []).map((b) => ({
         seq: Number(b.seq),
@@ -451,9 +512,11 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
+    const charterMeta = await loadMeta<CharterMeta>(env, guildId, 'charter');
+    const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
     const form = await request.formData();
     const action = String(form.get('action') ?? 'save');
-    const text = String(form.get('humanText') ?? '').trim().slice(0, 2000);
+    const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
     const now = Date.now();
     const isDelete = action === 'delete' || text.length === 0;
 
@@ -489,12 +552,13 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       ),
       env.LAWS.prepare(`
         INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
-        VALUES (?1,?2,?3,'',2000,?4)
+        VALUES (?1,?2,?3,'',?4,?5)
         ON CONFLICT(guild_id, user_id) DO UPDATE SET
           human_text=excluded.human_text,
           auto_draft=CASE WHEN excluded.human_text='' THEN '' ELSE polity_citizen_contexts.auto_draft END,
+          max_chars=excluded.max_chars,
           updated_at_ms=excluded.updated_at_ms
-      `).bind(guildId, session.uid, isDelete ? '' : text, now),
+      `).bind(guildId, session.uid, isDelete ? '' : text, maxChars, now),
     ]);
     return redirectResponse(`/${guildId}/context?saved=1`, 303);
   }
@@ -655,7 +719,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);
 
-  const [{ kernel, activeProposalCount }, wikiAccess] = await Promise.all([
+  const [{ kernel, charter, activeProposalCount }, wikiAccess] = await Promise.all([
     loadKernelAndLaws(env, guildId),
     accessFor(env, guildId),
   ]);
@@ -860,6 +924,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   // Tab 3: 自分の枠 (`/<guildId>/context`)
   if (subPath === '/context') {
+    const charterMaxChars = Math.max(200, Math.min(10_000, Number(charter?.maxCitizenContextChars ?? 2000) || 2000));
     const [ctxRow, myEvalsRes] = session
       ? await Promise.all([
           env.LAWS.prepare(`SELECT human_text, auto_draft, max_chars, updated_at_ms FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`)
@@ -883,6 +948,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         guildId,
         session,
         row: ctxRow,
+        charterMaxChars,
         myEvals: myEvalsRes.results ?? [],
         saved: url.searchParams.get('saved') === '1',
         returnTo: url.pathname,

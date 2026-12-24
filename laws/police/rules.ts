@@ -43,8 +43,25 @@ interface SlidingEntry {
 export class PoliceRuleEngine {
   private readonly userWindows = new Map<string, SlidingEntry[]>();
   private readonly userCooldowns = new Map<string, number>();
+  private lastPruneMs = 0;
+
+  private pruneExpired(nowMs: number): void {
+    if (nowMs - this.lastPruneMs < 5 * 60_000 && this.userWindows.size <= 250 && this.userCooldowns.size <= 250) {
+      return;
+    }
+    this.lastPruneMs = nowMs;
+    for (const [k, list] of this.userWindows.entries()) {
+      const fresh = list.filter((e) => nowMs - e.atMs <= POLICE_THRESHOLDS.duplicateWindowMs);
+      if (fresh.length === 0) this.userWindows.delete(k);
+      else this.userWindows.set(k, fresh);
+    }
+    for (const [k, until] of this.userCooldowns.entries()) {
+      if (nowMs >= until) this.userCooldowns.delete(k);
+    }
+  }
 
   evaluate(input: PoliceMessageInput): PoliceRuleMatch | null {
+    this.pruneExpired(input.nowMs);
     const key = `${input.guildId}:${input.authorId}`;
     const cooldownUntil = this.userCooldowns.get(key) ?? 0;
     if (input.nowMs < cooldownUntil) return null;
@@ -113,5 +130,10 @@ export class PoliceRuleEngine {
   reset(): void {
     this.userWindows.clear();
     this.userCooldowns.clear();
+    this.lastPruneMs = 0;
+  }
+
+  getTrackedStateSize(): { readonly windows: number; readonly cooldowns: number } {
+    return { windows: this.userWindows.size, cooldowns: this.userCooldowns.size };
   }
 }

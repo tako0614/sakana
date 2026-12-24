@@ -30,6 +30,8 @@ function main(): void {
   const socketPath = process.env.POLITY_WATCHDOG_SOCK?.trim() || join(runtimeRootDir, 'watchdog.sock');
   const storage = new PolityStorage();
 
+  const ids = resolveRuntimeIds();
+
   const watchdog = new PolityWatchdog({
     repoDir,
     runtimeRootDir,
@@ -37,6 +39,8 @@ function main(): void {
     entryRelPath: 'host/boot.ts',
     publicMirrorRemote: process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() || undefined,
     autoDeployWorker: process.env.POLITY_AUTO_DEPLOY_WORKER === '1',
+    childUid: ids.uid,
+    childGid: ids.gid,
   });
 
   if (!watchdog.readState()) {
@@ -46,8 +50,6 @@ function main(): void {
     const state = watchdog.readState()!;
     console.log(`[watchdog:runner] Resuming active slot=${state.activeSlot} commit=${state.activeCommit}`);
   }
-
-  const ids = resolveRuntimeIds();
 
   // Start Privileged IPC Signer & Enactment Server.
   // ONLY this parent Watchdog process holds `signing.key`; child slot NEVER receives it.
@@ -77,6 +79,7 @@ function main(): void {
   watchdog.watchAndRunActiveProcess({
     pollIntervalMs: Number(process.env.POLITY_WATCHDOG_POLL_MS ?? 2000),
     crashGraceMs: Number(process.env.POLITY_WATCHDOG_CRASH_GRACE_MS ?? 15_000),
+    exitOnCrashLoop: true,
     childUid: ids.uid,
     childGid: ids.gid,
     stripSecretsFromChild: true,

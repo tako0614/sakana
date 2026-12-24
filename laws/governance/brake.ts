@@ -147,6 +147,7 @@ function buildGateEvidence(
     observerRoleId: observerRoleIdFor(),
     signedActions,
     mode,
+    ...(row.candidate_commit ? { targetCommit: String(row.candidate_commit) } : {}),
     ...(socialBallot ? { socialBallot } : {}),
   };
 }
@@ -318,6 +319,13 @@ export async function advanceSingleProposal(
   if (!activation) return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
 
   if (activation.ok) {
+    const enactedCommit = activation.state.activeCommit || candidateCommit;
+    const enactedBase = activation.state.previousCommit || String(row.base_commit);
+    if (enactedCommit !== candidateCommit) {
+      storage.polityDb
+        .prepare(`UPDATE proposals SET base_commit = ?, candidate_commit = ? WHERE proposal_id = ?`)
+        .run(enactedBase, enactedCommit, proposalId);
+    }
     const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
     syncProposalStatus(ctx, storage, proposalId, {
       status: nextStatus,
@@ -330,24 +338,39 @@ export async function advanceSingleProposal(
     ctx.host.auditAppend?.({
       eventType: 'proposal_enacted',
       guildId: String(row.guild_id),
-      oldCommit: String(row.base_commit),
-      newCommit: candidateCommit,
-      payload: { proposalId, tier: activation.verdict.tier, tally: activation.verdict.tally, workerDeployed: activation.workerDeployed },
+      oldCommit: enactedBase,
+      newCommit: enactedCommit,
+      payload: {
+        proposalId,
+        tier: activation.verdict.tier,
+        tally: activation.verdict.tally,
+        rebasedFromCommit: activation.rebasedFromCommit ?? null,
+        workerDeployed: activation.workerDeployed,
+        workerDeployError: activation.workerDeployError ?? null,
+      },
     });
     return { proposalId, status: nextStatus, enacted: true, rolledBack: false, reason: activation.verdict.reason };
   }
 
   const windowEnds = Number(row.window_ends_at_ms ?? 0);
-  if ((tier === 'restricted' || tier === 'constitutional') && windowEnds > 0 && now < windowEnds && !activation.verdict.reason.includes('vetoed')) {
+  if (
+    !activation.staleConflict &&
+    (tier === 'restricted' || tier === 'constitutional') &&
+    windowEnds > 0 &&
+    now < windowEnds &&
+    !activation.verdict.reason.includes('vetoed')
+  ) {
     syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', tally: activation.verdict.tally });
     return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
   }
 
   const failStatus = activation.rolledBack
     ? 'boot_rollback'
-    : activation.verdict.reason.toLowerCase().includes('ballot')
-      ? 'ballot_rejected'
-      : 'rejected';
+    : activation.staleConflict
+      ? 'stale_conflict'
+      : activation.verdict.reason.toLowerCase().includes('ballot')
+        ? 'ballot_rejected'
+        : 'rejected';
   syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
   if (activation.rolledBack) await sendSimpleRuleNotice(ctx, row, 'rolled_back', activation.verdict.reason);
   return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };

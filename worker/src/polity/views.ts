@@ -109,7 +109,20 @@ export interface WorkspaceTreeData {
   readonly docs: readonly ChronicleSummary[];
 }
 
-const CLOSED_STATUSES = new Set(['enacted', 'rejected', 'rolled_back', 'expired', 'failed']);
+const CLOSED_STATUSES = new Set([
+  'enacted',
+  'finalized',
+  'rejected',
+  'rolled_back',
+  'boot_rollback',
+  'ballot_rejected',
+  'court_rejected',
+  'sandbox_failed',
+  'forbidden',
+  'stale_conflict',
+  'expired',
+  'failed',
+]);
 
 export function isProposalActive(status: string): boolean {
   return !CLOSED_STATUSES.has(String(status || '').toLowerCase());
@@ -137,6 +150,7 @@ function statusPill(status: string): string {
   if (s === 'ballot_rejected') return '<span class="pill pill-danger">開票否決</span>';
   if (s === 'court_rejected') return '<span class="pill pill-danger">違憲審査却下</span>';
   if (s === 'sandbox_failed') return '<span class="pill pill-danger">検証失敗</span>';
+  if (s === 'stale_conflict') return '<span class="pill pill-warn">要再起草（競合）</span>';
   if (s === 'forbidden') return '<span class="pill pill-danger">物理層変更禁止</span>';
   if (s === 'rejected' || s === 'failed') return '<span class="pill pill-danger">却下</span>';
   if (s === 'rolled_back' || s === 'boot_rollback') return '<span class="pill pill-warn">ロールバック</span>';
@@ -697,7 +711,7 @@ export function renderChangesView(input: {
   readonly proposals: readonly ProposalRow[];
 }): string {
   const base = `/${esc(input.guildId)}`;
-  const PRE_VOTE_REJECTED = new Set(['sandbox_failed', 'court_rejected', 'ballot_rejected', 'forbidden']);
+  const PRE_VOTE_REJECTED = new Set(['sandbox_failed', 'court_rejected', 'ballot_rejected', 'forbidden', 'stale_conflict']);
   const active = input.proposals.filter((p) => isProposalActive(p.status));
   const resolved = input.proposals.filter((p) => !isProposalActive(p.status) && !PRE_VOTE_REJECTED.has(p.status));
   const internalRejected = input.proposals.filter((p) => PRE_VOTE_REJECTED.has(p.status));
@@ -955,12 +969,15 @@ export function renderContextView(input: {
   readonly guildId: string;
   readonly session: Session | null;
   readonly row: { readonly human_text: string; readonly auto_draft: string; readonly max_chars: number; readonly updated_at_ms: number } | null;
+  readonly charterMaxChars?: number;
   readonly myEvals: readonly CitizenEvalRow[];
   readonly saved: boolean;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
+  const liveMaxChars = input.charterMaxChars ?? input.row?.max_chars ?? 2000;
+  const formattedLimit = liveMaxChars.toLocaleString('en-US');
 
   if (!input.session) {
     return `
@@ -971,11 +988,11 @@ export function renderContextView(input: {
         </div>
 
         <div class="surface login-preview">
-          <div class="empty-title">メンバー全員に、同じ 2,000 文字の枠があります</div>
+          <div class="empty-title">メンバー全員に、同じ ${formattedLimit} 文字の枠があります</div>
           <ul class="preview-points">
             <li>
               <strong>全員等しい発言枠</strong>
-              発言の多い人も静かな人も、等しく最大 2,000 文字で自分の考えを伝えられます。
+              発言の多い人も静かな人も、等しく最大 ${formattedLimit} 文字で自分の考えを伝えられます。
             </li>
             <li>
               <strong>未記入は「賛成」とみなされません</strong>
@@ -992,7 +1009,7 @@ export function renderContextView(input: {
     `;
   }
 
-  const maxChars = input.row?.max_chars ?? 2000;
+  const maxChars = liveMaxChars;
   const humanText = input.row?.human_text ?? '';
   const autoDraft = input.row?.auto_draft ?? '';
 

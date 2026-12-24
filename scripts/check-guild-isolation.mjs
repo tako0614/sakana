@@ -127,7 +127,7 @@ try {
 
   await check('tool names are looked up as data, never as object properties', async () => {
     const toolset = await buildToolset(toolCtx([publicChannel]));
-    assert.deepEqual(toolset.definitions.map((definition) => definition.function.name), ['search', 'read', 'channels', 'info', 'image']);
+    assert.deepEqual(toolset.definitions.map((definition) => definition.function.name), ['search', 'read', 'channels', 'governance', 'info', 'image']);
     for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf', 'isPrototypeOf']) {
       assert.match(await toolset.call(name, {}), /そのツールはありません/, name);
     }
@@ -266,19 +266,44 @@ try {
     await assert.rejects(runRead(ctx3, { channel: 'x'.repeat(50_000) }), /見つかりませんでした/);
   });
 
-  await check('a governance button pressed in one guild cannot act on another guild named in its custom_id', async () => {
-    const { handleGovernanceComponent } = await import('../src/governance/commands.js');
-    const looked = [];
-    const replies = [];
-    const interaction = {
-      customId: 'gov:contest:guild-b:1', guildId: 'guild-a', user: { id: 'shared-user' },
-      isButton: () => true, isModalSubmit: () => false, inGuild: () => true, deferred: false, replied: false,
-      client: { guilds: { cache: new Map(), fetch: async (id) => { looked.push(id); return null; } } },
-      reply: async (payload) => { replies.push(payload.content); }
+  await check('a democracy context modal submitted in one guild cannot write to another guild named in its custom_id', async () => {
+    const { createDemocracyLaw } = await import('../laws/democracy/index.ts');
+    const { PolityStorage } = await import('../host/physics/storage.ts');
+    const tmpPolityStorage = new PolityStorage({
+      polityDbPath: ':memory:',
+      databaseDbPath: ':memory:',
+      archiveDbPath: ':memory:',
+      memoryDbPath: ':memory:',
+    });
+    const mod = createDemocracyLaw();
+    const ctx = {
+      domain: 'democracy',
+      capabilities: new Set(),
+      services: { get: () => undefined, listDomains: () => [] },
+      host: { repoDir: process.cwd(), activeCommit: 'test', canonicalAi: async () => ({}), storage: tmpPolityStorage, discord: null },
+      now: () => Date.now(),
+      log: () => {},
     };
-    assert.equal(await handleGovernanceComponent(interaction), true);
-    assert.deepEqual(looked, [], 'the foreign guild is never resolved');
-    assert.match(replies[0], /対象サーバーを確認できません/);
+    mod.onReconcile?.(ctx);
+    const replies = [];
+    await mod.onEvent?.(
+      {
+        type: 'interaction',
+        kind: 'modal',
+        raw: {
+          customId: 'polity:context:modal:guild-b',
+          guildId: 'guild-a',
+          user: { id: 'shared-user' },
+          fields: { getTextInputValue: () => 'cross-guild write attempt' },
+          reply: async (payload) => { replies.push(payload.content); },
+        },
+      },
+      ctx,
+    );
+    assert.match(replies[0] ?? '', /対象サーバーが一致しない/);
+    assert.equal(mod.api.getCitizenContext('guild-b', 'shared-user').effectiveText, '');
+    assert.equal(mod.api.getCitizenContext('guild-a', 'shared-user').effectiveText, '');
+    tmpPolityStorage.close();
   });
   assert.deepEqual(failures, [], 'server information isolation regressions');
   console.log('check-guild-isolation: ok');

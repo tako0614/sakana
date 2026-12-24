@@ -330,6 +330,12 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
     },
     async onSchedule(scheduleId, ctx) {
       if (scheduleId !== 'daily-leaderboard-check') return;
+      const nowMs = ctx.now();
+      for (const [k, lastAt] of textCooldowns.entries()) {
+        if (nowMs - lastAt > COMMUNITY_LIFE_POLICY.textXpCooldownMs * 2) {
+          textCooldowns.delete(k);
+        }
+      }
       const channelId = process.env.LEADERBOARD_CHANNEL_ID;
       const client = (ctx.host.discord as { client?: Client } | null)?.client;
       const storage = ctx.host.storage as PolityStorage | null;

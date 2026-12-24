@@ -226,6 +226,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
       if (event.type === 'interaction' && event.kind === 'modal') {
         const modal = event.raw as ModalSubmitInteraction | undefined;
         if (!modal || !modal.guildId || !modal.customId.startsWith('polity:context:modal:')) return;
+        const targetGuildFromId = modal.customId.slice('polity:context:modal:'.length);
+        if (targetGuildFromId !== modal.guildId) {
+          await modal.reply({ content: '対象サーバーが一致しないため操作を拒否しました。', flags: MessageFlags.Ephemeral }).catch(() => {});
+          return;
+        }
         const text = modal.fields.getTextInputValue('context_text');
         const slot = text.trim()
           ? api.setHumanContext(modal.guildId, modal.user.id, text)

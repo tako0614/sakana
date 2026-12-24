@@ -56,6 +56,7 @@ export class WatchdogIpcServer {
   private readonly storage: PolityStorage;
   private readonly signingKey: string;
   private readonly discordToken: string;
+  private readonly hasCustomRoleFetcher: boolean;
   private readonly roleFetcher: LiveDiscordRoleFetcher;
 
   constructor(options: {
@@ -73,6 +74,7 @@ export class WatchdogIpcServer {
     this.storage = options.storage;
     this.signingKey = options.signingKey;
     this.discordToken = options.discordToken ?? process.env.DISCORD_TOKEN?.trim() ?? '';
+    this.hasCustomRoleFetcher = Boolean(options.roleFetcher);
     this.roleFetcher =
       options.roleFetcher ?? ((guildId, userId) => fetchDiscordMemberRolesRest(guildId, userId, this.discordToken));
 
@@ -81,10 +83,15 @@ export class WatchdogIpcServer {
       unlinkSync(this.socketPath);
     }
 
+    const MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
     this.server = createServer((socket) => {
       let buffer = '';
       socket.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
+        if (Buffer.byteLength(buffer, 'utf8') > MAX_IPC_FRAME_BYTES) {
+          socket.destroy();
+          return;
+        }
         let idx: number;
         while ((idx = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, idx).trim();
@@ -134,7 +141,9 @@ export class WatchdogIpcServer {
           const isObserverKind =
             raw.kind === 'observer_vote_approve' ||
             raw.kind === 'observer_vote_reject' ||
-            raw.kind === 'observer_rollback';
+            raw.kind === 'observer_rollback' ||
+            raw.kind === 'observer_executive_approve' ||
+            raw.kind === 'observer_executive_veto';
           let verifiedRoles: string[] = [];
           if (isObserverKind) {
             const fetched = await this.roleFetcher(raw.guildId, raw.actorUserId);
@@ -170,10 +179,16 @@ export class WatchdogIpcServer {
           const isObserverKind =
             candidate.kind === 'observer_vote_approve' ||
             candidate.kind === 'observer_vote_reject' ||
-            candidate.kind === 'observer_rollback';
+            candidate.kind === 'observer_rollback' ||
+            candidate.kind === 'observer_executive_approve' ||
+            candidate.kind === 'observer_executive_veto';
           if (isObserverKind) {
             const fetched = await this.roleFetcher(candidate.guildId, candidate.actorUserId);
-            if (fetched !== null) {
+            if (fetched === null) {
+              if (this.discordToken || this.hasCustomRoleFetcher) {
+                return { id, ok: false, error: 'Failed to independently verify Observer roles via Discord REST API' };
+              }
+            } else {
               finalAction = signHumanAction(
                 {
                   actionId: `${candidate.actionId}:verified`,
@@ -289,6 +304,7 @@ export class WatchdogIpcClient {
       };
 
       socket.on('error', (err) => finish(() => rejectCall(err)));
+      socket.on('close', () => finish(() => rejectCall(new Error(`Watchdog IPC connection closed prematurely for ${op}`))));
       socket.on('connect', () => {
         const req: IpcRpcRequest = { id, op, payload };
         socket.write(`${JSON.stringify(req)}\n`);

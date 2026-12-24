@@ -171,6 +171,8 @@ export interface GateEvidence {
   readonly observerRoleId: string | null;
   readonly signedActions: readonly SignedHumanAction[];
   readonly mode: 'enact' | 'post_veto_check';
+  /** Optional enacted commit targeted by `post_veto_check` (enables exact `git revert` if newer commits landed). */
+  readonly targetCommit?: string;
   readonly socialBallot?: BallotGateSummary;
 }
 
@@ -202,6 +204,7 @@ export interface WatchdogSlotState {
   readonly activeSlot: 'slot-a' | 'slot-b';
   readonly activeCommit: string;
   readonly previousCommit: string | null;
+  readonly commitHistory?: readonly string[];
   readonly enactedAtMs: number;
   readonly activeProposalId: string | null;
   readonly postVetoDeadlineMs: number | null;

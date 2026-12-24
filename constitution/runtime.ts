@@ -57,6 +57,7 @@ export class ConstitutionalRuntime {
   private readonly circuits = new Map<string, ModuleCircuitState>();
   private readonly commands = new Map<string, { readonly domain: string; readonly spec: LawCommandSpec }>();
   private readonly timers: ReturnType<typeof setInterval>[] = [];
+  private readonly runningSchedules = new Set<string>();
   private readonly nowFn: () => number;
 
   constructor(options: {
@@ -248,6 +249,9 @@ export class ConstitutionalRuntime {
   async runSchedule(domain: string, scheduleId: string): Promise<void> {
     const mod = this.modules.find((m) => m.manifest.domain === domain);
     if (!mod?.onSchedule || this.isTripped(domain)) return;
+    const lockKey = `${domain}:${scheduleId}`;
+    if (this.runningSchedules.has(lockKey)) return;
+    this.runningSchedules.add(lockKey);
     const spec = mod.manifest.schedules?.find((s) => s.id === scheduleId);
     const timeoutMs = spec?.timeoutMs ?? 120_000;
     try {
@@ -259,6 +263,8 @@ export class ConstitutionalRuntime {
       this.recordSuccess(domain);
     } catch (error) {
       this.recordFailure(domain, error);
+    } finally {
+      this.runningSchedules.delete(lockKey);
     }
   }
 

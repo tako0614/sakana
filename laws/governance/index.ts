@@ -154,7 +154,10 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         'audit.append',
       ],
       dependsOn: ['democracy', 'police', 'society/archive'],
-      schedules: [{ id: 'governance-housekeeping', intervalMs: 60_000, timeoutMs: 300_000 }],
+      schedules: [
+        { id: 'proposal-windows', intervalMs: 60_000, timeoutMs: 60_000 },
+        { id: 'periodic-cycle', intervalMs: 60_000, timeoutMs: 900_000 },
+      ],
       eventTimeoutMs: 15_000,
     },
     api,
@@ -206,6 +209,21 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     ],
     onReconcile(ctx) {
       ctxRef = ctx;
+      // Cleanly recover any governance cycle left stuck in `running` after an unclean crash / SIGKILL
+      try {
+        const now = ctx.now();
+        getStorage()
+          .polityDb.prepare(
+            `UPDATE executive_runs
+             SET status = 'failed',
+                 summary = CASE WHEN TRIM(summary) = '' THEN 'プロセス再起動により中断されました。' ELSE summary || '（中断）' END,
+                 finished_at_ms = ?
+             WHERE status = 'running' AND started_at_ms <= ?`,
+          )
+          .run(now, now - 15 * 60_000);
+      } catch {
+        // Non-fatal on uninitialized test DB
+      }
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
@@ -232,34 +250,38 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     },
     async onSchedule(scheduleId, ctx) {
       ctxRef = ctx;
-      if (scheduleId !== 'governance-housekeeping') return;
       const guildId = primaryGuildId();
       if (!guildId) return;
 
-      // 1. Always check due proposal pre/post-veto windows ($0)
-      await api.advanceOpenProposals(guildId);
+      if (scheduleId === 'proposal-windows' || scheduleId === 'governance-housekeeping') {
+        // 1. Always check due proposal pre/post-veto windows ($0)
+        await api.advanceOpenProposals(guildId);
 
-      // 2. If persisted pending amendment plans remain after a Watchdog slot switch,
-      //    resume draining them cleanly on top of the NEW activeCommit!
-      if (api.listPendingAmendments(guildId).length > 0) {
-        await api.drainPendingAmendments(guildId);
+        // 2. If persisted pending amendment plans remain after a Watchdog slot switch,
+        //    resume draining them cleanly on top of the NEW activeCommit!
+        if (api.listPendingAmendments(guildId).length > 0) {
+          await api.drainPendingAmendments(guildId);
+        }
         return;
       }
 
-      // 3. Otherwise, run the single periodic governance batch ONLY when the persisted interval has elapsed.
-      //    On a brand-new install (`lastMs === 0`), seed the persisted clock first so the bot doesn't
-      //    fire an unannounced governance cycle 60 seconds after first boot (Observers can run `/govern run` anytime).
-      const now = ctx.now();
-      const lastMs = readLastCycleMs(guildId);
-      if (lastMs === 0) {
-        writeLastCycleMs(guildId, now);
-        return;
-      }
-      if (now - lastMs >= INITIAL_CONSTITUTION.governanceCycleIntervalMs) {
-        await api.runGovernanceCycle(guildId, {
-          triggerId: 'periodic_governance_cycle',
-          reason: '定期統治周期到達：前回以降のログ・民意・警察実績を確認し必要事項を一括実行',
-        });
+      if (scheduleId === 'periodic-cycle') {
+        if (api.listPendingAmendments(guildId).length > 0) return;
+        // 3. Run the single periodic governance batch ONLY when the persisted interval has elapsed.
+        //    On a brand-new install (`lastMs === 0`), seed the persisted clock first so the bot doesn't
+        //    fire an unannounced governance cycle 60 seconds after first boot (Observers can run `/govern run` anytime).
+        const now = ctx.now();
+        const lastMs = readLastCycleMs(guildId);
+        if (lastMs === 0) {
+          writeLastCycleMs(guildId, now);
+          return;
+        }
+        if (now - lastMs >= INITIAL_CONSTITUTION.governanceCycleIntervalMs) {
+          await api.runGovernanceCycle(guildId, {
+            triggerId: 'periodic_governance_cycle',
+            reason: '定期統治周期到達：前回以降のログ・民意・警察実績を確認し必要事項を一括実行',
+          });
+        }
       }
     },
   };

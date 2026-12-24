@@ -322,6 +322,38 @@ export function evaluateGateRequest(
     };
   }
 
+  // Enforce strictly linear Git history: `oldCommit` MUST be an ancestor of `newCommit`.
+  // Physically prevents a stale Tier 2/3 proposal branched from an older baseCommit from
+  // silently overwriting / reverting amendments enacted while it waited in voting_window!
+  let isLinearAncestor = false;
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', request.oldCommit, request.newCommit], {
+      cwd: request.repoDir,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    isLinearAncestor = true;
+  } catch {
+    isLinearAncestor = false;
+  }
+  checks.push({
+    name: 'linear_history',
+    passed: isLinearAncestor,
+    detail: isLinearAncestor
+      ? `oldCommit ${request.oldCommit.slice(0, 7)} is a direct ancestor of ${request.newCommit.slice(0, 7)}`
+      : `Stale commit: activeCommit ${request.oldCommit.slice(0, 7)} is NOT an ancestor of ${request.newCommit.slice(0, 7)}; clean rebase required`,
+  });
+  if (!isLinearAncestor) {
+    return {
+      approved: false,
+      tier: 'ordinary',
+      reason: `Stale candidate commit (${request.newCommit.slice(0, 7)}): activeCommit ${request.oldCommit.slice(0, 7)} is not an ancestor; rebase required`,
+      changedFiles: [],
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
+  }
+
   let changedFiles: string[] = [];
   try {
     const diffOut = runGit(request.repoDir, ['diff', '--name-only', `${request.oldCommit}..${request.newCommit}`]);

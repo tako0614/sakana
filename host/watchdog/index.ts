@@ -1,7 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { GateEvidence, GateVerdict, WatchdogSlotState } from '../physics/types.js';
+import { buildSanitizedSandboxEnv } from './dev-env.js';
 import { runIsolatedConstitutionalGate } from './gate.js';
 
 export interface WatchdogConfig {
@@ -12,6 +14,9 @@ export interface WatchdogConfig {
   readonly entryRelPath?: string;
   readonly publicMirrorRemote?: string;
   readonly autoDeployWorker?: boolean;
+  /** Optional OS uid/gid used to drop privileges during `verifySlotBootHealth` too (prevents running unverified code as root). */
+  readonly childUid?: number;
+  readonly childGid?: number;
 }
 
 export interface SlotActivationResult {
@@ -19,8 +24,11 @@ export interface SlotActivationResult {
   readonly verdict: GateVerdict;
   readonly state: WatchdogSlotState;
   readonly rolledBack: boolean;
+  readonly rebasedFromCommit?: string;
+  readonly staleConflict?: boolean;
   readonly mirrorPushed?: boolean;
   readonly workerDeployed?: boolean;
+  readonly workerDeployError?: string;
   readonly error?: string;
 }
 
@@ -28,12 +36,16 @@ export interface LiveWatchOptions {
   readonly pollIntervalMs?: number;
   readonly crashGraceMs?: number;
   readonly gracefulStopMs?: number;
+  readonly restartBackoffBaseMs?: number;
+  readonly maxCrashesInWindow?: number;
+  readonly crashWindowMs?: number;
+  readonly exitOnCrashLoop?: boolean;
   readonly childUid?: number;
   readonly childGid?: number;
   readonly stripSecretsFromChild?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly onTransition?: (event: {
-    readonly kind: 'boot' | 'reload' | 'crash_rollback';
+    readonly kind: 'boot' | 'reload' | 'crash_rollback' | 'crash_restart' | 'crash_loop_exit';
     readonly slot: 'slot-a' | 'slot-b';
     readonly commit: string;
     readonly reason?: string;
@@ -86,10 +98,14 @@ export class PolityWatchdog {
   private readonly entryRelPath: string;
   private readonly publicMirrorRemote: string | null;
   private readonly autoDeployWorker: boolean;
+  private readonly healthChildUid: number | undefined;
+  private readonly healthChildGid: number | undefined;
   private activeChild: ChildProcess | null = null;
   private runningCommit: string | null = null;
   private intentionalStop = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private recentCrashTimestamps: number[] = [];
   private transitionInFlight = false;
 
   constructor(config: WatchdogConfig) {
@@ -103,6 +119,8 @@ export class PolityWatchdog {
     const remote = (config.publicMirrorRemote ?? process.env.POLITY_PUBLIC_MIRROR_REMOTE ?? '').trim();
     this.publicMirrorRemote = remote || null;
     this.autoDeployWorker = config.autoDeployWorker ?? process.env.POLITY_AUTO_DEPLOY_WORKER === '1';
+    this.healthChildUid = config.childUid;
+    this.healthChildGid = config.childGid;
     mkdirSync(this.runtimeRootDir, { recursive: true });
   }
 
@@ -110,12 +128,12 @@ export class PolityWatchdog {
    * Automatically deploys Cloudflare Worker (`sakana.takos.jp`) whenever an enacted
    * commit or rollback modifies `worker/**` and `POLITY_AUTO_DEPLOY_WORKER=1`.
    */
-  private maybeDeployWorkerForSlot(slotDir: string, changedFiles: readonly string[]): boolean {
-    if (!this.autoDeployWorker) return false;
+  private maybeDeployWorkerForSlot(slotDir: string, changedFiles: readonly string[]): { deployed: boolean; error?: string } {
+    if (!this.autoDeployWorker) return { deployed: false };
     const touchesWorker = changedFiles.some((f) => f.startsWith('worker/'));
-    if (!touchesWorker) return false;
+    if (!touchesWorker) return { deployed: false };
     const workerDir = join(slotDir, 'worker');
-    if (!existsSync(join(workerDir, 'wrangler.jsonc'))) return false;
+    if (!existsSync(join(workerDir, 'wrangler.jsonc'))) return { deployed: false };
     try {
       const hostWorkerModules = join(this.repoDir, 'worker', 'node_modules');
       const slotWorkerModules = join(workerDir, 'node_modules');
@@ -129,10 +147,11 @@ export class PolityWatchdog {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       console.log(`[watchdog] Auto-deployed Cloudflare Worker from ${workerDir}`);
-      return true;
+      return { deployed: true };
     } catch (error) {
-      console.warn(`[watchdog] Cloudflare Worker auto-deploy failed: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
+      const msg = error instanceof Error ? error.message : String(error);
+      console.warn(`[watchdog] Cloudflare Worker auto-deploy failed: ${msg}`);
+      return { deployed: false, error: msg.slice(0, 400) };
     }
   }
 
@@ -193,6 +212,180 @@ export class PolityWatchdog {
     return dir;
   }
 
+  private isAncestor(ancestorCommit: string, descendantCommit: string): boolean {
+    try {
+      execFileSync('git', ['merge-base', '--is-ancestor', ancestorCommit, descendantCommit], {
+        cwd: this.repoDir,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Cleanly rebases (cherry-picks) a stale proposal onto `activeCommit` in a disposable
+   * temp clone so that enactments occurring during a 24h voting window are NEVER overwritten.
+   */
+  private rebaseCommitOntoActive(
+    staleCommit: string,
+    activeCommit: string,
+    proposalId: string,
+  ): { readonly ok: true; readonly rebasedCommit: string } | { readonly ok: false; readonly conflict: boolean; readonly error: string } {
+    const safeId = proposalId.replace(/[^a-zA-Z0-9._-]/g, '-');
+    const workParent = mkdtempSync(join(tmpdir(), `polity-rebase-${safeId}-`));
+    const wtDir = join(workParent, 'wt');
+    const gitCfg = join(workParent, 'safe-gitconfig');
+    writeFileSync(gitCfg, '[safe]\n\tdirectory = *\n', 'utf8');
+    const gitEnv: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: gitCfg };
+    try {
+      const mergeBase = runGit(this.repoDir, ['merge-base', activeCommit, staleCommit]);
+      const revListRaw = runGit(this.repoDir, ['rev-list', '--reverse', `${mergeBase}..${staleCommit}`]);
+      const commits = revListRaw.split('\n').map((s) => s.trim()).filter(Boolean);
+      if (commits.length === 0) {
+        return { ok: false, conflict: false, error: 'Stale proposal contains no new commits relative to activeCommit' };
+      }
+
+      execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', this.repoDir, wtDir], {
+        cwd: workParent,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      execFileSync('git', ['checkout', '--quiet', '-b', `rebase-${safeId}`, activeCommit], {
+        cwd: wtDir,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      try {
+        execFileSync('git', ['cherry-pick', '--no-commit', ...commits], {
+          cwd: wtDir,
+          env: gitEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, conflict: true, error: `Merge conflict rebasing ${staleCommit.slice(0, 7)} onto ${activeCommit.slice(0, 7)}: ${msg.slice(0, 260)}` };
+      }
+
+      const staged = execFileSync('git', ['diff', '--cached', '--name-only'], {
+        cwd: wtDir,
+        env: gitEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      if (!staged) {
+        return { ok: false, conflict: true, error: 'Rebased proposal produced empty diff against activeCommit (already superseded)' };
+      }
+
+      const origMsg = runGit(this.repoDir, ['log', '-1', '--format=%B', staleCommit]).trim();
+      const rebasedMsg = `${origMsg}\n\nRebased-From: ${staleCommit}\nRebased-Onto: ${activeCommit}`;
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Sakana Polity Watchdog',
+          '-c',
+          'user.email=watchdog@sakana.local',
+          'commit',
+          '-m',
+          rebasedMsg,
+        ],
+        { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      const rebasedCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: wtDir,
+        env: gitEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      execFileSync('git', ['push', '--force', this.repoDir, `HEAD:refs/heads/proposals/${safeId}-rebased`], {
+        cwd: wtDir,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { ok: true, rebasedCommit };
+    } catch (error) {
+      return { ok: false, conflict: true, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      rmSync(workParent, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Produces a clean `git revert` commit on top of `activeCommit` to undo an earlier
+   * enacted commit without wiping out subsequent unrelated amendments!
+   */
+  private revertCommitOnTop(
+    activeCommit: string,
+    targetCommit: string,
+    proposalId: string,
+    reason: string,
+  ): { readonly ok: true; readonly revertCommit: string } | { readonly ok: false; readonly error: string } {
+    const safeId = proposalId.replace(/[^a-zA-Z0-9._-]/g, '-');
+    const workParent = mkdtempSync(join(tmpdir(), `polity-revert-${safeId}-`));
+    const wtDir = join(workParent, 'wt');
+    const gitCfg = join(workParent, 'safe-gitconfig');
+    writeFileSync(gitCfg, '[safe]\n\tdirectory = *\n', 'utf8');
+    const gitEnv: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: gitCfg };
+    try {
+      execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', this.repoDir, wtDir], {
+        cwd: workParent,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      execFileSync('git', ['checkout', '--quiet', '-b', `revert-${safeId}`, activeCommit], {
+        cwd: wtDir,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Sakana Polity Watchdog',
+          '-c',
+          'user.email=watchdog@sakana.local',
+          'revert',
+          '--no-edit',
+          targetCommit,
+        ],
+        { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Sakana Polity Watchdog',
+          '-c',
+          'user.email=watchdog@sakana.local',
+          'commit',
+          '--amend',
+          '-m',
+          `revert(${safeId}): post-veto rollback of ${targetCommit.slice(0, 7)}\n\nReason: ${reason.slice(0, 300)}`,
+        ],
+        { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      const revertCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: wtDir,
+        env: gitEnv,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      execFileSync('git', ['push', '--force', this.repoDir, `HEAD:refs/heads/reverts/${safeId}`], {
+        cwd: wtDir,
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { ok: true, revertCommit };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      rmSync(workParent, { recursive: true, force: true });
+    }
+  }
+
   private verifySlotBootHealth(slotDir: string): { ok: boolean; detail: string } {
     const entry = join(slotDir, this.entryRelPath);
     if (!existsSync(entry)) {
@@ -201,13 +394,32 @@ export class PolityWatchdog {
     const tsxImport = existsSync(join(this.repoDir, 'node_modules', 'tsx', 'dist', 'loader.mjs'))
       ? join(this.repoDir, 'node_modules', 'tsx', 'dist', 'loader.mjs')
       : 'tsx';
+    const scratch = mkdtempSync(join(tmpdir(), 'polity-health-'));
     try {
+      // Strictly strip ALL production secrets (POLITY_SIGNING_KEY, DISCORD_TOKEN, API keys)
+      // and drop root privileges when childUid/childGid are configured!
+      const env = { ...buildSanitizedSandboxEnv(slotDir, scratch), POLITY_HEALTH_CHECK: '1' };
+      const dropPrivileges =
+        this.healthChildUid !== undefined &&
+        this.healthChildGid !== undefined &&
+        typeof process.getuid === 'function' &&
+        process.getuid() === 0;
+      if (dropPrivileges) {
+        try {
+          chownSync(scratch, this.healthChildUid!, this.healthChildGid!);
+          chownSync(join(scratch, 'tmp'), this.healthChildUid!, this.healthChildGid!);
+          chownSync(join(scratch, 'home'), this.healthChildUid!, this.healthChildGid!);
+        } catch {
+          // Best-effort chown on temp scratch dir
+        }
+      }
       const out = execFileSync(process.execPath, ['--import', tsxImport, entry, '--health-check'], {
         cwd: slotDir,
         encoding: 'utf8',
         timeout: this.healthCheckTimeoutMs,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, POLITY_HEALTH_CHECK: '1' },
+        env,
+        ...(dropPrivileges ? { uid: this.healthChildUid, gid: this.healthChildGid } : {}),
       });
       return { ok: true, detail: out.trim().slice(0, 400) || 'Health check passed' };
     } catch (error: unknown) {
@@ -216,6 +428,8 @@ export class PolityWatchdog {
         ok: false,
         detail: `${String(e.stderr ?? '')}\n${String(e.stdout ?? '')}\n${e.message ?? ''}`.trim().slice(0, 600),
       };
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
 
@@ -231,6 +445,7 @@ export class PolityWatchdog {
       activeSlot: 'slot-a',
       activeCommit: commit,
       previousCommit: null,
+      commitHistory: [],
       enactedAtMs: Date.now(),
       activeProposalId: null,
       postVetoDeadlineMs: null,
@@ -286,28 +501,58 @@ export class PolityWatchdog {
       throw new Error('Watchdog is not initialized; call initializeGenesis() first');
     }
 
+    let effectiveCommit = newCommit;
+    let rebasedFromCommit: string | undefined;
+
+    // Linear history guard: if another amendment landed while this proposal waited in voting_window,
+    // cleanly cherry-pick rebase onto `current.activeCommit` instead of overwriting newer enactments!
+    if (!this.isAncestor(current.activeCommit, newCommit)) {
+      const rebased = this.rebaseCommitOntoActive(newCommit, current.activeCommit, evidence.proposalId);
+      if (!rebased.ok) {
+        const conflictVerdict: GateVerdict = {
+          approved: false,
+          tier: 'ordinary',
+          reason: rebased.error,
+          changedFiles: [],
+          tally: { approve: 0, reject: 0, voterIds: [] },
+          checks: [{ name: 'linear_rebase', passed: false, detail: rebased.error }],
+          requiresPostVetoWindowMs: 0,
+        };
+        return {
+          ok: false,
+          verdict: conflictVerdict,
+          state: current,
+          rolledBack: false,
+          staleConflict: rebased.conflict,
+          error: rebased.error,
+        };
+      }
+      effectiveCommit = rebased.rebasedCommit;
+      rebasedFromCommit = newCommit;
+    }
+
     const verdict = runIsolatedConstitutionalGate({
       request: {
         repoDir: this.repoDir,
         oldCommit: current.activeCommit,
-        newCommit,
+        newCommit: effectiveCommit,
         evidence,
       },
       signingKey: this.signingKey,
     });
 
     if (!verdict.approved) {
-      return { ok: false, verdict, state: current, rolledBack: false, error: verdict.reason };
+      return { ok: false, verdict, state: current, rolledBack: false, rebasedFromCommit, error: verdict.reason };
     }
 
     const nextSlot = this.inactiveSlot(current.activeSlot);
-    const nextDir = this.materializeCommit(nextSlot, newCommit);
+    const nextDir = this.materializeCommit(nextSlot, effectiveCommit);
     const health = this.verifySlotBootHealth(nextDir);
     if (!health.ok) {
       rmSync(nextDir, { recursive: true, force: true });
       const updated: WatchdogSlotState = {
         ...current,
-        lastRollbackReason: `Slot boot health check failed for ${newCommit}: ${health.detail}`,
+        lastRollbackReason: `Slot boot health check failed for ${effectiveCommit}: ${health.detail}`,
       };
       this.writeState(updated);
       return {
@@ -315,25 +560,39 @@ export class PolityWatchdog {
         verdict,
         state: updated,
         rolledBack: true,
+        rebasedFromCommit,
         error: updated.lastRollbackReason ?? 'Boot health check failed',
       };
     }
 
     atomicSymlink(nextDir, this.activeLinkPath);
     const now = Date.now();
+    const prevStack = [current.activeCommit, ...(current.commitHistory ?? [])].filter(
+      (sha, idx, arr) => Boolean(sha) && arr.indexOf(sha) === idx,
+    );
     const nextState: WatchdogSlotState = {
       activeSlot: nextSlot,
-      activeCommit: newCommit,
+      activeCommit: effectiveCommit,
       previousCommit: current.activeCommit,
+      commitHistory: prevStack.slice(0, 20),
       enactedAtMs: now,
       activeProposalId: evidence.proposalId,
       postVetoDeadlineMs: verdict.requiresPostVetoWindowMs > 0 ? now + verdict.requiresPostVetoWindowMs : null,
       lastRollbackReason: null,
     };
     this.writeState(nextState);
-    const mirrorPushed = this.syncPublicGitMirror(newCommit, `enacted-${evidence.proposalId}`);
-    const workerDeployed = this.maybeDeployWorkerForSlot(nextDir, verdict.changedFiles);
-    return { ok: true, verdict, state: nextState, rolledBack: false, mirrorPushed, workerDeployed };
+    const mirrorPushed = this.syncPublicGitMirror(effectiveCommit, `enacted-${evidence.proposalId}`);
+    const workerRes = this.maybeDeployWorkerForSlot(nextDir, verdict.changedFiles);
+    return {
+      ok: true,
+      verdict,
+      state: nextState,
+      rolledBack: false,
+      rebasedFromCommit,
+      mirrorPushed,
+      workerDeployed: workerRes.deployed,
+      ...(workerRes.error ? { workerDeployError: workerRes.error } : {}),
+    };
   }
 
   evaluatePostVetoAndMaybeRollback(evidence: GateEvidence): {
@@ -344,8 +603,11 @@ export class PolityWatchdog {
   } {
     const current = this.readState();
     if (!current) throw new Error('Watchdog is not initialized');
-    const targetPrev = current.previousCommit;
-    if (!targetPrev) {
+    const targetCommit = evidence.targetCommit?.trim() || current.activeCommit;
+    const isLatestCommit = targetCommit === current.activeCommit;
+    const targetPrev = current.previousCommit ?? current.commitHistory?.[0] ?? null;
+
+    if (isLatestCommit && !targetPrev) {
       return {
         rolledBack: false,
         verdict: {
@@ -366,7 +628,7 @@ export class PolityWatchdog {
       request: {
         repoDir: this.repoDir,
         oldCommit: current.activeCommit,
-        newCommit: targetPrev,
+        newCommit: targetPrev ?? current.activeCommit,
         evidence: { ...evidence, mode: 'post_veto_check' },
       },
       signingKey: this.signingKey,
@@ -376,28 +638,70 @@ export class PolityWatchdog {
       return { rolledBack: false, verdict, state: current };
     }
 
-    const rolledState = this.forceRollback(verdict.reason);
-    const mirrorPushed = this.syncPublicGitMirror(rolledState.activeCommit, `rollback-${evidence.proposalId}`);
-    const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${targetPrev}`])
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    this.maybeDeployWorkerForSlot(this.slotDir(rolledState.activeSlot), diffBack);
-    return { rolledBack: true, verdict, state: rolledState, mirrorPushed };
+    // Case A: Target commit is the current HEAD -> fast atomic slot rollback to previousCommit
+    if (isLatestCommit && targetPrev) {
+      const rolledState = this.forceRollback(verdict.reason);
+      const mirrorPushed = this.syncPublicGitMirror(rolledState.activeCommit, `rollback-${evidence.proposalId}`);
+      const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${targetPrev}`])
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      this.maybeDeployWorkerForSlot(this.slotDir(rolledState.activeSlot), diffBack);
+      return { rolledBack: true, verdict, state: rolledState, mirrorPushed };
+    }
+
+    // Case B: Subsequent amendments landed AFTER the vetoed commit -> surgical `git revert`
+    // so ONLY the vetoed proposal is undone while preserving all newer amendments!
+    if (this.isAncestor(targetCommit, current.activeCommit)) {
+      const rev = this.revertCommitOnTop(current.activeCommit, targetCommit, evidence.proposalId, verdict.reason);
+      if (rev.ok) {
+        const nextSlot = this.inactiveSlot(current.activeSlot);
+        const nextDir = this.materializeCommit(nextSlot, rev.revertCommit);
+        const health = this.verifySlotBootHealth(nextDir);
+        if (health.ok) {
+          atomicSymlink(nextDir, this.activeLinkPath);
+          const prevStack = [current.activeCommit, ...(current.commitHistory ?? [])].slice(0, 20);
+          const nextState: WatchdogSlotState = {
+            activeSlot: nextSlot,
+            activeCommit: rev.revertCommit,
+            previousCommit: current.activeCommit,
+            commitHistory: prevStack,
+            enactedAtMs: Date.now(),
+            activeProposalId: null,
+            postVetoDeadlineMs: null,
+            lastRollbackReason: verdict.reason,
+          };
+          this.writeState(nextState);
+          const mirrorPushed = this.syncPublicGitMirror(rev.revertCommit, `revert-${evidence.proposalId}`);
+          const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${rev.revertCommit}`])
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          this.maybeDeployWorkerForSlot(nextDir, diffBack);
+          return { rolledBack: true, verdict, state: nextState, mirrorPushed };
+        }
+        rmSync(nextDir, { recursive: true, force: true });
+      }
+    }
+
+    return { rolledBack: false, verdict: { ...verdict, reason: `${verdict.reason} (automatic revert failed; manual resolution required)` }, state: current };
   }
 
   forceRollback(reason: string): WatchdogSlotState {
     const current = this.readState();
-    if (!current || !current.previousCommit) {
+    const targetPrev = current?.previousCommit ?? current?.commitHistory?.[0] ?? null;
+    if (!current || !targetPrev) {
       throw new Error('Cannot roll back: no previousCommit recorded');
     }
     const prevSlot = this.inactiveSlot(current.activeSlot);
-    const prevDir = this.materializeCommit(prevSlot, current.previousCommit);
+    const prevDir = this.materializeCommit(prevSlot, targetPrev);
     atomicSymlink(prevDir, this.activeLinkPath);
+    const remainingHistory = (current.commitHistory ?? []).filter((sha) => sha !== targetPrev && sha !== current.activeCommit);
     const nextState: WatchdogSlotState = {
       activeSlot: prevSlot,
-      activeCommit: current.previousCommit,
-      previousCommit: null,
+      activeCommit: targetPrev,
+      previousCommit: remainingHistory[0] ?? null,
+      commitHistory: remainingHistory,
       enactedAtMs: Date.now(),
       activeProposalId: null,
       postVetoDeadlineMs: null,
@@ -480,14 +784,49 @@ export class PolityWatchdog {
       }
       if (this.intentionalStop) return;
       const aliveMs = Date.now() - startedAt;
+      const nowMs = Date.now();
+      const crashWindowMs = options.crashWindowMs ?? 5 * 60_000;
+      const maxCrashes = options.maxCrashesInWindow ?? 5;
+      this.recentCrashTimestamps = this.recentCrashTimestamps.filter((ts) => nowMs - ts <= crashWindowMs);
+
       const latest = this.readState();
       if (code !== 0 && aliveMs < crashGraceMs && latest?.previousCommit) {
         const reason = `Runtime startup crash after ${aliveMs}ms (code=${code}, signal=${signal})`;
         console.error(`[watchdog] ${reason}. Rolling back to ${latest.previousCommit}.`);
+        this.recentCrashTimestamps.push(nowMs);
         const rolled = this.forceRollback(reason);
         this.syncPublicGitMirror(rolled.activeCommit, 'crash-rollback');
         options.onTransition?.({ kind: 'crash_rollback', slot: rolled.activeSlot, commit: rolled.activeCommit, reason });
         this.startActiveProcess(options);
+        return;
+      }
+
+      // Post-grace unexpected exit / OOM / fatal error -> auto-restart with exponential backoff
+      // so the bot NEVER stays silently dead while Watchdog stays alive!
+      if (code !== 0 || signal) {
+        this.recentCrashTimestamps.push(nowMs);
+        const crashCount = this.recentCrashTimestamps.length;
+        const slot = latest?.activeSlot ?? state.activeSlot;
+        const commit = latest?.activeCommit ?? state.activeCommit;
+        if (crashCount >= maxCrashes) {
+          const loopReason = `Crash loop detected (${crashCount} crashes within ${Math.round(crashWindowMs / 1000)}s); escalating to supervisor`;
+          console.error(`[watchdog] ${loopReason}`);
+          options.onTransition?.({ kind: 'crash_loop_exit', slot, commit, reason: loopReason });
+          if (options.exitOnCrashLoop) process.exit(1);
+          return;
+        }
+        const backoffMs = Math.min(30_000, (options.restartBackoffBaseMs ?? 1_000) * 2 ** (crashCount - 1));
+        const reason = `Runtime exited unexpectedly after ${aliveMs}ms (code=${code}, signal=${signal}); restarting in ${backoffMs}ms (attempt ${crashCount}/${maxCrashes})`;
+        console.warn(`[watchdog] ${reason}`);
+        options.onTransition?.({ kind: 'crash_restart', slot, commit, reason });
+        if (this.restartTimer) clearTimeout(this.restartTimer);
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null;
+          if (!this.intentionalStop) {
+            this.startActiveProcess(options);
+          }
+        }, backoffMs);
+        this.restartTimer.unref?.();
       }
     });
 
@@ -537,6 +876,10 @@ export class PolityWatchdog {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     await this.gracefullyStopChild(gracefulStopMs);
   }
 
@@ -544,6 +887,10 @@ export class PolityWatchdog {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
     }
     if (this.activeChild) {
       this.intentionalStop = true;

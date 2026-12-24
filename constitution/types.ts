@@ -97,6 +97,8 @@ export interface ConstitutionalGateEvidence {
   readonly observerRoleId: string | null;
   readonly signedActions: readonly ConstitutionalHumanAction[];
   readonly mode: 'enact' | 'post_veto_check';
+  /** Optional enacted commit targeted by `post_veto_check` (enables exact `git revert` if newer commits landed). */
+  readonly targetCommit?: string;
   readonly socialBallot?: ConstitutionalBallotSummary;
 }
 

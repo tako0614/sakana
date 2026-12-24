@@ -46,7 +46,18 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     },
     async syncProposalCitizenEvals(payload) {
       if (!bridgeRef?.isConfigured()) return false;
-      return (await bridgeRef.pushJson('/api/polity/proposal-evals', payload)).ok;
+      const entries = payload.entries ?? [];
+      if (entries.length === 0) return true;
+      let allOk = true;
+      for (let i = 0; i < entries.length; i += 100) {
+        const res = await bridgeRef.pushJson('/api/polity/proposal-evals', {
+          guildId: payload.guildId,
+          proposalId: payload.proposalId,
+          entries: entries.slice(i, i + 100),
+        });
+        if (!res.ok) allOk = false;
+      }
+      return allOk;
     },
     async syncChronicle(payload) {
       if (!bridgeRef?.isConfigured()) return false;
