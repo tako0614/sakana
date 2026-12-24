@@ -403,12 +403,19 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     });
     assert.match(autoViewHtml, /公開発言から自動生成（稼働中）/);
     assert.match(autoViewHtml, /Rustや型安全な技術雑談を好む傾向。/);
-    assert.match(autoViewHtml, /この内容で本人確定する/);
-    // Citizen can freely edit or delete their auto-generated slot at any time
+    assert.match(autoViewHtml, /name="action" value="auto" class="btn">自動で更新する<\/button>/);
+    // Citizen can freely edit manually when needed, then switch back to prioritized auto-update at any time!
     contextApi.setHumanContext(GUILD_ID, 'u-auto', '自分で書き直した方針：RustもGoも歓迎。');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-auto').source, 'human');
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-auto').effectiveText, /自分で書き直した方針/);
-    console.log('[PASS] 4. Auto-generated active C(u) works end-to-end with noise guard, Web prefill & anytime human override/opt-out');
+    const backToAuto = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-auto');
+    assert.equal(backToAuto.source, 'auto_draft', 'Clicking Auto-Update must switch back to prioritized auto mode and regenerate immediately');
+    assert.match(backToAuto.effectiveText, /Rustや型安全な技術雑談/);
+    // Also verify switching back from deleted/opted-out state via Auto-Update works cleanly
+    const reactivated = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-deleted');
+    assert.equal(reactivated.source, 'auto_draft', 'Auto-Update button can re-enable auto-generation even after opt-out');
+    contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
+    console.log('[PASS] 4. Auto-generated active C(u) works end-to-end with prioritized Auto-Update button, noise guard & anytime manual edit/opt-out');
 
     // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
     const policeApi = runtime.getService('police');
@@ -652,13 +659,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(govApi.listCycleRuns(GUILD_ID, 5)[0].status, 'vetoed_reverted');
     console.log('[PASS] 7. Two-World Separation: real-time $0 police (0 governance AI calls) + periodic governance batch & Observer Veto verified');
 
-    // 8. 1-Loop Holistic Blueprint + Priority Ordering + Same-Cycle Post-Slot-Switch Continuation
+    // 8. Uniform Simple 1-Loop Multi-Amendment Execution + Same-Cycle Slot B Continuation
     const activeHeadBefore8 = watchdog.readState().activeCommit;
-    const blueprintSeenInLegislator = [];
     const draftedTitlesOrder = [];
     let plannerStep8 = 0;
 
-    // Create a fresh runtime pointing at the latest activeCommit so Step 8 tests multi-package draining cleanly
     const { runtime: runtime8 } = createHostPolityStack({
       repoDir,
       storage,
@@ -669,7 +674,6 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       now: () => mockNow,
     });
     process.env.POLITY_ACTIVE_COMMIT = activeHeadBefore8;
-    // Update activeCommit on host bridge directly for deterministic test harness
     runtime8.host.activeCommit = activeHeadBefore8;
     await runtime8.reconcileAll();
 
@@ -687,7 +691,6 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           };
         }
         if (plannerStep8 === 2) {
-          // Verify enriched inspect_state includes citizenContextStats & historicalEpochs
           const toolReply = req.messages.filter((m) => m.role === 'tool').map((m) => String(m.content ?? '')).join('\n');
           assert.match(toolReply, /citizenContextStats/);
           assert.match(toolReply, /historicalEpochs/);
@@ -702,12 +705,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
                 function: {
                   name: 'queue_amendment',
                   arguments: JSON.stringify({
-                    kind: 'coordinate',
-                    title: 'Second Priority Package',
-                    problemStatement: 'Add secondary helper file',
-                    evidenceSummary: 'holistic blueprint part 2',
-                    targetPaths: ['laws/society/feature/helper.mjs'],
-                    priority: 20,
+                    kind: 'build',
+                    title: 'First Package',
+                    problemStatement: 'Add primary notes file',
+                    evidenceSummary: 'same loop part 1',
+                    targetPaths: ['laws/society/feature/notes.mjs'],
                   }),
                 },
               },
@@ -717,12 +719,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
                 function: {
                   name: 'queue_amendment',
                   arguments: JSON.stringify({
-                    kind: 'build',
-                    title: 'First Priority Package',
-                    problemStatement: 'Add primary notes file',
-                    evidenceSummary: 'holistic blueprint part 1',
-                    targetPaths: ['laws/society/feature/notes.mjs'],
-                    priority: 10,
+                    kind: 'coordinate',
+                    title: 'Second Package',
+                    problemStatement: 'Add secondary helper file',
+                    evidenceSummary: 'same loop part 2',
+                    targetPaths: ['laws/society/feature/helper.mjs'],
                   }),
                 },
               },
@@ -741,10 +742,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
               type: 'function',
               function: {
                 name: 'finish_cycle',
-                arguments: JSON.stringify({
-                  summary: '全俯瞰1ループ法整備を実行しました。',
-                  blueprint: 'HOLISTIC-BLUEPRINT-ALPHA: First Priority と Second Priority を一貫した構成で導入する。',
-                }),
+                arguments: JSON.stringify({ summary: '必要な法整備を1ループで実行しました。' }),
               },
             },
           ],
@@ -754,10 +752,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       }
       if (req.role === 'draft_code_patch') {
         const userText = req.messages.map((m) => String(m.content ?? '')).join('\n');
-        if (userText.includes('HOLISTIC-BLUEPRINT-ALPHA')) blueprintSeenInLegislator.push(true);
-        const isFirst = userText.includes('First Priority Package');
+        const isFirst = userText.includes('First Package');
         const targetFile = isFirst ? 'laws/society/feature/notes.mjs' : 'laws/society/feature/helper.mjs';
-        const title = isFirst ? 'First Priority Package' : 'Second Priority Package';
+        const title = isFirst ? 'First Package' : 'Second Package';
         const hasToolResult = req.messages.some((m) => m.role === 'tool');
         if (!hasToolResult) {
           draftedTitlesOrder.push(title);
@@ -788,7 +785,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ approved: true, notes: 'holistic ok' }),
+          text: JSON.stringify({ approved: true, notes: 'ok' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -807,21 +804,19 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     });
 
     const govApi8 = runtime8.getService('governance');
-    const holisticRun = await govApi8.runGovernanceCycle(GUILD_ID, {
-      reason: '1ループ全俯瞰法整備テスト',
+    const uniformRun = await govApi8.runGovernanceCycle(GUILD_ID, {
+      reason: '統一1ループテスト',
       skipAutoDraft: true,
       skipChronicle: true,
       verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
     });
-    assert.equal(holisticRun.status, 'completed');
-    assert.equal(holisticRun.initiatedProposalIds.length, 1, 'First Tier 1 package enacts immediately and pauses cleanly for Watchdog slot reload');
-    assert.equal(draftedTitlesOrder[0], 'First Priority Package', 'Plans must execute in ascending priority order');
+    assert.equal(uniformRun.status, 'completed');
+    assert.equal(uniformRun.initiatedProposalIds.length, 1);
+    assert.equal(draftedTitlesOrder[0], 'First Package');
     const queuedAfterSlot1 = govApi8.listPendingAmendments(GUILD_ID);
-    assert.equal(queuedAfterSlot1.length, 1, 'Remaining package stays persisted for seamless Slot B continuation');
-    assert.equal(queuedAfterSlot1[0].cycleRunId, holisticRun.runId);
-    assert.match(queuedAfterSlot1[0].blueprintSummary ?? '', /HOLISTIC-BLUEPRINT-ALPHA/);
+    assert.equal(queuedAfterSlot1.length, 1);
+    assert.equal(queuedAfterSlot1[0].cycleRunId, uniformRun.runId);
 
-    // Simulate Watchdog reloading Slot B onto the newly enacted commit and immediately resuming the SAME loop!
     const commitAfterSlot1 = watchdog.readState().activeCommit;
     assert.notEqual(commitAfterSlot1, activeHeadBefore8);
     runtime8.host.activeCommit = commitAfterSlot1;
@@ -829,14 +824,13 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
     });
     assert.equal(resumed.proposals.length, 1);
-    assert.equal(draftedTitlesOrder[1], 'Second Priority Package');
+    assert.equal(draftedTitlesOrder[1], 'Second Package');
     assert.equal(govApi8.listPendingAmendments(GUILD_ID).length, 0);
-    assert.ok(blueprintSeenInLegislator.length >= 2, 'Shared Blueprint must be injected into EVERY Legislator session in the loop');
-    const finalCycleRow = govApi8.listCycleRuns(GUILD_ID, 5).find((r) => r.runId === holisticRun.runId);
+    const finalCycleRow = govApi8.listCycleRuns(GUILD_ID, 5).find((r) => r.runId === uniformRun.runId);
     assert.ok(finalCycleRow);
-    assert.equal(finalCycleRow.initiatedProposalIds.length, 2, 'Resumed Slot B proposal must attach to the EXACT SAME cycle record');
+    assert.equal(finalCycleRow.initiatedProposalIds.length, 2, 'Resumed Slot B proposal must attach to the exact same cycle record');
     await runtime8.shutdown();
-    console.log('[PASS] 8. 1-Loop Holistic Blueprint + priority ordering + same-cycle Slot B continuation verified');
+    console.log('[PASS] 8. Uniform 1-loop multi-amendment execution & same-cycle Slot B continuation verified');
 
     setPhysicsAiRequesterForTests(null);
     await runtime.shutdown();

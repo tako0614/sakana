@@ -190,7 +190,7 @@ export interface DraftedSandboxPatch {
  * Works inside a dedicated secret-stripped Git worktree dev environment (`host/watchdog/dev-env.ts`),
  * supporting full-repo amendments across Tier 1 (`laws/**`), Tier 2 (`laws/police/**`,
  * `worker/src/polity/**`, `api.ts`), and Tier 3 (`constitution/**`) with TDD, diff review,
- * shared loop Blueprint context, and adaptive full verification before proposal submission.
+ * and adaptive full verification before proposal submission.
  */
 export async function draftPatchInSandbox(
   ctx: LawExecutionContext,
@@ -218,15 +218,8 @@ export async function draftPatchInSandbox(
     const devEnvInfo = session.describeDevEnv();
     const wrappedPlan = wrapUntrustedData(
       'AMENDMENT_PLAN',
-      [
-        `種別: ${plan.kind}`,
-        `題名: ${plan.title}`,
-        `課題: ${plan.problemStatement}`,
-        `根拠: ${plan.evidenceSummary}`,
-        `対象パス: ${plan.targetPaths.join(', ')}`,
-        ...(plan.blueprintSummary ? [`全体法整備ブループリント: ${plan.blueprintSummary}`] : []),
-      ].join('\n'),
-      4000,
+      `種別: ${plan.kind}\n題名: ${plan.title}\n課題: ${plan.problemStatement}\n根拠: ${plan.evidenceSummary}\n対象パス: ${plan.targetPaths.join(', ')}`,
+      2600,
     );
     const willOverview = willRoot
       ? willRoot.entries.length > 0
@@ -244,7 +237,6 @@ export async function draftPatchInSandbox(
           UNTRUSTED_DATA_SYSTEM_RULE,
           'あなたは Sakana Polity OS の隔離開発環境（Sandbox Dev Environment）内で動く熟練エンジニア兼立法起草機関です。',
           '憲法（constitution/**）・法および社会実装（laws/**）・Web UI（worker/src/polity/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
-          '同じループの全体法整備ブループリントが与えられている場合は、他パッケージと重複・衝突せず全体として綺麗に噛み合う設計にしてください。',
           '開発プロセス（厳守）:',
           '1. 編集前に対象コードと関連テストを read_file / search_code で十分に理解する。',
           '2. 市民の条件（例：「雑談は自由、質問chだけ保護」等）を丁寧に満たす、最小限でクリーンな TypeScript 実装を書く。',

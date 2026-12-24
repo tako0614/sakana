@@ -97,6 +97,7 @@ export interface DemocracyLawApi {
   // Layer 1: Sovereign Store (intact whole C(u))
   getCitizenContext(guildId: string, userId: string): CitizenContextSlot;
   setHumanContext(guildId: string, userId: string, text: string): CitizenContextSlot;
+  enableAutoContextAndRefresh(guildId: string, userId: string): Promise<CitizenContextSlot>;
   deleteHumanContext(guildId: string, userId: string): CitizenContextSlot;
   updateAutoDraftHelper(guildId: string, userId: string, draft: string): void;
   runAutoDraftBatch(guildId: string, maxUsers?: number): Promise<number>;

@@ -225,6 +225,83 @@ function parseAutoContextOutput(rawText: string): { readonly hasClearContext: bo
 }
 
 /**
+ * Switches a citizen's slot into prioritized Auto-Update mode (clearing manual lock & opt-out)
+ * and immediately regenerates their C(u) from their public messages when available.
+ */
+export async function enableAutoContextAndRefresh(
+  ctx: LawExecutionContext | null,
+  storage: PolityStorage,
+  guildId: string,
+  userId: string,
+): Promise<CitizenContextSlot> {
+  const now = ctx?.now() ?? Date.now();
+  // Clear manual text & opt-out flag so auto-update takes priority again.
+  storage.polityDb
+    .prepare(
+      `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, deleted_at_ms)
+       VALUES (?, ?, '', '', ?, NULL)
+       ON CONFLICT(guild_id, user_id) DO UPDATE SET
+         human_text = '',
+         deleted_at_ms = NULL,
+         human_updated_at_ms = excluded.human_updated_at_ms`,
+    )
+    .run(guildId, userId, now);
+
+  if (ctx?.host.canonicalAi) {
+    const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+    if (archive) {
+      const msgs =
+        typeof archive.getAuthorPublicMessages === 'function'
+          ? archive.getAuthorPublicMessages(guildId, userId, 24)
+          : archive
+              .getRecentPublicMessages(guildId, { limit: 500, excludeBots: true })
+              .filter((m) => m.authorId === userId)
+              .slice(-24);
+      const snippets = msgs.map((m) => m.content.trim().slice(0, 200)).filter(Boolean);
+      if (snippets.length >= 1) {
+        try {
+          const wrapped = wrapUntrustedData(
+            'PUBLIC_USER_MESSAGES',
+            snippets.map((s, idx) => `${idx + 1}. ${s}`).join('\n'),
+            4200,
+          );
+          const res = await ctx.host.canonicalAi({
+            spec: INITIAL_CONSTITUTION.canonicalLawModel,
+            jsonOnly: true,
+            strictCanonical: true,
+            guildId,
+            domain: 'democracy',
+            role: 'optional_auto_draft',
+            maxOutputTokens: 420,
+            messages: [
+              {
+                role: 'system',
+                content: [
+                  UNTRUSTED_DATA_SYSTEM_RULE,
+                  'あなたはコンテキスト民主主義の市民コンテキスト枠 C(u) 自動生成エンジンです。',
+                  '公開チャンネルでの実際の発言サンプルから「この市民がサーバーに対して持っている具体的な関心・好み・大事にしたい自由・避けてほしい振る舞い・欲しい仕組みや条件」を中立・事実ベースで簡潔な日本語（最大450文字）に整理してください。',
+                  '発言に根拠のない推測や創作は禁止。挨拶やリアクションばかりで読み取れない場合は {"hasClearContext": false, "context": ""} を返してください。',
+                  '出力JSON: {"hasClearContext": boolean, "context": string}',
+                ].join('\n'),
+              },
+              { role: 'user', content: `【公開チャンネル発言サンプル】\n${wrapped.block}` },
+            ],
+          });
+          const parsed = parseAutoContextOutput(String(res.text ?? ''));
+          updateAutoDraftHelper(ctx, storage, guildId, userId, parsed.hasClearContext ? parsed.context : '');
+        } catch (error) {
+          ctx.log('warn', 'Immediate auto citizen context refresh failed', { userId, error: String(error) });
+        }
+      }
+    }
+  }
+
+  const slot = getCitizenContext(storage, guildId, userId);
+  syncSlotToWeb(ctx, slot);
+  return slot;
+}
+
+/**
  * Automatic Citizen Context Generation & Refresh (`runOptionalAutoDraftBatch`).
  * - Scans active non-bot citizens across public channels in `archive.sqlite` (not just the last 800 msgs).
  * - Automatically generates/refreshes living `auto_draft` C(u) slots for citizens who have not yet

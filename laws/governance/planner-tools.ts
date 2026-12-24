@@ -166,7 +166,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'queue_amendment',
-      description: '今回の1ループで実行すべきコード改正パッケージを登録する。対象は constitution/**（Tier 3 憲法改正）・laws/**（通常/Tier 2 警察・社会実装）・worker/src/polity/**（Tier 2 Web UI）・tests/**（host/**・秘密設定は禁止）。密接に連動する同一Tierの変更は1件に束ね、異なるTierや独立論点は別々に登録する（最大15件）。',
+      description: '今回のループで実行すべきコード改正を登録する。対象は constitution/**（Tier 3 憲法）・laws/**（通常/Tier 2 警察・社会実装）・worker/src/polity/**（Tier 2 Web UI）・tests/**（host/**・秘密設定は禁止）。密接に連動する同一Tierの変更は1件にまとめ、異なるTierや独立した論点は別々に登録する（最大15件）。',
       parameters: {
         type: 'object',
         properties: {
@@ -175,7 +175,6 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
           problemStatement: { type: 'string' },
           evidenceSummary: { type: 'string' },
           targetPaths: { type: 'array', items: { type: 'string' } },
-          priority: { type: 'integer', description: '実行順序（小さい数値ほど先に起草・施行。既定100）' },
         },
         required: ['kind', 'title', 'problemStatement', 'evidenceSummary', 'targetPaths'],
       },
@@ -185,12 +184,11 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'finish_cycle',
-      description: '今回の1ループの全体調査・運営実行・全改正計画の登録を完了し、要約と全体ブループリント（各改正パッケージ同士の整合方針）を返す。',
+      description: '今回のループの調査・運営実行・改正登録を完了し、要約を返す。',
       parameters: {
         type: 'object',
         properties: {
           summary: { type: 'string' },
-          blueprint: { type: 'string', description: '今回登録した全改正パッケージが全体としてどう整合し、何を実現するかの設計概要（最大1200字）' },
         },
         required: ['summary'],
       },
@@ -589,17 +587,15 @@ export function createPlannerToolExecutor(input: {
           error: `改正禁止パスのみが指定されました（host/**・秘密設定は物理的に変更不可）: ${forbidden.join(', ')}`,
         });
       }
-      const priority = typeof args.priority === 'number' && Number.isFinite(args.priority) ? Math.max(1, Math.min(999, Math.round(args.priority))) : 100;
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
         problemStatement: String(args.problemStatement ?? '').slice(0, 600),
         evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
         targetPaths: targetPaths.length > 0 ? targetPaths : ['laws/police/rules.ts'],
-        priority,
       };
       amendmentPlans.push(plan);
-      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}, p=${priority}): ${plan.targetPaths.join(', ')}`, atMs: now });
+      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}`, atMs: now });
       return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length, acceptedPaths: plan.targetPaths, ignoredPaths: forbidden });
     }
 

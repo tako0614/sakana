@@ -14,6 +14,7 @@ export function renderContextView(input: {
   readonly charterMaxChars?: number;
   readonly myEvals: readonly CitizenEvalRow[];
   readonly saved: boolean;
+  readonly autoTriggered?: boolean;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
@@ -78,11 +79,14 @@ export function renderContextView(input: {
         <p class="page-lead">ここに置かれた内容が、今後の法コード改正の方向性と最終開票に直接使われます。公開発言から自動生成された枠も、いつでも自由に書き換えたり空に戻したりできます。</p>
       </div>
 
-      ${input.saved ? '<div class="notice ok">保存しました。署名付きで本体へ反映されます。</div>' : ''}
+      ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}
+      ${input.saved ? '<div class="notice ok">手動保存しました。必要になったらいつでも「自動で更新する」で自動更新優先に戻せます。</div>' : ''}
       ${
         isAutoActive
-          ? '<div class="notice">現在、あなたの公開発言から<strong>自動生成された民意枠</strong>が有効になっています。必要な箇所をこのまま書き換えて「保存する」を押すと本人確定（以後は自動上書きされません）になります。参加しない場合は「枠を空に戻す」で棄権＆自動生成オフにできます。</div>'
-          : ''
+          ? '<div class="notice">現在は<strong>自動更新モード（優先）</strong>で稼働中です。公開発言に合わせて自動更新されます。今すぐ最新化したいときは「自動で更新する」、自分で書き換えたいときは内容を変えて「手動で保存する」を押してください。</div>'
+          : isHumanLocked
+            ? '<div class="notice">現在は<strong>手動保存</strong>の内容が優先されています。「自動で更新する」を押すと、いつでも公開発言からの自動更新優先へ戻せます。</div>'
+            : ''
       }
 
       <form method="POST" action="${base}/context" class="surface editor-card">
@@ -110,8 +114,9 @@ export function renderContextView(input: {
         </div>
 
         <div class="editor-foot">
-          <button type="submit" name="action" value="save" class="btn">${isAutoActive ? 'この内容で本人確定する' : '保存する'}</button>
-          <button type="submit" name="action" value="delete" class="btn btn-ghost">枠を空に戻す（棄権・自動生成オフ）</button>
+          <button type="submit" name="action" value="auto" class="btn">自動で更新する</button>
+          <button type="submit" name="action" value="save" class="btn btn-secondary">手動で保存する</button>
+          <button type="submit" name="action" value="delete" class="btn btn-ghost">空にして停止（棄権）</button>
         </div>
       </form>
 

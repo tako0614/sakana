@@ -25,6 +25,7 @@ import {
 } from './ballot.js';
 import {
   deleteHumanContext,
+  enableAutoContextAndRefresh,
   getCitizenContext,
   listActiveContexts,
   runOptionalAutoDraftBatch,
@@ -45,10 +46,11 @@ export { aggregateSocialScores, buildDeterministicTopicTree, EVAL_BATCH_SIZE, ex
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
-  .setDescription('【民意枠】あなたの1人1枠コンテキスト C(u) を確認・編集・削除します。')
+  .setDescription('【民意枠】あなたの1人1枠コンテキスト C(u) を確認・自動更新・編集・削除します。')
   .addSubcommand((sc) => sc.setName('view').setDescription('現在の自分のコンテキスト枠を確認します'))
-  .addSubcommand((sc) => sc.setName('edit').setDescription('自分のコンテキスト枠を編集します'))
-  .addSubcommand((sc) => sc.setName('delete').setDescription('自分のコンテキスト枠を空（削除）にします'));
+  .addSubcommand((sc) => sc.setName('auto').setDescription('自動更新を優先にし、公開発言から自分の枠を今すぐ最新化します'))
+  .addSubcommand((sc) => sc.setName('edit').setDescription('自分のコンテキスト枠を手動で編集します'))
+  .addSubcommand((sc) => sc.setName('delete').setDescription('自分のコンテキスト枠を空（棄権・自動更新停止）にします'));
 
 /**
  * Context Democracy Module (`laws/democracy`).
@@ -73,6 +75,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
   const api: DemocracyLawApi = {
     getCitizenContext: (guildId, userId) => getCitizenContext(getStorage(), guildId, userId),
     setHumanContext: (guildId, userId, text) => setHumanContext(ctxRef, getStorage(), guildId, userId, text),
+    async enableAutoContextAndRefresh(guildId, userId) {
+      const slot = await enableAutoContextAndRefresh(ctxRef, getStorage(), guildId, userId);
+      await api.syncWillTopicIndex(guildId).catch(() => {});
+      return slot;
+    },
     deleteHumanContext: (guildId, userId) => deleteHumanContext(ctxRef, getStorage(), guildId, userId),
     updateAutoDraftHelper: (guildId, userId, draft) => updateAutoDraftHelper(ctxRef, getStorage(), guildId, userId, draft),
     listActiveContexts: (guildId, limit = 2000) => listActiveContexts(getStorage(), guildId, limit),
@@ -196,6 +203,16 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             return;
           }
 
+          if (sub === 'auto') {
+            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+            const slot = await api.enableAutoContextAndRefresh(interaction.guildId, interaction.user.id);
+            const body = slot.effectiveText
+              ? `自動更新モードを有効にし、公開発言から枠を最新化しました（${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              : '自動更新モードを有効にしました（まだ十分な公開発言がないため現在は未生成・棄権です。発言が溜まると自動で生成されます）。';
+            await interaction.editReply({ content: webUrl ? `${body}\nWeb確認・編集: ${webUrl}` : body });
+            return;
+          }
+
           if (sub === 'delete') {
             api.deleteHumanContext(interaction.guildId, interaction.user.id);
             await interaction.reply({ content: 'あなたのコンテキスト枠を削除（未知状態）にしました。自動抽出も無効化されます。', flags: MessageFlags.Ephemeral });
@@ -249,6 +266,8 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         if (!action) return;
         if (action.kind === 'citizen_context_edit') {
           api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''));
+        } else if (action.kind === 'citizen_context_auto') {
+          await api.enableAutoContextAndRefresh(action.guildId, action.actorUserId);
         } else if (action.kind === 'citizen_context_delete') {
           api.deleteHumanContext(action.guildId, action.actorUserId);
         } else if (action.kind === 'citizen_proposal_override') {

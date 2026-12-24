@@ -70,4 +70,5 @@ export interface ArchiveLawApi {
       readonly excludeAuthorIds?: readonly string[];
     },
   ): AuthorPublicMessageSample[];
+  getAuthorPublicMessages?(guildId: string, authorId: string, limit?: number): ArchivedPublicMessage[];
 }

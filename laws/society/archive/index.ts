@@ -436,6 +436,37 @@ function queryActiveAuthorMessageSamples(
   }
 }
 
+function querySingleAuthorPublicMessages(
+  storage: PolityStorage | null,
+  guildId: string,
+  authorId: string,
+  limit = 24,
+): ArchivedPublicMessage[] {
+  const db = openMessagesDb(storage);
+  if (!db || !authorId) return [];
+  try {
+    const schema = inspectSchema(db);
+    const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
+    const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
+    const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+    const capped = Math.max(1, Math.min(60, limit));
+    const rows = db
+      .prepare(
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+         FROM messages m
+         ${joinClause}
+         WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
+           AND LENGTH(TRIM(m.content)) >= 6
+         ORDER BY m.created_at DESC
+         LIMIT ?`,
+      )
+      .all(guildId, authorId, capped) as Array<Record<string, unknown>>;
+    return mapRows(rows).reverse();
+  } catch {
+    return [];
+  }
+}
+
 export function createArchiveLaw(): LawModule<ArchiveLawApi> {
   let storageRef: PolityStorage | null = null;
   let lastSweepDay = '';
@@ -451,6 +482,7 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
     getArchiveAtlas: (guildId, nowMs) => queryArchiveAtlas(storageRef, guildId, nowMs),
     sampleHistoricalStrata: (guildId, options) => queryHistoricalStrata(storageRef, guildId, options),
     sampleActiveAuthorMessages: (guildId, options) => queryActiveAuthorMessageSamples(storageRef, guildId, options),
+    getAuthorPublicMessages: (guildId, authorId, limit) => querySingleAuthorPublicMessages(storageRef, guildId, authorId, limit),
   };
 
   return {

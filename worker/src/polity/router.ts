@@ -253,21 +253,23 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const charterMeta = await loadMeta<CharterMeta>(env, guildId, 'charter');
     const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
     const form = await request.formData();
-    const action = String(form.get('action') ?? 'save');
+    const action = String(form.get('action') ?? 'auto');
     const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
-    const isDelete = action === 'delete' || text.length === 0;
+    const isAuto = action === 'auto';
+    const isDelete = !isAuto && (action === 'delete' || text.length === 0);
+    const kind = isAuto ? 'citizen_context_auto' : isDelete ? 'citizen_context_delete' : 'citizen_context_edit';
 
     const signed = await signWebAction(
       {
         actionId: `web-ctx-${now}-${crypto.randomUUID().slice(0, 8)}`,
-        kind: isDelete ? 'citizen_context_delete' : 'citizen_context_edit',
+        kind,
         guildId,
         actorUserId: session.uid,
         actorRoleIds: [],
         targetId: session.uid,
         source: 'web_oauth',
         timestampMs: now,
-        data: isDelete ? {} : { text },
+        data: isAuto || isDelete ? {} : { text },
       },
       signingKey,
     );
@@ -287,17 +289,26 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         JSON.stringify(signed.data),
         signed.signature,
       ),
-      env.LAWS.prepare(`
-        INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
-        VALUES (?1,?2,?3,'',?4,?5)
-        ON CONFLICT(guild_id, user_id) DO UPDATE SET
-          human_text=excluded.human_text,
-          auto_draft=CASE WHEN excluded.human_text='' THEN '' ELSE polity_citizen_contexts.auto_draft END,
-          max_chars=excluded.max_chars,
-          updated_at_ms=excluded.updated_at_ms
-      `).bind(guildId, session.uid, isDelete ? '' : text, maxChars, now),
+      isAuto
+        ? env.LAWS.prepare(`
+            INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
+            VALUES (?1,?2,'','',?3,?4)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+              human_text='',
+              max_chars=excluded.max_chars,
+              updated_at_ms=excluded.updated_at_ms
+          `).bind(guildId, session.uid, maxChars, now)
+        : env.LAWS.prepare(`
+            INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, max_chars, updated_at_ms)
+            VALUES (?1,?2,?3,'',?4,?5)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+              human_text=excluded.human_text,
+              auto_draft=CASE WHEN excluded.human_text='' THEN '' ELSE polity_citizen_contexts.auto_draft END,
+              max_chars=excluded.max_chars,
+              updated_at_ms=excluded.updated_at_ms
+          `).bind(guildId, session.uid, isDelete ? '' : text, maxChars, now),
     ]);
-    return redirectResponse(`/${guildId}/context?saved=1`, 303);
+    return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : 'saved=1'}`, 303);
   }
 
   const voteMatch = subPath.match(/^\/(?:changes|proposal)\/([^/]+)\/vote$/);
@@ -715,6 +726,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         charterMaxChars,
         myEvals: myEvalsRes.results ?? [],
         saved: url.searchParams.get('saved') === '1',
+        autoTriggered: url.searchParams.get('auto') === '1',
         returnTo: url.pathname,
       }),
     );

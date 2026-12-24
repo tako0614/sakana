@@ -151,6 +151,7 @@ export type HumanActionKind =
   | 'observer_executive_approve'
   | 'observer_executive_veto'
   | 'citizen_context_edit'
+  | 'citizen_context_auto'
   | 'citizen_context_delete'
   | 'citizen_proposal_override'
   | 'citizen_case_defense';
