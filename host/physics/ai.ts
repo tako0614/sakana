@@ -1,3 +1,4 @@
+import { POLITY_CONFIG } from '../../config.js';
 import type { PolityStorage } from './storage.js';
 import {
   callChatCompletions,
@@ -59,7 +60,7 @@ export class PhysicsAiClient {
         ? options.dailyBudgetUsd
         : Number.isFinite(parsedEnv) && parsedEnv > 0
           ? parsedEnv
-          : 5.0;
+          : POLITY_CONFIG.ai.dailyBudgetUsd;
     this.dailyBudgetUsd = configured;
   }
 

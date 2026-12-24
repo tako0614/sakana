@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { POLITY_CONFIG } from '../config.js';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
@@ -48,7 +49,9 @@ export function detectPublicRepoUrl(): string | null {
   }
   const remote = process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() ?? '';
   const m = remote.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/);
-  return m ? `https://github.com/${m[1]}` : null;
+  if (m) return `https://github.com/${m[1]}`;
+  const fallback = POLITY_CONFIG.mirror.publicUrl.trim().replace(/\/+$/, '');
+  return /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fallback) ? fallback : null;
 }
 
 export function appendAuditToStorage(

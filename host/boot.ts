@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { POLITY_CONFIG } from '../config.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
@@ -68,9 +69,9 @@ export function createHostPolityStack(options: {
   const cloudflare =
     options.cloudflare !== undefined
       ? options.cloudflare
-      : process.env.GOVERNANCE_LAW_API_URL && process.env.GOVERNANCE_LAW_API_TOKEN
+      : process.env.GOVERNANCE_LAW_API_TOKEN
         ? new CloudflarePhysicsBridge({
-            baseUrl: process.env.GOVERNANCE_LAW_API_URL,
+            baseUrl: process.env.GOVERNANCE_LAW_API_URL?.trim() || POLITY_CONFIG.web.apiUrl,
             apiToken: process.env.GOVERNANCE_LAW_API_TOKEN,
             ipcClient,
             storage,
@@ -141,20 +142,22 @@ async function main(): Promise<void> {
   }
 
   const storage = new PolityStorage();
-  const allowedGuildIds = (
+  const rawAllowedGuilds =
     process.env.ALLOWED_GUILD_IDS ??
     process.env.ALLOWED_GUILDS ??
     process.env.DISCORD_GUILD_ID ??
-    process.env.POLITY_PRIMARY_GUILD_ID ??
-    ''
-  )
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+    process.env.POLITY_PRIMARY_GUILD_ID;
+  const allowedGuildIds =
+    rawAllowedGuilds !== undefined
+      ? rawAllowedGuilds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [...POLITY_CONFIG.discord.allowedGuildIds];
 
   const discord = new DiscordPhysicsGateway({
     token,
-    clientId: process.env.DISCORD_CLIENT_ID,
+    clientId: process.env.DISCORD_CLIENT_ID?.trim() || POLITY_CONFIG.discord.clientId,
     allowedGuildIds,
     ipcClient,
     storage,
@@ -163,8 +166,10 @@ async function main(): Promise<void> {
   const { runtime, cloudflare } = createHostPolityStack({ storage, discord, ipcClient });
   await runtime.reconcileAll();
 
-  const primaryGuildId = process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || '';
-  const observerRoleId = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+  const primaryGuildId =
+    process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || POLITY_CONFIG.discord.primaryGuildId;
+  const observerRoleId =
+    (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? POLITY_CONFIG.discord.observerRoleId).trim() || null;
 
   let webPollTimer: ReturnType<typeof setInterval> | null = null;
   let metaSyncTimer: ReturnType<typeof setInterval> | null = null;

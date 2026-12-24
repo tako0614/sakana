@@ -1,0 +1,170 @@
+import { existsSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+/**
+ * Sakana Polity OS — Central Non-Secret Configuration (`config.ts`).
+ *
+ * SINGLE SOURCE OF TRUTH for all non-secret operational settings so `.env` / systemd
+ * credentials ONLY need actual secrets (`OPENAI_API_KEY`, `DISCORD_TOKEN`,
+ * `GOVERNANCE_LAW_API_TOKEN`, `POLITY_SIGNING_KEY`, optional `OPENROUTER_API_KEY` /
+ * `POLITY_PUBLIC_MIRROR_TOKEN`).
+ *
+ * SECURITY INVARIANT:
+ * - NEVER put API keys, bot tokens, OAuth secrets, or HMAC signing keys in this file.
+ * - Protected by `constitution/charter.ts` (`forbiddenPatchPrefixes: ['config.ts']`) so
+ *   autonomous AI law patches can NEVER alter Observer roles, guild allowlists, budgets,
+ *   mirror targets, or runtime paths.
+ * - Every value can still be overridden via `process.env.*` for isolated tests or
+ *   temporary operational overrides.
+ */
+export const POLITY_CONFIG = {
+  discord: {
+    clientId: '1561330177924141127',
+    primaryGuildId: '1255359848644608035',
+    allowedGuildIds: ['1255359848644608035'] as readonly string[],
+    leaveUnallowedGuilds: true,
+    observerRoleId: '1255803402898898964',
+    parliamentChannelId: '1582004643012288718',
+    noticeChannelId: '1582004643012288718',
+    reportRoleId: '1582004474871021630',
+    archiveAdminUserIds: ['1406999581971058888'] as readonly string[],
+  },
+
+  ai: {
+    provider: 'openai' as 'openai' | 'openrouter',
+    canonicalModel: 'gpt-6-luna',
+    fallbackModel: 'z-ai/glm-5.3-flash',
+    dailyBudgetUsd: 1.5,
+    agentReasoningEffort: 'high' as 'low' | 'medium' | 'high',
+  },
+
+  web: {
+    apiUrl: 'https://sakana-laws.shoutatomiyama0614.workers.dev',
+    publicUrl: 'https://sakana.takos.jp',
+  },
+
+  mirror: {
+    remote: 'https://github.com/tako0614/sakana-evex.git',
+    branch: 'main',
+    publicUrl: 'https://github.com/tako0614/sakana-evex',
+  },
+
+  runtime: {
+    user: 'polity-runtime',
+    repoDir: '/root/sakana-polity/repo',
+    runtimeRoot: '/root/sakana-polity',
+    signingKeyPath: '/root/sakana-polity/keys/signing.key',
+    watchdogSock: '/root/sakana-polity/watchdog.sock',
+    polityDbPath: '/root/sakana/data/polity.sqlite',
+    databaseDbPath: '/root/sakana/data/database.sqlite',
+    archiveDbPath: '/root/sakana/data/archive.sqlite',
+    pythonBin: '/root/sakana/.venv/bin/python',
+    chromePath: '/usr/bin/google-chrome',
+    watchdogPollMs: 2000,
+    watchdogCrashGraceMs: 15_000,
+  },
+
+  vex: {
+    callMode: 'mention' as 'off' | 'mention' | 'judge',
+    ambientEnabled: false,
+    ambientChannels: ['1437420093259907175'] as readonly string[],
+    browserEnabled: true,
+    browserTrustedUsers: ['1406999581971058888'] as readonly string[],
+    mimicV35Url: 'http://127.0.0.1:8771',
+    mimicV6Url: 'http://127.0.0.1:8780',
+    mimicV6Speakers: '/root/sakana/mimic-v6-luna-private/speakers.json',
+    mimicV6Channels: '/root/sakana/mimic-v6-luna-private/channels.json',
+  },
+} as const;
+
+/**
+ * Returns the explicit `process.env[name]` value if defined (even if empty string,
+ * allowing tests to explicitly clear a setting), otherwise returns `fallback`.
+ */
+export function envOrConfig(name: string, fallback: string): string {
+  const raw = process.env[name];
+  return raw !== undefined ? raw.trim() : fallback;
+}
+
+/**
+ * Resolves a runtime file path safely across both production (CT102) and local dev/tests:
+ * 1. Explicit env var always wins.
+ * 2. If the production path's parent directory exists on this machine, use `prodPath`.
+ * 3. Otherwise fall back cleanly to `localFallback` so local tests never fail on missing `/root/sakana/...`.
+ */
+export function resolveConfigPath(envValue: string | undefined, prodPath: string, localFallback: string): string {
+  const explicit = envValue?.trim();
+  if (explicit) return explicit;
+  try {
+    if (existsSync(prodPath) || existsSync(dirname(prodPath))) {
+      return prodPath;
+    }
+  } catch {
+    // Fall back on permission errors.
+  }
+  return localFallback;
+}
+
+/**
+ * Resolves a comma/whitespace-separated env list or falls back to `POLITY_CONFIG` defaults.
+ */
+export function envListOrConfig(name: string, fallback: readonly string[]): string[] {
+  const raw = process.env[name];
+  if (raw !== undefined) {
+    return raw
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [...fallback];
+}
+
+/**
+ * Builds the non-secret child environment injected by `host/watchdog/runner.ts` so systemd
+ * units stay minimal (only secrets / LoadCredential) while legacy modules reading `process.env`
+ * automatically receive `POLITY_CONFIG` defaults unless explicitly overridden.
+ */
+export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const defaults: Record<string, string> = {
+    SAKANA_AI_PROVIDER: POLITY_CONFIG.ai.provider,
+    POLITY_CANONICAL_MODEL: POLITY_CONFIG.ai.canonicalModel,
+    POLITY_DAILY_AI_BUDGET_USD: String(POLITY_CONFIG.ai.dailyBudgetUsd),
+    AGENT_REASONING_EFFORT: POLITY_CONFIG.ai.agentReasoningEffort,
+    DISCORD_CLIENT_ID: POLITY_CONFIG.discord.clientId,
+    POLITY_PRIMARY_GUILD_ID: POLITY_CONFIG.discord.primaryGuildId,
+    ALLOWED_GUILD_IDS: POLITY_CONFIG.discord.allowedGuildIds.join(','),
+    ALLOWED_GUILDS: POLITY_CONFIG.discord.allowedGuildIds.join(','),
+    ALLOWED_GUILDS_LEAVE: String(POLITY_CONFIG.discord.leaveUnallowedGuilds),
+    POLITY_OBSERVER_ROLE_ID: POLITY_CONFIG.discord.observerRoleId,
+    POLITY_PARLIAMENT_CHANNEL_ID: POLITY_CONFIG.discord.parliamentChannelId,
+    POLITY_NOTICE_CHANNEL_ID: POLITY_CONFIG.discord.noticeChannelId,
+    POLITY_REPORT_ROLE_ID: POLITY_CONFIG.discord.reportRoleId,
+    ARCHIVE_ADMIN_USERS: POLITY_CONFIG.discord.archiveAdminUserIds.join(','),
+    GOVERNANCE_LAW_API_URL: POLITY_CONFIG.web.apiUrl,
+    GOVERNANCE_LAW_SITE_URL: POLITY_CONFIG.web.publicUrl,
+    GOVERNANCE_LAW_PUBLIC_URL: POLITY_CONFIG.web.publicUrl,
+    POLITY_PUBLIC_MIRROR_URL: POLITY_CONFIG.mirror.publicUrl,
+    POLITY_DB_PATH: resolveConfigPath(baseEnv.POLITY_DB_PATH, POLITY_CONFIG.runtime.polityDbPath, 'polity.sqlite'),
+    DATABASE_PATH: resolveConfigPath(baseEnv.DATABASE_PATH, POLITY_CONFIG.runtime.databaseDbPath, 'database.sqlite'),
+    ARCHIVE_DB_PATH: resolveConfigPath(baseEnv.ARCHIVE_DB_PATH, POLITY_CONFIG.runtime.archiveDbPath, 'archive.sqlite'),
+    SEMANTIC_PYTHON_BIN: resolveConfigPath(baseEnv.SEMANTIC_PYTHON_BIN, POLITY_CONFIG.runtime.pythonBin, 'python3'),
+    EMOTION_PYTHON_BIN: resolveConfigPath(baseEnv.EMOTION_PYTHON_BIN, POLITY_CONFIG.runtime.pythonBin, 'python3'),
+    EMOTION_CHROME_PATH: POLITY_CONFIG.runtime.chromePath,
+    VEX_CALL: POLITY_CONFIG.vex.callMode,
+    VEX_AMBIENT: POLITY_CONFIG.vex.ambientEnabled ? '1' : '0',
+    VEX_CHANNELS: POLITY_CONFIG.vex.ambientChannels.join(','),
+    AGENT_BROWSER: String(POLITY_CONFIG.vex.browserEnabled),
+    AGENT_BROWSER_TRUSTED_USERS: POLITY_CONFIG.vex.browserTrustedUsers.join(','),
+    MIMIC_V35_URL: POLITY_CONFIG.vex.mimicV35Url,
+    MIMIC_V6_URL: POLITY_CONFIG.vex.mimicV6Url,
+    MIMIC_V6_SPEAKERS: POLITY_CONFIG.vex.mimicV6Speakers,
+    MIMIC_V6_CHANNELS: POLITY_CONFIG.vex.mimicV6Channels,
+  };
+
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(defaults)) {
+    const existing = baseEnv[k];
+    out[k] = existing !== undefined && existing.trim() !== '' ? existing.trim() : v;
+  }
+  return out;
+}

@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { POLITY_CONFIG, resolveConfigPath } from '../../../../config.js';
 import { envMiB, scheduleOptimize, tuneSqlite } from '../../shared/sqlite.js';
 import { errorCode, errorMessage, field } from './guards.js';
 import type {
@@ -20,7 +21,7 @@ import type {
 
 // メッセージアーカイブは XP 用の database.sqlite とは別ファイルに置く。
 // 巨大になりやすく、作り直し (再インデックス) も独立してできるようにするため。
-const dbPath = process.env.ARCHIVE_DB_PATH ?? 'archive.sqlite';
+const dbPath = resolveConfigPath(process.env.ARCHIVE_DB_PATH, POLITY_CONFIG.runtime.archiveDbPath, 'archive.sqlite');
 
 // 書き込みが重なったら最大30秒待つ。既定の5秒では、取り込みのページ書き込みと
 // 別プロセス (記憶の builder の費用台帳など) が重なったときに SQLITE_BUSY で

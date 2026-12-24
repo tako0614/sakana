@@ -1,4 +1,5 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client } from 'discord.js';
+import { POLITY_CONFIG } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -17,7 +18,7 @@ import type { BrakeOutcome, ProposalRecord } from './api.js';
  */
 
 export function observerRoleIdFor(): string | null {
-  return (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+  return (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? POLITY_CONFIG.discord.observerRoleId).trim() || null;
 }
 
 export function noticeChannelIdFor(): string | null {
@@ -25,7 +26,7 @@ export function noticeChannelIdFor(): string | null {
     process.env.POLITY_NOTICE_CHANNEL_ID ??
     process.env.POLITY_PARLIAMENT_CHANNEL_ID ??
     process.env.GOVERNANCE_CHANNEL_ID ??
-    ''
+    POLITY_CONFIG.discord.noticeChannelId
   ).trim() || null;
 }
 

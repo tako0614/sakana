@@ -199,7 +199,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
 ];
 
 const AMENDABLE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'] as const;
-const FORBIDDEN_PLANNER_PATHS = ['host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars', 'credentials/'] as const;
+const FORBIDDEN_PLANNER_PATHS = ['config.ts', 'host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars', 'credentials/'] as const;
 
 export function isAmendableRepoPath(rel: string): boolean {
   const clean = String(rel ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');

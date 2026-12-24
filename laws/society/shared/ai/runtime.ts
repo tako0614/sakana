@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { POLITY_CONFIG, resolveConfigPath } from '../../../../config.js';
 import { tuneSqlite } from '../sqlite.js';
 import { arrayOf, detailsOf, isRecord, type ChatMessage, type JsonRecord, type ModelMessage, type ToolDefinition } from './types.js';
 
@@ -14,7 +15,8 @@ interface AgentRunRow {
 let db: Database.Database | undefined;
 function journal(): Database.Database {
   if (db) return db;
-  db = new Database(process.env.AGENT_RUNTIME_PATH ?? `${process.env.DATABASE_PATH ?? 'database.sqlite'}.agents.sqlite`, { timeout: 30_000 });
+  const baseDbPath = resolveConfigPath(process.env.DATABASE_PATH, POLITY_CONFIG.runtime.databaseDbPath, 'database.sqlite');
+  db = new Database(process.env.AGENT_RUNTIME_PATH ?? `${baseDbPath}.agents.sqlite`, { timeout: 30_000 });
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = FULL');
   tuneSqlite(db, { cacheMiB: 16, mmapMiB: 256, label: 'agent runtime' });

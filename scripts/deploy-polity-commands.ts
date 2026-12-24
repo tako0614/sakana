@@ -1,13 +1,14 @@
 import 'dotenv/config';
 import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from 'discord.js';
+import { POLITY_CONFIG } from '../config.js';
 import { createHostPolityStack } from '../host/boot.js';
 import { DiscordPhysicsGateway } from '../host/physics/discord.js';
 import { PolityStorage } from '../host/physics/storage.js';
 
 async function main(): Promise<void> {
   const token = process.env.DISCORD_TOKEN?.trim();
-  const clientId = process.env.DISCORD_CLIENT_ID?.trim();
-  const guildId = process.env.DISCORD_GUILD_ID?.trim() || undefined;
+  const clientId = process.env.DISCORD_CLIENT_ID?.trim() || POLITY_CONFIG.discord.clientId;
+  const guildId = process.env.DISCORD_GUILD_ID?.trim() || POLITY_CONFIG.discord.primaryGuildId;
   if (!token || !clientId) {
     throw new Error('DISCORD_TOKEN and DISCORD_CLIENT_ID are required');
   }

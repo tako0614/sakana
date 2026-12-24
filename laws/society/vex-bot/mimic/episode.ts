@@ -2,6 +2,7 @@
 // registries belong to this model version; never reuse mimic-v35/speakers.json.
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { POLITY_CONFIG, resolveConfigPath } from '../../../../config.js';
 import { messageText } from './serialize.js';
 import { hasOptedOut } from './speakers.js';
 
@@ -55,7 +56,8 @@ let channelRegistry: Map<string, string> | null = null;
 let speakerChoices: Array<{ userId: string; name: string; count: number }> | null = null;
 
 function speakers(): Map<string, string> {
-  return speakerRegistry ??= registry(process.env.MIMIC_V6_SPEAKERS ?? 'mimic-v6-luna-private/speakers.json',
+  return speakerRegistry ??= registry(
+    resolveConfigPath(process.env.MIMIC_V6_SPEAKERS, POLITY_CONFIG.vex.mimicV6Speakers, 'mimic-v6-luna-private/speakers.json'),
     /^<\|s(?:0|[1-9][0-9]*)\|>$/, 147,
     'ed455fbb50244401924c1df766e082ed5c07fae1c9b26bc0c04abde7630db8f7', null,
     (rows) => {
@@ -70,7 +72,8 @@ function speakers(): Map<string, string> {
 }
 
 function channels(): Map<string, string> {
-  return channelRegistry ??= registry(process.env.MIMIC_V6_CHANNELS ?? 'mimic-v6-luna-private/channels.json',
+  return channelRegistry ??= registry(
+    resolveConfigPath(process.env.MIMIC_V6_CHANNELS, POLITY_CONFIG.vex.mimicV6Channels, 'mimic-v6-luna-private/channels.json'),
     /^<\|c(?:[0-9]|1[0-5])\|>$|^<\|cx\|>$/, 16,
     'c0340faff3d4593c762516e3f808ad223affadc2bd800d9e125ce83d62b6a1f9', '<|cx|>');
 }

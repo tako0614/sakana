@@ -5,6 +5,7 @@
 import Database from 'better-sqlite3';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { POLITY_CONFIG, resolveConfigPath } from '../../../../config.js';
 import { classifyAmendmentTier } from '../../../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../../../constitution/charter.js';
 import type { LawModuleManifest } from '../../../../constitution/types.js';
@@ -57,7 +58,7 @@ export class GovernanceHistoryReader {
 }
 
 function getPublicSiteOrigin(): string {
-  return (process.env.GOVERNANCE_LAW_PUBLIC_URL ?? process.env.GOVERNANCE_LAW_SITE_URL ?? 'https://sakana.takos.jp')
+  return (process.env.GOVERNANCE_LAW_PUBLIC_URL ?? process.env.GOVERNANCE_LAW_SITE_URL ?? POLITY_CONFIG.web.publicUrl)
     .trim()
     .replace(/\/$/, '');
 }
@@ -69,11 +70,11 @@ function guildUrl(guildId: string, subPath = ''): string {
 }
 
 function getRepoDir(): string {
-  return getLivePolityInspector()?.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || process.cwd());
+  return getLivePolityInspector()?.repoDir ?? resolveConfigPath(process.env.POLITY_REPO_DIR, POLITY_CONFIG.runtime.repoDir, process.cwd());
 }
 
 function openPolityReadonly(): Database.Database | null {
-  const path = process.env.POLITY_DB_PATH ?? 'polity.sqlite';
+  const path = resolveConfigPath(process.env.POLITY_DB_PATH, POLITY_CONFIG.runtime.polityDbPath, 'polity.sqlite');
   if (!existsSync(path)) return null;
   try {
     return new Database(path, { readonly: true, timeout: 5_000 });

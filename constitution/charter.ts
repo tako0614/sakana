@@ -214,6 +214,7 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
     'worker/tsconfig.json',
   ],
   forbiddenPatchPrefixes: [
+    'config.ts',
     'host/',
     '.git/',
     '.env',

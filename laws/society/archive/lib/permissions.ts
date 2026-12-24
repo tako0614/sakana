@@ -8,6 +8,7 @@ import {
   type Role,
   type TextBasedChannel
 } from 'discord.js';
+import { POLITY_CONFIG } from '../../../../config.js';
 import { db } from './db.js';
 import type { ChannelScope } from './types.js';
 
@@ -168,9 +169,12 @@ function scopeFor(guild: Guild, member: GuildMember | Role, includeDeleted: bool
 // /index を使える人を ID で明示的に足せるようにする。
 // サーバーの ManageGuild を渡すとサーバー名変更・Webhook・連携まで付いてしまうので、
 // 「bot の管理コマンドだけ渡したい」ときはこちらを使う。
-const ARCHIVE_ADMIN_USERS = String(process.env.ARCHIVE_ADMIN_USERS ?? '')
-  .split(/[\s,]+/)
-  .filter(Boolean);
+const ARCHIVE_ADMIN_USERS =
+  process.env.ARCHIVE_ADMIN_USERS !== undefined
+    ? String(process.env.ARCHIVE_ADMIN_USERS)
+        .split(/[\s,]+/)
+        .filter(Boolean)
+    : [...POLITY_CONFIG.discord.archiveAdminUserIds];
 
 /**
  * 権限を判定できるメンバー。キャッシュ済みなら GuildMember、未キャッシュの interaction なら
@@ -181,7 +185,7 @@ export type PermissionHolder =
   | APIInteractionGuildMember;
 
 function hasPolityObserverRole(member: PermissionHolder): boolean {
-  const obsRoleId = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim();
+  const obsRoleId = (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? POLITY_CONFIG.discord.observerRoleId).trim();
   if (!obsRoleId || !('roles' in member) || !member.roles) return false;
   if (Array.isArray(member.roles)) return member.roles.includes(obsRoleId);
   if (typeof member.roles === 'object' && 'cache' in member.roles && member.roles.cache) {

@@ -1,3 +1,4 @@
+import { POLITY_CONFIG } from '../../../config.js';
 import type { LawExecutionContext, LawModule } from '../../../constitution/types.js';
 import type { CloudflarePhysicsBridge } from '../../../host/physics/cloudflare.js';
 import type { WebPortalSyncApi } from './api.js';
@@ -6,7 +7,12 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
   let bridgeRef: CloudflarePhysicsBridge | null = null;
 
   const basePublicUrl = (): string | null => {
-    const raw = (process.env.GOVERNANCE_LAW_PUBLIC_URL ?? process.env.GOVERNANCE_LAW_SITE_URL ?? bridgeRef?.baseUrl ?? '')
+    const raw = (
+      process.env.GOVERNANCE_LAW_PUBLIC_URL ??
+      process.env.GOVERNANCE_LAW_SITE_URL ??
+      bridgeRef?.baseUrl ??
+      POLITY_CONFIG.web.publicUrl
+    )
       .trim()
       .replace(/\/$/, '');
     return raw || null;

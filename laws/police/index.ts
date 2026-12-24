@@ -1,4 +1,5 @@
 import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type Message } from 'discord.js';
+import { POLITY_CONFIG } from '../../config.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { PoliceLawApi } from './api.js';
@@ -283,7 +284,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
 
         // 2. Optional citizen report (`@通報` / report role)
         const trimmed = content.trim();
-        const reportRoleId = process.env.POLITY_REPORT_ROLE_ID?.trim();
+        const reportRoleId = (process.env.POLITY_REPORT_ROLE_ID ?? POLITY_CONFIG.discord.reportRoleId).trim();
         const isReport =
           trimmed.startsWith('@通報') ||
           trimmed.startsWith('通報:') ||

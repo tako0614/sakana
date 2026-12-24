@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { POLITY_CONFIG, resolveConfigPath } from '../../config.js';
 import type { SignedHumanAction } from './types.js';
 
 export interface StoragePaths {
@@ -11,9 +12,12 @@ export interface StoragePaths {
 
 export function resolveStoragePaths(overrides: Partial<StoragePaths> = {}): StoragePaths {
   return {
-    polityDbPath: overrides.polityDbPath ?? process.env.POLITY_DB_PATH ?? 'polity.sqlite',
-    databaseDbPath: overrides.databaseDbPath ?? process.env.DATABASE_PATH ?? 'database.sqlite',
-    archiveDbPath: overrides.archiveDbPath ?? process.env.ARCHIVE_DB_PATH ?? 'archive.sqlite',
+    polityDbPath:
+      overrides.polityDbPath ?? resolveConfigPath(process.env.POLITY_DB_PATH, POLITY_CONFIG.runtime.polityDbPath, 'polity.sqlite'),
+    databaseDbPath:
+      overrides.databaseDbPath ?? resolveConfigPath(process.env.DATABASE_PATH, POLITY_CONFIG.runtime.databaseDbPath, 'database.sqlite'),
+    archiveDbPath:
+      overrides.archiveDbPath ?? resolveConfigPath(process.env.ARCHIVE_DB_PATH, POLITY_CONFIG.runtime.archiveDbPath, 'archive.sqlite'),
   };
 }
 

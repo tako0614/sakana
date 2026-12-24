@@ -1,4 +1,5 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import { POLITY_CONFIG } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
@@ -45,7 +46,7 @@ function configuredPrimaryGuildId(fallbackGuildId?: string | null): string | nul
     process.env.ALLOWED_GUILDS?.split(',')[0]?.trim() ??
     process.env.DISCORD_GUILD_ID ??
     fallbackGuildId ??
-    '';
+    POLITY_CONFIG.discord.primaryGuildId;
   return g.trim() || null;
 }
 

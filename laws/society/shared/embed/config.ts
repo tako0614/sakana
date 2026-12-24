@@ -1,6 +1,17 @@
+import { existsSync } from 'node:fs';
+import { POLITY_CONFIG, resolveConfigPath } from '../../../../config.js';
+
 // 意味検索 (ローカル埋め込み) の設定。
 // SEMANTIC_MODEL_NAME が変わると既存ベクトルは全部意味を失うので、
 // モデルの同一性は embed_models に記録して突き合わせる。
+
+function resolvePythonBin(): string {
+  const explicit = (process.env.SEMANTIC_PYTHON_BIN ?? process.env.EMOTION_PYTHON_BIN ?? '').trim();
+  if (explicit && (!explicit.startsWith('.') || existsSync(explicit))) {
+    return explicit;
+  }
+  return resolveConfigPath(undefined, POLITY_CONFIG.runtime.pythonBin, explicit || 'python3');
+}
 
 function number(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
@@ -17,9 +28,7 @@ export const embedConfig = {
 
   // きもち機能とは別のインタプリタを指せるようにしておく。
   // 片方だけ環境を作り替えたいことがあるため。
-  pythonBin: process.env.SEMANTIC_PYTHON_BIN
-    ?? process.env.EMOTION_PYTHON_BIN
-    ?? 'python3',
+  pythonBin: resolvePythonBin(),
 
   // 実測で e5-small が e5-base よりマージンが良く、推論は6倍速く、RSS は
   // 1.0GiB 対 1.3GiB だった。384次元は JS の総当たり走査も2倍安い。

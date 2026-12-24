@@ -8,31 +8,10 @@ StartLimitBurst=10
 [Service]
 Type=simple
 WorkingDirectory=/root/sakana
+# Secrets ONLY — all non-secret settings live in `config.ts`.
 LoadCredential=openai-api-key:/root/sakana/credentials/memory-v3-openai.key
 # Optional fine-grained GitHub PAT scoped ONLY to tako0614/sakana-evex (Contents: Read & Write):
 # LoadCredential=github-mirror-token:/root/sakana-polity/keys/github-mirror.token
-Environment=SAKANA_AI_PROVIDER=openai
-Environment=POLITY_REPO_DIR=/root/sakana-polity/repo
-Environment=POLITY_RUNTIME_ROOT=/root/sakana-polity
-Environment=POLITY_SIGNING_KEY_PATH=/root/sakana-polity/keys/signing.key
-Environment=POLITY_WATCHDOG_SOCK=/root/sakana-polity/watchdog.sock
-Environment=POLITY_RUNTIME_USER=polity-runtime
-Environment=POLITY_PUBLIC_MIRROR_REMOTE=https://github.com/tako0614/sakana-evex.git
-Environment=POLITY_PUBLIC_MIRROR_BRANCH=main
-Environment=POLITY_PUBLIC_MIRROR_URL=https://github.com/tako0614/sakana-evex
-Environment=POLITY_DB_PATH=/root/sakana/data/polity.sqlite
-Environment=DATABASE_PATH=/root/sakana/data/database.sqlite
-Environment=ARCHIVE_DB_PATH=/root/sakana/data/archive.sqlite
-Environment=POLITY_PRIMARY_GUILD_ID=1255359848644608035
-Environment=ALLOWED_GUILD_IDS=1255359848644608035
-Environment=POLITY_OBSERVER_ROLE_ID=1255803402898898964
-Environment=POLITY_PARLIAMENT_CHANNEL_ID=1582004643012288718
-Environment=POLITY_REPORT_ROLE_ID=1582004474871021630
-Environment=POLITY_DAILY_AI_BUDGET_USD=1.5
-Environment=MIMIC_V6_URL=http://127.0.0.1:8780
-Environment=MIMIC_V6_SPEAKERS=/root/sakana/mimic-v6-luna-private/speakers.json
-Environment=MIMIC_V6_CHANNELS=/root/sakana/mimic-v6-luna-private/channels.json
-Environment=VEX_CALL=mention
 ExecStart=/usr/bin/node --import /root/sakana-polity/repo/node_modules/tsx/dist/loader.mjs /root/sakana-polity/repo/host/watchdog/runner.ts
 SuccessExitStatus=143
 Restart=always
