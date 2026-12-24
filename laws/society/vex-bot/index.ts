@@ -1,5 +1,5 @@
 import type { Client, Message } from 'discord.js';
-import type { LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
+import type { AiMessage, AiModelSpec, AiToolCall, AiToolDefinition, LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import { agentCommands } from '../../../src/agent/commands.js';
 import { agentEnabled } from '../../../src/agent/config.js';
 import { handleAgentRequest, isAgentRequest } from '../../../src/agent/index.js';
@@ -7,7 +7,6 @@ import { sweepStaleIndicators } from '../../../src/agent/indicators.js';
 import { setUnifiedSocietyAiBridge } from '../../../src/agent/llm.js';
 import { setVexLawPolicyProvider } from '../../../src/agent/prompt.js';
 import { isAgentBanned, pruneCalls } from '../../../src/agent/ratelimit.js';
-import type { AiModelSpec, AiResponse } from '../../../host/physics/types.js';
 import { canBotSpeak } from '../../../src/archive/permissions.js';
 import { mimicCommands } from '../../../src/mimic/command.js';
 import { AmbientJudge, type VexMessage } from '../../../src/vex/ambient.js';
@@ -26,6 +25,41 @@ export const VEX_BOT_LAW_POLICY: VexBotLawPolicy = {
   personaAddendum: '市民の日常会話に寄り添い、根拠のない断定を避けて簡潔・自然に返す。',
   reportMentionPrefixes: ['@通報', '通報:'],
 };
+
+function normalizeRole(role: string): AiMessage['role'] {
+  return role === 'system' || role === 'user' || role === 'assistant' || role === 'tool' ? role : 'user';
+}
+
+function normalizeToolCalls(raw: unknown): AiToolCall[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: AiToolCall[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const fn = rec.function && typeof rec.function === 'object' ? (rec.function as Record<string, unknown>) : null;
+    if (typeof rec.id === 'string' && fn && typeof fn.name === 'string' && typeof fn.arguments === 'string') {
+      out.push({ id: rec.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeTools(
+  tools: readonly { readonly function: { readonly name: string; readonly description?: string; readonly parameters?: unknown } }[] | null | undefined,
+): AiToolDefinition[] | undefined {
+  if (!tools?.length) return undefined;
+  return tools.map((t) => ({
+    type: 'function' as const,
+    function: {
+      name: t.function.name,
+      ...(t.function.description ? { description: t.function.description } : {}),
+      parameters:
+        t.function.parameters && typeof t.function.parameters === 'object' && !Array.isArray(t.function.parameters)
+          ? (t.function.parameters as Record<string, unknown>)
+          : {},
+    },
+  }));
+}
 
 function resolveSocietySpec(model: string): AiModelSpec {
   if (model.startsWith('deepseek:') || model === 'deepseek-chat' || model === 'deepseek-reasoner' || model === 'deepseek-v4-flash') {
@@ -100,23 +134,28 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
           if (hasMultipart) return null;
           const spec = resolveSocietySpec(req.model);
           if (!(VEX_BOT_LAW_POLICY.allowedSocietyProviders as readonly string[]).includes(spec.provider)) return null;
-          const res = (await societyAi({
+          const res = await societyAi({
             spec,
-            messages: req.messages.map((m) => ({
-              role: m.role,
-              content: typeof m.content === 'string' ? m.content : m.content == null ? null : String(m.content),
-              ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
-              ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
-              ...(m.reasoning_details ? { reasoning_details: m.reasoning_details } : {}),
-            })),
-            tools: req.tools ?? undefined,
+            messages: req.messages.map((m): AiMessage => {
+              const toolCalls = normalizeToolCalls(m.tool_calls);
+              const toolCallId = typeof m.tool_call_id === 'string' ? m.tool_call_id : undefined;
+              const reasoningDetails = Array.isArray(m.reasoning_details) ? m.reasoning_details : undefined;
+              return {
+                role: normalizeRole(m.role),
+                content: typeof m.content === 'string' ? m.content : m.content == null ? null : String(m.content),
+                ...(toolCalls ? { tool_calls: toolCalls } : {}),
+                ...(toolCallId ? { tool_call_id: toolCallId } : {}),
+                ...(reasoningDetails ? { reasoning_details: reasoningDetails } : {}),
+              };
+            }),
+            tools: normalizeTools(req.tools),
             maxOutputTokens: req.maxOutputTokens,
             timeoutMs: req.timeoutMs,
             guildId: req.guildId ?? null,
             domain: 'society/vex-bot',
             role: 'vex_chat',
             strictCanonical: false,
-          })) as unknown as AiResponse;
+          });
           return {
             id: res.id,
             model: res.model,

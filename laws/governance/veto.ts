@@ -155,20 +155,11 @@ export async function recordCycleObserverVetoVote(
 
   const run = rowToCycleRun(row);
   const votesKey = `cycle_veto_votes:${input.runId}`;
-  const existingRow = storage.polityDb
-    .prepare(`SELECT value_json FROM law_kv WHERE domain = 'governance' AND key = ?`)
-    .get(votesKey) as { value_json?: string } | undefined;
-  const votesMap: Record<string, 'approve' | 'veto'> = existingRow?.value_json
-    ? (JSON.parse(existingRow.value_json) as Record<string, 'approve' | 'veto'>)
-    : {};
-  votesMap[input.actorUserId] = input.choice;
-
-  storage.polityDb
-    .prepare(
-      `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, ?, ?)
-       ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
-    )
-    .run(votesKey, JSON.stringify(votesMap), ctx.now());
+  const votesMap: Record<string, 'approve' | 'veto'> = {
+    ...(storage.getLawKv<Record<string, 'approve' | 'veto'>>('governance', votesKey) ?? {}),
+    [input.actorUserId]: input.choice,
+  };
+  storage.setLawKv('governance', votesKey, votesMap, ctx.now());
 
   let approve = 0;
   let reject = 0;

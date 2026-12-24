@@ -16,7 +16,7 @@ import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
 import { loadOrCreateSigningKey, signHumanAction } from './physics/signing.js';
 import { PolityStorage } from './physics/storage.js';
-import type { AiRequest, DecisionRequest, SignedHumanAction } from './physics/types.js';
+import type { SignedHumanAction } from './physics/types.js';
 import { PolityWatchdog } from './watchdog/index.js';
 import { WatchdogIpcClient } from './watchdog/ipc.js';
 
@@ -101,20 +101,12 @@ export async function syncSlashCommandsIfChanged(options: {
   const commands = options.runtime.getCommandJsonList();
   const hash = createHash('sha256').update(JSON.stringify(commands)).digest('hex');
   const kvKey = `commands_hash:${options.guildId}`;
-  const prevRow = options.storage.polityDb
-    .prepare(`SELECT value_json FROM law_kv WHERE domain = 'host' AND key = ?`)
-    .get(kvKey) as { value_json?: string } | undefined;
-  const prevHash = prevRow?.value_json ? String(JSON.parse(prevRow.value_json)) : '';
+  const prevHash = options.storage.getLawKv<string>('host', kvKey) ?? '';
   if (prevHash === hash) {
     return { synced: false, commandCount: commands.length, hash };
   }
   await options.discord.syncSlashCommands(commands as never, options.guildId);
-  options.storage.polityDb
-    .prepare(
-      `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('host', ?, ?, ?)
-       ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
-    )
-    .run(kvKey, JSON.stringify(hash), Date.now());
+  options.storage.setLawKv('host', kvKey, hash, Date.now());
   return { synced: true, commandCount: commands.length, hash };
 }
 
@@ -474,20 +466,11 @@ export function createHostPolityStack(options: {
   const host: HostRuntimeBridge = {
     repoDir,
     activeCommit: detectActiveCommit(repoDir),
-    canonicalAi: async (req) => {
-      const res = await ai.complete({ ...(req as unknown as AiRequest), strictCanonical: true });
-      return res as unknown as Record<string, unknown>;
-    },
-    societyAi: async (req) => {
-      const res = await ai.complete({ ...(req as unknown as AiRequest), strictCanonical: false });
-      return res as unknown as Record<string, unknown>;
-    },
-    embedTexts: async (texts, model) =>
+    canonicalAi: (req) => ai.complete({ ...req, strictCanonical: true }),
+    societyAi: (req) => ai.complete({ ...req, strictCanonical: false }),
+    embedTexts: (texts, model) =>
       ai.embedTexts(texts, { model: model ?? INITIAL_CONSTITUTION.canonicalEmbeddingModel, domain: 'democracy' }),
-    ballotDecide: async (req) => {
-      const res = await ai.decide(req as unknown as DecisionRequest);
-      return res as unknown as Record<string, unknown>;
-    },
+    ballotDecide: (req) => ai.decide(req),
     storage,
     discord: options.discord ?? null,
     cloudflare,

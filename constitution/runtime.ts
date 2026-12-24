@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { resolveGrantedCapabilities } from './capabilities.js';
+import { assertCapability, resolveGrantedCapabilities } from './capabilities.js';
 import { INITIAL_CONSTITUTION, type ConstitutionalPolicy } from './charter.js';
 import type {
   CapabilityPermission,
@@ -42,11 +42,105 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
+const MUTATING_SQL_RE = /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH)\b/i;
+
+const DISCORD_CAPABILITIES: readonly CapabilityPermission[] = [
+  'discord.read',
+  'discord.send',
+  'discord.channels',
+  'discord.moderate',
+  'discord.roles',
+  'discord.commands',
+];
+
+function createReadonlyDbProxy(rawDb: object, domain: string): unknown {
+  return new Proxy(rawDb, {
+    get(target, prop) {
+      if (prop === 'prepare' || prop === 'exec') {
+        const fn = Reflect.get(target, prop) as (...args: unknown[]) => unknown;
+        return (...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (MUTATING_SQL_RE.test(sql)) {
+            throw new Error(`Capability denied for "${domain}": missing "db.polity.write" (blocked mutating SQL)`);
+          }
+          return fn.apply(target, args);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function createScopedStorage(rawStorage: unknown, domain: string, caps: ReadonlySet<CapabilityPermission>): unknown {
+  if (!rawStorage || typeof rawStorage !== 'object') return rawStorage;
+  const canReadPolity = caps.has('db.polity.read') || caps.has('db.polity.write');
+  const canWritePolity = caps.has('db.polity.write');
+
+  return new Proxy(rawStorage as Record<string, unknown>, {
+    get(target, prop) {
+      if (prop === 'polityDb') {
+        if (!canReadPolity) assertCapability(caps, domain, 'db.polity.read');
+        const db = Reflect.get(target, prop);
+        if (!canWritePolity && db && typeof db === 'object') {
+          return createReadonlyDbProxy(db, domain);
+        }
+        return db;
+      }
+      if (prop === 'getLawKv' || prop === 'listSignedHumanActions' || prop === 'getDailyAiSpendUsd') {
+        if (!canReadPolity) assertCapability(caps, domain, 'db.polity.read');
+      } else if (prop === 'setLawKv' || prop === 'appendSignedHumanAction' || prop === 'markWebActionProcessed') {
+        assertCapability(caps, domain, 'db.polity.write');
+      } else if (prop === 'getDatabaseDb') {
+        assertCapability(caps, domain, 'db.xp');
+      } else if (prop === 'getMemoryDb') {
+        assertCapability(caps, domain, 'db.memory');
+      } else if (prop === 'getArchiveDb') {
+        const fn = Reflect.get(target, prop) as (readonlyFlag?: boolean) => unknown;
+        return (readonlyFlag = false) => {
+          assertCapability(caps, domain, readonlyFlag ? 'db.archive.read' : 'db.archive.write');
+          return fn.call(target, readonlyFlag);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function createScopedHost(
+  rawHost: HostRuntimeBridge,
+  domain: string,
+  caps: ReadonlySet<CapabilityPermission>,
+): HostRuntimeBridge {
+  const hasDiscord = DISCORD_CAPABILITIES.some((c) => caps.has(c));
+  const hasWatchdog = caps.has('watchdog.propose') || caps.has('watchdog.rollback');
+
+  return {
+    repoDir: rawHost.repoDir,
+    activeCommit: rawHost.activeCommit,
+    canonicalAi: caps.has('ai.canonical')
+      ? rawHost.canonicalAi
+      : async () => {
+          assertCapability(caps, domain, 'ai.canonical');
+          throw new Error('unreachable');
+        },
+    ...(caps.has('ai.society') && rawHost.societyAi ? { societyAi: rawHost.societyAi } : {}),
+    ...(caps.has('ai.canonical') && rawHost.embedTexts ? { embedTexts: rawHost.embedTexts } : {}),
+    ...(caps.has('ai.canonical') && rawHost.ballotDecide ? { ballotDecide: rawHost.ballotDecide } : {}),
+    storage: createScopedStorage(rawHost.storage, domain, caps),
+    discord: hasDiscord ? rawHost.discord : null,
+    cloudflare: caps.has('web.sync') ? rawHost.cloudflare : null,
+    watchdog: hasWatchdog ? rawHost.watchdog : null,
+    ...(caps.has('audit.append') && rawHost.auditAppend ? { auditAppend: rawHost.auditAppend } : {}),
+  };
+}
+
 /**
  * Executable Constitutional Runtime.
- * - Enforces capability grants from `constitution/capabilities.ts`.
+ * - Enforces capability grants from `constitution/capabilities.ts` BOTH at boot AND at runtime via scoped host proxies.
  * - Dispatches `onReconcile`, `onEvent`, `onSchedule`, and slash commands across all loaded Law Modules.
- * - Isolates per-module failures with timeout + circuit breaker so no buggy Law Module can crash society.
+ * - Isolates per-module failures with timeout + circuit breaker + in-flight schedule locks.
  */
 export class ConstitutionalRuntime {
   readonly policy: ConstitutionalPolicy;
@@ -55,6 +149,7 @@ export class ConstitutionalRuntime {
   private readonly grantedByDomain = new Map<string, ReadonlySet<CapabilityPermission>>();
   private readonly apiByDomain = new Map<string, unknown>();
   private readonly circuits = new Map<string, ModuleCircuitState>();
+  private readonly scopedHostByDomain = new Map<string, HostRuntimeBridge>();
   private readonly commands = new Map<string, { readonly domain: string; readonly spec: LawCommandSpec }>();
   private readonly timers: ReturnType<typeof setInterval>[] = [];
   private readonly runningSchedules = new Set<string>();
@@ -115,11 +210,16 @@ export class ConstitutionalRuntime {
 
   private createContext(domain: string): LawExecutionContext {
     const capabilities = this.grantedByDomain.get(domain) ?? new Set<CapabilityPermission>();
+    let scopedHost = this.scopedHostByDomain.get(domain);
+    if (!scopedHost) {
+      scopedHost = createScopedHost(this.host, domain, capabilities);
+      this.scopedHostByDomain.set(domain, scopedHost);
+    }
     return {
       domain,
       capabilities,
       services: this.services,
-      host: this.host,
+      host: scopedHost,
       now: this.nowFn,
       log: (level, message, meta) => {
         const suffix = meta ? ` ${JSON.stringify(meta)}` : '';

@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
-import type { LawExecutionContext } from '../../constitution/types.js';
+import type { AiMessage, AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
-import type { AiMessage, AiResponse, AiToolDefinition } from '../../host/physics/types.js';
 import { SANDBOX_DEV_CHECK_NAMES, type SandboxDevCheckName } from '../../host/watchdog/dev-env.js';
 import {
   ProposalSandboxSession,
@@ -263,7 +262,7 @@ export async function draftPatchInSandbox(
     let aborted = false;
 
     for (let step = 0; step < MAX_LEGISLATOR_TURNS; step++) {
-      const aiRes = (await ctx.host.canonicalAi({
+      const aiRes = await ctx.host.canonicalAi({
         spec: INITIAL_CONSTITUTION.canonicalLawModel,
         tools: LEGISLATOR_TOOLS,
         strictCanonical: true,
@@ -272,7 +271,7 @@ export async function draftPatchInSandbox(
         role: 'draft_code_patch',
         maxOutputTokens: 6000,
         messages,
-      })) as unknown as AiResponse;
+      });
 
       const toolCalls = aiRes.toolCalls ?? [];
       if (toolCalls.length === 0) {

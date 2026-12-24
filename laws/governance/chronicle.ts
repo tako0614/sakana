@@ -97,21 +97,13 @@ async function compileNextHistoricalEpoch(
 
   const epochCount = 8;
   const cursorKey = `epoch_cursor:${guildId}`;
-  const cursorRow = storage.polityDb
-    .prepare(`SELECT value_json FROM law_kv WHERE domain = 'governance' AND key = ?`)
-    .get(cursorKey) as { value_json?: string } | undefined;
-  const nextIdx = cursorRow?.value_json ? Number(JSON.parse(cursorRow.value_json)) : 0;
-  if (!Number.isFinite(nextIdx) || nextIdx >= epochCount) return null;
+  const rawIdx = storage.getLawKv<number>('governance', cursorKey);
+  const nextIdx = typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx : 0;
+  if (nextIdx >= epochCount) return null;
 
   const strata = archive.sampleHistoricalStrata(guildId, { epochCount, samplesPerEpoch: 32, epochIndex: nextIdx });
   const sample = strata[0];
-  const saveCursor = (v: number) =>
-    storage.polityDb
-      .prepare(
-        `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, ?, ?)
-         ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
-      )
-      .run(cursorKey, JSON.stringify(v), ctx.now());
+  const saveCursor = (v: number) => storage.setLawKv('governance', cursorKey, v, ctx.now());
 
   if (!sample || sample.messageCountInEpoch === 0) {
     saveCursor(nextIdx + 1);

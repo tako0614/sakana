@@ -36,16 +36,8 @@ const MAX_PENDING_PLANS = 5;
 let cycleInProgress = false;
 
 export function readPendingAmendmentPlans(storage: PolityStorage, guildId: string): AmendmentPlan[] {
-  const row = storage.polityDb
-    .prepare(`SELECT value_json FROM law_kv WHERE domain = 'governance' AND key = ?`)
-    .get(`pending_amendment_plans:${guildId}`) as { value_json?: string } | undefined;
-  if (!row?.value_json) return [];
-  try {
-    const parsed = JSON.parse(row.value_json);
-    return Array.isArray(parsed) ? (parsed as AmendmentPlan[]) : [];
-  } catch {
-    return [];
-  }
+  const parsed = storage.getLawKv<unknown>('governance', `pending_amendment_plans:${guildId}`);
+  return Array.isArray(parsed) ? (parsed as AmendmentPlan[]) : [];
 }
 
 export function writePendingAmendmentPlans(
@@ -54,12 +46,7 @@ export function writePendingAmendmentPlans(
   guildId: string,
   plans: readonly AmendmentPlan[],
 ): void {
-  storage.polityDb
-    .prepare(
-      `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, ?, ?)
-       ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
-    )
-    .run(`pending_amendment_plans:${guildId}`, JSON.stringify(plans.slice(0, MAX_PENDING_PLANS)), ctx.now());
+  storage.setLawKv('governance', `pending_amendment_plans:${guildId}`, plans.slice(0, MAX_PENDING_PLANS), ctx.now());
 }
 
 /** Step 3b -> 3c -> 3d: Serial Gate for one verified sandbox patch. */

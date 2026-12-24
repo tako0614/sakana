@@ -307,9 +307,10 @@ async function main() {
     }
     console.log('[PASS] 5. WatchdogIpcServer live role re-verification & fail-closed guard on observer_executive_veto verified');
 
-    // 6. ConstitutionalRuntime In-Flight Schedule Lock
+    // 6. ConstitutionalRuntime In-Flight Schedule Lock + Runtime Capability Proxy Enforcement
     let concurrentRuns = 0;
     let totalRuns = 0;
+    let capVerified = false;
     const schedRuntime = new ConstitutionalRuntime({
       modules: [
         {
@@ -318,13 +319,30 @@ async function main() {
             title: 'Slow Test',
             version: '1.0.0',
             summary: 'test',
-            capabilities: [],
+            capabilities: ['db.polity.read'],
             schedules: [{ id: 'slow-tick', intervalMs: 1000, timeoutMs: 5000 }],
           },
-          async onSchedule() {
+          async onSchedule(_id, ctx) {
             concurrentRuns += 1;
             assert.equal(concurrentRuns, 1, 'Schedule MUST NEVER overlap concurrently!');
             totalRuns += 1;
+            if (!capVerified) {
+              // Verify runtime capability proxy physically blocks ungranted capabilities!
+              assert.equal(ctx.host.watchdog, null, 'Domain without watchdog.* MUST receive null watchdog');
+              assert.equal(ctx.host.cloudflare, null, 'Domain without web.sync MUST receive null cloudflare');
+              assert.equal(ctx.host.discord, null, 'Domain without discord.* MUST receive null discord');
+              await assert.rejects(() => ctx.host.canonicalAi({ spec: INITIAL_CONSTITUTION.canonicalLawModel, messages: [], domain: 'society/slow-test', role: 'x' }), /Capability denied/);
+              // Read-only polityDb allows SELECT, blocks INSERT/UPDATE/DELETE at runtime!
+              const roStorage = ctx.host.storage;
+              assert.ok(Array.isArray(roStorage.polityDb.prepare(`SELECT 1 AS n`).all()));
+              assert.throws(
+                () => roStorage.polityDb.prepare(`DELETE FROM law_kv`),
+                /Capability denied.*db\.polity\.write/,
+              );
+              assert.throws(() => roStorage.setLawKv('society/slow-test', 'k', 1), /Capability denied.*db\.polity\.write/);
+              assert.throws(() => roStorage.getDatabaseDb(), /Capability denied.*db\.xp/);
+              capVerified = true;
+            }
             await new Promise((r) => setTimeout(r, 80));
             concurrentRuns -= 1;
           },
@@ -333,9 +351,11 @@ async function main() {
       host: {
         repoDir,
         activeCommit: genesisCommit,
-        canonicalAi: async () => ({}),
+        canonicalAi: async () => ({ provider: 'openai', model: 'gpt-6-luna', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }),
         storage,
-        discord: null,
+        discord: { fake: true },
+        cloudflare: { fake: true },
+        watchdog: { fake: true },
       },
     });
     await Promise.all([
@@ -343,10 +363,11 @@ async function main() {
       schedRuntime.runSchedule('society/slow-test', 'slow-tick'),
       schedRuntime.runSchedule('society/slow-test', 'slow-tick'),
     ]);
+    assert.equal(capVerified, true, 'Runtime capability proxy enforcement checks must have executed');
     assert.equal(totalRuns, 1, 'Overlapping schedule invocations must be skipped while in-flight');
     await schedRuntime.runSchedule('society/slow-test', 'slow-tick');
     assert.equal(totalRuns, 2, 'Schedule must execute cleanly again after lock releases');
-    console.log('[PASS] 6. ConstitutionalRuntime schedule in-flight lock prevents overlapping execution');
+    console.log('[PASS] 6. ConstitutionalRuntime schedule in-flight lock & runtime capability proxy enforcement verified');
 
     // 7. AI Physical Daily Budget + Emergency +20% Citizen DM Defense Reserve
     const ai = new PhysicsAiClient({ storage, dailyBudgetUsd: 0.01 });

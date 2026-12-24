@@ -378,6 +378,27 @@ export class PolityStorage {
     return typeof row?.max_ts === 'number' && Number.isFinite(row.max_ts) ? row.max_ts : 0;
   }
 
+  getLawKv<T = unknown>(domain: string, key: string): T | null {
+    const row = this.polityDb
+      .prepare(`SELECT value_json FROM law_kv WHERE domain = ? AND key = ?`)
+      .get(domain, key) as { value_json?: string } | undefined;
+    if (!row?.value_json) return null;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setLawKv(domain: string, key: string, value: unknown, updatedAtMs = Date.now()): void {
+    this.polityDb
+      .prepare(
+        `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES (?, ?, ?, ?)
+         ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(domain, key, JSON.stringify(value), updatedAtMs);
+  }
+
   getDatabaseDb(): Database.Database {
     if (!this.databaseDbCache) {
       this.databaseDbCache = openSqlite(this.paths.databaseDbPath);

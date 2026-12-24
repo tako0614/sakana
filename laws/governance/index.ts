@@ -52,25 +52,12 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
   };
 
   const readLastCycleMs = (guildId: string): number => {
-    const row = getStorage()
-      .polityDb.prepare(`SELECT value_json FROM law_kv WHERE domain = 'governance' AND key = ?`)
-      .get(`last_cycle_ms:${guildId}`) as { value_json?: string } | undefined;
-    if (!row?.value_json) return 0;
-    try {
-      const n = Number(JSON.parse(row.value_json));
-      return Number.isFinite(n) ? n : 0;
-    } catch {
-      return 0;
-    }
+    const val = getStorage().getLawKv<number>('governance', `last_cycle_ms:${guildId}`);
+    return typeof val === 'number' && Number.isFinite(val) ? val : 0;
   };
 
   const writeLastCycleMs = (guildId: string, tsMs: number): void => {
-    getStorage()
-      .polityDb.prepare(
-        `INSERT INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, ?, ?)
-         ON CONFLICT(domain, key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms`,
-      )
-      .run(`last_cycle_ms:${guildId}`, JSON.stringify(tsMs), ctxRef?.now() ?? Date.now());
+    getStorage().setLawKv('governance', `last_cycle_ms:${guildId}`, tsMs, ctxRef?.now() ?? Date.now());
   };
 
   const api: GovernanceLawApi = {
