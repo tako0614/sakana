@@ -203,9 +203,13 @@ export const POLITY_CLIENT_JS = `(() => {
         }
         const GENESIS = '0'.repeat(64);
         let expectedPrev = blocks[0].seq === 1 ? GENESIS : blocks[0].prevHash;
+        let prevSeq = blocks[0].seq - 1;
         let brokenAt = null;
         for (const b of blocks) {
-          if (b.prevHash !== expectedPrev) { brokenAt = { seq: b.seq, reason: 'prevHash 不一致' }; break; }
+          if (b.seq === prevSeq + 1 && b.prevHash !== expectedPrev) {
+            brokenAt = { seq: b.seq, reason: 'prevHash 不一致' };
+            break;
+          }
           const preimage = canonicalJson({
             createdAtMs: b.createdAtMs,
             eventType: b.eventType,
@@ -217,6 +221,7 @@ export const POLITY_CLIENT_JS = `(() => {
           });
           if ((await sha256Hex(preimage)) !== b.entryHash) { brokenAt = { seq: b.seq, reason: 'entryHash 不一致' }; break; }
           expectedPrev = b.entryHash;
+          prevSeq = b.seq;
         }
         if (brokenAt) {
           verifyBanner.className = 'surface verify-card fail';

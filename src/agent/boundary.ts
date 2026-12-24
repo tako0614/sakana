@@ -3,12 +3,21 @@
 //  - 個別の違反事件の当事者ID・非公開DM弁明・他人の未公開 C(u) 原文は返さない
 
 import Database from 'better-sqlite3';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawModuleManifest } from '../../constitution/types.js';
 import { sanitizeUntrustedText, stripInvisibleAndBidi } from '../../host/physics/prompt-guard.js';
+import {
+  getLivePolityInspector,
+  listAllowedPublicLawFiles,
+  registerLivePolityInspector,
+  resolveAllowedPublicLawPath,
+  type LivePolityInspector,
+} from '../../host/physics/public-code.js';
+
+export { listAllowedPublicLawFiles, registerLivePolityInspector, resolveAllowedPublicLawPath, type LivePolityInspector };
 
 export interface GovernanceReservation {
   readonly ok: boolean;
@@ -17,19 +26,6 @@ export interface GovernanceReservation {
   readonly retryAt?: number;
   readonly used?: number;
   readonly limit?: number;
-}
-
-export interface LivePolityInspector {
-  readonly repoDir: string;
-  readonly activeCommit: string;
-  listManifests(): readonly LawModuleManifest[];
-  getHealthStatus(): { readonly loadedDomains: readonly string[]; readonly trippedDomains: readonly string[] };
-}
-
-let liveInspector: LivePolityInspector | null = null;
-
-export function registerLivePolityInspector(inspector: LivePolityInspector | null): void {
-  liveInspector = inspector;
 }
 
 export const historyProperties = {
@@ -73,59 +69,7 @@ function guildUrl(guildId: string, subPath = ''): string {
 }
 
 function getRepoDir(): string {
-  return liveInspector?.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || process.cwd());
-}
-
-const PUBLIC_CODE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/'] as const;
-
-/** Strictly validates public code-read scope: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**` or `src/**`. */
-export function resolveAllowedPublicLawPath(
-  repoDir: string,
-  requestedPath: string,
-): { readonly ok: boolean; readonly relPath?: string; readonly absPath?: string; readonly error?: string } {
-  const raw = String(requestedPath ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
-  if (!raw || raw.includes('\0') || isAbsolute(raw)) {
-    return { ok: false, error: '無効なパスです。constitution/**, laws/**, または worker/src/polity/** を指定してください。' };
-  }
-  const abs = resolve(repoDir, raw);
-  const rel = relative(repoDir, abs).replace(/\\/g, '/');
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-    return { ok: false, error: 'リポジトリ外へのアクセスは禁止されています。' };
-  }
-  if (!PUBLIC_CODE_PREFIXES.some((p) => rel.startsWith(p))) {
-    return {
-      ok: false,
-      error: `公開コード閲覧範囲外です（2Bポリシー: constitution/**, laws/**, worker/src/polity/** のみ公開、host/** や src/** は非公開）: ${rel}`,
-    };
-  }
-  if (!/\.(ts|js|mjs|md)$/.test(rel)) {
-    return { ok: false, error: '閲覧可能なファイル形式は .ts / .js / .mjs / .md のみです。' };
-  }
-  if (!existsSync(abs) || !statSync(abs).isFile()) {
-    return { ok: false, error: `ファイルが見つかりません: ${rel}` };
-  }
-  return { ok: true, relPath: rel, absPath: abs };
-}
-
-export function listAllowedPublicLawFiles(repoDir: string): string[] {
-  const out: string[] = [];
-  for (const root of ['constitution', 'laws', 'worker/src/polity']) {
-    const start = join(repoDir, root);
-    if (!existsSync(start)) continue;
-    const walk = (dir: string) => {
-      for (const entry of readdirSync(dir)) {
-        if (entry === 'node_modules' || entry === '.git') continue;
-        const full = join(dir, entry);
-        const st = statSync(full);
-        if (st.isDirectory()) walk(full);
-        else if (/\.(ts|js|mjs|md)$/.test(entry)) {
-          out.push(relative(repoDir, full).replace(/\\/g, '/'));
-        }
-      }
-    };
-    walk(start);
-  }
-  return out.sort();
+  return getLivePolityInspector()?.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || process.cwd());
 }
 
 function openPolityReadonly(): Database.Database | null {
@@ -139,7 +83,7 @@ function openPolityReadonly(): Database.Database | null {
 }
 
 function getLiveManifests(): readonly LawModuleManifest[] {
-  return liveInspector?.listManifests() ?? [];
+  return getLivePolityInspector()?.listManifests() ?? [];
 }
 
 function safeClean(text: unknown, maxChars = 600): string {
@@ -160,7 +104,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       {
         note: '憲法は別個の自然言語文書ではなく、constitution/** の実行可能コードそのものです。',
         policy: INITIAL_CONSTITUTION,
-        activeCommit: liveInspector?.activeCommit ?? null,
+        activeCommit: getLivePolityInspector()?.activeCommit ?? null,
         files: constitutionFiles,
         charterCode,
         webUrl: guildUrl(guildId, '/blob/constitution/charter.ts'),
@@ -218,7 +162,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       return JSON.stringify(
         {
           system: 'Sakana Polity OS (Unified Code-is-Constitution / Code-is-Law)',
-          activeCommit: liveInspector?.activeCommit ?? null,
+          activeCommit: getLivePolityInspector()?.activeCommit ?? null,
           constitutionVersion: INITIAL_CONSTITUTION.version,
           canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
           maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
@@ -267,7 +211,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         {
           note: 'ルールとシステムの区別はなく、すべてが laws/** の実行可能コードモジュールとして一元定義されています。',
           constitutionVersion: INITIAL_CONSTITUTION.version,
-          activeCommit: liveInspector?.activeCommit ?? null,
+          activeCommit: getLivePolityInspector()?.activeCommit ?? null,
           modules: manifests.map((m) => ({
             domain: m.domain,
             title: m.title,

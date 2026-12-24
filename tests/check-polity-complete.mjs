@@ -47,20 +47,30 @@ async function testLiveWatchdogHotReloadAndMirror() {
     git(repoDir, ['remote', 'add', 'mirror', bareMirrorDir]);
 
     cpSync(join(REPO_ROOT, 'constitution'), join(repoDir, 'constitution'), { recursive: true });
+    mkdirSync(join(repoDir, 'host'), { recursive: true });
     mkdirSync(join(repoDir, 'laws', 'society', 'daemon'), { recursive: true });
     writeFileSync(join(repoDir, 'package.json'), JSON.stringify({ name: 'hotreload-test', type: 'module' }));
     writeFileSync(
-      join(repoDir, 'laws', 'society', 'daemon', 'entry.ts'),
+      join(repoDir, 'laws', 'society', 'daemon', 'config.ts'),
+      `export const DAEMON_VERSION = 'v1';\nexport const SHOULD_CRASH_MS = 0;\n`,
+    );
+    writeFileSync(
+      join(repoDir, 'host', 'daemon-entry.ts'),
       `import { writeFileSync } from 'node:fs';
+import { DAEMON_VERSION, SHOULD_CRASH_MS } from '../laws/society/daemon/config.js';
 if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
 const hb = process.env.HEARTBEAT_FILE!;
-writeFileSync(hb, 'v1:' + (process.env.POLITY_ACTIVE_SLOT ?? ''), 'utf8');
-setInterval(() => {}, 1000);
-process.on('SIGTERM', () => process.exit(0));
+writeFileSync(hb, SHOULD_CRASH_MS > 0 ? DAEMON_VERSION : DAEMON_VERSION + ':' + (process.env.POLITY_ACTIVE_SLOT ?? ''), 'utf8');
+if (SHOULD_CRASH_MS > 0) {
+  setTimeout(() => process.exit(1), SHOULD_CRASH_MS);
+} else {
+  setInterval(() => {}, 1000);
+  process.on('SIGTERM', () => process.exit(0));
+}
 `,
     );
     execFileSync('ln', ['-s', join(REPO_ROOT, 'node_modules'), join(repoDir, 'node_modules')]);
-    git(repoDir, ['add', 'constitution', 'laws', 'package.json']);
+    git(repoDir, ['add', 'constitution', 'host', 'laws', 'package.json']);
     git(repoDir, ['commit', '-m', 'genesis daemon v1']);
     const genesis = git(repoDir, ['rev-parse', 'HEAD']);
 
@@ -68,7 +78,7 @@ process.on('SIGTERM', () => process.exit(0));
       repoDir,
       runtimeRootDir,
       signingKey: SIGNING_KEY,
-      entryRelPath: 'laws/society/daemon/entry.ts',
+      entryRelPath: 'host/daemon-entry.ts',
       publicMirrorRemote: 'mirror',
     });
     watchdog.initializeGenesis(genesis);
@@ -94,15 +104,9 @@ process.on('SIGTERM', () => process.exit(0));
         commitMessage: 'upgrade daemon to v2',
         edits: [
           {
-            path: 'laws/society/daemon/entry.ts',
+            path: 'laws/society/daemon/config.ts',
             op: 'write',
-            content: `import { writeFileSync } from 'node:fs';
-if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
-const hb = process.env.HEARTBEAT_FILE!;
-writeFileSync(hb, 'v2:' + (process.env.POLITY_ACTIVE_SLOT ?? ''), 'utf8');
-setInterval(() => {}, 1000);
-process.on('SIGTERM', () => process.exit(0));
-`,
+            content: `export const DAEMON_VERSION = 'v2';\nexport const SHOULD_CRASH_MS = 0;\n`,
           },
         ],
       });
@@ -135,14 +139,9 @@ process.on('SIGTERM', () => process.exit(0));
         commitMessage: 'crashing daemon v3',
         edits: [
           {
-            path: 'laws/society/daemon/entry.ts',
+            path: 'laws/society/daemon/config.ts',
             op: 'write',
-            content: `import { writeFileSync } from 'node:fs';
-if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
-const hb = process.env.HEARTBEAT_FILE!;
-writeFileSync(hb, 'v3-crashing', 'utf8');
-setTimeout(() => process.exit(1), 200);
-`,
+            content: `export const DAEMON_VERSION = 'v3-crashing';\nexport const SHOULD_CRASH_MS = 200;\n`,
           },
         ],
       });

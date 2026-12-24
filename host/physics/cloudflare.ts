@@ -18,6 +18,7 @@ export class CloudflarePhysicsBridge {
   private readonly signingKey: string | null;
   private readonly ipcClient: WatchdogIpcClient | null;
   private readonly storage: PolityStorage;
+  private readonly pendingPushes = new Set<Promise<unknown>>();
 
   constructor(config: CloudflareBridgeConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
@@ -31,7 +32,36 @@ export class CloudflarePhysicsBridge {
     return Boolean(this.baseUrl && this.apiToken);
   }
 
-  async pushJson(path: string, payload: unknown, timeoutMs = 15_000): Promise<{ ok: boolean; status: number; text: string }> {
+  /**
+   * Awaits all currently in-flight `pushJson` calls (bounded by `timeoutMs`) so graceful
+   * Watchdog SIGTERM shutdowns never drop audit/proposal/cycle syncs mid-flight.
+   */
+  async flush(timeoutMs = 5_000): Promise<void> {
+    if (this.pendingPushes.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.pendingPushes]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(100, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  pushJson(path: string, payload: unknown, timeoutMs = 15_000): Promise<{ ok: boolean; status: number; text: string }> {
+    const task = this.pushJsonInner(path, payload, timeoutMs);
+    this.pendingPushes.add(task);
+    void task.finally(() => {
+      this.pendingPushes.delete(task);
+    });
+    return task;
+  }
+
+  private async pushJsonInner(path: string, payload: unknown, timeoutMs: number): Promise<{ ok: boolean; status: number; text: string }> {
     if (!this.isConfigured()) {
       return { ok: false, status: 0, text: 'Cloudflare portal API not configured' };
     }

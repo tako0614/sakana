@@ -29,6 +29,8 @@ interface ForbiddenPattern {
   readonly re: RegExp;
   /** Files where this pattern is structurally required (e.g. sandbox/watchdog tests). */
   readonly allowedPrefixes?: readonly string[];
+  /** When set, pattern applies ONLY to files matching one of these prefixes. */
+  readonly onlyPrefixes?: readonly string[];
 }
 
 const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
@@ -52,7 +54,13 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
   {
     id: 'secret_env_access',
     detail: 'Disallowed direct access to sensitive host credentials/secrets',
-    re: /\b(?:DISCORD_TOKEN|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|POLITY_SIGNING_KEY|POLITY_SIGNING_KEY_PATH|CREDENTIALS_DIRECTORY|DISCORD_CLIENT_SECRET)\b/,
+    re: /\b(?:DISCORD_TOKEN|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|POLITY_SIGNING_KEY|POLITY_SIGNING_KEY_PATH|CREDENTIALS_DIRECTORY|DISCORD_CLIENT_SECRET|GOVERNANCE_LAW_API_TOKEN|CLOUDFLARE_API_TOKEN|SESSION_SECRET|MEMORY_SESSION_SECRET|POLITY_WATCHDOG_SOCK)\b/,
+    allowedPrefixes: ['tests/'],
+  },
+  {
+    id: 'env_bulk_harvest',
+    detail: 'Disallowed bulk enumeration/serialization of process.env',
+    re: /(?:Object\.(?:keys|values|entries|assign|getOwnPropertyNames)\s*\(\s*process\.env\b|JSON\.stringify\s*\(\s*process\.env\b|\{\s*\.\.\.\s*process\.env\b)/,
     allowedPrefixes: ['tests/'],
   },
   {
@@ -73,11 +81,28 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
     re: /(?:from\s+['"](?:node:)?(?:net|dgram|tls)['"]|require\s*\(\s*['"](?:node:)?(?:net|dgram|tls)['"]\s*\))/,
     allowedPrefixes: ['tests/'],
   },
+  {
+    id: 'raw_http_in_laws',
+    detail: 'Disallowed raw HTTP/fetch call in laws/** (use host physics bridges instead)',
+    re: /(?:(?<![.\w$])fetch\s*\(|from\s+['"](?:node:)?(?:http|https|http2|undici)['"]|require\s*\(\s*['"](?:node:)?(?:http|https|http2|undici)['"]\s*\))/,
+    onlyPrefixes: ['laws/'],
+  },
+  {
+    id: 'raw_fs_write_in_laws',
+    detail: 'Disallowed direct filesystem write/delete in laws/** (use scoped storage capabilities)',
+    re: /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|unlink|rmSync|rmdirSync|renameSync|chmodSync|chownSync|createWriteStream)\s*\(/,
+    onlyPrefixes: ['laws/'],
+  },
 ];
 
 function isAllowedInFile(file: string, allowedPrefixes?: readonly string[]): boolean {
   if (!allowedPrefixes?.length) return false;
   return allowedPrefixes.some((p) => file === p || file.startsWith(p));
+}
+
+function matchesOnlyPrefixes(file: string, onlyPrefixes?: readonly string[]): boolean {
+  if (!onlyPrefixes?.length) return true;
+  return onlyPrefixes.some((p) => file === p || file.startsWith(p));
 }
 
 /**
@@ -105,6 +130,7 @@ export function scanUnifiedDiffForSecurity(diffText: string): PatchSecurityScanR
       if (currentFile && !currentFile.endsWith('.md')) {
         for (const pat of FORBIDDEN_ADDED_PATTERNS) {
           if (isAllowedInFile(currentFile, pat.allowedPrefixes)) continue;
+          if (!matchesOnlyPrefixes(currentFile, pat.onlyPrefixes)) continue;
           if (pat.re.test(code)) {
             findings.push({
               file: currentFile,

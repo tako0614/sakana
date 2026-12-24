@@ -40,6 +40,18 @@ import {
   type WorkspaceTreeData,
 } from './views.ts';
 
+const POST_RATE_LIMIT_WINDOW_MS = 60_000;
+const POST_RATE_LIMIT_MAX = 10;
+
+async function isUserPostRateLimited(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
+  const row = await env.LAWS.prepare(
+    `SELECT COUNT(*) AS cnt FROM polity_signed_web_actions WHERE guild_id = ?1 AND actor_user_id = ?2 AND timestamp_ms >= ?3`,
+  )
+    .bind(guildId, userId, nowMs - POST_RATE_LIMIT_WINDOW_MS)
+    .first<{ cnt: number }>();
+  return Number(row?.cnt ?? 0) >= POST_RATE_LIMIT_MAX;
+}
+
 async function loadMeta<T>(env: PolityEnv, guildId: string, key: string): Promise<T | null> {
   const row = await env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id = ?1 AND meta_key = ?2`)
     .bind(guildId, key)
@@ -187,25 +199,26 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   }
 
   // Public Audit Chain JSON API for client-side Web Crypto SHA-256 verification.
-  // Default returns the latest 500 contiguous blocks (ordered ASC) so verification stays current even after thousands of blocks;
-  // optional `?afterSeq=N` enables full historical pagination from block #1.
+  // Scoped strictly to `guild_id = ?1 OR guild_id IS NULL` so multi-guild deployments NEVER cross-leak audit payloads.
   if (isRead && subPath === '/api/audit-chain') {
     const afterSeqRaw = url.searchParams.get('afterSeq');
     const hasAfterSeq = afterSeqRaw !== null && /^\d+$/.test(afterSeqRaw);
     const { results } = hasAfterSeq
       ? await env.LAWS.prepare(
           `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
-           FROM polity_audit_chain WHERE seq > ?1 ORDER BY seq ASC LIMIT 500`,
+           FROM polity_audit_chain WHERE (guild_id = ?1 OR guild_id IS NULL) AND seq > ?2 ORDER BY seq ASC LIMIT 500`,
         )
-          .bind(Number(afterSeqRaw))
+          .bind(guildId, Number(afterSeqRaw))
           .all<AuditRow>()
       : await env.LAWS.prepare(
           `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
            FROM (
              SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
-             FROM polity_audit_chain ORDER BY seq DESC LIMIT 500
+             FROM polity_audit_chain WHERE guild_id = ?1 OR guild_id IS NULL ORDER BY seq DESC LIMIT 500
            ) ORDER BY seq ASC`,
-        ).all<AuditRow>();
+        )
+          .bind(guildId)
+          .all<AuditRow>();
     return jsonResponse({
       blocks: (results ?? []).map((b) => ({
         seq: Number(b.seq),
@@ -230,12 +243,16 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
+    const now = Date.now();
+    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
+      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+    }
+
     const charterMeta = await loadMeta<CharterMeta>(env, guildId, 'charter');
     const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
     const form = await request.formData();
     const action = String(form.get('action') ?? 'save');
     const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
-    const now = Date.now();
     const isDelete = action === 'delete' || text.length === 0;
 
     const signed = await signWebAction(
@@ -292,11 +309,15 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const obsMeta = await loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
     if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ投票できます。' }, 403);
 
+    const now = Date.now();
+    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
+      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+    }
+
     const form = await request.formData();
     const choice = String(form.get('choice') ?? '');
     if (!['approve', 'reject', 'rollback'].includes(choice)) return jsonResponse({ error: 'invalid choice' }, 400);
     const kind = choice === 'approve' ? 'observer_vote_approve' : choice === 'rollback' ? 'observer_rollback' : 'observer_vote_reject';
-    const now = Date.now();
 
     const signed = await signWebAction(
       {
@@ -343,10 +364,14 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const obsMeta = await loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
     if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ拒否権を行使できます。' }, 403);
 
+    const now = Date.now();
+    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
+      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+    }
+
     const form = await request.formData();
     const choice = String(form.get('choice') ?? '');
     if (!['approve', 'veto'].includes(choice)) return jsonResponse({ error: 'invalid choice' }, 400);
-    const now = Date.now();
     const signed = await signWebAction(
       {
         actionId: `web-exec-veto-${now}-${crypto.randomUUID().slice(0, 8)}`,
@@ -389,11 +414,15 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
+    const now = Date.now();
+    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
+      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+    }
+
     const form = await request.formData();
     const rawScore = Number(form.get('score') ?? 0);
     const score = Math.max(-2, Math.min(2, Math.round(Number.isFinite(rawScore) ? rawScore : 0)));
     const reason = String(form.get('reason') ?? '').trim().slice(0, 300);
-    const now = Date.now();
 
     const signed = await signWebAction(
       {
@@ -547,14 +576,16 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     );
   }
 
-  // Tab 1 (Audit): 監査ログ (`/<guildId>/audit`)
+  // Tab 1 (Audit): 監査ログ (`/<guildId>/audit`) — strictly scoped to guild_id OR global system events
   if (subPath === '/audit') {
     const [tree, auditRes] = await Promise.all([
       loadWorkspaceTree(env, guildId),
       env.LAWS.prepare(
         `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
-         FROM polity_audit_chain ORDER BY seq DESC LIMIT 60`,
-      ).all<AuditRow>(),
+         FROM polity_audit_chain WHERE guild_id = ?1 OR guild_id IS NULL ORDER BY seq DESC LIMIT 60`,
+      )
+        .bind(guildId)
+        .all<AuditRow>(),
     ]);
     return page(
       '監査ログ',

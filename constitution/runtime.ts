@@ -42,7 +42,20 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
-const MUTATING_SQL_RE = /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH)\b/i;
+const MUTATING_SQL_RE =
+  /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH|REINDEX|ANALYZE|SAVEPOINT|RELEASE|ROLLBACK)\b|\bPRAGMA\s+[a-z0-9_.]+\s*=/i;
+
+const HOST_ONLY_DB_PROPS = new Set(['close', 'loadExtension', 'backup', 'unsafeMode']);
+const READONLY_EXTRA_BLOCKED_DB_PROPS = new Set(['function', 'aggregate', 'table']);
+const HOST_ONLY_STORAGE_PROPS = new Set(['close', 'recordAiSpend']);
+const HOST_ONLY_DISCORD_PROPS = new Set(['connect', 'disconnect', 'onEvent']);
+const HOST_ONLY_WATCHDOG_PROPS = new Set([
+  'initializeGenesis',
+  'startActiveProcess',
+  'watchAndRunActiveProcess',
+  'stopAll',
+  'stopActiveProcess',
+]);
 
 const DISCORD_CAPABILITIES: readonly CapabilityPermission[] = [
   'discord.read',
@@ -53,18 +66,40 @@ const DISCORD_CAPABILITIES: readonly CapabilityPermission[] = [
   'discord.commands',
 ];
 
-function createReadonlyDbProxy(rawDb: object, domain: string): unknown {
+function createSafeDbProxy(rawDb: object, domain: string, readonly: boolean): unknown {
   return new Proxy(rawDb, {
     get(target, prop) {
-      if (prop === 'prepare' || prop === 'exec') {
-        const fn = Reflect.get(target, prop) as (...args: unknown[]) => unknown;
-        return (...args: unknown[]) => {
-          const sql = typeof args[0] === 'string' ? args[0] : '';
-          if (MUTATING_SQL_RE.test(sql)) {
-            throw new Error(`Capability denied for "${domain}": missing "db.polity.write" (blocked mutating SQL)`);
-          }
-          return fn.apply(target, args);
+      if (typeof prop === 'string' && HOST_ONLY_DB_PROPS.has(prop)) {
+        return () => {
+          throw new Error(`Capability denied for "${domain}": "${prop}()" is host-only on shared SQLite connections`);
         };
+      }
+      if (readonly) {
+        if (typeof prop === 'string' && READONLY_EXTRA_BLOCKED_DB_PROPS.has(prop)) {
+          return () => {
+            throw new Error(`Capability denied for "${domain}": missing write capability ("${prop}()" blocked)`);
+          };
+        }
+        if (prop === 'pragma') {
+          const fn = Reflect.get(target, prop) as (...args: unknown[]) => unknown;
+          return (...args: unknown[]) => {
+            const stmt = typeof args[0] === 'string' ? args[0] : '';
+            if (stmt.includes('=')) {
+              throw new Error(`Capability denied for "${domain}": missing write capability (mutating PRAGMA blocked)`);
+            }
+            return fn.apply(target, args);
+          };
+        }
+        if (prop === 'prepare' || prop === 'exec') {
+          const fn = Reflect.get(target, prop) as (...args: unknown[]) => unknown;
+          return (...args: unknown[]) => {
+            const sql = typeof args[0] === 'string' ? args[0] : '';
+            if (MUTATING_SQL_RE.test(sql)) {
+              throw new Error(`Capability denied for "${domain}": missing "db.polity.write" (blocked mutating SQL)`);
+            }
+            return fn.apply(target, args);
+          };
+        }
       }
       const value = Reflect.get(target, prop);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -79,11 +114,16 @@ function createScopedStorage(rawStorage: unknown, domain: string, caps: Readonly
 
   return new Proxy(rawStorage as Record<string, unknown>, {
     get(target, prop) {
+      if (typeof prop === 'string' && HOST_ONLY_STORAGE_PROPS.has(prop)) {
+        return () => {
+          throw new Error(`Capability denied for "${domain}": storage.${prop}() is host-only`);
+        };
+      }
       if (prop === 'polityDb') {
         if (!canReadPolity) assertCapability(caps, domain, 'db.polity.read');
         const db = Reflect.get(target, prop);
-        if (!canWritePolity && db && typeof db === 'object') {
-          return createReadonlyDbProxy(db, domain);
+        if (db && typeof db === 'object') {
+          return createSafeDbProxy(db, domain, !canWritePolity);
         }
         return db;
       }
@@ -93,13 +133,75 @@ function createScopedStorage(rawStorage: unknown, domain: string, caps: Readonly
         assertCapability(caps, domain, 'db.polity.write');
       } else if (prop === 'getDatabaseDb') {
         assertCapability(caps, domain, 'db.xp');
+        const fn = Reflect.get(target, prop) as () => unknown;
+        return () => {
+          const db = fn.call(target);
+          return db && typeof db === 'object' ? createSafeDbProxy(db, domain, false) : db;
+        };
       } else if (prop === 'getMemoryDb') {
         assertCapability(caps, domain, 'db.memory');
+        const fn = Reflect.get(target, prop) as () => unknown;
+        return () => {
+          const db = fn.call(target);
+          return db && typeof db === 'object' ? createSafeDbProxy(db, domain, false) : db;
+        };
       } else if (prop === 'getArchiveDb') {
         const fn = Reflect.get(target, prop) as (readonlyFlag?: boolean) => unknown;
         return (readonlyFlag = false) => {
           assertCapability(caps, domain, readonlyFlag ? 'db.archive.read' : 'db.archive.write');
-          return fn.call(target, readonlyFlag);
+          const db = fn.call(target, readonlyFlag);
+          return db && typeof db === 'object' ? createSafeDbProxy(db, domain, Boolean(readonlyFlag)) : db;
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function createScopedDiscord(rawDiscord: unknown, domain: string, caps: ReadonlySet<CapabilityPermission>): unknown {
+  if (!rawDiscord || typeof rawDiscord !== 'object') return rawDiscord;
+  return new Proxy(rawDiscord as Record<string, unknown>, {
+    get(target, prop) {
+      if (typeof prop === 'string' && HOST_ONLY_DISCORD_PROPS.has(prop)) {
+        return () => {
+          throw new Error(`Capability denied for "${domain}": discord.${prop}() is host-only`);
+        };
+      }
+      if (prop === 'syncSlashCommands') {
+        assertCapability(caps, domain, 'discord.commands');
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function createScopedWatchdog(rawWatchdog: unknown, domain: string, caps: ReadonlySet<CapabilityPermission>): unknown {
+  if (!rawWatchdog || typeof rawWatchdog !== 'object') return rawWatchdog;
+  return new Proxy(rawWatchdog as Record<string, unknown>, {
+    get(target, prop) {
+      if (typeof prop === 'string' && HOST_ONLY_WATCHDOG_PROPS.has(prop)) {
+        return () => {
+          throw new Error(`Capability denied for "${domain}": watchdog.${prop}() is host-only`);
+        };
+      }
+      if (prop === 'activateProposal' || prop === 'importProposalBundle') {
+        assertCapability(caps, domain, 'watchdog.propose');
+      } else if (prop === 'evaluatePostVetoAndMaybeRollback' || prop === 'forceRollback') {
+        assertCapability(caps, domain, 'watchdog.rollback');
+      } else if (prop === 'call') {
+        const fn = Reflect.get(target, prop) as ((op: string, ...rest: unknown[]) => unknown) | undefined;
+        if (typeof fn !== 'function') return undefined;
+        return (op: string, ...rest: unknown[]) => {
+          if (op === 'import_proposal_bundle' || op === 'activate_proposal') {
+            assertCapability(caps, domain, 'watchdog.propose');
+          } else if (op === 'evaluate_post_veto') {
+            assertCapability(caps, domain, 'watchdog.rollback');
+          } else if (op === 'seal_discord_action' || op === 'verify_web_action') {
+            throw new Error(`Capability denied for "${domain}": IPC op "${op}" is host-only`);
+          }
+          return fn.call(target, op, ...rest);
         };
       }
       const value = Reflect.get(target, prop);
@@ -129,9 +231,9 @@ function createScopedHost(
     ...(caps.has('ai.canonical') && rawHost.embedTexts ? { embedTexts: rawHost.embedTexts } : {}),
     ...(caps.has('ai.canonical') && rawHost.ballotDecide ? { ballotDecide: rawHost.ballotDecide } : {}),
     storage: createScopedStorage(rawHost.storage, domain, caps),
-    discord: hasDiscord ? rawHost.discord : null,
+    discord: hasDiscord ? createScopedDiscord(rawHost.discord, domain, caps) : null,
     cloudflare: caps.has('web.sync') ? rawHost.cloudflare : null,
-    watchdog: hasWatchdog ? rawHost.watchdog : null,
+    watchdog: hasWatchdog ? createScopedWatchdog(rawHost.watchdog, domain, caps) : null,
     ...(caps.has('audit.append') && rawHost.auditAppend ? { auditAppend: rawHost.auditAppend } : {}),
   };
 }

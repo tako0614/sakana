@@ -399,6 +399,23 @@ export class PolityStorage {
       .run(domain, key, JSON.stringify(value), updatedAtMs);
   }
 
+  /**
+   * Prunes old deduplication records while always preserving each guild's highest timestamp_ms
+   * row so `getLastProcessedWebActionTs` never rewinds on quiet guilds.
+   */
+  pruneOldProcessedWebActions(olderThanMs: number): number {
+    const info = this.polityDb
+      .prepare(
+        `DELETE FROM processed_web_actions
+         WHERE processed_at_ms < ?
+           AND timestamp_ms < (
+             SELECT MAX(p2.timestamp_ms) FROM processed_web_actions p2 WHERE p2.guild_id = processed_web_actions.guild_id
+           )`,
+      )
+      .run(olderThanMs);
+    return Number(info.changes ?? 0);
+  }
+
   getDatabaseDb(): Database.Database {
     if (!this.databaseDbCache) {
       this.databaseDbCache = openSqlite(this.paths.databaseDbPath);

@@ -75,6 +75,7 @@ export class PolityWatchdog {
   readonly runtimeRootDir: string;
   readonly statePath: string;
   readonly activeLinkPath: string;
+  readonly proposalRegistryPath: string;
   private readonly signingKey: string;
   private readonly healthCheckTimeoutMs: number;
   private readonly entryRelPath: string;
@@ -95,6 +96,7 @@ export class PolityWatchdog {
     this.runtimeRootDir = resolve(config.runtimeRootDir);
     this.statePath = join(this.runtimeRootDir, 'state.json');
     this.activeLinkPath = join(this.runtimeRootDir, 'active');
+    this.proposalRegistryPath = join(this.runtimeRootDir, 'proposal-registry.json');
     this.signingKey = config.signingKey;
     this.healthCheckTimeoutMs = config.healthCheckTimeoutMs ?? 20_000;
     this.entryRelPath = config.entryRelPath ?? 'constitution/runtime.ts';
@@ -148,6 +150,111 @@ export class PolityWatchdog {
     const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
     execFileSync('mv', ['-f', tmp, this.statePath]);
+  }
+
+  private readProposalRegistry(): Record<string, { firstSeenAtMs: number; baseCommit: string; candidateCommit: string }> {
+    if (!existsSync(this.proposalRegistryPath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(this.proposalRegistryPath, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writeProposalRegistry(
+    reg: Record<string, { firstSeenAtMs: number; baseCommit: string; candidateCommit: string }>,
+  ): void {
+    const entries = Object.entries(reg)
+      .sort((a, b) => b[1].firstSeenAtMs - a[1].firstSeenAtMs)
+      .slice(0, 500);
+    const trimmed = Object.fromEntries(entries);
+    const tmp = `${this.proposalRegistryPath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, `${JSON.stringify(trimmed, null, 2)}\n`, 'utf8');
+    execFileSync('mv', ['-f', tmp, this.proposalRegistryPath]);
+  }
+
+  /**
+   * Privileged host-side registration timestamp for a proposal commit.
+   * Stored in `runtimeRootDir/proposal-registry.json` (inaccessible for writes by unprivileged child slots),
+   * preventing compromised child processes from backdating `proposedAtMs` to bypass Tier 2/3 voting windows.
+   */
+  recordProposalSeen(proposalId: string, baseCommit: string, candidateCommit: string, nowMs = Date.now()): number {
+    const reg = this.readProposalRegistry();
+    const existing = reg[proposalId];
+    if (existing && existing.candidateCommit.toLowerCase() === candidateCommit.toLowerCase()) {
+      return existing.firstSeenAtMs;
+    }
+    reg[proposalId] = { firstSeenAtMs: nowMs, baseCommit, candidateCommit };
+    this.writeProposalRegistry(reg);
+    return nowMs;
+  }
+
+  getProposalFirstSeenAtMs(proposalId: string, candidateCommit?: string): number | null {
+    const existing = this.readProposalRegistry()[proposalId];
+    if (!existing) return null;
+    if (candidateCommit && existing.candidateCommit.toLowerCase() !== candidateCommit.toLowerCase()) {
+      return null;
+    }
+    return existing.firstSeenAtMs;
+  }
+
+  private verifySlotTypecheck(slotDir: string, changedFiles: readonly string[]): { ok: boolean; detail: string } {
+    const tscBin = join(this.repoDir, 'node_modules', '.bin', 'tsc');
+    const hasRootTsconfig = existsSync(join(slotDir, 'tsconfig.json'));
+    if (!hasRootTsconfig || !existsSync(tscBin)) {
+      return { ok: true, detail: 'No tsconfig.json/tsc available in slot; skipped' };
+    }
+    const scratch = mkdtempSync(join(tmpdir(), 'polity-tsc-'));
+    try {
+      const env = buildSanitizedSandboxEnv(slotDir, scratch);
+      const dropPrivileges =
+        this.healthChildUid !== undefined &&
+        this.healthChildGid !== undefined &&
+        typeof process.getuid === 'function' &&
+        process.getuid() === 0;
+      if (dropPrivileges) {
+        try {
+          chownSync(scratch, this.healthChildUid!, this.healthChildGid!);
+          chownSync(join(scratch, 'tmp'), this.healthChildUid!, this.healthChildGid!);
+          chownSync(join(scratch, 'home'), this.healthChildUid!, this.healthChildGid!);
+        } catch {
+          // Best-effort chown on temp scratch dir
+        }
+      }
+      execFileSync(tscBin, ['-p', 'tsconfig.json', '--noEmit'], {
+        cwd: slotDir,
+        encoding: 'utf8',
+        timeout: 45_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+        ...(dropPrivileges ? { uid: this.healthChildUid, gid: this.healthChildGid } : {}),
+      });
+      if (changedFiles.some((f) => f.startsWith('worker/')) && existsSync(join(slotDir, 'worker', 'tsconfig.json'))) {
+        const hostWorkerModules = join(this.repoDir, 'worker', 'node_modules');
+        const slotWorkerModules = join(slotDir, 'worker', 'node_modules');
+        if (existsSync(hostWorkerModules) && !existsSync(slotWorkerModules)) {
+          symlinkSync(hostWorkerModules, slotWorkerModules, 'dir');
+        }
+        execFileSync(tscBin, ['-p', 'worker/tsconfig.json', '--noEmit'], {
+          cwd: slotDir,
+          encoding: 'utf8',
+          timeout: 45_000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+          ...(dropPrivileges ? { uid: this.healthChildUid, gid: this.healthChildGid } : {}),
+        });
+      }
+      return { ok: true, detail: 'Post-rebase TypeScript check passed' };
+    } catch (error: unknown) {
+      const e = error as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
+      return {
+        ok: false,
+        detail: `${String(e.stdout ?? '')}\n${String(e.stderr ?? '')}\n${e.message ?? ''}`.trim().slice(0, 600),
+      };
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }
 
   private verifySlotBootHealth(slotDir: string): { ok: boolean; detail: string } {
@@ -216,8 +323,11 @@ export class PolityWatchdog {
     readonly baseCommit: string;
     readonly candidateCommit: string;
     readonly bundleBase64: string;
-  }): { readonly ok: boolean; readonly branchName: string; readonly candidateCommit: string } {
-    return importGitProposalBundle(this.repoDir, this.runtimeRootDir, input);
+    readonly nowMs?: number;
+  }): { readonly ok: boolean; readonly branchName: string; readonly candidateCommit: string; readonly firstSeenAtMs: number } {
+    const imported = importGitProposalBundle(this.repoDir, this.runtimeRootDir, input);
+    const firstSeenAtMs = this.recordProposalSeen(input.proposalId, input.baseCommit, imported.candidateCommit, input.nowMs ?? Date.now());
+    return { ...imported, firstSeenAtMs };
   }
 
   activateProposal(newCommit: string, evidence: GateEvidence): SlotActivationResult {
@@ -255,6 +365,26 @@ export class PolityWatchdog {
 
     const nextSlot = this.inactiveSlot(current.activeSlot);
     const nextDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, nextSlot, this.slotDir(nextSlot), effectiveCommit);
+    if (rebasedFromCommit) {
+      const tscCheck = this.verifySlotTypecheck(nextDir, verdict.changedFiles);
+      if (!tscCheck.ok) {
+        rmSync(nextDir, { recursive: true, force: true });
+        const updated: WatchdogSlotState = {
+          ...current,
+          lastRollbackReason: `Post-rebase TypeScript check failed for ${effectiveCommit}: ${tscCheck.detail}`,
+        };
+        this.writeState(updated);
+        return {
+          ok: false,
+          verdict,
+          state: updated,
+          rolledBack: true,
+          rebasedFromCommit,
+          staleConflict: true,
+          error: updated.lastRollbackReason ?? 'Post-rebase TypeScript check failed',
+        };
+      }
+    }
     const health = this.verifySlotBootHealth(nextDir);
     if (!health.ok) {
       rmSync(nextDir, { recursive: true, force: true });

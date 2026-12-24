@@ -56,8 +56,8 @@ export class WatchdogIpcServer {
   private readonly storage: PolityStorage;
   private readonly signingKey: string;
   private readonly discordToken: string;
-  private readonly hasCustomRoleFetcher: boolean;
   private readonly roleFetcher: LiveDiscordRoleFetcher;
+  private readonly now: () => number;
 
   constructor(options: {
     readonly socketPath: string;
@@ -66,6 +66,7 @@ export class WatchdogIpcServer {
     readonly signingKey: string;
     readonly discordToken?: string;
     readonly roleFetcher?: LiveDiscordRoleFetcher;
+    readonly now?: () => number;
     readonly socketMode?: number;
     readonly socketGid?: number;
   }) {
@@ -74,9 +75,9 @@ export class WatchdogIpcServer {
     this.storage = options.storage;
     this.signingKey = options.signingKey;
     this.discordToken = options.discordToken ?? process.env.DISCORD_TOKEN?.trim() ?? '';
-    this.hasCustomRoleFetcher = Boolean(options.roleFetcher);
     this.roleFetcher =
       options.roleFetcher ?? ((guildId, userId) => fetchDiscordMemberRolesRest(guildId, userId, this.discordToken));
+    this.now = options.now ?? (() => Date.now());
 
     mkdirSync(dirname(this.socketPath), { recursive: true });
     if (existsSync(this.socketPath)) {
@@ -185,25 +186,23 @@ export class WatchdogIpcServer {
           if (isObserverKind) {
             const fetched = await this.roleFetcher(candidate.guildId, candidate.actorUserId);
             if (fetched === null) {
-              if (this.discordToken || this.hasCustomRoleFetcher) {
-                return { id, ok: false, error: 'Failed to independently verify Observer roles via Discord REST API' };
-              }
-            } else {
-              finalAction = signHumanAction(
-                {
-                  actionId: `${candidate.actionId}:verified`,
-                  kind: candidate.kind,
-                  guildId: candidate.guildId,
-                  actorUserId: candidate.actorUserId,
-                  actorRoleIds: fetched,
-                  targetId: candidate.targetId,
-                  source: 'web_oauth',
-                  timestampMs: candidate.timestampMs,
-                  data: { ...candidate.data, liveDiscordRoleVerified: true },
-                },
-                this.signingKey,
-              );
+              // Strictly fail-closed: Observer actions NEVER bypass live Discord REST role verification!
+              return { id, ok: false, error: 'Failed to independently verify Observer roles via Discord REST API' };
             }
+            finalAction = signHumanAction(
+              {
+                actionId: `${candidate.actionId}:verified`,
+                kind: candidate.kind,
+                guildId: candidate.guildId,
+                actorUserId: candidate.actorUserId,
+                actorRoleIds: fetched,
+                targetId: candidate.targetId,
+                source: 'web_oauth',
+                timestampMs: candidate.timestampMs,
+                data: { ...candidate.data, liveDiscordRoleVerified: true },
+              },
+              this.signingKey,
+            );
           }
           this.storage.appendSignedHumanAction(finalAction);
           return { id, ok: true, result: finalAction };
@@ -222,6 +221,7 @@ export class WatchdogIpcServer {
             baseCommit,
             candidateCommit,
             bundleBase64,
+            nowMs: this.now(),
           });
           return { id, ok: true, result: imported };
         }
@@ -230,9 +230,25 @@ export class WatchdogIpcServer {
           const newCommit = String(req.payload.newCommit ?? '');
           const evidence = req.payload.evidence as GateEvidence | undefined;
           if (!newCommit || !evidence) return { id, ok: false, error: 'Missing newCommit or evidence' };
+          // Enforce Watchdog-authoritative clock & proposal registration time so an untrusted child
+          // slot can NEVER backdate `proposedAtMs` or spoof `evaluatedAtMs` to bypass Tier 2/3 windows!
+          const nowMs = this.now();
+          const currentState = this.watchdog.readState();
+          const recordedFirstSeen =
+            this.watchdog.getProposalFirstSeenAtMs(evidence.proposalId, newCommit) ??
+            this.watchdog.recordProposalSeen(evidence.proposalId, currentState?.activeCommit ?? newCommit, newCommit, nowMs);
+          const clampedProposedAtMs = Math.max(
+            recordedFirstSeen,
+            Math.min(Number(evidence.proposedAtMs || recordedFirstSeen), nowMs),
+          );
           // Merge strictly host-verified physical actions from storage (never rely solely on child-sent array).
           const hostActions = this.storage.listSignedHumanActions(evidence.guildId, evidence.proposalId);
-          const mergedEvidence: GateEvidence = { ...evidence, signedActions: hostActions };
+          const mergedEvidence: GateEvidence = {
+            ...evidence,
+            proposedAtMs: clampedProposedAtMs,
+            evaluatedAtMs: nowMs,
+            signedActions: hostActions,
+          };
           const result = this.watchdog.activateProposal(newCommit, mergedEvidence);
           return { id, ok: true, result };
         }
@@ -241,7 +257,12 @@ export class WatchdogIpcServer {
           const evidence = req.payload.evidence as GateEvidence | undefined;
           if (!evidence) return { id, ok: false, error: 'Missing evidence' };
           const hostActions = this.storage.listSignedHumanActions(evidence.guildId, evidence.proposalId);
-          const mergedEvidence: GateEvidence = { ...evidence, signedActions: hostActions, mode: 'post_veto_check' };
+          const mergedEvidence: GateEvidence = {
+            ...evidence,
+            evaluatedAtMs: this.now(),
+            signedActions: hostActions,
+            mode: 'post_veto_check',
+          };
           const result = this.watchdog.evaluatePostVetoAndMaybeRollback(mergedEvidence);
           return { id, ok: true, result };
         }

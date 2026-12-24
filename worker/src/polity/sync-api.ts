@@ -251,14 +251,23 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/meta') {
     const body = (await request.json()) as Record<string, unknown>;
+    const guildId = String(body.guildId);
+    const key = String(body.key);
     await env.LAWS.prepare(`
       INSERT INTO polity_meta (guild_id, meta_key, value_json, updated_at_ms)
       VALUES (?1,?2,?3,?4)
       ON CONFLICT(guild_id, meta_key) DO UPDATE SET
         value_json=excluded.value_json, updated_at_ms=excluded.updated_at_ms
     `)
-      .bind(String(body.guildId), String(body.key), JSON.stringify(body.value ?? {}), Number(body.updatedAtMs ?? Date.now()))
+      .bind(guildId, key, JSON.stringify(body.value ?? {}), Number(body.updatedAtMs ?? Date.now()))
       .run();
+    // Opportunistically prune Web action queue rows older than 30 days so D1 never grows unboundedly.
+    if (key === 'charter' && guildId) {
+      await env.LAWS.prepare(`DELETE FROM polity_signed_web_actions WHERE guild_id = ?1 AND timestamp_ms < ?2`)
+        .bind(guildId, Date.now() - 30 * 24 * 60 * 60_000)
+        .run()
+        .catch(() => {});
+    }
     return jsonResponse({ ok: true });
   }
 

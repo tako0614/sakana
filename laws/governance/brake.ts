@@ -183,7 +183,7 @@ async function sendSimpleRuleNotice(
   await ch.send({ content: lines.join('\n') }).catch(() => null);
 }
 
-function syncProposalStatus(
+async function syncProposalStatus(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   proposalId: string,
@@ -195,7 +195,7 @@ function syncProposalStatus(
     resolvedAtMs?: number | null;
     tally?: { approve?: number; reject?: number };
   },
-): void {
+): Promise<void> {
   storage.polityDb
     .prepare(
       `UPDATE proposals
@@ -218,7 +218,7 @@ function syncProposalStatus(
   const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (row && portal?.isConfigured()) {
-    void portal
+    await portal
       .syncProposal({
         guildId: String(row.guild_id),
         proposalId,
@@ -284,7 +284,7 @@ export async function advanceSingleProposal(
     if (!rb) return { proposalId, status, enacted: true, rolledBack: false, reason: 'Watchdog unavailable in test mode' };
 
     if (rb.rolledBack) {
-      syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
+      await syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
       await sendSimpleRuleNotice(ctx, row, 'rolled_back', rb.verdict.reason);
       ctx.host.auditAppend?.({
         eventType: 'proposal_rolled_back',
@@ -296,10 +296,10 @@ export async function advanceSingleProposal(
       return { proposalId, status: 'rolled_back', enacted: false, rolledBack: true, reason: rb.verdict.reason };
     }
     if (deadline > 0 && now >= deadline) {
-      syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
+      await syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
       return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
     }
-    syncProposalStatus(ctx, storage, proposalId, { status, tally: rb.verdict.tally });
+    await syncProposalStatus(ctx, storage, proposalId, { status, tally: rb.verdict.tally });
     return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
   }
 
@@ -308,7 +308,7 @@ export async function advanceSingleProposal(
   if (status === 'reviewed_approved' && (tier === 'restricted' || tier === 'constitutional')) {
     const windowMs =
       tier === 'constitutional' ? INITIAL_CONSTITUTION.constitutionalApprovalWindowMs : INITIAL_CONSTITUTION.restrictedPreVetoWindowMs;
-    syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: Number(row.created_at_ms) + windowMs });
+    await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: Number(row.created_at_ms) + windowMs });
     await sendSimpleRuleNotice(ctx, row, 'voting', 'Observer 投票受付を開始しました。');
     if (now < Number(row.created_at_ms) + windowMs) {
       return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window opened' };
@@ -327,7 +327,7 @@ export async function advanceSingleProposal(
         .run(enactedBase, enactedCommit, proposalId);
     }
     const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
-    syncProposalStatus(ctx, storage, proposalId, {
+    await syncProposalStatus(ctx, storage, proposalId, {
       status: nextStatus,
       enactedAtMs: now,
       postVetoEndsAtMs: activation.verdict.requiresPostVetoWindowMs > 0 ? now + activation.verdict.requiresPostVetoWindowMs : null,
@@ -360,7 +360,7 @@ export async function advanceSingleProposal(
     now < windowEnds &&
     !activation.verdict.reason.includes('vetoed')
   ) {
-    syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', tally: activation.verdict.tally });
+    await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', tally: activation.verdict.tally });
     return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
   }
 
@@ -371,7 +371,7 @@ export async function advanceSingleProposal(
       : activation.verdict.reason.toLowerCase().includes('ballot')
         ? 'ballot_rejected'
         : 'rejected';
-  syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
+  await syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
   if (activation.rolledBack) await sendSimpleRuleNotice(ctx, row, 'rolled_back', activation.verdict.reason);
   return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
 }

@@ -10,7 +10,7 @@ import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
-import { listAllowedPublicLawFiles, registerLivePolityInspector } from '../src/agent/boundary.js';
+import { listAllowedPublicLawFiles, registerLivePolityInspector } from './physics/public-code.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
@@ -393,6 +393,11 @@ export async function syncWebPortalMetadata(options: {
           })
           .catch(() => {});
       }
+
+      // Prune processed_web_actions older than 30 days (preserving each guild's latest cursor row)
+      if (typeof storage.pruneOldProcessedWebActions === 'function') {
+        storage.pruneOldProcessedWebActions(now - 30 * 24 * 60 * 60_000);
+      }
     } catch {
       // Non-fatal telemetry sync error.
     }
@@ -609,6 +614,7 @@ async function main(): Promise<void> {
     if (webPollTimer) clearInterval(webPollTimer);
     if (metaSyncTimer) clearInterval(metaSyncTimer);
     await runtime.shutdown().catch(() => {});
+    await cloudflare?.flush(5_000).catch(() => {});
     await discord.disconnect().catch(() => {});
     storage.close();
     process.exit(exitCode);

@@ -21,9 +21,14 @@ import { POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
  * - Files strictly private DM cases & adjudicates private DM defenses with minimal sanctions.
  * - Case / acquittal stats flow naturally into the periodic governance cycle (`laws/governance`).
  */
+const REPORT_COOLDOWN_MS = 60_000;
+const REPORT_DEDUP_WINDOW_MS = 10 * 60_000;
+const MAX_REPORT_COOLDOWN_ENTRIES = 2_000;
+
 export function createPoliceLaw(): LawModule<PoliceLawApi> {
   let ctxRef: LawExecutionContext | null = null;
   const engine = new PoliceRuleEngine();
+  const lastReportByReporter = new Map<string, number>();
 
   const getStorage = (): PolityStorage => {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
@@ -65,6 +70,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     onReconcile(ctx) {
       ctxRef = ctx;
       engine.reset();
+      lastReportByReporter.clear();
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
@@ -144,12 +150,44 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
             return;
           }
+
+          // Anti-spam: enforce per-reporter cooldown + duplicate open-case deduplication
+          // so malicious users cannot spam `@通報` to trigger DM harassment or defense LLM spend.
+          const nowMs = ctx.now();
+          const reporterKey = `${snap.guildId}:${snap.authorId}`;
+          const lastReportAt = lastReportByReporter.get(reporterKey) ?? 0;
+          if (nowMs - lastReportAt < REPORT_COOLDOWN_MS) {
+            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+            return;
+          }
+          const storage = getStorage();
+          const targetMsgId = snap.referenceMessageId ?? snap.id ?? null;
+          const dupOpen = storage.polityDb
+            .prepare(
+              `SELECT case_id FROM law_cases
+               WHERE guild_id = ? AND target_user_id = ? AND status = 'awaiting_defense'
+                 AND (created_at_ms >= ? OR (message_id IS NOT NULL AND message_id = ?))
+               LIMIT 1`,
+            )
+            .get(snap.guildId, targetUserId, nowMs - REPORT_DEDUP_WINDOW_MS, targetMsgId) as { case_id?: string } | undefined;
+          if (dupOpen?.case_id) {
+            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+            return;
+          }
+          lastReportByReporter.set(reporterKey, nowMs);
+          if (lastReportByReporter.size > MAX_REPORT_COOLDOWN_ENTRIES) {
+            for (const [k, ts] of lastReportByReporter.entries()) {
+              if (nowMs - ts >= REPORT_COOLDOWN_MS * 2) lastReportByReporter.delete(k);
+              if (lastReportByReporter.size <= MAX_REPORT_COOLDOWN_ENTRIES) break;
+            }
+          }
+
           await api.fileCase({
             guildId: snap.guildId,
             ruleId: 'police/member-report',
             targetUserId,
             channelId: snap.channelId,
-            messageId: snap.referenceMessageId ?? snap.id ?? null,
+            messageId: targetMsgId,
             severity: 'medium',
             evidenceSummary: `市民通報を受理: ${trimmed.slice(0, 300)}`,
           });

@@ -206,7 +206,10 @@ export async function drainPendingAmendmentPlans(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
-  options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
+  options: {
+    readonly verifyCommand?: SandboxVerifyCommand;
+    readonly onProposal?: (prop: ProposalRecord) => void | Promise<void>;
+  } = {},
 ): Promise<{ readonly proposals: ProposalRecord[]; readonly pausedForSlotSwitch: boolean }> {
   const proposals: ProposalRecord[] = [];
   let pausedForSlotSwitch = false;
@@ -222,6 +225,10 @@ export async function drainPendingAmendmentPlans(
     const prop = await executeAmendmentPlan(ctx, storage, guildId, head!, options);
     if (prop) {
       proposals.push(prop);
+      // Immediately record proposal link in executive_runs BEFORE Watchdog SIGTERM can interrupt Step 4!
+      if (options.onProposal) {
+        await options.onProposal(prop);
+      }
       const enactedNow = prop.status === 'enacted_post_veto' || prop.status === 'finalized';
       if (enactedNow && rest.length > 0) {
         pausedForSlotSwitch = true;
@@ -315,17 +322,21 @@ export async function runPeriodicGovernanceCycle(
     saveCycle('completed', ctx.now());
 
     // Step 3: Drain persisted amendment plans cleanly (stops after 1 immediate slot enactment; new slot resumes rest)
-    const drained = await drainPendingAmendmentPlans(ctx, storage, guildId, { verifyCommand: options.verifyCommand });
-    for (const prop of drained.proposals) {
-      initiatedProposalIds.push(prop.proposalId);
-      actions.push({
-        tool: 'legislate_amendment',
-        target: prop.proposalId,
-        ok: prop.status === 'enacted_post_veto' || prop.status === 'finalized' || prop.status === 'voting_window' || prop.status === 'awaiting_watchdog',
-        detail: `${prop.title} (${prop.status})`,
-        atMs: ctx.now(),
-      });
-    }
+    await drainPendingAmendmentPlans(ctx, storage, guildId, {
+      verifyCommand: options.verifyCommand,
+      onProposal: (prop) => {
+        initiatedProposalIds.push(prop.proposalId);
+        actions.push({
+          tool: 'legislate_amendment',
+          target: prop.proposalId,
+          ok: prop.status === 'enacted_post_veto' || prop.status === 'finalized' || prop.status === 'voting_window' || prop.status === 'awaiting_watchdog',
+          detail: `${prop.title} (${prop.status})`,
+          atMs: ctx.now(),
+        });
+        // Persist immediately so Watchdog SIGTERM right after Tier 1 enactment NEVER drops `/records` links.
+        saveCycle('completed', ctx.now());
+      },
+    });
   } catch (error) {
     status = 'failed';
     summary = `定期統治サイクルエラー: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);

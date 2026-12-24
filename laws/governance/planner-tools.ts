@@ -5,7 +5,7 @@ import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { listAllowedPublicLawFiles } from '../../src/agent/boundary.js';
+import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
