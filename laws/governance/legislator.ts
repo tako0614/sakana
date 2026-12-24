@@ -12,8 +12,8 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan } from './api.js';
 
-// High runaway-loop fuse only (physical daily AI budget is the real economic brake)
-const MAX_LEGISLATOR_TURNS = 200;
+// Runaway infinite-loop fuse only (practically uncapped; physical daily AI budget is the real economic brake)
+const MAX_LEGISLATOR_TURNS = 1000;
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   {

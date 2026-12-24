@@ -12,8 +12,8 @@ export interface PlannerOutput {
   readonly amendmentPlans: AmendmentPlan[];
 }
 
-// High runaway-loop fuse only (physical daily AI budget is the real economic brake)
-const MAX_PLANNER_TURNS = 120;
+// Runaway infinite-loop fuse only (practically uncapped; physical daily AI budget is the real economic brake)
+const MAX_PLANNER_TURNS = 500;
 
 /**
  * Step 2: Uniform Legislative Planner (`laws/governance/planner.ts`).

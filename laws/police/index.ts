@@ -104,7 +104,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       ],
       schedules: [
         { id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 },
-        { id: 'patrol-sweep', intervalMs: INITIAL_CONSTITUTION.patrolIntervalMs, timeoutMs: 300_000 },
+        { id: 'patrol-sweep', intervalMs: INITIAL_CONSTITUTION.patrolIntervalMs, timeoutMs: 900_000 },
       ],
       eventTimeoutMs: 45_000,
     },
