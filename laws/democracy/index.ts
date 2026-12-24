@@ -84,7 +84,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     recalculateProposalFromOverrides: (guildId, proposalId) =>
       recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId),
 
-    async runAutoDraftBatch(guildId, maxUsers = 25) {
+    async runAutoDraftBatch(guildId, maxUsers = 120) {
       if (!ctxRef) return 0;
       const updated = await runOptionalAutoDraftBatch(ctxRef, getStorage(), guildId, maxUsers);
       if (updated > 0) await api.syncWillTopicIndex(guildId).catch(() => {});
@@ -183,13 +183,15 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
           if (sub === 'view') {
             const slot = api.getCitizenContext(interaction.guildId, interaction.user.id);
-            const draftHint =
-              !slot.effectiveText && slot.autoDraft
-                ? '\n（公開発言から作られた参考下書きがあります。Web画面または `/mycontext edit` で確認・保存するまで投票には使われません）'
-                : '';
+            const sourceLabel =
+              slot.source === 'human'
+                ? '本人編集済み（自動更新なし）'
+                : slot.source === 'auto_draft'
+                  ? '公開発言から自動生成・稼働中（`/mycontext edit` でいつでも編集・本人確定、`/mycontext delete` で棄権＆自動生成オフ）'
+                  : '未登録（未知・棄権）';
             const body = slot.effectiveText
-              ? `あなたのコンテキスト枠（本人登録済み / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
-              : `あなたのコンテキスト枠は現在未登録（未知・棄権扱い / 上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` で登録できます。${draftHint}`;
+              ? `あなたのコンテキスト枠（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              : `あなたのコンテキスト枠は現在 ${sourceLabel}（上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` でいつでも自分で登録できます。`;
             await interaction.reply({ content: webUrl ? `${body}\nWeb編集: ${webUrl}` : body, flags: MessageFlags.Ephemeral });
             return;
           }
@@ -211,7 +213,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
               .setStyle(TextInputStyle.Paragraph)
               .setMaxLength(Math.min(4000, current.maxChars))
               .setRequired(false)
-              .setValue(current.humanText.slice(0, current.maxChars));
+              .setValue((current.humanText || current.autoDraft).slice(0, current.maxChars));
             modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
             await interaction.showModal(modal);
           }

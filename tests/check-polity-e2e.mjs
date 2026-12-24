@@ -189,14 +189,15 @@ async function runE2E() {
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 
-    // 2. Context Democracy: unified 1-slot C(u), opt-in reference auto-draft, human precedence, delete honors unknown
+    // 2. Context Democracy: unified 1-slot C(u), active auto-generation, human edit precedence, delete opt-out
     const contextApi = runtime.getService('democracy');
     assert.ok(contextApi);
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '自動抽出ドラフト');
     const draftOnlySlot = contextApi.getCitizenContext(GUILD_ID, 'user-a');
     assert.equal(draftOnlySlot.autoDraft, '自動抽出ドラフト');
-    assert.equal(draftOnlySlot.source, 'unknown', 'Unadopted auto-draft must stay unknown until explicitly saved by the citizen');
-    assert.equal(draftOnlySlot.effectiveText, '');
+    assert.equal(draftOnlySlot.source, 'auto_draft', 'Auto-generated C(u) must be active for citizens who have not edited or opted out');
+    assert.equal(draftOnlySlot.effectiveText, '自動抽出ドラフト');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-a' && s.source === 'auto_draft'), true);
     contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。過剰な制限は反対。');
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '上書き試行');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');
@@ -206,6 +207,8 @@ async function runE2E() {
     contextApi.deleteHumanContext(GUILD_ID, 'user-del');
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-del', '削除後の自動抽出はブロックされるべき');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').source, 'unknown');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').effectiveText, '');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-del'), false);
 
     // Deterministic social-choice check: generalized majority over bounded [-2..+2] intact C(u) ballots
     // - Strong majority beats single -2 (no 1-person deadlock): +2 + 2 - 2 = +2 > 0 -> passes

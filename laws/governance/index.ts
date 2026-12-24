@@ -188,8 +188,10 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             triggerId: 'manual_govern_request',
             reason: focus,
           });
+          const remainingPending = api.listPendingAmendments(interaction.guildId).length;
+          const pendingNote = remainingPending > 0 ? ` / スロット切替後に継続予定 ${remainingPending} 件` : '';
           await interaction.editReply({
-            content: `定期統治サイクル完了（\`${run.runId}\`, 措置 ${run.actions.length} 件, 提出改正 ${run.initiatedProposalIds.length} 件）:\n${run.summary.slice(0, 600)}`,
+            content: `定期統治サイクル完了（\`${run.runId}\`, 措置 ${run.actions.length} 件, 提出改正 ${run.initiatedProposalIds.length} 件${pendingNote}）:\n${run.summary.slice(0, 600)}`,
           });
         },
       },
@@ -214,6 +216,21 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
+      // Seamless 1-loop continuation: right after a Watchdog slot switch finishes booting,
+      // immediately resume draining any remaining persisted amendment packages from the same loop
+      // (instead of waiting 60s for the next periodic-cycle tick).
+      if (event.type === 'ready') {
+        const guildId = primaryGuildId();
+        if (guildId && api.listPendingAmendments(guildId).length > 0) {
+          const t = setTimeout(() => {
+            void api.drainPendingAmendments(guildId).catch((err) => {
+              ctx.log('warn', 'Post-boot pending amendment drain failed', { error: String(err) });
+            });
+          }, 2_000);
+          t.unref?.();
+        }
+        return;
+      }
       // Handle signed Web OAuth Observer Veto actions ONLY (zero Discord chat-event governance!)
       if (event.type === 'webAction') {
         const action = event.action as SignedHumanAction | undefined;

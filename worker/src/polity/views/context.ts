@@ -33,10 +33,10 @@ export function renderContextView(input: {
           <div class="empty-title">メンバー全員に、同じ ${formattedLimit} 文字の枠があります</div>
           <ul class="preview-points">
             <li><strong>全員等しい発言枠</strong>発言の多い人も静かな人も、等しく最大 ${formattedLimit} 文字で自分の考えを伝えられます。</li>
-            <li><strong>未記入は「賛成」とみなされません</strong>書かれていない余白は常に未知のまま扱われ、勝手に補完されることはありません。</li>
-            <li><strong>いつでも編集・削除できます</strong>書いた内容はいつでも書き換えたり、空に戻したりできます。本人の操作が常に最優先です。</li>
+            <li><strong>公開発言から自動生成・いつでも上書き</strong>未記入のメンバーは普段の公開発言から自動で枠が作られ、必要なときにいつでも自分の言葉へ書き換えられます。</li>
+            <li><strong>削除すれば即・棄権＆自動生成オフ</strong>空に戻すと自動生成も止まり、常に未知（棄権）として扱われます。本人の操作が常に最優先です。</li>
           </ul>
-          <a class="btn" href="${esc(loginUrl)}">Discord でログインして書く</a>
+          <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
       </div>
     `;
@@ -45,6 +45,14 @@ export function renderContextView(input: {
   const maxChars = liveMaxChars;
   const humanText = input.row?.human_text ?? '';
   const autoDraft = input.row?.auto_draft ?? '';
+  const isHumanLocked = humanText.trim().length > 0;
+  const isAutoActive = !isHumanLocked && autoDraft.trim().length > 0;
+  const editorValue = isHumanLocked ? humanText : autoDraft;
+  const statusBadgeHtml = isHumanLocked
+    ? '<span class="pill pill-ok ml-xs">本人編集済み（自動更新なし）</span>'
+    : isAutoActive
+      ? '<span class="pill pill-accent ml-xs">公開発言から自動生成（稼働中）</span>'
+      : '<span class="pill ml-xs">未登録・棄権</span>';
 
   const evalsHtml =
     input.myEvals.length > 0
@@ -67,18 +75,23 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <h1>自分の枠</h1>
-        <p class="page-lead">ここに書いた内容は、今後の法コード改正の方向性と評価に直接使われます。本人の編集・削除が常に最優先されます。</p>
+        <p class="page-lead">ここに置かれた内容が、今後の法コード改正の方向性と最終開票に直接使われます。公開発言から自動生成された枠も、いつでも自由に書き換えたり空に戻したりできます。</p>
       </div>
 
       ${input.saved ? '<div class="notice ok">保存しました。署名付きで本体へ反映されます。</div>' : ''}
+      ${
+        isAutoActive
+          ? '<div class="notice">現在、あなたの公開発言から<strong>自動生成された民意枠</strong>が有効になっています。必要な箇所をこのまま書き換えて「保存する」を押すと本人確定（以後は自動上書きされません）になります。参加しない場合は「枠を空に戻す」で棄権＆自動生成オフにできます。</div>'
+          : ''
+      }
 
       <form method="POST" action="${base}/context" class="surface editor-card">
         <div class="editor-top">
-          <div><strong>${esc(input.session.name)}</strong><span class="faint ml-xs">最終更新 ${formatJst(input.row?.updated_at_ms)}</span></div>
-          <span id="citizen-context-counter" class="muted mono">${humanText.length} / ${maxChars}</span>
+          <div><strong>${esc(input.session.name)}</strong>${statusBadgeHtml}<span class="faint ml-xs">最終更新 ${formatJst(input.row?.updated_at_ms)}</span></div>
+          <span id="citizen-context-counter" class="muted mono">${editorValue.length} / ${maxChars}</span>
         </div>
 
-        <progress id="citizen-context-progress" class="char-progress" max="${maxChars}" value="${humanText.length}"></progress>
+        <progress id="citizen-context-progress" class="char-progress" max="${maxChars}" value="${editorValue.length}"></progress>
 
         <textarea
           id="citizen-context-input"
@@ -87,7 +100,7 @@ export function renderContextView(input: {
           rows="11"
           maxlength="${maxChars}"
           placeholder="このサーバーに望む雰囲気、大事にしたい自由、避けてほしい振る舞いや欲しい仕組みを自由に書いてください。"
-        >${esc(humanText)}</textarea>
+        >${esc(editorValue)}</textarea>
 
         <div class="prompt-strip">
           <span class="prompt-label">書くヒント:</span>
@@ -97,17 +110,17 @@ export function renderContextView(input: {
         </div>
 
         <div class="editor-foot">
-          <button type="submit" name="action" value="save" class="btn">保存する</button>
-          <button type="submit" name="action" value="delete" class="btn btn-ghost">枠を空に戻す</button>
+          <button type="submit" name="action" value="save" class="btn">${isAutoActive ? 'この内容で本人確定する' : '保存する'}</button>
+          <button type="submit" name="action" value="delete" class="btn btn-ghost">枠を空に戻す（棄権・自動生成オフ）</button>
         </div>
       </form>
 
       ${
-        autoDraft
+        isHumanLocked && autoDraft
           ? `<details class="surface fold-card mt-md">
-              <summary>直近の公開発言から作られた参考下書きを見る</summary>
+              <summary>以前の自動生成テキストを参照する</summary>
               <div class="fold-body">
-                <p class="muted">あくまで参考用の下書きです。下のボタンでエディタへ取り込んで保存しない限り、投票・評価には反映されません。</p>
+                <p class="muted">現在は本人編集版が優先されています。必要ならエディタへコピーできます。</p>
                 <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
                 <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ取り込む</button>
               </div>

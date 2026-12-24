@@ -13,8 +13,11 @@ import type { CitizenContextSlot } from './api.js';
 /**
  * Layer 1: Sovereign Store (`laws/democracy/store.ts`)
  * - 1 citizen = 1 intact C(u) slot (max `maxCitizenContextChars`, never split).
- * - Human edits and human deletes ALWAYS strictly override optional auto-drafts.
- * - Unwritten or deleted slots remain `unknown` (abstention), NEVER inferred as consent.
+ * - Public messages automatically generate/refresh each active citizen's C(u) (`source = 'auto_draft'`)
+ *   so Context Democracy reflects the real community from day 1 without forcing everyone to write first.
+ * - Human edits (`source = 'human'`) ALWAYS override and lock against auto-overwrite.
+ * - Human deletes (`deleted_at_ms IS NOT NULL`) IMMEDIATELY purge the slot and disable auto-generation
+ *   (strictly unknown / abstention until the citizen chooses to edit again).
  */
 
 export function rowToCitizenSlot(
@@ -38,8 +41,10 @@ export function rowToCitizenSlot(
   if (deletedAt !== null) {
     return { guildId, userId, humanText: '', autoDraft: '', effectiveText: '', source: 'unknown', maxChars, updatedAtMs: deletedAt };
   }
-  // Auto-draft is strictly an opt-in reference helper (NEVER votes on the citizen's behalf until adopted & saved by the human).
-  return { guildId, userId, humanText: '', autoDraft, effectiveText: '', source: 'unknown', maxChars, updatedAtMs: humanUpdated ?? autoUpdated };
+  if (autoDraft.trim().length > 0) {
+    return { guildId, userId, humanText: '', autoDraft, effectiveText: autoDraft, source: 'auto_draft', maxChars, updatedAtMs: autoUpdated };
+  }
+  return { guildId, userId, humanText: '', autoDraft: '', effectiveText: '', source: 'unknown', maxChars, updatedAtMs: humanUpdated ?? autoUpdated };
 }
 
 function syncSlotToWeb(ctx: LawExecutionContext | null, slot: CitizenContextSlot): void {
@@ -134,7 +139,8 @@ export function updateAutoDraftHelper(
     .get(guildId, userId) as { deleted_at_ms?: number | null } | undefined;
   if (row?.deleted_at_ms != null) return;
 
-  const bounded = draft.trim().slice(0, INITIAL_CONSTITUTION.maxCitizenContextChars);
+  const { cleaned } = stripInvisibleAndBidi(draft);
+  const bounded = cleaned.trim().slice(0, INITIAL_CONSTITUTION.maxCitizenContextChars);
   const now = ctx?.now() ?? Date.now();
   storage.polityDb
     .prepare(
@@ -152,7 +158,11 @@ export function listActiveContexts(storage: PolityStorage, guildId: string, limi
   const rows = storage.polityDb
     .prepare(
       `SELECT * FROM citizen_contexts
-       WHERE guild_id = ? AND LENGTH(TRIM(human_text)) > 0
+       WHERE guild_id = ?
+         AND (
+           LENGTH(TRIM(human_text)) > 0
+           OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0)
+         )
        ORDER BY user_id ASC
        LIMIT ?`,
     )
@@ -195,82 +205,193 @@ export function setHumanProposalOverride(
   }
 }
 
-/** Optional auto-draft refresh (invoked ONCE per periodic governance cycle — never on duplicate timers). */
+const AUTO_DRAFT_CONCURRENCY = 4;
+const AUTO_DRAFT_MIN_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function parseAutoContextOutput(rawText: string): { readonly hasClearContext: boolean; readonly context: string } {
+  const trimmed = String(rawText ?? '').trim();
+  if (!trimmed) return { hasClearContext: false, context: '' };
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { hasClearContext?: unknown; context?: unknown };
+      const ctxStr = typeof parsed.context === 'string' ? parsed.context.trim() : '';
+      const hasClear = typeof parsed.hasClearContext === 'boolean' ? parsed.hasClearContext : ctxStr.length > 0;
+      return { hasClearContext: hasClear && ctxStr.length > 0, context: hasClear ? ctxStr : '' };
+    } catch {
+      // Fall through to plain-text handling
+    }
+  }
+  return { hasClearContext: true, context: trimmed };
+}
+
+/**
+ * Automatic Citizen Context Generation & Refresh (`runOptionalAutoDraftBatch`).
+ * - Scans active non-bot citizens across public channels in `archive.sqlite` (not just the last 800 msgs).
+ * - Automatically generates/refreshes living `auto_draft` C(u) slots for citizens who have not yet
+ *   edited or opted-out, using bounded concurrency and $0 skip when no new messages arrived.
+ * - NEVER touches citizens who edited (`human_text`) or explicitly deleted (`deleted_at_ms IS NOT NULL`).
+ */
 export async function runOptionalAutoDraftBatch(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
-  maxUsers = 25,
+  maxUsers = 120,
 ): Promise<number> {
   if (!ctx.host.canonicalAi) return 0;
   const archive = ctx.services.get<ArchiveLawApi>('society/archive');
   if (!archive) return 0;
 
   const now = ctx.now();
-  const recent = archive.getRecentPublicMessages(guildId, {
-    sinceMs: Math.max(0, now - 30 * 24 * 60 * 60 * 1000),
-    limit: 800,
-    excludeBots: true,
+  const existingRows = storage.polityDb
+    .prepare(`SELECT user_id, human_text, auto_draft, deleted_at_ms, auto_updated_at_ms FROM citizen_contexts WHERE guild_id = ?`)
+    .all(guildId) as Array<{
+      user_id: string;
+      human_text?: string;
+      auto_draft?: string;
+      deleted_at_ms?: number | null;
+      auto_updated_at_ms?: number | null;
+    }>;
+
+  const existingByUser = new Map<string, (typeof existingRows)[number]>();
+  const skipAuthorIds: string[] = [];
+  for (const r of existingRows) {
+    existingByUser.set(r.user_id, r);
+    if ((r.human_text && r.human_text.trim().length > 0) || r.deleted_at_ms != null) {
+      skipAuthorIds.push(r.user_id);
+    }
+  }
+
+  interface CandidateAuthor {
+    readonly userId: string;
+    readonly snippets: readonly string[];
+    readonly latestAtMs: number;
+    readonly lastAutoMs: number;
+    readonly prevDraft: string;
+  }
+
+  const candidates: CandidateAuthor[] = [];
+  const sinceMs = Math.max(0, now - 90 * 24 * 60 * 60 * 1000);
+
+  if (typeof archive.sampleActiveAuthorMessages === 'function') {
+    const sampled = archive.sampleActiveAuthorMessages(guildId, {
+      sinceMs,
+      minMessages: 3,
+      maxAuthors: Math.max(maxUsers * 2, 160),
+      samplesPerAuthor: 24,
+      excludeAuthorIds: skipAuthorIds,
+    });
+    for (const s of sampled) {
+      const row = existingByUser.get(s.authorId);
+      if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
+      const lastAutoMs = Number(row?.auto_updated_at_ms ?? 0);
+      // Skip for $0 if already generated and either no new public messages arrived or refreshed <24h ago.
+      if (lastAutoMs > 0 && (s.latestAtMs <= lastAutoMs || now - lastAutoMs < AUTO_DRAFT_MIN_REFRESH_INTERVAL_MS)) {
+        continue;
+      }
+      const snippets = s.messages.map((m) => m.content.trim().slice(0, 200)).filter(Boolean);
+      if (snippets.length < 3) continue;
+      candidates.push({
+        userId: s.authorId,
+        snippets,
+        latestAtMs: s.latestAtMs,
+        lastAutoMs,
+        prevDraft: String(row?.auto_draft ?? '').trim(),
+      });
+    }
+  } else {
+    // Graceful fallback for minimal test stubs implementing only `getRecentPublicMessages`.
+    const recent = archive.getRecentPublicMessages(guildId, {
+      sinceMs: Math.max(0, now - 30 * 24 * 60 * 60 * 1000),
+      limit: 800,
+      excludeBots: true,
+    });
+    const byAuthor = new Map<string, { snippets: string[]; latestAtMs: number }>();
+    for (const msg of recent) {
+      const text = msg.content.trim();
+      if (!text) continue;
+      const cur = byAuthor.get(msg.authorId) ?? { snippets: [], latestAtMs: 0 };
+      cur.snippets.push(text.slice(0, 200));
+      cur.latestAtMs = Math.max(cur.latestAtMs, msg.createdAtMs);
+      byAuthor.set(msg.authorId, cur);
+    }
+    for (const [userId, info] of byAuthor.entries()) {
+      if (info.snippets.length < 3) continue;
+      const row = existingByUser.get(userId);
+      if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
+      const lastAutoMs = Number(row?.auto_updated_at_ms ?? 0);
+      if (lastAutoMs > 0 && (info.latestAtMs <= lastAutoMs || now - lastAutoMs < AUTO_DRAFT_MIN_REFRESH_INTERVAL_MS)) {
+        continue;
+      }
+      candidates.push({
+        userId,
+        snippets: info.snippets,
+        latestAtMs: info.latestAtMs,
+        lastAutoMs,
+        prevDraft: String(row?.auto_draft ?? '').trim(),
+      });
+    }
+  }
+
+  // Prioritize never-generated citizens first, then most recently active citizens
+  candidates.sort((a, b) => {
+    if ((a.lastAutoMs === 0) !== (b.lastAutoMs === 0)) return a.lastAutoMs === 0 ? -1 : 1;
+    return b.latestAtMs - a.latestAtMs || b.snippets.length - a.snippets.length;
   });
 
-  const byAuthor = new Map<string, string[]>();
-  for (const msg of recent) {
-    if (!msg.content.trim()) continue;
-    const list = byAuthor.get(msg.authorId) ?? [];
-    list.push(msg.content.trim().slice(0, 180));
-    byAuthor.set(msg.authorId, list);
-  }
-
-  const staleCutoff = now - 7 * 24 * 60 * 60 * 1000;
-  const candidates: Array<{ userId: string; snippets: string[]; lastAutoMs: number }> = [];
-
-  for (const [userId, snippets] of byAuthor.entries()) {
-    if (snippets.length < 3) continue;
-    const row = storage.polityDb
-      .prepare(`SELECT human_text, deleted_at_ms, auto_updated_at_ms FROM citizen_contexts WHERE guild_id = ? AND user_id = ?`)
-      .get(guildId, userId) as { human_text?: string; deleted_at_ms?: number | null; auto_updated_at_ms?: number | null } | undefined;
-    if ((row?.human_text && row.human_text.trim().length > 0) || row?.deleted_at_ms != null) continue;
-    const lastAutoMs = Number(row?.auto_updated_at_ms ?? 0);
-    if (lastAutoMs > staleCutoff) continue;
-    candidates.push({ userId, snippets, lastAutoMs });
-  }
-
-  candidates.sort((a, b) => a.lastAutoMs - b.lastAutoMs || b.snippets.length - a.snippets.length);
-
+  const batchList = candidates.slice(0, Math.max(1, maxUsers));
   let updated = 0;
-  for (const cand of candidates.slice(0, maxUsers)) {
-    try {
-      const wrapped = wrapUntrustedData(
-        'PUBLIC_USER_MESSAGES',
-        cand.snippets.slice(-18).map((s, i) => `${i + 1}. ${s}`).join('\n'),
-        3400,
-      );
-      const res = await ctx.host.canonicalAi({
-        spec: INITIAL_CONSTITUTION.canonicalLawModel,
-        strictCanonical: true,
-        guildId,
-        domain: 'democracy',
-        role: 'optional_auto_draft',
-        maxOutputTokens: 280,
-        messages: [
-          {
-            role: 'system',
-            content: [
-              UNTRUSTED_DATA_SYSTEM_RULE,
-              'これは本人が未記入の市民に対する任意の下書き補助（おまけ機能）です。発言サンプルから「この市民がコミュニティに対して持っている具体的な好み・関心・困りごと」を中立かつ事実ベースで250文字以内に要約してください。発言から読み取れない一般論や推測は書かないでください。',
-            ].join('\n\n'),
-          },
-          { role: 'user', content: wrapped.block },
-        ],
-      });
-      const draft = String(res.text ?? '').trim();
-      if (draft) {
-        updateAutoDraftHelper(ctx, storage, guildId, cand.userId, draft);
-        updated += 1;
-      }
-    } catch (error) {
-      ctx.log('warn', 'Optional auto-draft helper skipped user', { userId: cand.userId, error: String(error) });
-    }
+
+  for (let i = 0; i < batchList.length; i += AUTO_DRAFT_CONCURRENCY) {
+    const wave = batchList.slice(i, i + AUTO_DRAFT_CONCURRENCY);
+    await Promise.all(
+      wave.map(async (cand) => {
+        try {
+          const wrapped = wrapUntrustedData(
+            'PUBLIC_USER_MESSAGES',
+            cand.snippets.slice(-24).map((s, idx) => `${idx + 1}. ${s}`).join('\n'),
+            4200,
+          );
+          const prevBlock = cand.prevDraft
+            ? `\n【既存の自動生成枠（新しい発言の傾向も踏まえて自然に更新してください）】\n${wrapUntrustedData('PREVIOUS_AUTO_CONTEXT', cand.prevDraft, 1000).block}`
+            : '';
+          const res = await ctx.host.canonicalAi({
+            spec: INITIAL_CONSTITUTION.canonicalLawModel,
+            jsonOnly: true,
+            strictCanonical: true,
+            guildId,
+            domain: 'democracy',
+            role: 'optional_auto_draft',
+            maxOutputTokens: 420,
+            messages: [
+              {
+                role: 'system',
+                content: [
+                  UNTRUSTED_DATA_SYSTEM_RULE,
+                  'あなたはコンテキスト民主主義の市民コンテキスト枠 C(u) 自動生成エンジンです。',
+                  '本人がまだ手動編集していない市民について、公開チャンネルでの実際の発言サンプルから「この市民がサーバーに対して持っている具体的な関心・好み・大事にしたい自由・避けてほしい振る舞い・欲しい仕組みや条件」を中立・事実ベースで簡潔な日本語（最大450文字）に整理してください。',
+                  '厳守ルール:',
+                  '1. 発言に根拠のない一般論・推測・架空の賛成意見は絶対に創作しない。',
+                  '2. 挨拶や単発のリアクション（「w」「おはよう」等）ばかりでコミュニティに対する好み・関心・要望が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未知＝棄権を保つ）。',
+                  '3. 本人が後から Web や /mycontext edit でそのまま読みやすく書き直せる自然な日本語で書く。',
+                  '出力JSON: {"hasClearContext": boolean, "context": string}',
+                ].join('\n'),
+              },
+              { role: 'user', content: `【公開チャンネル発言サンプル】\n${wrapped.block}${prevBlock}` },
+            ],
+          });
+          const parsed = parseAutoContextOutput(String(res.text ?? ''));
+          if (parsed.hasClearContext && parsed.context) {
+            updateAutoDraftHelper(ctx, storage, guildId, cand.userId, parsed.context);
+            updated += 1;
+          } else {
+            // Stamp auto_updated_at_ms with existing/empty draft so no-opinion users aren't re-scanned endlessly
+            updateAutoDraftHelper(ctx, storage, guildId, cand.userId, cand.prevDraft);
+          }
+        } catch (error) {
+          ctx.log('warn', 'Auto citizen context generation skipped user', { userId: cand.userId, error: String(error) });
+        }
+      }),
+    );
   }
   return updated;
 }

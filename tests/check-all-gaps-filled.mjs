@@ -308,18 +308,27 @@ process.on('SIGTERM', () => process.exit(0));
     assert.ok(strata.every((s) => s.sampledMessages.length > 0));
     assert.equal(strata.flatMap((s) => s.sampledMessages).some((m) => m.id === 'priv-1'), false, 'Private channel messages must never leak into historical strata');
 
+    const authorSamples = archiveApi.sampleActiveAuthorMessages(GUILD_ID, { minMessages: 3, maxAuthors: 20, samplesPerAuthor: 10 });
+    assert.ok(authorSamples.length >= 1, 'sampleActiveAuthorMessages must return active public authors');
+    assert.equal(
+      authorSamples.flatMap((a) => a.messages).some((m) => m.id === 'priv-1'),
+      false,
+      'Private channel messages must never leak into sampleActiveAuthorMessages',
+    );
+
     const govApi = runtime.getService('governance');
     const compiled = await govApi.compileChronicle(GUILD_ID);
     assert.equal(compiled.dossiers.length, 1);
-    assert.ok(govApi.listChronicleDocuments(GUILD_ID, 'epoch').length >= 1);
+    assert.ok(
+      govApi.listChronicleDocuments(GUILD_ID, 'epoch').length >= 4,
+      '1-loop chronicle must compile ALL remaining non-empty historical epochs in a single pass',
+    );
+    assert.equal(storage.getLawKv('governance', `epoch_cursor:${GUILD_ID}`), 8, 'epoch_cursor must reach 8 in 1 pass');
     // Quiet-period guard: once all 8 epochs are complete and 0 new messages arrive, compileChronicle skips redundant LLM work!
-    storage.polityDb
-      .prepare(`INSERT OR REPLACE INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, '8', ?)`)
-      .run(`epoch_cursor:${GUILD_ID}`, now);
     const quietSkip = await govApi.compileChronicle(GUILD_ID);
     assert.equal(quietSkip.whitepaper.version, compiled.whitepaper.version, 'Quiet period with 0 new messages must skip whitepaper recompilation');
     assert.equal(quietSkip.dossiers.length, 0);
-    console.log('[PASS] Gap 1: Stratified full-log epochs, topic dossiers, whitepaper compilation & quiet-period skip');
+    console.log('[PASS] Gap 1: Stratified full-log 1-loop all-epochs compilation, author sampler, topic dossiers & quiet-period skip');
 
     // Gap 2: Scalable Batched Equal-Bandwidth Context Democracy (25 citizens -> 3 batches, NOT 25 calls! + cache hit = 0 calls)
     const contextApi = runtime.getService('democracy');

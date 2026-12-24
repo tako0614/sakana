@@ -30,6 +30,12 @@ export interface AmendmentPlan {
   readonly problemStatement: string;
   readonly evidenceSummary: string;
   readonly targetPaths: readonly string[];
+  /** Shared holistic architecture blueprint from Step 2 so all packages in the loop cohere cleanly. */
+  readonly blueprintSummary?: string;
+  /** Execution priority within the same loop (lower runs earlier; default 100). */
+  readonly priority?: number;
+  /** Originating GovernanceCycleRecord runId so post-slot-switch resumes append to the same cycle record. */
+  readonly cycleRunId?: string;
 }
 
 export interface ProposalRecord {

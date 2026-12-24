@@ -98,7 +98,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_code',
-      description: '改正可能なリポジトリコード（constitution/**, laws/**, worker/src/polity/**, src/**, tests/**）を読む（host/**・秘密設定は不可）。現行憲法・法・警察条件・Vex実装は必ずここで確認する。',
+      description: '改正可能なリポジトリコード（constitution/**, laws/**, worker/src/polity/**, tests/**）を読む（host/**・秘密設定は不可）。現行憲法・法・警察条件・社会実装は必ずここで確認する。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
@@ -110,7 +110,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'list_repo_files',
-      description: '改正可能領域（constitution, laws, worker/src/polity, src, tests）のファイル一覧を取得する（host/** は不可）。',
+      description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する（host/** は不可）。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -166,7 +166,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'queue_amendment',
-      description: '今回の定期サイクルで実行すべきコード改正計画を登録する。対象は constitution/**（Tier 3 憲法改正）・laws/**（通常/Tier 2 警察）・worker/src/polity/**（Tier 2 Web UI）・src/**（Bot実装）・tests/**（host/**・秘密設定は禁止）。複数件まとめて登録可能。',
+      description: '今回の1ループで実行すべきコード改正パッケージを登録する。対象は constitution/**（Tier 3 憲法改正）・laws/**（通常/Tier 2 警察・社会実装）・worker/src/polity/**（Tier 2 Web UI）・tests/**（host/**・秘密設定は禁止）。密接に連動する同一Tierの変更は1件に束ね、異なるTierや独立論点は別々に登録する（最大15件）。',
       parameters: {
         type: 'object',
         properties: {
@@ -175,6 +175,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
           problemStatement: { type: 'string' },
           evidenceSummary: { type: 'string' },
           targetPaths: { type: 'array', items: { type: 'string' } },
+          priority: { type: 'integer', description: '実行順序（小さい数値ほど先に起草・施行。既定100）' },
         },
         required: ['kind', 'title', 'problemStatement', 'evidenceSummary', 'targetPaths'],
       },
@@ -184,8 +185,15 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'finish_cycle',
-      description: '今回の定期統治の調査・運営・改正計画の洗い出しを完了し、要約を返す。',
-      parameters: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] },
+      description: '今回の1ループの全体調査・運営実行・全改正計画の登録を完了し、要約と全体ブループリント（各改正パッケージ同士の整合方針）を返す。',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string' },
+          blueprint: { type: 'string', description: '今回登録した全改正パッケージが全体としてどう整合し、何を実現するかの設計概要（最大1200字）' },
+        },
+        required: ['summary'],
+      },
     },
   },
 ];
@@ -309,6 +317,17 @@ export function createPlannerToolExecutor(input: {
         .prepare(`SELECT proposal_id, score, reason FROM citizen_overrides WHERE guild_id = ? AND score < 0 ORDER BY updated_at_ms DESC LIMIT 10`)
         .all(guildId);
       const whitepaper = listChronicleDocs(storage, guildId, 'whitepaper')[0];
+      const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 8);
+      const dossierDocs = listChronicleDocs(storage, guildId, 'dossier').slice(0, 6);
+      const ctxStatsRow = storage.polityDb
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS humanCount,
+             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS autoDraftCount,
+             SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedCount
+           FROM citizen_contexts WHERE guild_id = ?`,
+        )
+        .get(guildId) as { humanCount?: number; autoDraftCount?: number; deletedCount?: number } | undefined;
       return wrapUntrustedData(
         'GUILD_GOVERNANCE_STATE',
         JSON.stringify({
@@ -317,6 +336,11 @@ export function createPlannerToolExecutor(input: {
           publicChannels,
           communityRoles,
           activeCitizensCount: willRoot?.totalCitizens ?? 0,
+          citizenContextStats: {
+            humanCount: Number(ctxStatsRow?.humanCount ?? 0),
+            autoDraftCount: Number(ctxStatsRow?.autoDraftCount ?? 0),
+            deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
+          },
           willTreeOverview: willRoot
             ? {
                 children: willRoot.children.map((c) => ({
@@ -325,17 +349,22 @@ export function createPlannerToolExecutor(input: {
                   sharePercent: c.sharePercent,
                   samples: c.sampleSnippets.map((s) => s.text.slice(0, 100)),
                 })),
-                directEntriesCount: willRoot.entries.length,
+                directEntries: willRoot.entries.slice(0, 15).map((e) => ({
+                  source: e.source,
+                  text: e.text.slice(0, 140),
+                })),
               }
             : null,
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
           recentProposals,
           vetoedGovernanceRuns: vetoedRuns,
           negativeCitizenOverrides: negativeOverrides,
-          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 1200) ?? '（白書未作成）',
+          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 2200) ?? '（白書未作成）',
+          historicalEpochs: epochDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 240) })),
+          topicDossiers: dossierDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 220) })),
           publicCodeFiles: listAllowedPublicLawFiles(ctx.host.repoDir),
         }),
-        6500,
+        8500,
       ).block;
     }
 
@@ -560,15 +589,17 @@ export function createPlannerToolExecutor(input: {
           error: `改正禁止パスのみが指定されました（host/**・秘密設定は物理的に変更不可）: ${forbidden.join(', ')}`,
         });
       }
+      const priority = typeof args.priority === 'number' && Number.isFinite(args.priority) ? Math.max(1, Math.min(999, Math.round(args.priority))) : 100;
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
-        problemStatement: String(args.problemStatement ?? '').slice(0, 500),
-        evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 500),
+        problemStatement: String(args.problemStatement ?? '').slice(0, 600),
+        evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
         targetPaths: targetPaths.length > 0 ? targetPaths : ['laws/police/rules.ts'],
+        priority,
       };
       amendmentPlans.push(plan);
-      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}`, atMs: now });
+      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}, p=${priority}): ${plan.targetPaths.join(', ')}`, atMs: now });
       return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length, acceptedPaths: plan.targetPaths, ignoredPaths: forbidden });
     }
 

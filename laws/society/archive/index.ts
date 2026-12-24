@@ -16,6 +16,7 @@ import type {
   ArchiveAtlas,
   ArchivedPublicMessage,
   ArchiveLawApi,
+  AuthorPublicMessageSample,
   ChannelActivityBucket,
   HistoricalStratumSample,
 } from './api.js';
@@ -348,6 +349,93 @@ function queryHistoricalStrata(
   return results;
 }
 
+/**
+ * Samples active non-bot human authors across public channels so Context Democracy
+ * can auto-generate & refresh living citizen C(u) slots for the whole active community
+ * (not just the last few hundred messages) without leaking private channels.
+ */
+function queryActiveAuthorMessageSamples(
+  storage: PolityStorage | null,
+  guildId: string,
+  options: {
+    readonly sinceMs?: number;
+    readonly minMessages?: number;
+    readonly maxAuthors?: number;
+    readonly samplesPerAuthor?: number;
+    readonly excludeAuthorIds?: readonly string[];
+  } = {},
+): AuthorPublicMessageSample[] {
+  const db = openMessagesDb(storage);
+  if (!db) return [];
+  try {
+    const schema = inspectSchema(db);
+    const minMessages = Math.max(1, Math.min(50, options.minMessages ?? 3));
+    const maxAuthors = Math.max(1, Math.min(400, options.maxAuthors ?? 150));
+    const samplesPerAuthor = Math.max(3, Math.min(50, options.samplesPerAuthor ?? 24));
+    const excludeSet = new Set(options.excludeAuthorIds ?? []);
+
+    const joinClause = schema.hasChannels ? 'LEFT JOIN channels c ON c.channel_id = m.channel_id' : '';
+    const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
+    const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+
+    const runAuthorQuery = (sinceMs: number): Array<{ author_id: string; cnt: number; latest: number }> => {
+      const timeClause = sinceMs > 0 ? 'AND m.created_at >= ?' : '';
+      const params: unknown[] = sinceMs > 0 ? [guildId, sinceMs, minMessages, maxAuthors + excludeSet.size] : [guildId, minMessages, maxAuthors + excludeSet.size];
+      return db
+        .prepare(
+          `SELECT m.author_id, COUNT(*) AS cnt, MAX(m.created_at) AS latest
+           FROM messages m
+           ${joinClause}
+           WHERE m.guild_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
+             AND LENGTH(TRIM(m.content)) >= 6 ${timeClause}
+           GROUP BY m.author_id
+           HAVING COUNT(*) >= ?
+           ORDER BY latest DESC
+           LIMIT ?`,
+        )
+        .all(...params) as Array<{ author_id: string; cnt: number; latest: number }>;
+    };
+
+    const requestedSince = options.sinceMs ?? 0;
+    let authorRows = runAuthorQuery(requestedSince);
+    // If a newly imported or quiet guild has very few authors in the recent window, widen to all-time history
+    if (requestedSince > 0 && authorRows.length < 10) {
+      const allTimeRows = runAuthorQuery(0);
+      if (allTimeRows.length > authorRows.length) {
+        authorRows = allTimeRows;
+      }
+    }
+
+    const msgStmt = db.prepare(
+      `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+       FROM messages m
+       ${joinClause}
+       WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
+         AND LENGTH(TRIM(m.content)) >= 6
+       ORDER BY m.created_at DESC
+       LIMIT ?`,
+    );
+
+    const out: AuthorPublicMessageSample[] = [];
+    for (const row of authorRows) {
+      const authorId = String(row.author_id);
+      if (!authorId || excludeSet.has(authorId)) continue;
+      const rawMsgs = msgStmt.all(guildId, authorId, samplesPerAuthor) as Array<Record<string, unknown>>;
+      if (rawMsgs.length === 0) continue;
+      out.push({
+        authorId,
+        totalMessages: Number(row.cnt ?? rawMsgs.length),
+        latestAtMs: Number(row.latest ?? 0),
+        messages: mapRows(rawMsgs).reverse(),
+      });
+      if (out.length >= maxAuthors) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function createArchiveLaw(): LawModule<ArchiveLawApi> {
   let storageRef: PolityStorage | null = null;
   let lastSweepDay = '';
@@ -362,6 +450,7 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
     getChannelActivity: (guildId, sinceMs, limit = 20) => queryChannelActivity(storageRef, guildId, sinceMs, limit),
     getArchiveAtlas: (guildId, nowMs) => queryArchiveAtlas(storageRef, guildId, nowMs),
     sampleHistoricalStrata: (guildId, options) => queryHistoricalStrata(storageRef, guildId, options),
+    sampleActiveAuthorMessages: (guildId, options) => queryActiveAuthorMessageSamples(storageRef, guildId, options),
   };
 
   return {

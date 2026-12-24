@@ -217,7 +217,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const now = Date.now();
     for (let i = 0; i < 4; i++) {
       arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-auto', 0, ?, ?, 0)`).run(`ma-${i}`, GUILD_ID, `Rustと型安全の雑談をしたい ${i}`, now - 1000 * i);
-      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-human', 0, ?, ?, 0)`).run(`mh-${i}`, GUILD_ID, `雑談 ${i}`, now - 1000 * i);
+      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-human', 0, ?, ?, 0)`).run(`mh-${i}`, GUILD_ID, `自由な議論が好き ${i}`, now - 1000 * i);
+      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-deleted', 0, ?, ?, 0)`).run(`md-${i}`, GUILD_ID, `削除予定の発言テスト ${i}`, now - 1000 * i);
+      arch.prepare(`INSERT INTO messages VALUES (?, ?, 'ch1', 'u-noise', 0, ?, ?, 0)`).run(`mn-${i}`, GUILD_ID, `おはよう挨拶テスト ${i}`, now - 1000 * i);
     }
 
     const watchdog = new PolityWatchdog({ repoDir, runtimeRootDir, signingKey: SIGNING_KEY });
@@ -301,10 +303,21 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         };
       }
       if (req.role === 'optional_auto_draft') {
+        const userMsg = req.messages.map((m) => String(m.content ?? '')).join('\n');
+        if (userMsg.includes('おはよう挨拶テスト')) {
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: JSON.stringify({ hasClearContext: false, context: '' }),
+            toolCalls: [],
+            finishReason: 'stop',
+            usage: { promptTokens: 80, completionTokens: 15, cachedTokens: 0, estimatedUsd: 0.0001 },
+          };
+        }
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: 'Rustや型安全な技術雑談を好む傾向。',
+          text: JSON.stringify({ hasClearContext: true, context: 'Rustや型安全な技術雑談を好む傾向。' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -359,19 +372,43 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(watchdog.readState().activeCommit, prop.candidateCommit);
     console.log('[PASS] 3. Multi-turn tool-assisted Legislator self-healed verify failure and enacted patch');
 
-    // 4. Optional auto-draft C(u) helper stays opt-in reference only & respects human edits/deletions
+    // 4. Auto-generated active C(u) slots: active for voting/tree, skips noise-only users,
+    //    and strictly respects human edits & delete opt-out at any time!
     const contextApi = runtime.getService('democracy');
     contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（絶対優先）');
-    const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 10);
-    assert.equal(draftedCount, 1);
+    contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
+    const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
+    assert.equal(draftedCount, 1, 'Only u-auto with real substantive context should produce an active auto_draft');
     const autoSlot = contextApi.getCitizenContext(GUILD_ID, 'u-auto');
-    assert.ok(autoSlot.autoDraft.length > 0, 'Reference auto-draft should be stored for opt-in preview');
-    assert.equal(autoSlot.source, 'unknown', 'Opt-in reference draft must NEVER vote without citizen adoption');
-    assert.equal(autoSlot.effectiveText, '');
-    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'u-auto'), false);
+    assert.ok(autoSlot.autoDraft.length > 0);
+    assert.equal(autoSlot.source, 'auto_draft', 'Auto-generated C(u) must be active immediately for Context Democracy');
+    assert.match(autoSlot.effectiveText, /Rustや型安全な技術雑談/);
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'u-auto'), true);
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').source, 'human');
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容/);
-    console.log('[PASS] 4. Optional C(u) auto-draft helper stays opt-in reference only & respects human sovereignty');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-deleted').source, 'unknown', 'Deleted citizen must stay opted-out');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-noise').source, 'unknown', 'No-opinion citizen must stay unknown');
+    // Re-running immediately with no new messages skips for $0!
+    const secondDraftCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
+    assert.equal(secondDraftCount, 0, 'Unchanged active authors must be skipped without redundant regeneration');
+    // Verify Web UI pre-fills active auto-generated slot and clearly labels it for 1-click edit/delete
+    const { renderContextView } = await import('../worker/src/polity/views/context.ts');
+    const autoViewHtml = renderContextView({
+      guildId: GUILD_ID,
+      session: { uid: 'u-auto', name: 'AutoUser', avatar: null },
+      row: { human_text: '', auto_draft: autoSlot.autoDraft, max_chars: 2000, updated_at_ms: now },
+      myEvals: [],
+      saved: false,
+      returnTo: `/${GUILD_ID}/context`,
+    });
+    assert.match(autoViewHtml, /公開発言から自動生成（稼働中）/);
+    assert.match(autoViewHtml, /Rustや型安全な技術雑談を好む傾向。/);
+    assert.match(autoViewHtml, /この内容で本人確定する/);
+    // Citizen can freely edit or delete their auto-generated slot at any time
+    contextApi.setHumanContext(GUILD_ID, 'u-auto', '自分で書き直した方針：RustもGoも歓迎。');
+    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-auto').source, 'human');
+    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-auto').effectiveText, /自分で書き直した方針/);
+    console.log('[PASS] 4. Auto-generated active C(u) works end-to-end with noise guard, Web prefill & anytime human override/opt-out');
 
     // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
     const policeApi = runtime.getService('police');
@@ -614,6 +651,192 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(vetoRes.reverted, true);
     assert.equal(govApi.listCycleRuns(GUILD_ID, 5)[0].status, 'vetoed_reverted');
     console.log('[PASS] 7. Two-World Separation: real-time $0 police (0 governance AI calls) + periodic governance batch & Observer Veto verified');
+
+    // 8. 1-Loop Holistic Blueprint + Priority Ordering + Same-Cycle Post-Slot-Switch Continuation
+    const activeHeadBefore8 = watchdog.readState().activeCommit;
+    const blueprintSeenInLegislator = [];
+    const draftedTitlesOrder = [];
+    let plannerStep8 = 0;
+
+    // Create a fresh runtime pointing at the latest activeCommit so Step 8 tests multi-package draining cleanly
+    const { runtime: runtime8 } = createHostPolityStack({
+      repoDir,
+      storage,
+      signingKey: SIGNING_KEY,
+      discord: null,
+      cloudflare: null,
+      watchdog,
+      now: () => mockNow,
+    });
+    process.env.POLITY_ACTIVE_COMMIT = activeHeadBefore8;
+    // Update activeCommit on host bridge directly for deterministic test harness
+    runtime8.host.activeCommit = activeHeadBefore8;
+    await runtime8.reconcileAll();
+
+    setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'periodic_governance_planner') {
+        plannerStep8 += 1;
+        if (plannerStep8 === 1) {
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [{ id: 'h-1', type: 'function', function: { name: 'inspect_state', arguments: '{}' } }],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+          };
+        }
+        if (plannerStep8 === 2) {
+          // Verify enriched inspect_state includes citizenContextStats & historicalEpochs
+          const toolReply = req.messages.filter((m) => m.role === 'tool').map((m) => String(m.content ?? '')).join('\n');
+          assert.match(toolReply, /citizenContextStats/);
+          assert.match(toolReply, /historicalEpochs/);
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              {
+                id: 'h-2a',
+                type: 'function',
+                function: {
+                  name: 'queue_amendment',
+                  arguments: JSON.stringify({
+                    kind: 'coordinate',
+                    title: 'Second Priority Package',
+                    problemStatement: 'Add secondary helper file',
+                    evidenceSummary: 'holistic blueprint part 2',
+                    targetPaths: ['laws/society/feature/helper.mjs'],
+                    priority: 20,
+                  }),
+                },
+              },
+              {
+                id: 'h-2b',
+                type: 'function',
+                function: {
+                  name: 'queue_amendment',
+                  arguments: JSON.stringify({
+                    kind: 'build',
+                    title: 'First Priority Package',
+                    problemStatement: 'Add primary notes file',
+                    evidenceSummary: 'holistic blueprint part 1',
+                    targetPaths: ['laws/society/feature/notes.mjs'],
+                    priority: 10,
+                  }),
+                },
+              },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 120, completionTokens: 80, cachedTokens: 0, estimatedUsd: 0.0002 },
+          };
+        }
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: '',
+          toolCalls: [
+            {
+              id: 'h-3',
+              type: 'function',
+              function: {
+                name: 'finish_cycle',
+                arguments: JSON.stringify({
+                  summary: '全俯瞰1ループ法整備を実行しました。',
+                  blueprint: 'HOLISTIC-BLUEPRINT-ALPHA: First Priority と Second Priority を一貫した構成で導入する。',
+                }),
+              },
+            },
+          ],
+          finishReason: 'tool_calls',
+          usage: { promptTokens: 100, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'draft_code_patch') {
+        const userText = req.messages.map((m) => String(m.content ?? '')).join('\n');
+        if (userText.includes('HOLISTIC-BLUEPRINT-ALPHA')) blueprintSeenInLegislator.push(true);
+        const isFirst = userText.includes('First Priority Package');
+        const targetFile = isFirst ? 'laws/society/feature/notes.mjs' : 'laws/society/feature/helper.mjs';
+        const title = isFirst ? 'First Priority Package' : 'Second Priority Package';
+        const hasToolResult = req.messages.some((m) => m.role === 'tool');
+        if (!hasToolResult) {
+          draftedTitlesOrder.push(title);
+          return {
+            provider: 'openai',
+            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+            text: '',
+            toolCalls: [
+              { id: 'd-1', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: targetFile, content: `export const label = ${JSON.stringify(title)};\n` }) } },
+              { id: 'd-2', type: 'function', function: { name: 'run_verify', arguments: '{}' } },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 120, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0002 },
+          };
+        }
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: '',
+          toolCalls: [
+            { id: 'd-3', type: 'function', function: { name: 'submit_proposal', arguments: JSON.stringify({ title, summary: `${title} implemented cleanly` }) } },
+          ],
+          finishReason: 'tool_calls',
+          usage: { promptTokens: 120, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0002 },
+        };
+      }
+      if (req.role === 'constitutional_patch_review') {
+        return {
+          provider: 'openai',
+          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+          text: JSON.stringify({ approved: true, notes: 'holistic ok' }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      return {
+        provider: 'openai',
+        model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+        text: JSON.stringify({
+          scores: contextApi.listActiveContexts(GUILD_ID).map((c) => ({ userId: c.userId, score: 2, reason: '賛成' })),
+        }),
+        toolCalls: [],
+        finishReason: 'stop',
+        usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
+      };
+    });
+
+    const govApi8 = runtime8.getService('governance');
+    const holisticRun = await govApi8.runGovernanceCycle(GUILD_ID, {
+      reason: '1ループ全俯瞰法整備テスト',
+      skipAutoDraft: true,
+      skipChronicle: true,
+      verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
+    });
+    assert.equal(holisticRun.status, 'completed');
+    assert.equal(holisticRun.initiatedProposalIds.length, 1, 'First Tier 1 package enacts immediately and pauses cleanly for Watchdog slot reload');
+    assert.equal(draftedTitlesOrder[0], 'First Priority Package', 'Plans must execute in ascending priority order');
+    const queuedAfterSlot1 = govApi8.listPendingAmendments(GUILD_ID);
+    assert.equal(queuedAfterSlot1.length, 1, 'Remaining package stays persisted for seamless Slot B continuation');
+    assert.equal(queuedAfterSlot1[0].cycleRunId, holisticRun.runId);
+    assert.match(queuedAfterSlot1[0].blueprintSummary ?? '', /HOLISTIC-BLUEPRINT-ALPHA/);
+
+    // Simulate Watchdog reloading Slot B onto the newly enacted commit and immediately resuming the SAME loop!
+    const commitAfterSlot1 = watchdog.readState().activeCommit;
+    assert.notEqual(commitAfterSlot1, activeHeadBefore8);
+    runtime8.host.activeCommit = commitAfterSlot1;
+    const resumed = await govApi8.drainPendingAmendments(GUILD_ID, {
+      verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
+    });
+    assert.equal(resumed.proposals.length, 1);
+    assert.equal(draftedTitlesOrder[1], 'Second Priority Package');
+    assert.equal(govApi8.listPendingAmendments(GUILD_ID).length, 0);
+    assert.ok(blueprintSeenInLegislator.length >= 2, 'Shared Blueprint must be injected into EVERY Legislator session in the loop');
+    const finalCycleRow = govApi8.listCycleRuns(GUILD_ID, 5).find((r) => r.runId === holisticRun.runId);
+    assert.ok(finalCycleRow);
+    assert.equal(finalCycleRow.initiatedProposalIds.length, 2, 'Resumed Slot B proposal must attach to the EXACT SAME cycle record');
+    await runtime8.shutdown();
+    console.log('[PASS] 8. 1-Loop Holistic Blueprint + priority ordering + same-cycle Slot B continuation verified');
 
     setPhysicsAiRequesterForTests(null);
     await runtime.shutdown();
