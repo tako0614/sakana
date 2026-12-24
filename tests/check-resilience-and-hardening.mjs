@@ -38,6 +38,7 @@ import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook 
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
 import { postGovernanceChannelNotice } from '../laws/governance/brake.ts';
 import { bindDeliberationThreadToProposal, buildProposalVoteComponents, syncProposalPublicChannels } from '../laws/governance/channels.ts';
+import { handleCourtButtonInteraction, handleCourtModalInteraction, handleDirectCourtForumPost, listCitizenCourtPetitions, syncCourtIntakeThread } from '../laws/governance/court-intake.ts';
 import { findCourtThreadCase, syncPoliceCaseCourtThread } from '../laws/police/court-channel.ts';
 import { buildRuleGuidePayload, syncRulesChannelGuide } from '../laws/governance/rule-guide.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
@@ -3109,7 +3110,7 @@ async function main() {
 
         const chRegistry = new Map([
           ['ch-parl-22', makeForum('ch-parl-22', ['議題', '議論中', '投票中', '成立', '不成立'])],
-          ['ch-court-22', makeForum('ch-court-22', ['処分中', '処分確定', '責任なし', '合憲', '違憲'])],
+          ['ch-court-22', makeForum('ch-court-22', ['処分中', '処分確定', '責任なし', '合憲', '違憲', '判断中', '棄却', '判断不能'])],
           ['ch-vote-22', makeTextCh('ch-vote-22')],
           ['ch-rec-22', makeTextCh('ch-rec-22')],
         ]);
@@ -3125,7 +3126,11 @@ async function main() {
             discord: {
               client: {
                 isReady: () => true,
-                channels: { fetch: async (id) => chRegistry.get(id) ?? threadMap.get(id) ?? null },
+                user: { id: 'bot-22' },
+                channels: {
+                  cache: { get: (id) => chRegistry.get(id) ?? threadMap.get(id) ?? null },
+                  fetch: async (id) => chRegistry.get(id) ?? threadMap.get(id) ?? null,
+                },
               },
             },
             cloudflare: null,
@@ -3150,13 +3155,11 @@ async function main() {
           window_ends_at_ms: 1_760_086_400_000,
         };
 
-        // First sync: creates #議会 thread (投票中), #裁判所 thread (合憲), and #投票 card (with interactive buttons & live tally=1!)
+        // First sync of fast-track proposal (NO prior deliberation): skips #議会 thread, creates #裁判所 thread (合憲) & #投票 card (with interactive buttons & live tally=1!)
         const res22 = await syncProposalPublicChannels(pubChCtx, storage, row22);
-        assert.ok(res22.parliamentThreadUrl?.includes('ch-parl-22-th-1'));
-        assert.ok(res22.courtThreadUrl?.includes('ch-court-22-th-2'));
-        const parlTh = createdThreads.find((t) => t.forumId === 'ch-parl-22');
+        assert.equal(res22.parliamentThreadUrl, null, 'Fast-track proposal without deliberation must NOT create an unnecessary #議会 thread');
+        assert.ok(res22.courtThreadUrl?.includes('ch-court-22-th-1'));
         const courtTh = createdThreads.find((t) => t.forumId === 'ch-court-22');
-        assert.deepEqual(parlTh.thread.appliedTags, ['ch-parl-22-tag-2'], '#議会 thread must auto-apply 投票中 tag');
         assert.deepEqual(courtTh.thread.appliedTags, ['ch-court-22-tag-3'], '#裁判所 thread must auto-apply 合憲 tag');
         const voteCards = sentByCh.get('ch-vote-22') ?? [];
         assert.equal(voteCards.length, 1, '#投票 must receive exactly 1 interactive voting card');
@@ -3165,11 +3168,10 @@ async function main() {
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:reject:p-22-vote'), true, 'Vote card must include interactive reject button');
         assert.equal((sentByCh.get('ch-rec-22') ?? []).length, 0, '#記録 must not log before enactment/finalization');
 
-        // Transition to finalized: updates #議会 tag -> 成立, edits in place without duplicate thread/card, removes voting buttons, and logs once to #記録!
+        // Transition to finalized: edits #投票 card in place (no duplicate), removes voting buttons, and logs once to #記録!
         await syncProposalPublicChannels(pubChCtx, storage, { ...row22, status: 'finalized' }, { eventNote: '24時間事前拒否権期間満了により成立。', emitRecordLog: true });
-        assert.equal(createdThreads.length, 2, 'Status update must NOT create duplicate #議会 or #裁判所 threads');
+        assert.equal(createdThreads.length, 1, 'Status update must NOT create duplicate #裁判所 threads');
         assert.equal((sentByCh.get('ch-vote-22') ?? []).length, 1, 'Status update must edit #投票 card in place (no duplicate)');
-        assert.deepEqual(parlTh.thread.appliedTags, ['ch-parl-22-tag-3'], 'Finalized #議会 thread must switch tag to 成立');
         assert.equal((sentByCh.get('ch-rec-22') ?? []).length, 1, 'Finalized bill must log once to #記録');
         const closedBtnJson = buildProposalVoteComponents({ proposalId: 'p-22-vote', status: 'finalized', tally: { approve: 1, reject: 0 }, webUrl: 'https://sakana.takos.jp' })[0].toJSON().components;
         assert.equal(closedBtnJson.some((b) => Boolean(b.custom_id)), false, 'Closed proposal must remove interactive vote buttons');
@@ -3263,6 +3265,108 @@ async function main() {
         });
         assert.equal(createdThreads.length, threadsBeforeSync + 1, 'Must reuse existing #議会 deliberation thread (creating only the #裁判所 thread)');
         assert.deepEqual(delibTh.appliedTags, ['ch-parl-22-tag-2'], 'Reused #議会 deliberation thread must transition from 議論中 -> 投票中!');
+
+        // 22e. `#裁判所` 申立て intake thread, interactive buttons/modals (違憲審査 + 異議申し立て + 自分の事件) & direct citizen `#裁判所` Forum post!
+        const intake1 = await syncCourtIntakeThread(pubChCtx, storage, GUILD_ID);
+        assert.equal(intake1.status, 'created');
+        const intake2 = await syncCourtIntakeThread(pubChCtx, storage, GUILD_ID);
+        assert.equal(intake2.status, 'unchanged', 'Second intake sync must not duplicate 申立て thread');
+
+        // Clicking `違憲審査を申し立てる` opens modal
+        let shownModal = null;
+        const reviewBtnHandled = await handleCourtButtonInteraction(pubChCtx, storage, {
+          customId: `polity:court:review:${GUILD_ID}`,
+          guildId: GUILD_ID,
+          user: { id: 'u-pet-22' },
+          isButton: () => true,
+          showModal: async (m) => {
+            shownModal = m;
+          },
+          reply: async () => {},
+        });
+        assert.equal(reviewBtnHandled, true);
+        assert.ok(shownModal, 'Clicking 違憲審査を申し立てる must show petition modal');
+
+        // Submitting `違憲審査` modal creates public #裁判所 thread, tags 違憲, persists remediation for Parliament!
+        const courtAiCtx = {
+          ...pubChCtx,
+          host: {
+            ...pubChCtx.host,
+            canonicalAi: async () => ({
+              provider: 'openai',
+              model: 'gpt-6-luna',
+              text: JSON.stringify({
+                verdict: 'unconstitutional',
+                summary: '憲法第3条に照らし是正が必要',
+                notes: '公開手続の均衡を欠くため国会での是正を命じます。',
+                recommendedRemediationPaths: ['laws/police/rules.ts'],
+              }),
+              toolCalls: [],
+              finishReason: 'stop',
+              usage: { promptTokens: 100, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.001 },
+            }),
+          },
+        };
+        let modalEditText = '';
+        const modalHandled = await handleCourtModalInteraction(courtAiCtx, storage, {
+          customId: `polity:court:modal:review:${GUILD_ID}`,
+          guildId: GUILD_ID,
+          user: { id: 'u-pet-22' },
+          isModalSubmit: () => true,
+          fields: {
+            getTextInputValue: (k) => (k === 'petition_subject' ? '連投ルールの過剰規制' : '通常の雑談まで誤検知されており憲法第3条の最小制約に反する'),
+          },
+          deferReply: async () => {},
+          editReply: async (p) => {
+            modalEditText = String(p.content ?? '');
+          },
+          reply: async () => {},
+        });
+        assert.equal(modalHandled, true);
+        assert.match(modalEditText, /違憲/);
+        const petList = listCitizenCourtPetitions(storage, GUILD_ID);
+        assert.equal(petList.length, 1);
+        assert.equal(petList[0].verdict, 'unconstitutional');
+        assert.equal(petList[0].remediationPending, true);
+        const petTh = threadMap.get(petList[0].threadId);
+        assert.deepEqual(petTh.appliedTags, ['ch-court-22-tag-4'], 'Unconstitutional citizen petition thread must be tagged 違憲');
+
+        // Planner inspect_state surfaces the unconstitutional Court ruling for remediation!
+        const stateAfterPet = JSON.parse((await delibPlanner('inspect_state', {})).match(/\{[\s\S]*\}/)[0]);
+        assert.equal(stateAfterPet.courtRulingsRequiringRemediation.length, 1);
+        assert.equal(stateAfterPet.courtRulingsRequiringRemediation[0].subject, '連投ルールの過剰規制');
+
+        // Direct new citizen post in #裁判所 Forum ALSO auto-adjudicates!
+        const directThId = 'ch-court-22-direct-1';
+        const directTh = {
+          id: directThId,
+          parentId: 'ch-court-22',
+          name: '直接投稿による違憲申立て',
+          ownerId: 'u-direct-pet-22',
+          appliedTags: [],
+          isThread: () => true,
+          setAppliedTags: async (t) => {
+            directTh.appliedTags = t;
+          },
+          send: async (p) => {
+            const arr = sentByCh.get(directThId) ?? [];
+            arr.push(p);
+            sentByCh.set(directThId, arr);
+            return { id: 'd-reply-1' };
+          },
+        };
+        threadMap.set(directThId, directTh);
+        const directHandled = await handleDirectCourtForumPost(courtAiCtx, storage, {
+          guildId: GUILD_ID,
+          channelId: directThId,
+          authorId: 'u-direct-pet-22',
+          authorIsBot: false,
+          content: 'このルールは憲法第2条に反しているのではないでしょうか',
+          isThreadStarter: true,
+        });
+        assert.equal(directHandled, true, 'Direct citizen post in #裁判所 Forum must auto-adjudicate');
+        assert.deepEqual(directTh.appliedTags, ['ch-court-22-tag-4']);
+        assert.equal((sentByCh.get(directThId) ?? []).length, 1);
       } finally {
         if (prevEnv22.parl === undefined) delete process.env.POLITY_PARLIAMENT_CHANNEL_ID; else process.env.POLITY_PARLIAMENT_CHANNEL_ID = prevEnv22.parl;
         if (prevEnv22.court === undefined) delete process.env.POLITY_COURT_CHANNEL_ID; else process.env.POLITY_COURT_CHANNEL_ID = prevEnv22.court;

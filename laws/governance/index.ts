@@ -1,4 +1,14 @@
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  MessageFlags,
+  SlashCommandBuilder,
+  type ButtonInteraction,
+  type ChatInputCommandInteraction,
+  type ModalSubmitInteraction,
+} from 'discord.js';
 import { POLITY_CONFIG } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
@@ -18,6 +28,12 @@ import {
   readPendingAmendmentPlans,
   runPeriodicGovernanceCycle,
 } from './cycle.js';
+import {
+  handleCourtButtonInteraction,
+  handleCourtModalInteraction,
+  handleDirectCourtForumPost,
+  syncCourtIntakeThread,
+} from './court-intake.js';
 import { SERVER_RULE_GUIDE_ITEMS, syncRulesChannelGuide } from './rule-guide.js';
 import { recordCycleObserverVetoVote, rowToCycleRun } from './veto.js';
 
@@ -375,6 +391,15 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             .catch((err) => {
               ctx.log('warn', 'Post-boot rules channel guide sync failed', { error: String(err) });
             });
+          void syncCourtIntakeThread(ctx, getStorage(), guildId)
+            .then((res) => {
+              if (res.status === 'created' || res.status === 'edited') {
+                ctx.log('info', `Synced #裁判所 申立て intake (${res.status})`, { guildId, threadId: res.threadId });
+              }
+            })
+            .catch((err) => {
+              ctx.log('warn', 'Post-boot #裁判所 申立て sync failed', { error: String(err) });
+            });
           void api.advanceOpenProposals(guildId).catch((err) => {
             ctx.log('warn', 'Post-boot open proposal notice sync failed', { error: String(err) });
           });
@@ -391,7 +416,37 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         }
         return;
       }
-      // Handle signed Web OAuth Observer Veto actions ONLY (zero Discord chat-event governance!)
+      // Handle `#裁判所` 申立て interactive buttons & modals + direct citizen `#裁判所` forum petitions
+      if (event.type === 'interaction' && event.kind === 'button') {
+        const btn = event.raw as ButtonInteraction | undefined;
+        if (btn && typeof btn.isButton === 'function' && btn.isButton()) {
+          await handleCourtButtonInteraction(ctx, getStorage(), btn);
+        }
+        return;
+      }
+      if (event.type === 'interaction' && event.kind === 'modal') {
+        const modal = event.raw as ModalSubmitInteraction | undefined;
+        if (modal && typeof modal.isModalSubmit === 'function' && modal.isModalSubmit()) {
+          await handleCourtModalInteraction(ctx, getStorage(), modal);
+        }
+        return;
+      }
+      if (event.type === 'messageCreate') {
+        const snap = event.message as {
+          id?: string;
+          guildId?: string;
+          channelId?: string;
+          authorId?: string;
+          authorIsBot?: boolean;
+          content?: string;
+          isThreadStarter?: boolean;
+        } | undefined;
+        if (snap) {
+          await handleDirectCourtForumPost(ctx, getStorage(), snap);
+        }
+        return;
+      }
+      // Handle signed Web OAuth / Discord Watchdog Observer Veto actions ONLY (zero Discord chat-event governance!)
       if (event.type === 'webAction') {
         const action = event.action as SignedHumanAction | undefined;
         if (!action) return;

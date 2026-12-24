@@ -19,6 +19,7 @@ import {
   readPublicDeliberationMessages,
 } from './channels.js';
 import { listChronicleDocs } from './chronicle.js';
+import { listCitizenCourtPetitions } from './court-intake.js';
 
 /**
  * Governance Planner Tool Definitions & Execution Handlers (`laws/governance/planner-tools.ts`).
@@ -387,6 +388,16 @@ export function createPlannerToolExecutor(input: {
           return ref?.threadId ? { proposalId: String(p.proposal_id), title: String(p.title), status: String(p.status), threadId: ref.threadId } : null;
         })
         .filter(Boolean);
+      const courtRulingsRequiringRemediation = listCitizenCourtPetitions(storage, guildId)
+        .filter((p) => p.verdict === 'unconstitutional' && p.remediationPending)
+        .slice(-10)
+        .map((p) => ({
+          petitionId: p.petitionId,
+          subject: p.subject,
+          rulingSummary: p.rulingSummary,
+          recommendedRemediationPaths: p.recommendedRemediationPaths,
+          threadId: p.threadId,
+        }));
       return wrapUntrustedData(
         'GUILD_GOVERNANCE_STATE',
         JSON.stringify({
@@ -403,6 +414,7 @@ export function createPlannerToolExecutor(input: {
           },
           openDeliberations,
           openProposalThreads,
+          courtRulingsRequiringRemediation,
           willTreeOverview: willRoot
             ? {
                 children: willRoot.children.map((c) => ({
