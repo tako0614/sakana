@@ -78,6 +78,10 @@ export function setHumanContext(
 ): CitizenContextSlot {
   const { cleaned } = stripInvisibleAndBidi(text);
   const bounded = cleaned.trim().slice(0, INITIAL_CONSTITUTION.maxCitizenContextChars);
+  // Empty or invisible/bidi-only edits cleanly delete instead of resurrecting an older auto_draft.
+  if (bounded.length === 0) {
+    return deleteHumanContext(ctx, storage, guildId, userId);
+  }
   const now = ctx?.now() ?? Date.now();
   storage.polityDb
     .prepare(
@@ -314,26 +318,29 @@ export async function enableAutoContextAndRefresh(
   userId: string,
 ): Promise<CitizenContextSlot> {
   const now = ctx?.now() ?? Date.now();
-  // Clear manual text & opt-out flag so auto-update takes priority again.
+  // Clear manual text, stale auto_draft & opt-out flag so failed refreshes never resurrect old text.
   storage.polityDb
     .prepare(
-      `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, deleted_at_ms)
-       VALUES (?, ?, '', '', ?, NULL)
+      `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms)
+       VALUES (?, ?, '', '', ?, ?, NULL)
        ON CONFLICT(guild_id, user_id) DO UPDATE SET
          human_text = '',
+         auto_draft = '',
          deleted_at_ms = NULL,
-         human_updated_at_ms = excluded.human_updated_at_ms`,
+         human_updated_at_ms = excluded.human_updated_at_ms,
+         auto_updated_at_ms = excluded.auto_updated_at_ms`,
     )
-    .run(guildId, userId, now);
+    .run(guildId, userId, now, now);
 
   if (ctx?.host.canonicalAi) {
     const archive = ctx.services.get<ArchiveLawApi>('society/archive');
     if (archive) {
+      const sinceMs = Math.max(0, now - INITIAL_CONSTITUTION.activeCitizenWindowMs);
       const msgs =
         typeof archive.getAuthorPublicMessages === 'function'
-          ? archive.getAuthorPublicMessages(guildId, userId, 24)
+          ? archive.getAuthorPublicMessages(guildId, userId, 24, sinceMs)
           : archive
-              .getRecentPublicMessages(guildId, { limit: 500, excludeBots: true })
+              .getRecentPublicMessages(guildId, { sinceMs, limit: 500, excludeBots: true })
               .filter((m) => m.authorId === userId)
               .slice(-24);
       const snippets = msgs.map((m) => m.content.trim().slice(0, 200)).filter(Boolean);
@@ -412,11 +419,14 @@ export async function runOptionalAutoDraftBatch(
       auto_updated_at_ms?: number | null;
     }>;
 
+  const refreshIntervalMs = INITIAL_CONSTITUTION.autoContextRefreshIntervalMs;
   const existingByUser = new Map<string, (typeof existingRows)[number]>();
   const skipAuthorIds: string[] = [];
   for (const r of existingRows) {
     existingByUser.set(r.user_id, r);
-    if ((r.human_text && r.human_text.trim().length > 0) || r.deleted_at_ms != null) {
+    const lastAutoMs = Number(r.auto_updated_at_ms ?? 0);
+    const isFreshAuto = lastAutoMs > 0 && now - lastAutoMs < refreshIntervalMs;
+    if ((r.human_text && r.human_text.trim().length > 0) || r.deleted_at_ms != null || isFreshAuto) {
       skipAuthorIds.push(r.user_id);
     }
   }
@@ -432,7 +442,6 @@ export async function runOptionalAutoDraftBatch(
   const candidates: CandidateAuthor[] = [];
   const sinceMs = Math.max(0, now - INITIAL_CONSTITUTION.activeCitizenWindowMs);
   const minMsgs = INITIAL_CONSTITUTION.activeCitizenMinMessages;
-  const refreshIntervalMs = INITIAL_CONSTITUTION.autoContextRefreshIntervalMs;
   const refreshMinNewMsgs = INITIAL_CONSTITUTION.autoContextRefreshMinNewMessages;
 
   const shouldRefreshExisting = (userId: string, latestAtMs: number, lastAutoMs: number, fallbackNewCount?: number): boolean => {

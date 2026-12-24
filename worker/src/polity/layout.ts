@@ -51,7 +51,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     const avatarEl = avatarUrl
       ? `<img class="user-avatar" src="${esc(avatarUrl)}" alt="" width="22" height="22">`
       : `<span class="user-initial" aria-hidden="true">${esc(initial)}</span>`;
-    authHtml = `<a class="user-chip" href="${base}/context" title="Discord ID: ${esc(opts.session.uid)}">${avatarEl}<span>${esc(opts.session.name)}</span></a><a class="nav-ext" href="${base}/logout">ログアウト</a>`;
+    authHtml = `<a class="user-chip" href="${base}/context" title="Discord ID: ${esc(opts.session.uid)}">${avatarEl}<span>${esc(opts.session.name)}</span></a><form method="POST" action="${base}/logout" class="logout-form"><button type="submit" class="nav-ext nav-logout">ログアウト</button></form>`;
   }
 
   const commitShort = opts.kernel.activeCommit ? opts.kernel.activeCommit.slice(0, 7) : 'genesis';
@@ -74,7 +74,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/assets/polity.css?v=8">
+  <link rel="stylesheet" href="/assets/polity.css?v=9">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
@@ -105,7 +105,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     </div>
   </footer>
 
-  <script src="/assets/polity.js?v=8" defer></script>
+  <script src="/assets/polity.js?v=9" defer></script>
 </body>
 </html>`;
 }

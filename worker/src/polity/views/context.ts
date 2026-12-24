@@ -14,6 +14,7 @@ export function renderContextView(input: {
   readonly charterMaxChars?: number;
   readonly myEvals: readonly CitizenEvalRow[];
   readonly saved: boolean;
+  readonly deleted?: boolean;
   readonly autoTriggered?: boolean;
   readonly returnTo: string;
 }): string {
@@ -53,7 +54,9 @@ export function renderContextView(input: {
     ? '<span class="pill pill-ok ml-xs">本人編集済み（自動更新なし）</span>'
     : isAutoActive
       ? '<span class="pill pill-accent ml-xs">公開発言から自動生成（稼働中）</span>'
-      : '<span class="pill ml-xs">未登録・棄権</span>';
+      : input.autoTriggered
+        ? '<span class="pill pill-accent ml-xs">自動更新を待機中</span>'
+        : '<span class="pill ml-xs">未登録・棄権</span>';
 
   const evalsHtml =
     input.myEvals.length > 0
@@ -81,6 +84,7 @@ export function renderContextView(input: {
 
       ${input.autoTriggered ? '<div class="notice ok">自動更新を優先に設定し、公開発言からの最新化をリクエストしました。まもなく反映されます。</div>' : ''}
       ${input.saved ? '<div class="notice ok">手動保存しました。必要になったらいつでも「自動で更新する」で自動更新優先に戻せます。</div>' : ''}
+      ${input.deleted ? '<div class="notice ok">枠を空にして自動更新を停止（棄権）しました。いつでも「自動で更新する」または「手動で保存する」で再開できます。</div>' : ''}
       ${
         isAutoActive
           ? '<div class="notice">現在は<strong>自動更新モード（優先）</strong>で稼働中です。公開発言に合わせて自動更新されます。今すぐ最新化したいときは「自動で更新する」、自分で書き換えたいときは内容を変えて「手動で保存する」を押してください。</div>'

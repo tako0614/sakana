@@ -64,7 +64,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       summary: '決定論的コード条件（連投・禁止ワード・大量メンション）によるリアルタイム保護と、非公開DM通知・弁明・最小制裁の執行を担う。',
       capabilities: ['discord.read', 'discord.send', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'ai.canonical', 'audit.append'],
       schedules: [{ id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 }],
-      eventTimeoutMs: 10_000,
+      eventTimeoutMs: 45_000,
     },
     api,
     onReconcile(ctx) {
@@ -81,10 +81,11 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         if (!userId || !content) return;
         const storage = getStorage();
         const explicitMatch = content.match(/\b(case-\d+-[a-z0-9]+)\b/i);
-        const targetRow = explicitMatch
+        const normalizedExplicitCaseId = explicitMatch ? explicitMatch[1]!.toLowerCase() : null;
+        const targetRow = normalizedExplicitCaseId
           ? (storage.polityDb
               .prepare(`SELECT case_id FROM law_cases WHERE case_id = ? AND target_user_id = ? AND status = 'awaiting_defense'`)
-              .get(explicitMatch[1], userId) as { case_id?: string } | undefined)
+              .get(normalizedExplicitCaseId, userId) as { case_id?: string } | undefined)
           : (storage.polityDb
               .prepare(`SELECT case_id FROM law_cases WHERE target_user_id = ? AND status = 'awaiting_defense' ORDER BY created_at_ms DESC LIMIT 1`)
               .get(userId) as { case_id?: string } | undefined);
@@ -124,78 +125,8 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         if (!snap?.guildId || !snap.channelId || !snap.authorId || snap.authorIsBot) return;
         const content = String(snap.content ?? '');
 
-        // 1. Optional citizen report (`@通報` / report role)
-        const trimmed = content.trim();
-        const reportRoleId = process.env.POLITY_REPORT_ROLE_ID?.trim();
-        const isReport =
-          trimmed.startsWith('@通報') ||
-          trimmed.startsWith('通報:') ||
-          (Boolean(reportRoleId) && trimmed.includes(`<@&${reportRoleId}>`));
-        if (isReport) {
-          const rawMsg = snap.raw as Message | undefined;
-          let targetUserId: string | null = null;
-          if (rawMsg?.reference?.messageId && 'messages' in rawMsg.channel) {
-            const ref = await rawMsg.channel.messages.fetch(rawMsg.reference.messageId).catch(() => null);
-            if (ref && !ref.author.bot && ref.author.id !== snap.authorId) {
-              targetUserId = ref.author.id;
-            }
-          }
-          if (!targetUserId) {
-            const mentionMatches = [...trimmed.matchAll(/<@!?(\d{16,21})>/g)].map((m) => m[1]!);
-            const mentioned = mentionMatches.find((id) => id !== snap.authorId);
-            if (mentioned) targetUserId = mentioned;
-          }
-          if (!targetUserId) {
-            // Never file a case against the reporter themselves when target is ambiguous.
-            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
-            return;
-          }
-
-          // Anti-spam: enforce per-reporter cooldown + duplicate open-case deduplication
-          // so malicious users cannot spam `@通報` to trigger DM harassment or defense LLM spend.
-          const nowMs = ctx.now();
-          const reporterKey = `${snap.guildId}:${snap.authorId}`;
-          const lastReportAt = lastReportByReporter.get(reporterKey) ?? 0;
-          if (nowMs - lastReportAt < REPORT_COOLDOWN_MS) {
-            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
-            return;
-          }
-          const storage = getStorage();
-          const targetMsgId = snap.referenceMessageId ?? snap.id ?? null;
-          const dupOpen = storage.polityDb
-            .prepare(
-              `SELECT case_id FROM law_cases
-               WHERE guild_id = ? AND target_user_id = ? AND status = 'awaiting_defense'
-                 AND (created_at_ms >= ? OR (message_id IS NOT NULL AND message_id = ?))
-               LIMIT 1`,
-            )
-            .get(snap.guildId, targetUserId, nowMs - REPORT_DEDUP_WINDOW_MS, targetMsgId) as { case_id?: string } | undefined;
-          if (dupOpen?.case_id) {
-            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
-            return;
-          }
-          lastReportByReporter.set(reporterKey, nowMs);
-          if (lastReportByReporter.size > MAX_REPORT_COOLDOWN_ENTRIES) {
-            for (const [k, ts] of lastReportByReporter.entries()) {
-              if (nowMs - ts >= REPORT_COOLDOWN_MS * 2) lastReportByReporter.delete(k);
-              if (lastReportByReporter.size <= MAX_REPORT_COOLDOWN_ENTRIES) break;
-            }
-          }
-
-          await api.fileCase({
-            guildId: snap.guildId,
-            ruleId: 'police/member-report',
-            targetUserId,
-            channelId: snap.channelId,
-            messageId: targetMsgId,
-            severity: 'medium',
-            evidenceSummary: `市民通報を受理: ${trimmed.slice(0, 300)}`,
-          });
-          if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
-          return;
-        }
-
-        // 2. Deterministic real-time police rules ($0, never invokes governance!)
+        // 1. ALWAYS run deterministic real-time police rules first ($0, never invokes governance!),
+        //    so prefixing a message with `@通報` can NEVER bypass banned words, flood, or mass-ping rules.
         const match = engine.evaluate({
           guildId: snap.guildId,
           channelId: snap.channelId,
@@ -204,43 +135,130 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           content,
           nowMs: ctx.now(),
         });
-        if (!match) return;
+        if (match) {
+          // Check whether the user already ignored a recent police DM case (repeat offender escalation)
+          const storage = getStorage();
+          const recentOpenCount = (
+            storage.polityDb
+              .prepare(
+                `SELECT COUNT(*) AS c FROM law_cases
+                 WHERE guild_id = ? AND target_user_id = ? AND status = 'awaiting_defense' AND created_at_ms >= ?`,
+              )
+              .get(snap.guildId, snap.authorId, ctx.now() - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
+          )?.c ?? 0;
 
-        // Check whether the user already ignored a recent police DM case (repeat offender escalation)
-        const storage = getStorage();
-        const recentOpenCount = (
-          storage.polityDb
-            .prepare(
-              `SELECT COUNT(*) AS c FROM law_cases
-               WHERE guild_id = ? AND target_user_id = ? AND status = 'awaiting_defense' AND created_at_ms >= ?`,
-            )
-            .get(snap.guildId, snap.authorId, ctx.now() - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
-        )?.c ?? 0;
-
-        const filed = await api.fileCase({
-          guildId: snap.guildId,
-          ruleId: match.ruleId,
-          targetUserId: snap.authorId,
-          channelId: snap.channelId,
-          messageId: String(snap.id ?? ''),
-          severity: match.severity,
-          evidenceSummary: match.evidenceSummary,
-        });
-
-        // Apply a brief provisional timeout ONLY for high severity, explicit banned-word, or repeat spam while ignoring DM.
-        // Acquittal via private DM defense immediately revokes this sanction.
-        const needsProvisionalCooldown =
-          match.severity === 'high' || match.ruleId === 'police/banned-word' || recentOpenCount > 0;
-        if (needsProvisionalCooldown) {
-          await api.applySanction({
+          const filed = await api.fileCase({
             guildId: snap.guildId,
-            caseId: filed.caseId,
+            ruleId: match.ruleId,
             targetUserId: snap.authorId,
-            kind: 'timeout',
-            durationMs: POLICE_THRESHOLDS.provisionalTimeoutMs,
-            reason: `暫定クールダウン（${match.ruleId}・DM弁明で無罪なら即時解除）`,
+            channelId: snap.channelId,
+            messageId: String(snap.id ?? ''),
+            severity: match.severity,
+            evidenceSummary: match.evidenceSummary,
           });
+
+          // Apply a brief provisional timeout ONLY for high severity, explicit banned-word, or repeat spam while ignoring DM.
+          // Acquittal via private DM defense immediately revokes this sanction (and `applyPoliceSanction` guards against acquitted cases).
+          const needsProvisionalCooldown =
+            match.severity === 'high' || match.ruleId === 'police/banned-word' || recentOpenCount > 0;
+          if (needsProvisionalCooldown) {
+            await api.applySanction({
+              guildId: snap.guildId,
+              caseId: filed.caseId,
+              targetUserId: snap.authorId,
+              kind: 'timeout',
+              durationMs: POLICE_THRESHOLDS.provisionalTimeoutMs,
+              reason: `暫定クールダウン（${match.ruleId}・DM弁明で無罪なら即時解除）`,
+            });
+          }
+          return;
         }
+
+        // 2. Optional citizen report (`@通報` / report role)
+        const trimmed = content.trim();
+        const reportRoleId = process.env.POLITY_REPORT_ROLE_ID?.trim();
+        const isReport =
+          trimmed.startsWith('@通報') ||
+          trimmed.startsWith('通報:') ||
+          (Boolean(reportRoleId) && trimmed.includes(`<@&${reportRoleId}>`));
+        if (!isReport) return;
+
+        const rawMsg = snap.raw as Message | undefined;
+        let targetUserId: string | null = null;
+        if (rawMsg?.reference?.messageId && 'messages' in rawMsg.channel) {
+          const ref = await rawMsg.channel.messages.fetch(rawMsg.reference.messageId).catch(() => null);
+          if (ref && !ref.author.bot && ref.author.id !== snap.authorId) {
+            targetUserId = ref.author.id;
+          }
+        }
+        if (!targetUserId) {
+          const mentionMatches = [...trimmed.matchAll(/<@!?(\d{16,21})>/g)].map((m) => m[1]!);
+          for (const mentioned of mentionMatches) {
+            if (mentioned === snap.authorId) continue;
+            if (rawMsg?.guild) {
+              const member = await rawMsg.guild.members.fetch(mentioned).catch(() => null);
+              if (!member || member.user.bot) continue;
+            }
+            targetUserId = mentioned;
+            break;
+          }
+        }
+        if (!targetUserId) {
+          // Never file a case against the reporter themselves when target is ambiguous.
+          if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
+          return;
+        }
+
+        // Anti-spam: enforce per-reporter cooldown + message-level deduplication (across ALL statuses)
+        // + open-case deduplication so malicious users cannot repeatedly harass citizens or burn LLM budget.
+        const nowMs = ctx.now();
+        const reporterKey = `${snap.guildId}:${snap.authorId}`;
+        const lastReportAt = lastReportByReporter.get(reporterKey) ?? 0;
+        if (nowMs - lastReportAt < REPORT_COOLDOWN_MS) {
+          if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+          return;
+        }
+        const storage = getStorage();
+        const targetMsgId = snap.referenceMessageId ?? snap.id ?? null;
+        const dupMsg = targetMsgId
+          ? (storage.polityDb
+              .prepare(
+                `SELECT case_id FROM law_cases
+                 WHERE guild_id = ? AND rule_id = 'police/member-report' AND message_id = ?
+                 LIMIT 1`,
+              )
+              .get(snap.guildId, targetMsgId) as { case_id?: string } | undefined)
+          : undefined;
+        const dupOpen = storage.polityDb
+          .prepare(
+            `SELECT case_id FROM law_cases
+             WHERE guild_id = ? AND target_user_id = ? AND status IN ('awaiting_defense', 'adjudicating')
+               AND created_at_ms >= ?
+             LIMIT 1`,
+          )
+          .get(snap.guildId, targetUserId, nowMs - REPORT_DEDUP_WINDOW_MS) as { case_id?: string } | undefined;
+        if (dupMsg?.case_id || dupOpen?.case_id) {
+          if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+          return;
+        }
+        lastReportByReporter.set(reporterKey, nowMs);
+        if (lastReportByReporter.size > MAX_REPORT_COOLDOWN_ENTRIES) {
+          for (const [k, ts] of lastReportByReporter.entries()) {
+            if (nowMs - ts >= REPORT_COOLDOWN_MS * 2) lastReportByReporter.delete(k);
+            if (lastReportByReporter.size <= MAX_REPORT_COOLDOWN_ENTRIES) break;
+          }
+        }
+
+        await api.fileCase({
+          guildId: snap.guildId,
+          ruleId: 'police/member-report',
+          targetUserId,
+          channelId: snap.channelId,
+          messageId: targetMsgId,
+          severity: 'medium',
+          evidenceSummary: `市民通報を受理: ${trimmed.slice(0, 300)}`,
+        });
+        if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
       }
     },
     async onSchedule(scheduleId, ctx) {

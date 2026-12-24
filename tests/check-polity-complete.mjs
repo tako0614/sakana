@@ -524,10 +524,17 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
     assert.equal(sancRow.status, 'revoked');
 
-    // Expiry check
+    // Expiry check (use a fresh open case; already-acquitted cases must refuse new sanctions)
+    const kaseExp = await policeApi.fileCase({
+      guildId: GUILD_ID,
+      ruleId: 'police/channel-boundary',
+      targetUserId: 'u-exp',
+      severity: 'low',
+      evidenceSummary: '期限テスト用案件',
+    });
     const sancExp = await policeApi.applySanction({
       guildId: GUILD_ID,
-      caseId: kase.caseId,
+      caseId: kaseExp.caseId,
       targetUserId: 'u-exp',
       kind: 'role',
       roleId: 'role-muted',

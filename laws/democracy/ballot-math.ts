@@ -177,6 +177,7 @@ export function recalculateProposalBallotFromOverrides(
   storage: PolityStorage,
   guildId: string,
   proposalId: string,
+  currentMemberIds?: ReadonlySet<string> | null,
 ): DeterministicSocialScore | null {
   const row = storage.polityDb
     .prepare(`SELECT * FROM proposals WHERE guild_id = ? AND proposal_id = ?`)
@@ -191,10 +192,12 @@ export function recalculateProposalBallotFromOverrides(
     prev = {};
   }
 
+  const memberFilter = currentMemberIds && currentMemberIds.size > 0 ? currentMemberIds : null;
   const entryMap = new Map<string, CitizenEvaluationEntry>();
   if (Array.isArray(prev.entries)) {
     for (const e of prev.entries) {
       if (e && typeof e.userId === 'string') {
+        if (memberFilter && !memberFilter.has(e.userId)) continue;
         entryMap.set(e.userId, {
           userId: e.userId,
           score: clampContinuousScore(Number(e.score ?? 0)),
@@ -209,6 +212,7 @@ export function recalculateProposalBallotFromOverrides(
     .prepare(`SELECT user_id, score, reason FROM citizen_overrides WHERE guild_id = ? AND proposal_id = ?`)
     .all(guildId, proposalId) as Array<{ user_id: string; score: number; reason: string }>;
   for (const ovr of overrideRows) {
+    if (memberFilter && !memberFilter.has(ovr.user_id)) continue;
     entryMap.set(ovr.user_id, {
       userId: ovr.user_id,
       score: clampContinuousScore(ovr.score),

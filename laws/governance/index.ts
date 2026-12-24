@@ -9,6 +9,7 @@ import { compileGovernanceChronicle, listChronicleDocs } from './chronicle.js';
 import {
   drainPendingAmendmentPlans,
   executeAmendmentPlan,
+  isGovernanceLoopBusy,
   proposeEditsDirectly,
   readPendingAmendmentPlans,
   runPeriodicGovernanceCycle,
@@ -26,11 +27,13 @@ const governCommand = new SlashCommandBuilder()
   )
   .addSubcommand((sc) => sc.setName('status').setDescription('次回定期統治までの状態と直近の実行履歴を表示します'));
 
-function primaryGuildId(): string | null {
+function configuredPrimaryGuildId(fallbackGuildId?: string | null): string | null {
   const g =
     process.env.POLITY_PRIMARY_GUILD_ID ??
     process.env.ALLOWED_GUILD_IDS?.split(',')[0]?.trim() ??
     process.env.ALLOWED_GUILDS?.split(',')[0]?.trim() ??
+    process.env.DISCORD_GUILD_ID ??
+    fallbackGuildId ??
     '';
   return g.trim() || null;
 }
@@ -44,6 +47,8 @@ function primaryGuildId(): string | null {
  */
 export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
   let ctxRef: LawExecutionContext | null = null;
+  let readyGuildId: string | null = null;
+  const primaryGuildId = (): string | null => configuredPrimaryGuildId(readyGuildId);
 
   const getStorage = (): PolityStorage => {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
@@ -64,8 +69,18 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     async runGovernanceCycle(guildId, options = {}) {
       if (!ctxRef) throw new Error('Governance not initialized');
       const now = ctxRef.now();
-      writeLastCycleMs(guildId, now);
-      return await runPeriodicGovernanceCycle(ctxRef, getStorage(), guildId, options);
+      const wasBusy = isGovernanceLoopBusy();
+      const rec = await runPeriodicGovernanceCycle(ctxRef, getStorage(), guildId, options);
+      if (!wasBusy) {
+        if (rec.status === 'failed') {
+          // Retry failed cycles after 15 minutes instead of burning the full 6-hour interval!
+          const retryBackdate = now - Math.max(0, INITIAL_CONSTITUTION.governanceCycleIntervalMs - 15 * 60_000);
+          writeLastCycleMs(guildId, retryBackdate);
+        } else {
+          writeLastCycleMs(guildId, now);
+        }
+      }
+      return rec;
     },
 
     async proposePatchFromEdits(input) {
@@ -145,7 +160,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         { id: 'proposal-windows', intervalMs: 60_000, timeoutMs: 60_000 },
         { id: 'periodic-cycle', intervalMs: 60_000, timeoutMs: 900_000 },
       ],
-      eventTimeoutMs: 15_000,
+      eventTimeoutMs: 90_000,
     },
     api,
     commands: [
@@ -220,12 +235,16 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       // immediately resume draining any remaining persisted amendment packages from the same loop
       // (instead of waiting 60s for the next periodic-cycle tick).
       if (event.type === 'ready') {
+        const readyIds = Array.isArray(event.guildIds) ? event.guildIds.map(String).filter(Boolean) : [];
+        if (readyIds[0]) readyGuildId = readyIds[0];
         const guildId = primaryGuildId();
-        if (guildId && api.listPendingAmendments(guildId).length > 0) {
+        if (guildId && api.listPendingAmendments(guildId).length > 0 && !isGovernanceLoopBusy()) {
           const t = setTimeout(() => {
-            void api.drainPendingAmendments(guildId).catch((err) => {
-              ctx.log('warn', 'Post-boot pending amendment drain failed', { error: String(err) });
-            });
+            if (!isGovernanceLoopBusy()) {
+              void api.drainPendingAmendments(guildId).catch((err) => {
+                ctx.log('warn', 'Post-boot pending amendment drain failed', { error: String(err) });
+              });
+            }
           }, 2_000);
           t.unref?.();
         }
@@ -257,7 +276,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       const guildId = primaryGuildId();
       if (!guildId) return;
 
-      if (scheduleId === 'proposal-windows' || scheduleId === 'governance-housekeeping') {
+      if (scheduleId === 'proposal-windows') {
         // Fast $0 housekeeping only: check due proposal pre/post-veto windows (60s timeout).
         await api.advanceOpenProposals(guildId);
         return;

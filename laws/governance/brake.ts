@@ -127,11 +127,13 @@ function buildGateEvidence(
         opposeCount: Number(parsed.opposeCount ?? 0),
         neutralCount: Number(parsed.neutralCount ?? 0),
         earlyStopped: Boolean(parsed.earlyStopped),
+        ...(typeof parsed.consistencyChecksPassed === 'boolean' ? { consistencyChecksPassed: parsed.consistencyChecksPassed } : {}),
       };
     }
   } catch {
     socialBallot = undefined;
   }
+  const postVetoEndsAt = Number(row.post_veto_ends_at_ms ?? 0);
   return {
     proposalId,
     guildId,
@@ -148,6 +150,7 @@ function buildGateEvidence(
     signedActions,
     mode,
     ...(row.candidate_commit ? { targetCommit: String(row.candidate_commit) } : {}),
+    ...(mode === 'post_veto_check' && postVetoEndsAt > 0 ? { postVetoDeadlineMs: postVetoEndsAt } : {}),
     ...(socialBallot ? { socialBallot } : {}),
   };
 }
@@ -242,11 +245,14 @@ async function syncProposalStatus(
   }
 }
 
+const WATCHDOG_ENACT_IPC_TIMEOUT_MS = 240_000;
+const OPEN_PROPOSAL_STATUSES = new Set(['reviewed_approved', 'voting_window', 'enacted_post_veto', 'awaiting_watchdog']);
+
 async function callWatchdogActivate(ctx: LawExecutionContext, newCommit: string, evidence: GateEvidence): Promise<SlotActivationResult | null> {
   const wd = ctx.host.watchdog as WatchdogBridgeLike | null | undefined;
   if (!wd) return null;
   if (typeof wd.activateProposal === 'function') return await (wd as PolityWatchdog).activateProposal(newCommit, evidence);
-  if (typeof wd.call === 'function') return await wd.call<SlotActivationResult>('activate_proposal', { newCommit, evidence });
+  if (typeof wd.call === 'function') return await wd.call<SlotActivationResult>('activate_proposal', { newCommit, evidence }, WATCHDOG_ENACT_IPC_TIMEOUT_MS);
   return null;
 }
 
@@ -258,7 +264,11 @@ async function callWatchdogPostVeto(
   if (!wd) return null;
   if (typeof wd.evaluatePostVetoAndMaybeRollback === 'function') return await (wd as PolityWatchdog).evaluatePostVetoAndMaybeRollback(evidence);
   if (typeof wd.call === 'function') {
-    return await wd.call<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>('evaluate_post_veto', { evidence });
+    return await wd.call<{ rolledBack: boolean; verdict: GateVerdict; state: WatchdogSlotState }>(
+      'evaluate_post_veto',
+      { evidence },
+      WATCHDOG_ENACT_IPC_TIMEOUT_MS,
+    );
   }
   return null;
 }
@@ -267,6 +277,7 @@ export async function advanceSingleProposal(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   proposalId: string,
+  options: { readonly isWindowTick?: boolean } = {},
 ): Promise<BrakeOutcome> {
   const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
   if (!row) return { proposalId, status: 'missing', enacted: false, rolledBack: false, reason: 'Proposal not found' };
@@ -275,7 +286,31 @@ export async function advanceSingleProposal(
   const status = String(row.status);
   const candidateCommit = row.candidate_commit ? String(row.candidate_commit) : null;
   const now = ctx.now();
+
+  // Strict terminal-status guard: closed/rejected/rolled_back/finalized proposals can NEVER be resurrected or corrupted!
+  if (!OPEN_PROPOSAL_STATUSES.has(status)) {
+    return {
+      proposalId,
+      status,
+      enacted: status === 'finalized',
+      rolledBack: status === 'rolled_back' || status === 'boot_rollback',
+      reason: `Proposal is already closed (${status})`,
+    };
+  }
   if (!candidateCommit) return { proposalId, status, enacted: false, rolledBack: false, reason: 'No candidate commit' };
+
+  // Recovery guard if Watchdog reloaded Slot B before Slot A committed `syncProposalStatus`:
+  if ((status === 'reviewed_approved' || status === 'voting_window') && candidateCommit === ctx.host.activeCommit) {
+    const postWindowMs = tier === 'ordinary' ? INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs : 0;
+    const recoveredStatus = postWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
+    await syncProposalStatus(ctx, storage, proposalId, {
+      status: recoveredStatus,
+      enactedAtMs: now,
+      postVetoEndsAtMs: postWindowMs > 0 ? now + postWindowMs : null,
+      resolvedAtMs: recoveredStatus === 'finalized' ? now : null,
+    });
+    return { proposalId, status: recoveredStatus, enacted: true, rolledBack: false, reason: 'Recovered already-enacted activeCommit status' };
+  }
 
   // Post-veto window check for enacted Tier 1 patches
   if (status === 'enacted_post_veto') {
@@ -295,6 +330,17 @@ export async function advanceSingleProposal(
       });
       return { proposalId, status: 'rolled_back', enacted: false, rolledBack: true, reason: rb.verdict.reason };
     }
+    if (rb.verdict.rollbackTriggered) {
+      // Automatic revert hit a Git merge conflict: NEVER silently mark an Observer-vetoed proposal `finalized`!
+      await syncProposalStatus(ctx, storage, proposalId, { status: 'rollback_conflict', resolvedAtMs: now, tally: rb.verdict.tally });
+      ctx.host.auditAppend?.({
+        eventType: 'proposal_rollback_conflict',
+        guildId: String(row.guild_id),
+        oldCommit: candidateCommit,
+        payload: { proposalId, reason: rb.verdict.reason, tally: rb.verdict.tally },
+      });
+      return { proposalId, status: 'rollback_conflict', enacted: true, rolledBack: false, reason: rb.verdict.reason };
+    }
     if (deadline > 0 && now >= deadline) {
       await syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
       return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
@@ -304,17 +350,24 @@ export async function advanceSingleProposal(
   }
 
   // Enactment evaluation via isolated H_old Constitutional Gatekeeper
-  const evidence = buildGateEvidence(ctx, storage, row, 'enact');
+  const windowEnds = Number(row.window_ends_at_ms ?? 0);
   if (status === 'reviewed_approved' && (tier === 'restricted' || tier === 'constitutional')) {
     const windowMs =
       tier === 'constitutional' ? INITIAL_CONSTITUTION.constitutionalApprovalWindowMs : INITIAL_CONSTITUTION.restrictedPreVetoWindowMs;
-    await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: Number(row.created_at_ms) + windowMs });
+    const targetEnd = Number(row.created_at_ms) + windowMs;
+    await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: targetEnd });
     await sendSimpleRuleNotice(ctx, row, 'voting', 'Observer 投票受付を開始しました。');
-    if (now < Number(row.created_at_ms) + windowMs) {
+    if (now < targetEnd) {
       return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window opened' };
     }
   }
 
+  // Avoid spawning isolated `H_old` + D1 full PUT 1,440x/day during an open voting window!
+  if (options.isWindowTick && status === 'voting_window' && windowEnds > 0 && now < windowEnds) {
+    return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window still open' };
+  }
+
+  const evidence = buildGateEvidence(ctx, storage, row, 'enact');
   const activation = await callWatchdogActivate(ctx, candidateCommit, evidence);
   if (!activation) return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
 
@@ -353,15 +406,22 @@ export async function advanceSingleProposal(
     return { proposalId, status: nextStatus, enacted: true, rolledBack: false, reason: activation.verdict.reason };
   }
 
-  const windowEnds = Number(row.window_ends_at_ms ?? 0);
+  // If `H_old` explicitly reports the Tier 2/3 window has not elapsed yet (including any T0/T1 registry skew),
+  // ALWAYS keep `status = 'voting_window'` and never prematurely fail the proposal!
+  const reasonLower = activation.verdict.reason.toLowerCase();
+  const windowStillOpenByGate =
+    reasonLower.includes('window has not elapsed') || reasonLower.includes('window still open');
   if (
     !activation.staleConflict &&
     (tier === 'restricted' || tier === 'constitutional') &&
-    windowEnds > 0 &&
-    now < windowEnds &&
-    !activation.verdict.reason.includes('vetoed')
+    (windowStillOpenByGate || (windowEnds > 0 && now < windowEnds))
   ) {
-    await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', tally: activation.verdict.tally });
+    const nextWindowEnd = windowStillOpenByGate && now >= windowEnds ? now + 60_000 : undefined;
+    await syncProposalStatus(ctx, storage, proposalId, {
+      status: 'voting_window',
+      ...(nextWindowEnd ? { windowEndsAtMs: nextWindowEnd } : {}),
+      tally: activation.verdict.tally,
+    });
     return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
   }
 
@@ -369,7 +429,7 @@ export async function advanceSingleProposal(
     ? 'boot_rollback'
     : activation.staleConflict
       ? 'stale_conflict'
-      : activation.verdict.reason.toLowerCase().includes('ballot')
+      : reasonLower.includes('ballot')
         ? 'ballot_rejected'
         : 'rejected';
   await syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
@@ -392,7 +452,7 @@ export async function advanceAllOpenProposals(
 
   const outcomes: BrakeOutcome[] = [];
   for (const r of rows) {
-    outcomes.push(await advanceSingleProposal(ctx, storage, r.proposal_id));
+    outcomes.push(await advanceSingleProposal(ctx, storage, r.proposal_id, { isWindowTick: true }));
   }
   return outcomes;
 }

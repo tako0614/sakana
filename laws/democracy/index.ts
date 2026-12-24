@@ -61,7 +61,9 @@ const contextCommandBuilder = new SlashCommandBuilder()
 export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
   let ctxRef: LawExecutionContext | null = null;
   const memberCacheByGuild = new Map<string, { readonly ids: Set<string>; readonly fetchedAtMs: number }>();
+  const lastManualAutoRefreshByUser = new Map<string, number>();
   const MEMBER_CACHE_TTL_MS = 5 * 60 * 1000;
+  const MANUAL_AUTO_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
 
   const getStorage = (): PolityStorage => {
     const s = ctxRef?.host.storage as PolityStorage | null | undefined;
@@ -87,7 +89,9 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     try {
       const guild = await client.guilds.fetch(guildId).catch(() => null);
       if (!guild) return getCachedMemberIds(guildId);
-      const members = await guild.members.fetch().catch(() => guild.members.cache);
+      // NEVER fall back to partial `guild.members.cache` on fetch failure — doing so would
+      // treat uncached active citizens as departed and disenfranchise them!
+      const members = await guild.members.fetch();
       const ids = new Set<string>();
       for (const m of members.values()) {
         if (!m.user.bot) ids.add(m.id);
@@ -97,7 +101,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         return ids;
       }
     } catch {
-      // Non-fatal; fall back to cached roster if any.
+      // Preserve last known full member roster (or null if none yet) on transient gateway errors.
     }
     return getCachedMemberIds(guildId);
   };
@@ -129,11 +133,44 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     listActiveContexts: (guildId, limit = 2000) => getActiveSlots(guildId, limit),
     setHumanProposalOverride: (guildId, proposalId, userId, score, reason = '') => {
       setHumanProposalOverride(ctxRef, getStorage(), guildId, proposalId, userId, score, reason);
-      recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId);
+      const updated = recalculateProposalBallotFromOverrides(
+        ctxRef,
+        getStorage(),
+        guildId,
+        proposalId,
+        getCachedMemberIds(guildId),
+      );
+      // If an override broke the mathematical early-stop lock on an open proposal, complete full recount asynchronously!
+      if (
+        updated &&
+        updated.earlyStopped &&
+        updated.evaluatedCitizens < updated.totalActiveCitizens &&
+        updated.netScore > 0 &&
+        !updated.recommended
+      ) {
+        const row = getStorage()
+          .polityDb.prepare(`SELECT title, summary, diff_text FROM proposals WHERE guild_id = ? AND proposal_id = ?`)
+          .get(guildId, proposalId) as { title?: string; summary?: string; diff_text?: string } | undefined;
+        if (row?.title) {
+          void api
+            .evaluateProposal(guildId, {
+              proposalId,
+              title: String(row.title),
+              summary: String(row.summary ?? ''),
+              diffText: String(row.diff_text ?? ''),
+            })
+            .then((fullScore) => {
+              getStorage()
+                .polityDb.prepare(`UPDATE proposals SET social_score_json = ? WHERE guild_id = ? AND proposal_id = ?`)
+                .run(JSON.stringify(fullScore), guildId, proposalId);
+            })
+            .catch(() => {});
+        }
+      }
     },
 
     recalculateProposalFromOverrides: (guildId, proposalId) =>
-      recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId),
+      recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId, getCachedMemberIds(guildId)),
 
     async runAutoDraftBatch(guildId, maxUsers = 120) {
       if (!ctxRef) return 0;
@@ -222,10 +259,10 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
       title: 'コンテキスト民主主義（3層民意・最終開票）',
       version: '4.0.0',
       summary: 'アクティブ市民限定の1人1枠C(u)（Layer 1）・話題インデックス（Layer 2）・最終賛否開票（Layer 3）を提供。',
-      capabilities: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync'],
+      capabilities: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
       dependsOn: ['society/archive'],
       schedules: [],
-      eventTimeoutMs: 15_000,
+      eventTimeoutMs: 60_000,
     },
     api,
     commands: [
@@ -259,6 +296,18 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           }
 
           if (sub === 'auto') {
+            const nowMs = ctx.now();
+            const cdKey = `${interaction.guildId}:${interaction.user.id}`;
+            const lastAt = lastManualAutoRefreshByUser.get(cdKey) ?? 0;
+            if (nowMs - lastAt < MANUAL_AUTO_REFRESH_COOLDOWN_MS) {
+              const remainSec = Math.ceil((MANUAL_AUTO_REFRESH_COOLDOWN_MS - (nowMs - lastAt)) / 1000);
+              await interaction.reply({
+                content: `自動更新の連続実行は 5 分間隔です（あと約 ${remainSec} 秒お待ちください）。`,
+                flags: MessageFlags.Ephemeral,
+              });
+              return;
+            }
+            lastManualAutoRefreshByUser.set(cdKey, nowMs);
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
             const slot = await api.enableAutoContextAndRefresh(interaction.guildId, interaction.user.id);
             const body = slot.effectiveText
@@ -297,6 +346,22 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     },
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
+      if (event.type === 'guildMemberRemove') {
+        const g = String(event.guildId ?? '');
+        const u = String(event.userId ?? '');
+        if (g && u) {
+          memberCacheByGuild.get(g)?.ids.delete(u);
+        }
+        return;
+      }
+      if (event.type === 'guildMemberAdd' && !event.isBot) {
+        const g = String(event.guildId ?? '');
+        const u = String(event.userId ?? '');
+        if (g && u) {
+          memberCacheByGuild.get(g)?.ids.add(u);
+        }
+        return;
+      }
       if (event.type === 'interaction' && event.kind === 'modal') {
         const modal = event.raw as ModalSubmitInteraction | undefined;
         if (!modal || !modal.guildId || !modal.customId.startsWith('polity:context:modal:')) return;
@@ -322,7 +387,13 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         if (action.kind === 'citizen_context_edit') {
           api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''));
         } else if (action.kind === 'citizen_context_auto') {
-          await api.enableAutoContextAndRefresh(action.guildId, action.actorUserId);
+          const nowMs = ctx.now();
+          const cdKey = `${action.guildId}:${action.actorUserId}`;
+          const lastAt = lastManualAutoRefreshByUser.get(cdKey) ?? 0;
+          if (nowMs - lastAt >= MANUAL_AUTO_REFRESH_COOLDOWN_MS) {
+            lastManualAutoRefreshByUser.set(cdKey, nowMs);
+            await api.enableAutoContextAndRefresh(action.guildId, action.actorUserId);
+          }
         } else if (action.kind === 'citizen_context_delete') {
           api.deleteHumanContext(action.guildId, action.actorUserId);
         } else if (action.kind === 'citizen_proposal_override') {

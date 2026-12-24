@@ -134,26 +134,59 @@ process.on('SIGTERM', () => process.exit(0));
     delete process.env.POLITY_SIGNING_KEY;
     delete process.env.POLITY_SIGNING_KEY_PATH;
 
-    // Also test IPC role spoofing defense: child claims fake Observer role for non-observer -> Watchdog ignores claim & checks roleFetcher!
-    const spoofSealed = await ipcClient.call('seal_discord_action', {
-      actionId: 'act-spoof',
-      kind: 'observer_rollback',
+    // Also test IPC Observer signing-oracle defense + live roleFetcher verification:
+    // 1. Compromised child CANNOT mint Observer votes via unsigned `seal_discord_action`!
+    await assert.rejects(
+      () =>
+        ipcClient.call('seal_discord_action', {
+          actionId: 'act-spoof',
+          kind: 'observer_rollback',
+          guildId: GUILD_ID,
+          actorUserId: 'fake-observer',
+          actorRoleIds: [OBSERVER_ROLE], // forged claim from compromised child!
+          targetId: 'prop-ipc-1',
+          timestampMs: now,
+          data: {},
+        }),
+      /Observer actions cannot be sealed via unsigned child IPC/,
+    );
+    // 2. Non-observer citizen action seals cleanly with stripped roles (ignoring forged role claim)
+    const citizenSealed = await ipcClient.call('seal_discord_action', {
+      actionId: 'act-cit-1',
+      kind: 'citizen_context_edit',
       guildId: GUILD_ID,
       actorUserId: 'fake-observer',
-      actorRoleIds: [OBSERVER_ROLE], // forged claim from compromised child!
-      targetId: 'prop-ipc-1',
+      actorRoleIds: [OBSERVER_ROLE],
+      targetId: 'fake-observer',
       timestampMs: now,
-      data: {},
+      data: { text: 'hello' },
     });
-    assert.deepEqual(spoofSealed.actorRoleIds, ['role-regular']);
+    assert.deepEqual(citizenSealed.actorRoleIds, []);
+    // 3. Forged HMAC on `verify_web_action` is strictly rejected, and valid HMAC has roles overwritten by live roleFetcher
     await assert.rejects(
       () =>
         ipcClient.call('verify_web_action', {
-          action: { ...spoofSealed, signature: 'f'.repeat(64) },
+          action: { ...citizenSealed, kind: 'observer_rollback', signature: 'f'.repeat(64) },
         }),
       /Invalid HMAC/,
     );
-    console.log('[PASS] Gap 3: True OS secret-stripping, Unix-socket IPC signer, and spoofed role/HMAC rejection');
+    const spoofedWebVote = signHumanAction(
+      {
+        actionId: 'act-web-spoof-role',
+        kind: 'observer_rollback',
+        guildId: GUILD_ID,
+        actorUserId: 'fake-observer',
+        actorRoleIds: [OBSERVER_ROLE],
+        targetId: 'prop-ipc-1',
+        source: 'web_oauth',
+        timestampMs: now,
+        data: { choice: 'rollback' },
+      },
+      SIGNING_KEY,
+    );
+    const verifiedWebVote = await ipcClient.call('verify_web_action', { action: spoofedWebVote });
+    assert.deepEqual(verifiedWebVote.actorRoleIds, ['role-regular']);
+    console.log('[PASS] Gap 3: True OS secret-stripping, Unix-socket IPC signer, Observer oracle block & spoofed role/HMAC rejection');
 
     // Boot unprivileged stack wired ONLY to ipcClient (zero signingKey in child!)
     const editedDiscordCards = [];

@@ -36,8 +36,10 @@ export class PolityStorage {
   readonly paths: StoragePaths;
   readonly polityDb: Database.Database;
   private databaseDbCache: Database.Database | null = null;
-  private archiveDbCache: Database.Database | null = null;
-  private memoryDbCache: Database.Database | null = null;
+  private archiveDbRwCache: Database.Database | null = null;
+  private archiveDbRoCache: Database.Database | null = null;
+  private memoryDbRwCache: Database.Database | null = null;
+  private memoryDbRoCache: Database.Database | null = null;
 
   constructor(overrides: Partial<StoragePaths> = {}) {
     this.paths = resolveStoragePaths(overrides);
@@ -424,17 +426,29 @@ export class PolityStorage {
   }
 
   getArchiveDb(readonly = false): Database.Database {
-    if (!this.archiveDbCache) {
-      this.archiveDbCache = openSqlite(this.paths.archiveDbPath, readonly);
+    if (readonly) {
+      if (!this.archiveDbRoCache) {
+        this.archiveDbRoCache = openSqlite(this.paths.archiveDbPath, true);
+      }
+      return this.archiveDbRoCache;
     }
-    return this.archiveDbCache;
+    if (!this.archiveDbRwCache) {
+      this.archiveDbRwCache = openSqlite(this.paths.archiveDbPath, false);
+    }
+    return this.archiveDbRwCache;
   }
 
   getMemoryDb(readonly = false): Database.Database {
-    if (!this.memoryDbCache) {
-      this.memoryDbCache = openSqlite(this.paths.memoryDbPath, readonly);
+    if (readonly) {
+      if (!this.memoryDbRoCache) {
+        this.memoryDbRoCache = openSqlite(this.paths.memoryDbPath, true);
+      }
+      return this.memoryDbRoCache;
     }
-    return this.memoryDbCache;
+    if (!this.memoryDbRwCache) {
+      this.memoryDbRwCache = openSqlite(this.paths.memoryDbPath, false);
+    }
+    return this.memoryDbRwCache;
   }
 
   async backupPolityDb(destPath: string): Promise<void> {
@@ -445,10 +459,14 @@ export class PolityStorage {
   close(): void {
     this.polityDb.close();
     this.databaseDbCache?.close();
-    this.archiveDbCache?.close();
-    this.memoryDbCache?.close();
+    this.archiveDbRwCache?.close();
+    this.archiveDbRoCache?.close();
+    this.memoryDbRwCache?.close();
+    this.memoryDbRoCache?.close();
     this.databaseDbCache = null;
-    this.archiveDbCache = null;
-    this.memoryDbCache = null;
+    this.archiveDbRwCache = null;
+    this.archiveDbRoCache = null;
+    this.memoryDbRwCache = null;
+    this.memoryDbRoCache = null;
   }
 }

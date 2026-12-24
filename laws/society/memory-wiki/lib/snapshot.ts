@@ -66,15 +66,36 @@ export function snapshotPublicChannels(client: Client): void {
   }
 }
 
-export function startMemorySnapshots(client: Client): void {
+const SNAPSHOT_EVENTS = [
+  'channelCreate',
+  'channelUpdate',
+  'channelDelete',
+  'threadCreate',
+  'threadUpdate',
+  'threadDelete',
+  'roleCreate',
+  'roleUpdate',
+  'roleDelete',
+  'guildMemberUpdate',
+] as const;
+
+export function startMemorySnapshots(client: Client): () => void {
   snapshotPublicChannels(client);
-  setInterval(() => snapshotPublicChannels(client), INTERVAL_MS).unref();
+  const interval = setInterval(() => snapshotPublicChannels(client), INTERVAL_MS);
+  interval.unref();
   let pending: ReturnType<typeof setTimeout> | null = null;
   const refresh = (): void => {
     if (pending) clearTimeout(pending);
     pending = setTimeout(() => { pending = null; snapshotPublicChannels(client); }, 2_000);
     pending.unref();
   };
-  for (const event of ['channelCreate', 'channelUpdate', 'channelDelete', 'threadCreate', 'threadUpdate', 'threadDelete',
-    'roleCreate', 'roleUpdate', 'roleDelete', 'guildMemberUpdate'] as const) client.on(event, refresh);
+  for (const event of SNAPSHOT_EVENTS) client.on(event, refresh);
+  return () => {
+    clearInterval(interval);
+    if (pending) {
+      clearTimeout(pending);
+      pending = null;
+    }
+    for (const event of SNAPSHOT_EVENTS) client.off(event, refresh);
+  };
 }

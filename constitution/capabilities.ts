@@ -58,7 +58,7 @@ const RESERVED_CORE_DOMAINS = new Set(['democracy', 'police', 'governance']);
 export function resolveGrantedCapabilities(manifest: LawModuleManifest): ReadonlySet<CapabilityPermission> {
   const allowedList =
     CONSTITUTIONAL_CAPABILITY_GRANTS[manifest.domain] ??
-    (manifest.domain && !RESERVED_CORE_DOMAINS.has(manifest.domain) && !manifest.domain.startsWith('organs/')
+    (manifest.domain && !RESERVED_CORE_DOMAINS.has(manifest.domain)
       ? DEFAULT_NEW_LAW_CAPABILITIES
       : []);
 

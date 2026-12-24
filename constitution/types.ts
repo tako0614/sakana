@@ -2,7 +2,7 @@
  * Self-contained Canonical Constitutional Types (`constitution/types.ts`).
  *
  * SINGLE SOURCE OF TRUTH for all Constitutional, AI, Ballot, Gate, and Law-Runtime contracts.
- * INVARIANT: `constitution/` MUST NOT import anything from `laws/`, `host/`, or `src/`.
+ * INVARIANT: `constitution/` MUST NOT import anything from `laws/` or `host/`.
  * Everything in this directory is extractable & runnable in complete isolation by the Watchdog gate.
  */
 
@@ -192,6 +192,7 @@ export interface BallotGateSummary {
   readonly opposeCount: number;
   readonly neutralCount: number;
   readonly earlyStopped?: boolean;
+  readonly consistencyChecksPassed?: boolean;
 }
 export type ConstitutionalBallotSummary = BallotGateSummary;
 
@@ -212,6 +213,8 @@ export interface GateEvidence {
   readonly mode: 'enact' | 'post_veto_check';
   /** Optional enacted commit targeted by `post_veto_check` (enables exact `git revert` if newer commits landed). */
   readonly targetCommit?: string;
+  /** Optional deadline timestamp for `post_veto_check` (votes cast after deadline are ignored). */
+  readonly postVetoDeadlineMs?: number;
   readonly socialBallot?: BallotGateSummary;
 }
 export type ConstitutionalGateEvidence = GateEvidence;

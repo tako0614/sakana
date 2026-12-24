@@ -93,7 +93,8 @@ export class PolityWatchdog {
   private readonly healthChildGid: number | undefined;
   private activeChild: ChildProcess | null = null;
   private runningCommit: string | null = null;
-  private intentionalStop = false;
+  private runningSlot: 'slot-a' | 'slot-b' | null = null;
+  private readonly stoppedChildren = new WeakSet<ChildProcess>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private recentCrashTimestamps: number[] = [];
@@ -214,12 +215,33 @@ export class PolityWatchdog {
       if (existsSync(hostWorkerModules) && !existsSync(slotWorkerModules)) {
         symlinkSync(hostWorkerModules, slotWorkerModules, 'dir');
       }
-      execFileSync('npx', ['wrangler', 'deploy', '--keep-vars'], {
-        cwd: workerDir,
-        encoding: 'utf8',
-        timeout: 90_000,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const localWrangler = join(workerDir, 'node_modules', '.bin', 'wrangler');
+      const deployEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete deployEnv.POLITY_SIGNING_KEY;
+      delete deployEnv.POLITY_SIGNING_KEY_PATH;
+      delete deployEnv.POLITY_PUBLIC_MIRROR_TOKEN;
+      delete deployEnv.CREDENTIALS_DIRECTORY;
+      delete deployEnv.DISCORD_TOKEN;
+      delete deployEnv.OPENAI_API_KEY;
+      delete deployEnv.DEEPSEEK_API_KEY;
+      delete deployEnv.OPENROUTER_API_KEY;
+      if (existsSync(localWrangler)) {
+        execFileSync(localWrangler, ['deploy', '--keep-vars'], {
+          cwd: workerDir,
+          encoding: 'utf8',
+          timeout: 90_000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: deployEnv,
+        });
+      } else {
+        execFileSync('npx', ['wrangler', 'deploy', '--keep-vars'], {
+          cwd: workerDir,
+          encoding: 'utf8',
+          timeout: 90_000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: deployEnv,
+        });
+      }
       console.log(`[watchdog] Auto-deployed Cloudflare Worker from ${workerDir}`);
       return { deployed: true };
     } catch (error) {
@@ -458,15 +480,25 @@ export class PolityWatchdog {
       rebasedFromCommit = newCommit;
     }
 
+    // Clamp `proposedAtMs` against host registry even in direct standalone Watchdog mode.
+    const firstSeen = this.getProposalFirstSeenAtMs(evidence.proposalId, newCommit);
+    const safeEvidence: GateEvidence =
+      firstSeen !== null && typeof evidence.proposedAtMs === 'number' && Number.isFinite(evidence.proposedAtMs)
+        ? { ...evidence, proposedAtMs: Math.max(firstSeen, evidence.proposedAtMs) }
+        : evidence;
+
     const verdict = runIsolatedConstitutionalGate({
-      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence },
+      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence },
       signingKey: this.signingKey,
     });
     if (!verdict.approved) {
       return { ok: false, verdict, state: current, rolledBack: false, rebasedFromCommit, error: verdict.reason };
     }
 
-    const nextSlot = this.inactiveSlot(current.activeSlot);
+    const nextSlot =
+      this.runningSlot && this.runningSlot !== current.activeSlot
+        ? current.activeSlot
+        : this.inactiveSlot(current.activeSlot);
     const nextDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, nextSlot, this.slotDir(nextSlot), effectiveCommit);
     if (rebasedFromCommit) {
       const tscCheck = this.verifySlotTypecheck(nextDir, verdict.changedFiles);
@@ -617,9 +649,17 @@ export class PolityWatchdog {
     if (isGitAncestor(this.repoDir, targetCommit, current.activeCommit)) {
       const rev = revertCommitOnTop(this.repoDir, current.activeCommit, targetCommit, evidence.proposalId, verdict.reason);
       if (rev.ok) {
-        const nextSlot = this.inactiveSlot(current.activeSlot);
+        const nextSlot =
+          this.runningSlot && this.runningSlot !== current.activeSlot
+            ? current.activeSlot
+            : this.inactiveSlot(current.activeSlot);
         const nextDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, nextSlot, this.slotDir(nextSlot), rev.revertCommit);
-        if (this.verifySlotBootHealth(nextDir).ok) {
+        const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${rev.revertCommit}`])
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const tscOk = this.verifySlotTypecheck(nextDir, diffBack).ok;
+        if (tscOk && this.verifySlotBootHealth(nextDir).ok) {
           atomicSymlink(nextDir, this.activeLinkPath);
           const nextVersion = bumpSemVer(current.activeVersion ?? detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0', 'revert');
           const nextState: WatchdogSlotState = {
@@ -646,7 +686,6 @@ export class PolityWatchdog {
               `Reason: ${verdict.reason}`,
             ].join('\n'),
           });
-          const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${rev.revertCommit}`]).split('\n').map((s) => s.trim()).filter(Boolean);
           this.maybeDeployWorkerForSlot(nextDir, diffBack);
           return { rolledBack: true, verdict, state: mirrorRes.state, mirrorPushed: mirrorRes.pushed };
         }
@@ -683,12 +722,16 @@ export class PolityWatchdog {
   }
 
   private async gracefullyStopChild(gracefulStopMs: number): Promise<void> {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     const child = this.activeChild;
     if (!child) return;
-    this.intentionalStop = true;
+    this.stoppedChildren.add(child);
     this.activeChild = null;
+    this.runningSlot = null;
     if (child.exitCode !== null || child.killed) {
-      this.intentionalStop = false;
       return;
     }
     await new Promise<void>((resolveStop) => {
@@ -697,15 +740,17 @@ export class PolityWatchdog {
         if (done) return;
         done = true;
         clearTimeout(killTimer);
+        clearTimeout(hardTimer);
         resolveStop();
       };
+      const hardTimer = setTimeout(finish, Math.max(2_000, gracefulStopMs + 2_000));
+      hardTimer.unref?.();
       const killTimer = setTimeout(() => {
         try {
           child.kill('SIGKILL');
         } catch {
-          // ignore
+          finish();
         }
-        finish();
       }, Math.max(500, gracefulStopMs));
       killTimer.unref?.();
       child.once('exit', finish);
@@ -715,32 +760,43 @@ export class PolityWatchdog {
         finish();
       }
     });
-    this.intentionalStop = false;
   }
 
   startActiveProcess(options: LiveWatchOptions = {}): ChildProcess {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     const crashGraceMs = options.crashGraceMs ?? 15_000;
     const state = this.readState();
     if (!state) throw new Error('Watchdog not initialized');
-    const slotDir = this.slotDir(state.activeSlot);
+    const spawnedCommit = state.activeCommit;
+    const spawnedSlot = state.activeSlot;
+    const slotDir = this.slotDir(spawnedSlot);
     const entry = join(slotDir, this.entryRelPath);
     const tsxImport = existsSync(join(this.repoDir, 'node_modules', 'tsx', 'dist', 'loader.mjs'))
       ? join(this.repoDir, 'node_modules', 'tsx', 'dist', 'loader.mjs')
       : 'tsx';
 
     const startedAt = Date.now();
-    this.runningCommit = state.activeCommit;
+    this.runningCommit = spawnedCommit;
+    this.runningSlot = spawnedSlot;
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...options.env,
-      POLITY_ACTIVE_COMMIT: state.activeCommit,
-      POLITY_ACTIVE_SLOT: state.activeSlot,
+      POLITY_ACTIVE_COMMIT: spawnedCommit,
+      POLITY_ACTIVE_SLOT: spawnedSlot,
       POLITY_ACTIVE_VERSION: state.activeVersion ?? 'v1.0.0',
     };
     if (options.stripSecretsFromChild) {
       delete childEnv.POLITY_SIGNING_KEY;
       delete childEnv.POLITY_SIGNING_KEY_PATH;
       delete childEnv.POLITY_PUBLIC_MIRROR_TOKEN;
+      delete childEnv.CLOUDFLARE_API_TOKEN;
+      delete childEnv.DISCORD_CLIENT_SECRET;
+      delete childEnv.SESSION_SECRET;
+      delete childEnv.MEMORY_SESSION_SECRET;
+      delete childEnv.CREDENTIALS_DIRECTORY;
     }
     const child = spawn(process.execPath, ['--import', tsxImport, entry], {
       cwd: slotDir,
@@ -751,21 +807,43 @@ export class PolityWatchdog {
     });
     this.activeChild = child;
 
+    child.on('error', (err) => {
+      console.error(`[watchdog] Failed to spawn child process (${spawnedSlot}):`, err);
+    });
+
     child.once('exit', (code, signal) => {
-      if (this.activeChild === child) this.activeChild = null;
-      if (this.intentionalStop) return;
+      if (this.activeChild === child) {
+        this.activeChild = null;
+        this.runningSlot = null;
+      }
+      if (this.stoppedChildren.has(child)) return;
       const aliveMs = Date.now() - startedAt;
       const nowMs = Date.now();
       const crashWindowMs = options.crashWindowMs ?? 5 * 60_000;
       const maxCrashes = options.maxCrashesInWindow ?? 5;
       this.recentCrashTimestamps = this.recentCrashTimestamps.filter((ts) => nowMs - ts <= crashWindowMs);
+      this.recentCrashTimestamps.push(nowMs);
+      const crashCount = this.recentCrashTimestamps.length;
 
       const latest = this.readState();
-      if (code !== 0 && aliveMs < crashGraceMs && latest?.previousCommit) {
+      if (crashCount >= maxCrashes) {
+        const loopReason = `Crash loop detected (${crashCount} crashes within ${Math.round(crashWindowMs / 1000)}s); escalating to supervisor`;
+        console.error(`[watchdog] ${loopReason}`);
+        options.onTransition?.({
+          kind: 'crash_loop_exit',
+          slot: latest?.activeSlot ?? spawnedSlot,
+          commit: latest?.activeCommit ?? spawnedCommit,
+          reason: loopReason,
+        });
+        if (options.exitOnCrashLoop) process.exit(1);
+        return;
+      }
+
+      // Only roll back if the commit that crashed is STILL the activeCommit in state.json!
+      if (code !== 0 && aliveMs < crashGraceMs && latest?.activeCommit === spawnedCommit && latest?.previousCommit) {
         const crashedCommit = latest.activeCommit;
         const reason = `Runtime startup crash after ${aliveMs}ms (code=${code}, signal=${signal})`;
         console.error(`[watchdog] ${reason}. Rolling back to ${latest.previousCommit}.`);
-        this.recentCrashTimestamps.push(nowMs);
         const rolled = this.forceRollback(reason);
         const nextVersion = rolled.activeVersion ?? bumpSemVer(latest.activeVersion ?? 'v1.0.0', 'crash_rollback');
         this.pushMirrorOrQueue(rolled, {
@@ -775,34 +853,32 @@ export class PolityWatchdog {
           archivedCommit: crashedCommit,
           archiveTagName: `archive/crash-rollback-${nextVersion}-${crashedCommit.slice(0, 7)}`,
         });
+        try {
+          const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${crashedCommit}..${rolled.activeCommit}`])
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          this.maybeDeployWorkerForSlot(this.slotDir(rolled.activeSlot), diffBack);
+        } catch {
+          // Best-effort worker rollback on crash.
+        }
         options.onTransition?.({ kind: 'crash_rollback', slot: rolled.activeSlot, commit: rolled.activeCommit, reason });
         this.startActiveProcess(options);
         return;
       }
 
-      if (code !== 0 || signal) {
-        this.recentCrashTimestamps.push(nowMs);
-        const crashCount = this.recentCrashTimestamps.length;
-        const slot = latest?.activeSlot ?? state.activeSlot;
-        const commit = latest?.activeCommit ?? state.activeCommit;
-        if (crashCount >= maxCrashes) {
-          const loopReason = `Crash loop detected (${crashCount} crashes within ${Math.round(crashWindowMs / 1000)}s); escalating to supervisor`;
-          console.error(`[watchdog] ${loopReason}`);
-          options.onTransition?.({ kind: 'crash_loop_exit', slot, commit, reason: loopReason });
-          if (options.exitOnCrashLoop) process.exit(1);
-          return;
-        }
-        const backoffMs = Math.min(30_000, (options.restartBackoffBaseMs ?? 1_000) * 2 ** (crashCount - 1));
-        const reason = `Runtime exited unexpectedly after ${aliveMs}ms (code=${code}, signal=${signal}); restarting in ${backoffMs}ms (attempt ${crashCount}/${maxCrashes})`;
-        console.warn(`[watchdog] ${reason}`);
-        options.onTransition?.({ kind: 'crash_restart', slot, commit, reason });
-        if (this.restartTimer) clearTimeout(this.restartTimer);
-        this.restartTimer = setTimeout(() => {
-          this.restartTimer = null;
-          if (!this.intentionalStop) this.startActiveProcess(options);
-        }, backoffMs);
-        this.restartTimer.unref?.();
-      }
+      const slot = latest?.activeSlot ?? spawnedSlot;
+      const commit = latest?.activeCommit ?? spawnedCommit;
+      const backoffMs = Math.min(30_000, (options.restartBackoffBaseMs ?? 1_000) * 2 ** (crashCount - 1));
+      const reason = `Runtime exited unexpectedly after ${aliveMs}ms (code=${code}, signal=${signal}); restarting in ${backoffMs}ms (attempt ${crashCount}/${maxCrashes})`;
+      console.warn(`[watchdog] ${reason}`);
+      options.onTransition?.({ kind: 'crash_restart', slot, commit, reason });
+      if (this.restartTimer) clearTimeout(this.restartTimer);
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (!this.activeChild) this.startActiveProcess(options);
+      }, backoffMs);
+      this.restartTimer.unref?.();
     });
 
     return child;
@@ -823,6 +899,9 @@ export class PolityWatchdog {
       this.retryPendingMirrorSync(false);
       const latest = this.readState();
       if (!latest || latest.activeCommit === this.runningCommit) return;
+      // Allow a brief grace window after `activateProposal` writes `state.json` so the old child slot
+      // finishes persisting `syncProposalStatus`, Discord reflection notice, and `auditAppend` cleanly!
+      if (latest.enactedAtMs && Date.now() - latest.enactedAtMs < 1_500) return;
       this.transitionInFlight = true;
       console.log(
         `[watchdog] Detected activeCommit change ${this.runningCommit ?? 'none'} -> ${latest.activeCommit} (${latest.activeSlot}). Reloading slot process...`,
@@ -861,9 +940,10 @@ export class PolityWatchdog {
       this.restartTimer = null;
     }
     if (this.activeChild) {
-      this.intentionalStop = true;
       const child = this.activeChild;
+      this.stoppedChildren.add(child);
       this.activeChild = null;
+      this.runningSlot = null;
       child.kill('SIGTERM');
     }
   }

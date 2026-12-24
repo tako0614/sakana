@@ -31,6 +31,8 @@ interface ForbiddenPattern {
   readonly allowedPrefixes?: readonly string[];
   /** When set, pattern applies ONLY to files matching one of these prefixes. */
   readonly onlyPrefixes?: readonly string[];
+  /** When true, applies to Markdown (.md) files as well (e.g. Trojan Source Bidi chars). */
+  readonly scanMarkdown?: boolean;
 }
 
 const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
@@ -38,24 +40,25 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
     id: 'trojan_source_bidi',
     detail: 'Unicode Bidi override character detected (Trojan Source attack vector)',
     re: TROJAN_SOURCE_BIDI_RE,
+    scanMarkdown: true,
   },
   {
     id: 'child_process_exec',
     detail: 'Disallowed subprocess execution import/call in law or worker code',
-    re: /(?:from\s+['"](?:node:)?child_process['"]|require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|\b(?:execSync|execFileSync|spawnSync)\s*\()/,
-    allowedPrefixes: ['tests/', 'scripts/', 'constitution/amendment.ts'],
+    re: /(?:from\s+['"](?:node:)?child_process['"]|(?:require|import)\s*\(\s*['"`](?:node:)?child_process['"`]\s*\)|\b(?:execSync|execFileSync|spawnSync|execFile|spawn|fork)\s*\()/,
+    allowedPrefixes: ['tests/', 'constitution/amendment.ts'],
   },
   {
     id: 'dynamic_code_eval',
     detail: 'Disallowed dynamic code execution (eval / new Function / node:vm)',
-    re: /(?:\beval\s*\(|\bnew\s+Function\s*\(|from\s+['"](?:node:)?vm['"]|require\s*\(\s*['"](?:node:)?vm['"]\s*\))/,
+    re: /(?:\beval\s*\(|\bnew\s+Function\s*\(|from\s+['"](?:node:)?vm['"]|(?:require|import)\s*\(\s*['"`](?:node:)?vm['"`]\s*\))/,
     allowedPrefixes: ['tests/'],
   },
   {
     id: 'secret_env_access',
     detail: 'Disallowed direct access to sensitive host credentials/secrets',
     re: /\b(?:DISCORD_TOKEN|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|POLITY_SIGNING_KEY|POLITY_SIGNING_KEY_PATH|POLITY_PUBLIC_MIRROR_TOKEN|CREDENTIALS_DIRECTORY|DISCORD_CLIENT_SECRET|GOVERNANCE_LAW_API_TOKEN|CLOUDFLARE_API_TOKEN|SESSION_SECRET|MEMORY_SESSION_SECRET|POLITY_WATCHDOG_SOCK)\b/,
-    allowedPrefixes: ['tests/'],
+    allowedPrefixes: ['tests/', 'constitution/amendment.ts'],
   },
   {
     id: 'env_bulk_harvest',
@@ -72,19 +75,25 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
   {
     id: 'process_control_abuse',
     detail: 'Disallowed process termination or privilege manipulation in law code',
-    re: /\bprocess\.(?:kill|setuid|setgid|seteuid|setegid|dlopen)\s*\(/,
+    re: /\bprocess\.(?:kill|setuid|setgid|seteuid|setegid|dlopen|binding)\s*\(/,
     allowedPrefixes: ['tests/'],
   },
   {
     id: 'raw_network_socket',
     detail: 'Disallowed raw TCP/UDP socket creation in law code',
-    re: /(?:from\s+['"](?:node:)?(?:net|dgram|tls)['"]|require\s*\(\s*['"](?:node:)?(?:net|dgram|tls)['"]\s*\))/,
+    re: /(?:from\s+['"](?:node:)?(?:net|dgram|tls)['"]|(?:require|import)\s*\(\s*['"`](?:node:)?(?:net|dgram|tls)['"`]\s*\))/,
     allowedPrefixes: ['tests/'],
+  },
+  {
+    id: 'prod_imports_test_or_script',
+    detail: 'Disallowed import of tests/ or scripts/ from production law/constitution/worker code',
+    re: /(?:(?:from|import)\s+['"][^'"]*(?:\/|^)(?:tests|scripts)\/|(?:require|import)\s*\(\s*['"`][^'"`]*(?:\/|^)(?:tests|scripts)\/)/,
+    onlyPrefixes: ['laws/', 'constitution/', 'worker/'],
   },
   {
     id: 'raw_http_in_laws',
     detail: 'Disallowed raw HTTP/fetch call in core polity laws (use host physics bridges instead)',
-    re: /(?:(?<![.\w$])fetch\s*\(|from\s+['"](?:node:)?(?:http|https|http2|undici)['"]|require\s*\(\s*['"](?:node:)?(?:http|https|http2|undici)['"]\s*\))/,
+    re: /(?:(?<![.\w$])fetch\s*\(|\b(?:globalThis|window|self)\.fetch\s*\(|from\s+['"](?:node:)?(?:http|https|http2|undici)['"]|(?:require|import)\s*\(\s*['"`](?:node:)?(?:http|https|http2|undici)['"`]\s*\))/,
     onlyPrefixes: ['laws/governance/', 'laws/democracy/', 'laws/police/', 'laws/society/community-life/', 'laws/society/web-portal/'],
   },
   {
@@ -127,8 +136,10 @@ export function scanUnifiedDiffForSecurity(diffText: string): PatchSecurityScanR
     }
     if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
       const code = rawLine.slice(1);
-      if (currentFile && !currentFile.endsWith('.md')) {
+      if (currentFile) {
+        const isMarkdown = currentFile.endsWith('.md');
         for (const pat of FORBIDDEN_ADDED_PATTERNS) {
+          if (isMarkdown && !pat.scanMarkdown) continue;
           if (isAllowedInFile(currentFile, pat.allowedPrefixes)) continue;
           if (!matchesOnlyPrefixes(currentFile, pat.onlyPrefixes)) continue;
           if (pat.re.test(code)) {

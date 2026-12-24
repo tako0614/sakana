@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { LawModuleManifest } from '../../constitution/types.js';
 
@@ -7,10 +7,11 @@ import type { LawModuleManifest } from '../../constitution/types.js';
  *
  * Single source of truth shared by `host/boot.ts`, `laws/governance`, and `laws/society/vex-bot/agent/boundary.ts`:
  *  - Publicly readable scope is strictly `constitution/**`, `laws/**`, and `worker/src/polity/**`.
- *  - `host/**`, `.env`, and secrets are NEVER exposed.
+ *  - `host/**`, `.env`, symlinks escaping scope, and secrets are NEVER exposed.
  */
 
 export const PUBLIC_CODE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/'] as const;
+const SAFE_PUBLIC_FILENAME_RE = /^[a-zA-Z0-9._/-]+\.(?:tsx?|js|mjs|md)$/;
 
 export interface LivePolityInspector {
   readonly repoDir: string;
@@ -29,7 +30,7 @@ export function getLivePolityInspector(): LivePolityInspector | null {
   return liveInspector;
 }
 
-/** Strictly validates public code-read scope: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**` or secrets. */
+/** Strictly validates public code-read scope: ONLY `constitution/**`, `laws/**`, and `worker/src/polity/**`. NEVER `host/**`, symlinks, or secrets. */
 export function resolveAllowedPublicLawPath(
   repoDir: string,
   requestedPath: string,
@@ -49,11 +50,21 @@ export function resolveAllowedPublicLawPath(
       error: `公開コード閲覧範囲外です（2Bポリシー: constitution/**, laws/**, worker/src/polity/** のみ公開、host/** や秘密設定は非公開）: ${rel}`,
     };
   }
-  if (!/\.(?:tsx?|js|mjs|md)$/.test(rel)) {
-    return { ok: false, error: '閲覧可能なファイル形式は .ts / .tsx / .js / .mjs / .md のみです。' };
+  if (!SAFE_PUBLIC_FILENAME_RE.test(rel)) {
+    return { ok: false, error: '閲覧可能なファイル形式は英数字パスの .ts / .tsx / .js / .mjs / .md のみです。' };
   }
-  if (!existsSync(abs) || !statSync(abs).isFile()) {
+  if (!existsSync(abs)) {
     return { ok: false, error: `ファイルが見つかりません: ${rel}` };
+  }
+  const lst = lstatSync(abs);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return { ok: false, error: `通常ファイルのみ閲覧できます: ${rel}` };
+  }
+  const realRepo = realpathSync(repoDir);
+  const realAbs = realpathSync(abs);
+  const realRel = relative(realRepo, realAbs).replace(/\\/g, '/');
+  if (!PUBLIC_CODE_PREFIXES.some((p) => realRel.startsWith(p))) {
+    return { ok: false, error: `公開コード範囲外へのシンボリックリンクは閲覧禁止です: ${rel}` };
   }
   return { ok: true, relPath: rel, absPath: abs };
 }
@@ -67,10 +78,14 @@ export function listAllowedPublicLawFiles(repoDir: string): string[] {
       for (const entry of readdirSync(dir)) {
         if (entry === 'node_modules' || entry === '.git' || entry === '__pycache__') continue;
         const full = join(dir, entry);
-        const st = statSync(full);
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) walk(full);
-        else if (/\.(?:tsx?|js|mjs|md)$/.test(entry)) {
-          out.push(relative(repoDir, full).replace(/\\/g, '/'));
+        else if (st.isFile()) {
+          const rel = relative(repoDir, full).replace(/\\/g, '/');
+          if (SAFE_PUBLIC_FILENAME_RE.test(rel)) {
+            out.push(rel);
+          }
         }
       }
     };

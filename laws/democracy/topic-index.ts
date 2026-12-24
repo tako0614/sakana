@@ -155,7 +155,16 @@ export async function syncLayer2TopicIndex(options: {
     for (const p of entry.pointers) flatTexts.push(p);
   }
 
-  const vectors = await embedTexts(flatTexts);
+  // Chunk embeddings into batches of 64 to stay strictly below OpenAI's token/input limits on large guilds.
+  const EMBED_BATCH_SIZE = 64;
+  const vectors: number[][] = [];
+  for (let i = 0; i < flatTexts.length; i += EMBED_BATCH_SIZE) {
+    const chunk = flatTexts.slice(i, i + EMBED_BATCH_SIZE);
+    const batchVecs = await embedTexts(chunk);
+    for (let j = 0; j < chunk.length; j += 1) {
+      vectors.push(batchVecs[j] ?? fallbackLocalVector(chunk[j] ?? ''));
+    }
+  }
   const insertChunkStmt = db.prepare(
     `INSERT INTO will_index_chunks (guild_id, user_id, chunk_index, context_hash, text_snippet, embedding_json, updated_at_ms)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,

@@ -282,7 +282,10 @@ function queryHistoricalStrata(
      LIMIT 1`,
   );
   const countStmt = db.prepare(
-    `SELECT COUNT(*) AS cnt FROM messages WHERE guild_id = ? AND created_at >= ? AND created_at <= ?`,
+    `SELECT COUNT(*) AS cnt FROM messages m
+     ${joinClause}
+     WHERE m.guild_id = ? AND m.created_at >= ? AND m.created_at <= ?
+       AND m.deleted = 0 ${botClause} ${privateClause}`,
   );
 
   const results: HistoricalStratumSample[] = [];
@@ -493,6 +496,7 @@ function querySingleAuthorPublicMessages(
   guildId: string,
   authorId: string,
   limit = 24,
+  sinceMs = 0,
 ): ArchivedPublicMessage[] {
   const db = openMessagesDb(storage);
   if (!db || !authorId) return [];
@@ -502,17 +506,20 @@ function querySingleAuthorPublicMessages(
     const privateClause = schema.hasChannels ? 'AND COALESCE(c.is_private, 0) = 0' : '';
     const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
     const capped = Math.max(1, Math.min(60, limit));
+    const safeSince = Math.max(0, sinceMs);
+    const timeClause = safeSince > 0 ? 'AND m.created_at >= ?' : '';
+    const params: unknown[] = safeSince > 0 ? [guildId, authorId, safeSince, capped] : [guildId, authorId, capped];
     const rows = db
       .prepare(
         `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
          FROM messages m
          ${joinClause}
          WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} ${privateClause}
-           AND LENGTH(TRIM(m.content)) >= 6
+           AND LENGTH(TRIM(m.content)) >= 6 ${timeClause}
          ORDER BY m.created_at DESC
          LIMIT ?`,
       )
-      .all(guildId, authorId, capped) as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
     return mapRows(rows).reverse();
   } catch {
     return [];
@@ -537,7 +544,8 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
     countAuthorPublicMessagesSince: (guildId, authorId, sinceMs) =>
       queryCountAuthorPublicMessagesSince(storageRef, guildId, authorId, sinceMs),
     sampleActiveAuthorMessages: (guildId, options) => queryActiveAuthorMessageSamples(storageRef, guildId, options),
-    getAuthorPublicMessages: (guildId, authorId, limit) => querySingleAuthorPublicMessages(storageRef, guildId, authorId, limit),
+    getAuthorPublicMessages: (guildId, authorId, limit, sinceMs) =>
+      querySingleAuthorPublicMessages(storageRef, guildId, authorId, limit, sinceMs),
   };
 
   return {

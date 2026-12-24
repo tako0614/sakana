@@ -45,7 +45,7 @@ import {
   expandCitationsDetailed,
   fromDiscordMessage
 } from './format.js';
-import { runAgent } from './llm.js';
+import { hasUnifiedSocietyAiBridge, runAgent } from './llm.js';
 import { buildSystemPrompt, buildUserContent } from './prompt.js';
 import { ragExecutionId } from './rag.js';
 import {
@@ -164,7 +164,7 @@ function rememberOwnReply(messageId: string | null | undefined, callId?: number)
  * @everyone / ロールメンション / リプライの自動メンションでは起動しない。
  */
 export function isAgentRequest(message: Message, client: Client): boolean {
-  if (!agentEnabled) return false;
+  if (!agentEnabled && !hasUnifiedSocietyAiBridge()) return false;
   // bot / webhook の発言では起動しない。自分の回答への返信で自分が起動する輪を作らないため。
   if (!message.guildId || message.author?.bot || message.webhookId) return false;
   if (!client.user) return false;

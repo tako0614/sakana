@@ -157,15 +157,33 @@ export async function pollAndDispatchWebActions(options: {
   const obsRoleId = options.observerRoleId?.trim() || null;
 
   // Drain up to 5 pages (1,000 actions) per poll cycle so traffic spikes clear promptly
+  let retryableFailureFloor: number | null = null;
   for (let page = 0; page < 5; page++) {
     const querySince = maxTs > 0 ? maxTs - 1 : 0;
-    const pulled = await options.cloudflare.pullPendingWebActions(options.guildId, querySince).catch(() => []);
+    const pullRes =
+      typeof options.cloudflare.pullPendingWebActionsWithFailures === 'function'
+        ? await options.cloudflare
+            .pullPendingWebActionsWithFailures(options.guildId, querySince)
+            .catch(() => ({ actions: [] as SignedHumanAction[], rawCount: 0, minRetryableFailureTs: null }))
+        : await options.cloudflare
+            .pullPendingWebActions(options.guildId, querySince)
+            .then((actions) => ({ actions, rawCount: actions.length, minRetryableFailureTs: null }))
+            .catch(() => ({ actions: [] as SignedHumanAction[], rawCount: 0, minRetryableFailureTs: null }));
+    const pulled = pullRes.actions;
+    if (pullRes.minRetryableFailureTs !== null) {
+      retryableFailureFloor =
+        retryableFailureFloor === null
+          ? pullRes.minRetryableFailureTs
+          : Math.min(retryableFailureFloor, pullRes.minRetryableFailureTs);
+    }
     if (pulled.length === 0) break;
 
     let dispatchedThisPage = 0;
     for (const rawAction of pulled) {
-      maxTs = Math.max(maxTs, rawAction.timestampMs);
       if (options.storage.hasProcessedWebAction(rawAction.actionId)) {
+        if (retryableFailureFloor === null || rawAction.timestampMs < retryableFailureFloor) {
+          maxTs = Math.max(maxTs, rawAction.timestampMs);
+        }
         continue;
       }
       let finalAction: SignedHumanAction = rawAction;
@@ -177,35 +195,54 @@ export async function pollAndDispatchWebActions(options: {
         rawAction.kind === 'observer_executive_approve' ||
         rawAction.kind === 'observer_executive_veto';
 
-      if (isObserverAction && obsRoleId && options.signingKey && options.discord?.client?.isReady() && !rawAction.data.liveDiscordRoleVerified) {
-        const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
-        const member = guild ? await guild.members.fetch(rawAction.actorUserId).catch(() => null) : null;
-        const liveRoleIds = member ? [...member.roles.cache.keys()] : [];
-        finalAction = signHumanAction(
-          {
-            actionId: `${rawAction.actionId}:verified`,
-            kind: rawAction.kind,
-            guildId: rawAction.guildId,
-            actorUserId: rawAction.actorUserId,
-            actorRoleIds: liveRoleIds,
-            targetId: rawAction.targetId,
-            source: 'web_oauth',
-            timestampMs: rawAction.timestampMs,
-            data: { ...rawAction.data, liveDiscordRoleVerified: true },
-          },
-          options.signingKey,
-        );
-        options.storage.appendSignedHumanAction(finalAction);
+      if (isObserverAction && obsRoleId && options.signingKey && !rawAction.data.liveDiscordRoleVerified) {
+        // Standalone mode with Discord attached: strictly fail-closed if live Discord role check is unavailable!
+        if (options.discord) {
+          if (!options.discord.client?.isReady()) {
+            retryableFailureFloor =
+              retryableFailureFloor === null ? rawAction.timestampMs : Math.min(retryableFailureFloor, rawAction.timestampMs);
+            continue;
+          }
+          const guild = await options.discord.client.guilds.fetch(options.guildId).catch(() => null);
+          const member = guild ? await guild.members.fetch(rawAction.actorUserId).catch(() => null) : null;
+          if (!guild) {
+            retryableFailureFloor =
+              retryableFailureFloor === null ? rawAction.timestampMs : Math.min(retryableFailureFloor, rawAction.timestampMs);
+            continue;
+          }
+          const liveRoleIds = member ? [...member.roles.cache.keys()] : [];
+          finalAction = signHumanAction(
+            {
+              actionId: `${rawAction.actionId}:verified`,
+              kind: rawAction.kind,
+              guildId: rawAction.guildId,
+              actorUserId: rawAction.actorUserId,
+              actorRoleIds: liveRoleIds,
+              targetId: rawAction.targetId,
+              source: 'web_oauth',
+              timestampMs: rawAction.timestampMs,
+              data: { ...rawAction.data, liveDiscordRoleVerified: true },
+            },
+            options.signingKey,
+          );
+          options.storage.appendSignedHumanAction(finalAction);
+        } else {
+          // Offline unit test with `discord: null`: persist verified signed action directly.
+          options.storage.appendSignedHumanAction(rawAction);
+        }
       }
 
       await options.runtime.dispatchEvent({ type: 'webAction', action: finalAction });
       options.storage.markWebActionProcessed(rawAction.actionId, rawAction.guildId, rawAction.timestampMs);
+      if (retryableFailureFloor === null || rawAction.timestampMs < retryableFailureFloor) {
+        maxTs = Math.max(maxTs, rawAction.timestampMs);
+      }
       dispatchedThisPage += 1;
     }
 
-    if (pulled.length < 200 || dispatchedThisPage === 0) break;
+    if (pullRes.rawCount < 200 || dispatchedThisPage === 0) break;
   }
-  return maxTs;
+  return retryableFailureFloor !== null ? Math.min(maxTs, Math.max(0, retryableFailureFloor - 1)) : maxTs;
 }
 
 export async function syncWebPortalMetadata(options: {
@@ -379,36 +416,45 @@ export async function syncWebPortalMetadata(options: {
         })
         .catch(() => {});
 
-      // Sync recent Executive Runs (with Observer Veto tallies) to Web console
+      // Hash-gate executive runs, audit chain, and citizen context backfills so idle 10m ticks
+      // don't hammer Cloudflare D1 with hundreds of redundant PUTs (while STILL reconciling deletions!).
       const execRuns = storage.polityDb
         .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT 20`)
         .all(options.guildId) as Array<Record<string, unknown>>;
-      for (const r of execRuns) {
-        await options.cloudflare
-          .pushJson('/api/polity/executive-run', {
-            guildId: String(r.guild_id),
-            runId: String(r.run_id),
-            triggerId: String(r.trigger_id),
-            triggerReason: String(r.trigger_reason),
-            status: String(r.status),
-            summary: String(r.summary ?? ''),
-            actions: JSON.parse(String(r.actions_json || '[]')),
-            initiatedProposalId: r.initiated_proposal_id ? String(r.initiated_proposal_id) : null,
-            vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')),
-            startedAtMs: Number(r.started_at_ms),
-            finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
-          })
-          .catch(() => {});
+      const execDigest = createHash('sha256')
+        .update(execRuns.map((r) => `${r.run_id}:${r.status}:${r.finished_at_ms}:${r.veto_tally_json}`).join('|'))
+        .digest('hex');
+      if (execDigest !== (storage.getLawKv<string>('host', `exec_sync_hash:${options.guildId}`) ?? '')) {
+        let execAllOk = true;
+        for (const r of execRuns) {
+          const res = await options.cloudflare
+            .pushJson('/api/polity/executive-run', {
+              guildId: String(r.guild_id),
+              runId: String(r.run_id),
+              triggerId: String(r.trigger_id),
+              triggerReason: String(r.trigger_reason),
+              status: String(r.status),
+              summary: String(r.summary ?? ''),
+              actions: JSON.parse(String(r.actions_json || '[]')),
+              initiatedProposalId: r.initiated_proposal_id ? String(r.initiated_proposal_id) : null,
+              vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')),
+              startedAtMs: Number(r.started_at_ms),
+              finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
+            })
+            .catch(() => ({ ok: false }));
+          if (!res.ok) execAllOk = false;
+        }
+        if (execAllOk) storage.setLawKv('host', `exec_sync_hash:${options.guildId}`, execDigest, now);
       }
 
-      // Backfill recent audit_chain blocks in chunks so transient network blips NEVER leave a broken SHA-256 chain on Web
       const recentAuditRows = storage.polityDb
         .prepare(
           `SELECT seq, created_at_ms, event_type, guild_id, old_commit, new_commit, payload_json, prev_hash, entry_hash
            FROM audit_chain ORDER BY seq DESC LIMIT 250`,
         )
         .all() as Array<Record<string, unknown>>;
-      if (recentAuditRows.length > 0) {
+      const latestAuditHash = String(recentAuditRows[0]?.entry_hash ?? '');
+      if (recentAuditRows.length > 0 && latestAuditHash !== (storage.getLawKv<string>('host', `audit_sync_hash:${options.guildId}`) ?? '')) {
         const blocks = recentAuditRows.reverse().map((b) => ({
           seq: Number(b.seq),
           createdAtMs: Number(b.created_at_ms),
@@ -420,31 +466,50 @@ export async function syncWebPortalMetadata(options: {
           prevHash: String(b.prev_hash),
           entryHash: String(b.entry_hash),
         }));
+        let auditAllOk = true;
         for (let i = 0; i < blocks.length; i += 50) {
-          await options.cloudflare.pushJson('/api/polity/audit-batch', { blocks: blocks.slice(i, i + 50) }).catch(() => {});
+          const res = await options.cloudflare.pushJson('/api/polity/audit-batch', { blocks: blocks.slice(i, i + 50) }).catch(() => ({ ok: false }));
+          if (!res.ok) auditAllOk = false;
         }
+        if (auditAllOk) storage.setLawKv('host', `audit_sync_hash:${options.guildId}`, latestAuditHash, now);
       }
 
-      // Backfill existing citizen contexts (human + opt-in reference drafts) so Web `/context` always stays consistent
+      // Backfill changed citizen contexts (including deleted rows so failed real-time deletes still reconcile in D1!)
+      const lastCtxSyncMs = storage.getLawKv<number>('host', `ctx_sync_watermark:${options.guildId}`) ?? 0;
       const ctxRows = storage.polityDb
         .prepare(
-          `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms
+          `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms
            FROM citizen_contexts
-           WHERE guild_id = ? AND (LENGTH(TRIM(human_text)) > 0 OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0))
-           LIMIT 300`,
+           WHERE guild_id = ?
+             AND MAX(COALESCE(human_updated_at_ms, 0), COALESCE(auto_updated_at_ms, 0), COALESCE(deleted_at_ms, 0)) >= ?
+           ORDER BY MAX(COALESCE(human_updated_at_ms, 0), COALESCE(auto_updated_at_ms, 0), COALESCE(deleted_at_ms, 0)) ASC
+           LIMIT 500`,
         )
-        .all(options.guildId) as Array<Record<string, unknown>>;
+        .all(options.guildId, lastCtxSyncMs) as Array<Record<string, unknown>>;
+      let ctxAllOk = true;
+      let maxCtxTs = lastCtxSyncMs;
       for (const c of ctxRows) {
-        await options.cloudflare
+        const isDeleted = c.deleted_at_ms != null;
+        const rowUpdatedMs = Math.max(
+          Number(c.human_updated_at_ms ?? 0),
+          Number(c.auto_updated_at_ms ?? 0),
+          Number(c.deleted_at_ms ?? 0),
+        ) || now;
+        const res = await options.cloudflare
           .pushJson('/api/polity/context', {
             guildId: options.guildId,
             userId: String(c.user_id),
-            humanText: String(c.human_text ?? ''),
-            autoDraft: String(c.auto_draft ?? ''),
+            humanText: isDeleted ? '' : String(c.human_text ?? ''),
+            autoDraft: isDeleted ? '' : String(c.auto_draft ?? ''),
             maxChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
-            updatedAtMs: Number(c.human_updated_at_ms ?? c.auto_updated_at_ms ?? now),
+            updatedAtMs: rowUpdatedMs,
           })
-          .catch(() => {});
+          .catch(() => ({ ok: false }));
+        if (res.ok) maxCtxTs = Math.max(maxCtxTs, rowUpdatedMs);
+        else ctxAllOk = false;
+      }
+      if (ctxAllOk && ctxRows.length > 0) {
+        storage.setLawKv('host', `ctx_sync_watermark:${options.guildId}`, maxCtxTs + 1, now);
       }
 
       // Prune processed_web_actions older than 30 days (preserving each guild's latest cursor row)
@@ -586,7 +651,13 @@ async function main(): Promise<void> {
   const signingKey = ipcClient ? null : loadOrCreateSigningKey();
 
   const storage = new PolityStorage();
-  const allowedGuildIds = (process.env.ALLOWED_GUILD_IDS ?? process.env.ALLOWED_GUILDS ?? process.env.DISCORD_GUILD_ID ?? '')
+  const allowedGuildIds = (
+    process.env.ALLOWED_GUILD_IDS ??
+    process.env.ALLOWED_GUILDS ??
+    process.env.DISCORD_GUILD_ID ??
+    process.env.POLITY_PRIMARY_GUILD_ID ??
+    ''
+  )
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -609,13 +680,21 @@ async function main(): Promise<void> {
 
   let webPollTimer: ReturnType<typeof setInterval> | null = null;
   let metaSyncTimer: ReturnType<typeof setInterval> | null = null;
-  let lastWebActionTs = 0;
+  const lastWebActionTsByGuild = new Map<string, number>();
+  const webPollInFlight = new Set<string>();
+  const metaSyncInFlight = new Set<string>();
+  const activeBgTasks = new Set<Promise<unknown>>();
+  let shuttingDown = false;
+
+  const trackBg = (p: Promise<unknown>) => {
+    activeBgTasks.add(p);
+    void p.finally(() => activeBgTasks.delete(p));
+  };
 
   discord.onEvent(async (event) => {
     await runtime.dispatchEvent(event);
     if (event.type === 'ready') {
       const targetGuilds = primaryGuildId ? [primaryGuildId] : [...event.guildIds];
-      // Automatically register/update Discord slash commands ONLY when command schemas actually changed!
       for (const g of targetGuilds) {
         await syncSlashCommandsIfChanged({ guildId: g, discord, runtime, storage })
           .then((r) => {
@@ -625,41 +704,74 @@ async function main(): Promise<void> {
             console.warn(`[host:boot] Slash command sync failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
           });
       }
-      if (!cloudflare?.isConfigured()) return;
-      for (const g of targetGuilds) {
-        await syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId });
-      }
-      if (!webPollTimer && targetGuilds.length > 0) {
+      if (!cloudflare?.isConfigured() || targetGuilds.length === 0) return;
+
+      // Start poll/sync timers IMMEDIATELY so a slow initial metadata sync can NEVER starve Web action polling!
+      if (!webPollTimer) {
         webPollTimer = setInterval(() => {
+          if (shuttingDown) return;
           for (const g of targetGuilds) {
-            void pollAndDispatchWebActions({
+            if (webPollInFlight.has(g)) continue;
+            webPollInFlight.add(g);
+            const task = pollAndDispatchWebActions({
               guildId: g,
-              sinceMs: lastWebActionTs,
+              sinceMs: lastWebActionTsByGuild.get(g) ?? 0,
               cloudflare,
               storage,
               runtime,
               signingKey,
               discord,
               observerRoleId,
-            }).then((ts) => {
-              lastWebActionTs = Math.max(lastWebActionTs, ts);
-            });
+            })
+              .then((ts) => {
+                lastWebActionTsByGuild.set(g, Math.max(lastWebActionTsByGuild.get(g) ?? 0, ts));
+              })
+              .catch((err) => {
+                console.warn(`[host:boot] Web action poll failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => {
+                webPollInFlight.delete(g);
+              });
+            trackBg(task);
           }
         }, 15_000);
         webPollTimer.unref();
       }
-      if (!metaSyncTimer && targetGuilds.length > 0) {
+      if (!metaSyncTimer) {
         metaSyncTimer = setInterval(() => {
+          if (shuttingDown) return;
           for (const g of targetGuilds) {
-            void syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId });
+            if (metaSyncInFlight.has(g)) continue;
+            metaSyncInFlight.add(g);
+            const task = syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId })
+              .catch((err) => {
+                console.warn(`[host:boot] Web metadata sync failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
+              })
+              .finally(() => {
+                metaSyncInFlight.delete(g);
+              });
+            trackBg(task);
           }
         }, 10 * 60_000);
         metaSyncTimer.unref();
       }
+
+      // Kick off initial metadata sync non-blockingly so ready completes promptly.
+      for (const g of targetGuilds) {
+        if (metaSyncInFlight.has(g)) continue;
+        metaSyncInFlight.add(g);
+        const initTask = syncWebPortalMetadata({ guildId: g, cloudflare, runtime, storage, discord, observerRoleId })
+          .catch((err) => {
+            console.warn(`[host:boot] Initial Web metadata sync failed for guild ${g}:`, err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            metaSyncInFlight.delete(g);
+          });
+        trackBg(initTask);
+      }
     }
   });
 
-  let shuttingDown = false;
   const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -667,6 +779,15 @@ async function main(): Promise<void> {
     if (webPollTimer) clearInterval(webPollTimer);
     if (metaSyncTimer) clearInterval(metaSyncTimer);
     await runtime.shutdown().catch(() => {});
+    if (activeBgTasks.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...activeBgTasks]),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 4_000);
+          t.unref?.();
+        }),
+      ]);
+    }
     await cloudflare?.flush(5_000).catch(() => {});
     await discord.disconnect().catch(() => {});
     storage.close();
@@ -678,7 +799,10 @@ async function main(): Promise<void> {
     const detail = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
     console.error('[host:boot] Unhandled promise rejection:', detail);
     try {
-      appendAuditToStorage(storage, { eventType: 'unhandled_rejection', payload: { detail: detail.slice(0, 400) } }, cloudflare);
+      const publicMsg = (reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason))
+        .replace(/\s+/g, ' ')
+        .slice(0, 160);
+      appendAuditToStorage(storage, { eventType: 'unhandled_rejection', payload: { detail: publicMsg } }, cloudflare);
     } catch {
       // ignore audit failure during error handler
     }

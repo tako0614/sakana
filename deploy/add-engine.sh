@@ -17,7 +17,7 @@ port="${2:?使い方: add-engine.sh <engine> <port>}"
 unit="sakana-mimic-${engine#evex-}"          # evex-ft-3 → sakana-mimic-ft-3
 [ -f "deploy/$unit.service" ] || unit="sakana-mimic-${engine##*-}"
 
-cd /root/sakana
+cd /root/sakana-polity/repo
 
 echo "== 1. コードを合わせる"
 git pull --ff-only
@@ -34,10 +34,10 @@ for _ in $(seq 1 40); do
 done
 curl -s "localhost:$port/health"; echo
 
-echo "== 4. bot を再起動する (ENGINES / ENDPOINTS は起動時に読まれる)"
-systemctl restart sakana
+echo "== 4. bot (watchdog) を再起動する (ENGINES / ENDPOINTS は起動時に読まれる)"
+systemctl restart sakana-watchdog
 sleep 10
-systemctl is-active sakana
+systemctl is-active sakana-watchdog
 
 echo "== 5. Discord のコマンド登録を更新する (/model の選択肢は登録データに焼き付く)"
 npx tsx scripts/deploy-commands.ts

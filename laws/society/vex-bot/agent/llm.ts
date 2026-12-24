@@ -26,6 +26,10 @@ export function setUnifiedSocietyAiBridge(bridge: UnifiedSocietyAiBridge | null)
   societyAiBridge = bridge;
 }
 
+export function hasUnifiedSocietyAiBridge(): boolean {
+  return societyAiBridge !== null;
+}
+
 export type AgentRunOptions = Omit<RunAgentOptions, 'request' | 'modelIdentity'> & {
   model?: string;
   onModelElapsed?: (elapsedMs: number) => void;
@@ -34,10 +38,23 @@ export type AgentRunOptions = Omit<RunAgentOptions, 'request' | 'modelIdentity'>
 export function runAgent({ model = agentConfig.model, onModelElapsed, ...options }: AgentRunOptions): Promise<AgentResult> {
   const request = async ({ messages, tools, effort, deadlineAt, guildId, runId, final, beforeSend, consumeRequest }: AgentRequest) => {
     const start = performance.now();
+    let didBeforeSend = false;
+    let didConsume = false;
+    let consumeResult = 0;
+    const onceBeforeSend: NonNullable<AgentRequest['beforeSend']> = async () => {
+      if (didBeforeSend) return;
+      didBeforeSend = true;
+      await beforeSend?.();
+    };
+    const onceConsumeRequest: NonNullable<AgentRequest['consumeRequest']> = (...args) => {
+      if (didConsume) return consumeResult;
+      didConsume = true;
+      consumeResult = consumeRequest?.(...args) ?? 0;
+      return consumeResult;
+    };
     try {
       if (societyAiBridge) {
-        await beforeSend?.();
-        await consumeRequest?.({ model });
+        await onceBeforeSend();
         const unified = await societyAiBridge({
           model,
           messages,
@@ -47,7 +64,10 @@ export function runAgent({ model = agentConfig.model, onModelElapsed, ...options
           timeoutMs: agentConfig.httpTimeoutMs,
           guildId,
         });
-        if (unified) return unified;
+        if (unified) {
+          onceConsumeRequest({ model });
+          return unified;
+        }
       }
       return await requestModel({
         model,
@@ -58,8 +78,8 @@ export function runAgent({ model = agentConfig.model, onModelElapsed, ...options
         tools,
         guildId,
         runId,
-        beforeSend,
-        consumeRequest,
+        beforeSend: onceBeforeSend,
+        consumeRequest: onceConsumeRequest,
         role: 'chat',
         deadlineAt: final ? Infinity : deadlineAt,
         timeoutMs: agentConfig.httpTimeoutMs,

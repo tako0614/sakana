@@ -217,7 +217,8 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
       }),
     });
   } catch (cause) {
-    throw new PhysicsAiError('OpenAI transport failed', { provider: 'openai', model: spec.model, retryable: true, cause });
+    const isAborted = signal.aborted || (cause instanceof Error && (cause.name === 'AbortError' || cause.name === 'TimeoutError'));
+    throw new PhysicsAiError('OpenAI transport failed', { provider: 'openai', model: spec.model, retryable: !isAborted, cause });
   }
 
   if (!res.ok) {
@@ -232,7 +233,12 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
     });
   }
 
-  const raw: unknown = await res.json();
+  let raw: unknown;
+  try {
+    raw = await res.json();
+  } catch (cause) {
+    throw new PhysicsAiError('OpenAI returned invalid JSON body', { provider: 'openai', model: spec.model, retryable: false, cause });
+  }
   if (!isRecord(raw) || !Array.isArray(raw.output)) {
     throw new PhysicsAiError('OpenAI response payload invalid', { provider: 'openai', model: spec.model, retryable: false });
   }
@@ -315,7 +321,8 @@ export async function callChatCompletions(
       }),
     });
   } catch (cause) {
-    throw new PhysicsAiError(`${provider} transport failed`, { provider, model: spec.model, retryable: true, cause });
+    const isAborted = signal.aborted || (cause instanceof Error && (cause.name === 'AbortError' || cause.name === 'TimeoutError'));
+    throw new PhysicsAiError(`${provider} transport failed`, { provider, model: spec.model, retryable: !isAborted, cause });
   }
 
   if (!res.ok) {
@@ -329,7 +336,12 @@ export async function callChatCompletions(
     });
   }
 
-  const raw: unknown = await res.json();
+  let raw: unknown;
+  try {
+    raw = await res.json();
+  } catch (cause) {
+    throw new PhysicsAiError(`${provider} returned invalid JSON body`, { provider, model: spec.model, retryable: false, cause });
+  }
   if (!isRecord(raw) || !Array.isArray(raw.choices) || !isRecord(raw.choices[0])) {
     throw new PhysicsAiError(`${provider} response missing choices`, { provider, model: spec.model, retryable: false });
   }
@@ -404,6 +416,8 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
       await new Promise((r) => setTimeout(r, Math.min(8_000, Math.max(retryMs, 400 * 2 ** attempt))));
     } catch (err) {
       if (err instanceof PhysicsAiError && !err.retryable) throw err;
+      const isTimeout = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+      if (isTimeout) throw err;
       lastErr = err;
       if (attempt === 2) throw err;
       await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
@@ -413,11 +427,34 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
     throw lastErr ?? new PhysicsAiError('OpenRouter Decisions request failed', { provider: 'openrouter-decisions', model: req.spec.model });
   }
 
-  const raw = (await res.json()) as { answers?: Record<string, Record<string, unknown>> };
+  let raw: { answers?: Record<string, Record<string, unknown>> };
+  try {
+    raw = (await res.json()) as { answers?: Record<string, Record<string, unknown>> };
+  } catch (cause) {
+    throw new PhysicsAiError('OpenRouter Decisions returned invalid JSON', { provider: 'openrouter-decisions', model: req.spec.model, retryable: false, cause });
+  }
   const answers: Record<string, DecisionAnswer> = {};
   for (const [qId, qSpec] of Object.entries(req.questions)) {
     const ans = raw.answers?.[qId];
-    if (!ans) continue;
+    if (!ans) {
+      if (qSpec.type === 'noul') {
+        answers[qId] = { type: 'noul', noul: 0.5 };
+      } else {
+        const keys = Object.keys(qSpec.criteria);
+        const neutralFallback = ['s_0', 'neutral', 'other', '0'].find((k) => Object.hasOwn(qSpec.criteria, k));
+        if (neutralFallback) {
+          const probs: Record<string, number> = {};
+          for (const k of keys) probs[k] = k === neutralFallback ? 1 : 0;
+          answers[qId] = { type: 'choice', choice: neutralFallback, probabilities: probs };
+        } else {
+          const u = keys.length > 0 ? 1 / keys.length : 0;
+          const probs: Record<string, number> = {};
+          for (const k of keys) probs[k] = u;
+          answers[qId] = { type: 'choice', probabilities: probs };
+        }
+      }
+      continue;
+    }
     if (qSpec.type === 'noul' && typeof ans.noul === 'number' && Number.isFinite(ans.noul)) {
       answers[qId] = { type: 'noul', noul: Math.max(0, Math.min(1, ans.noul)) };
     } else if (qSpec.type === 'choice' && typeof ans.choice === 'string') {

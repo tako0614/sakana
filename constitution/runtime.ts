@@ -44,11 +44,23 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 
 const MUTATING_SQL_RE =
   /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH|REINDEX|ANALYZE|SAVEPOINT|RELEASE|ROLLBACK)\b|\bPRAGMA\s+[a-z0-9_.]+\s*=/i;
+const PROTECTED_POLITY_TABLES_MUTATION_RE =
+  /\b(?:DELETE|UPDATE|DROP|ALTER|REPLACE)\b[\s\S]*?\b(?:physical_human_actions|audit_chain|ai_spend_ledger)\b|\bINSERT\b[\s\S]*?\b(?:physical_human_actions|audit_chain|ai_spend_ledger)\b/i;
 
 const HOST_ONLY_DB_PROPS = new Set(['close', 'loadExtension', 'backup', 'unsafeMode']);
 const READONLY_EXTRA_BLOCKED_DB_PROPS = new Set(['function', 'aggregate', 'table']);
-const HOST_ONLY_STORAGE_PROPS = new Set(['close', 'recordAiSpend']);
+const HOST_ONLY_STORAGE_PROPS = new Set([
+  'close',
+  'recordAiSpend',
+  'backupPolityDb',
+  'pruneOldProcessedWebActions',
+  'hasProcessedWebAction',
+  'getLastProcessedWebActionTs',
+  'appendSignedHumanAction',
+  'markWebActionProcessed',
+]);
 const HOST_ONLY_DISCORD_PROPS = new Set(['connect', 'disconnect', 'onEvent']);
+const HOST_ONLY_CLIENT_PROPS = new Set(['destroy', 'login', 'rest']);
 const HOST_ONLY_WATCHDOG_PROPS = new Set([
   'initializeGenesis',
   'startActiveProcess',
@@ -66,7 +78,7 @@ const DISCORD_CAPABILITIES: readonly CapabilityPermission[] = [
   'discord.commands',
 ];
 
-function createSafeDbProxy(rawDb: object, domain: string, readonly: boolean): unknown {
+function createSafeDbProxy(rawDb: object, domain: string, readonly: boolean, protectHostTables = false): unknown {
   return new Proxy(rawDb, {
     get(target, prop) {
       if (typeof prop === 'string' && HOST_ONLY_DB_PROPS.has(prop)) {
@@ -90,16 +102,19 @@ function createSafeDbProxy(rawDb: object, domain: string, readonly: boolean): un
             return fn.apply(target, args);
           };
         }
-        if (prop === 'prepare' || prop === 'exec') {
-          const fn = Reflect.get(target, prop) as (...args: unknown[]) => unknown;
-          return (...args: unknown[]) => {
-            const sql = typeof args[0] === 'string' ? args[0] : '';
-            if (MUTATING_SQL_RE.test(sql)) {
-              throw new Error(`Capability denied for "${domain}": missing "db.polity.write" (blocked mutating SQL)`);
-            }
-            return fn.apply(target, args);
-          };
-        }
+      }
+      if (prop === 'prepare' || prop === 'exec') {
+        const fn = Reflect.get(target, prop) as (...args: unknown[]) => unknown;
+        return (...args: unknown[]) => {
+          const sql = typeof args[0] === 'string' ? args[0] : '';
+          if (readonly && MUTATING_SQL_RE.test(sql)) {
+            throw new Error(`Capability denied for "${domain}": missing "db.polity.write" (blocked mutating SQL)`);
+          }
+          if (protectHostTables && PROTECTED_POLITY_TABLES_MUTATION_RE.test(sql)) {
+            throw new Error(`Capability denied for "${domain}": host-owned audit/action/spend tables are immutable from law modules`);
+          }
+          return fn.apply(target, args);
+        };
       }
       const value = Reflect.get(target, prop);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -123,13 +138,13 @@ function createScopedStorage(rawStorage: unknown, domain: string, caps: Readonly
         if (!canReadPolity) assertCapability(caps, domain, 'db.polity.read');
         const db = Reflect.get(target, prop);
         if (db && typeof db === 'object') {
-          return createSafeDbProxy(db, domain, !canWritePolity);
+          return createSafeDbProxy(db, domain, !canWritePolity, true);
         }
         return db;
       }
       if (prop === 'getLawKv' || prop === 'listSignedHumanActions' || prop === 'getDailyAiSpendUsd') {
         if (!canReadPolity) assertCapability(caps, domain, 'db.polity.read');
-      } else if (prop === 'setLawKv' || prop === 'appendSignedHumanAction' || prop === 'markWebActionProcessed') {
+      } else if (prop === 'setLawKv') {
         assertCapability(caps, domain, 'db.polity.write');
       } else if (prop === 'getDatabaseDb') {
         assertCapability(caps, domain, 'db.xp');
@@ -159,6 +174,82 @@ function createScopedStorage(rawStorage: unknown, domain: string, caps: Readonly
   });
 }
 
+function createScopedDiscordObject(
+  rawObj: object,
+  domain: string,
+  caps: ReadonlySet<CapabilityPermission>,
+  depth = 0,
+): unknown {
+  if (depth > 6) return rawObj;
+  return new Proxy(rawObj as Record<string, unknown>, {
+    get(target, prop) {
+      if (prop === 'token') return null;
+      if (typeof prop === 'string' && HOST_ONLY_CLIENT_PROPS.has(prop)) {
+        return () => {
+          throw new Error(`Capability denied for "${domain}": discord.client.${prop}() is host-only`);
+        };
+      }
+      if (prop === 'ban' || prop === 'kick' || prop === 'timeout' || prop === 'disableCommunicationUntil') {
+        if (!caps.has('discord.moderate')) {
+          return () => {
+            throw new Error(`Capability denied for "${domain}": missing "discord.moderate" for ${String(prop)}()`);
+          };
+        }
+      }
+      if (prop === 'send' || prop === 'reply') {
+        if (!caps.has('discord.send')) {
+          return () => {
+            throw new Error(`Capability denied for "${domain}": missing "discord.send" for ${String(prop)}()`);
+          };
+        }
+      }
+      if (prop === 'create' || prop === 'delete' || prop === 'edit') {
+        if (!caps.has('discord.channels') && !caps.has('discord.moderate') && !caps.has('discord.send')) {
+          return () => {
+            throw new Error(`Capability denied for "${domain}": missing "discord.channels" for ${String(prop)}()`);
+          };
+        }
+      }
+      const value = Reflect.get(target, prop);
+      if (typeof value === 'function') {
+        if ((prop === 'fetch' || prop === 'get' || prop === 'find' || prop === 'first') && depth < 6) {
+          return (...args: unknown[]) => {
+            const res = value.apply(target, args);
+            if (res && typeof (res as Promise<unknown>).then === 'function') {
+              return (res as Promise<unknown>).then((resolved) =>
+                resolved && typeof resolved === 'object' ? createScopedDiscordObject(resolved as object, domain, caps, depth + 1) : resolved,
+              );
+            }
+            return res && typeof res === 'object' ? createScopedDiscordObject(res as object, domain, caps, depth + 1) : res;
+          };
+        }
+        return value.bind(target);
+      }
+      if (
+        value &&
+        typeof value === 'object' &&
+        (prop === 'guilds' || prop === 'channels' || prop === 'members' || prop === 'roles' || prop === 'users' || prop === 'cache')
+      ) {
+        if (prop === 'roles' && !caps.has('discord.roles')) {
+          return new Proxy(value as Record<string, unknown>, {
+            get(rTarget, rProp) {
+              if (rProp === 'add' || rProp === 'remove' || rProp === 'set' || rProp === 'create' || rProp === 'delete' || rProp === 'edit') {
+                return () => {
+                  throw new Error(`Capability denied for "${domain}": missing "discord.roles" for roles.${String(rProp)}()`);
+                };
+              }
+              const rv = Reflect.get(rTarget, rProp);
+              return typeof rv === 'function' ? rv.bind(rTarget) : rv;
+            },
+          });
+        }
+        return createScopedDiscordObject(value as object, domain, caps, depth + 1);
+      }
+      return value;
+    },
+  });
+}
+
 function createScopedDiscord(rawDiscord: unknown, domain: string, caps: ReadonlySet<CapabilityPermission>): unknown {
   if (!rawDiscord || typeof rawDiscord !== 'object') return rawDiscord;
   return new Proxy(rawDiscord as Record<string, unknown>, {
@@ -170,6 +261,13 @@ function createScopedDiscord(rawDiscord: unknown, domain: string, caps: Readonly
       }
       if (prop === 'syncSlashCommands') {
         assertCapability(caps, domain, 'discord.commands');
+      }
+      if (prop === 'client') {
+        const client = Reflect.get(target, prop);
+        if (client && typeof client === 'object') {
+          return createScopedDiscordObject(client as object, domain, caps, 0);
+        }
+        return client;
       }
       const value = Reflect.get(target, prop);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -356,9 +454,10 @@ export class ConstitutionalRuntime {
     console.error(`[constitution:runtime] Law "${domain}" failed (${state.consecutiveFailures}/${this.policy.circuitBreakerThreshold}): ${message}`);
     if (state.consecutiveFailures >= this.policy.circuitBreakerThreshold) {
       state.trippedUntilMs = this.nowFn() + this.policy.circuitBreakerCooldownMs;
+      const safeError = message.replace(/\s+/g, ' ').slice(0, 180);
       this.host.auditAppend?.({
         eventType: 'law_circuit_tripped',
-        payload: { domain, failures: state.consecutiveFailures, lastError: message, trippedUntilMs: state.trippedUntilMs },
+        payload: { domain, failures: state.consecutiveFailures, lastError: safeError, trippedUntilMs: state.trippedUntilMs },
       });
     }
   }

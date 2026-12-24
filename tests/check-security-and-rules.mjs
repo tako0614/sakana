@@ -378,8 +378,16 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(authTarget.searchParams.get('redirect_uri'), 'https://sakana.takos.jp/auth/callback');
     assert.match(loginRes.headers.get('set-cookie') ?? '', /sk_state=.*; Path=\/auth;/);
 
-    const logoutRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`), env);
-    assert.equal(logoutRes.status, 302);
+    const getLogoutRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`), env);
+    assert.equal(getLogoutRes.status, 405, 'GET /logout must be rejected to prevent login-CSRF');
+    const logoutRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/logout`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp' },
+      }),
+      env,
+    );
+    assert.equal(logoutRes.status, 303);
     assert.equal(logoutRes.headers.get('location'), `/${GUILD_ID}`);
     assert.match(logoutRes.headers.get('set-cookie') ?? '', new RegExp(`sk_session_${GUILD_ID}=; Max-Age=0`));
 
@@ -415,6 +423,40 @@ async function runSecurityAndMinimalConsoleTests() {
         )
       ).status,
       303,
+    );
+
+    // Seed active proposal `prop-demo` before testing citizen override; nonexistent proposal must return 404!
+    await localBridge.pushJson('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-demo',
+      tier: 'ordinary',
+      status: 'voting_window',
+      title: 'デモ改正案',
+      summary: 'テスト用アクティブ案',
+      baseCommit: 'aaaaaaa',
+      candidateCommit: 'bbbbbbb',
+      diffText: '+export const demo = 1;',
+      changedFiles: ['laws/society/demo/index.ts'],
+      testPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      createdAtMs: Date.now(),
+    });
+    const ovrMissingForm = new FormData();
+    ovrMissingForm.set('score', '1');
+    assert.equal(
+      (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-does-not-exist/override`, {
+            method: 'POST',
+            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+            body: ovrMissingForm,
+          }),
+          env,
+        )
+      ).status,
+      404,
     );
 
     const ovrForm = new FormData();
@@ -506,7 +548,7 @@ async function runSecurityAndMinimalConsoleTests() {
       env,
     );
     assert.equal(vetoRes.status, 303);
-    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records`);
+    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records?vetoed=1`);
 
     // Tab 2 (`/changes`) must remain strictly proposals & voting ONLY (NO autonomous run logs!)
     // and fold internal pre-vote rejections cleanly inside <details>.

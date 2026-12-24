@@ -52,7 +52,15 @@ export class PhysicsAiClient {
 
   constructor(options: { storage?: PolityStorage | null; dailyBudgetUsd?: number } = {}) {
     this.storage = options.storage ?? null;
-    this.dailyBudgetUsd = options.dailyBudgetUsd ?? Number(process.env.POLITY_DAILY_AI_BUDGET_USD ?? 5.0);
+    const rawEnv = process.env.POLITY_DAILY_AI_BUDGET_USD?.trim();
+    const parsedEnv = rawEnv ? Number(rawEnv) : NaN;
+    const configured =
+      typeof options.dailyBudgetUsd === 'number' && Number.isFinite(options.dailyBudgetUsd)
+        ? options.dailyBudgetUsd
+        : Number.isFinite(parsedEnv) && parsedEnv > 0
+          ? parsedEnv
+          : 5.0;
+    this.dailyBudgetUsd = configured;
   }
 
   private assertWithinDailyBudget(role: string, provider: AiProviderKind, model: string): void {
@@ -123,10 +131,11 @@ export class PhysicsAiClient {
           return response;
         } catch (error) {
           lastError = error;
-          const retryable = error instanceof PhysicsAiError && error.retryable;
+          const retryable = error instanceof PhysicsAiError && error.retryable && !req.signal?.aborted;
           if (retryable && attempt < maxRetries) {
             const waitMs = Math.min(10_000, Math.max(error.retryAfterMs, 500 * 2 ** attempt));
             await new Promise((resolve) => setTimeout(resolve, waitMs));
+            if (req.signal?.aborted) break;
             continue;
           }
           this.recordSpend(
@@ -194,9 +203,18 @@ export class PhysicsAiClient {
     }
 
     if (req.spec.provider === 'openrouter-decisions') {
-      const res = await callOpenRouterDecisions(req);
-      this.recordSpend({ guildId: req.guildId, domain: req.domain, role: req.role, provider: res.provider, model: res.model }, res.usage);
-      return res;
+      try {
+        const res = await callOpenRouterDecisions(req);
+        this.recordSpend({ guildId: req.guildId, domain: req.domain, role: req.role, provider: res.provider, model: res.model }, res.usage);
+        return res;
+      } catch (err) {
+        this.recordSpend(
+          { guildId: req.guildId, domain: req.domain, role: req.role, provider: req.spec.provider, model: req.spec.model },
+          { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 },
+          'error',
+        );
+        throw err;
+      }
     }
 
     const aiRes = await this.complete({
@@ -217,7 +235,22 @@ export class PhysicsAiClient {
         { role: 'user', content: JSON.stringify({ state: req.state, questions: req.questions }) },
       ],
     });
-    const parsed = JSON.parse(String(aiRes.text || '{}')) as Record<string, unknown>;
+    const cleanedJson = String(aiRes.text || '{}')
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '');
+    let parsed: Record<string, unknown>;
+    try {
+      const rawParsed = JSON.parse(cleanedJson) as unknown;
+      parsed = isRecord(rawParsed) ? rawParsed : {};
+    } catch (cause) {
+      throw new PhysicsAiError('Decision model returned malformed JSON', {
+        provider: aiRes.provider,
+        model: aiRes.model,
+        retryable: false,
+        cause,
+      });
+    }
     const rawAnswers: Record<string, unknown> = isRecord(parsed.answers) ? parsed.answers : isRecord(parsed) ? parsed : {};
     const answers: Record<string, DecisionAnswer> = {};
     for (const [qId, qSpec] of qEntries) {

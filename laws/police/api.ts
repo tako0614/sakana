@@ -20,7 +20,7 @@ export interface PoliceCase {
   readonly targetUserId: string;
   readonly channelId: string | null;
   readonly messageId: string | null;
-  readonly status: 'awaiting_defense' | 'adjudicating' | 'sanctioned' | 'acquitted' | 'revoked';
+  readonly status: 'awaiting_defense' | 'adjudicating' | 'sanctioned' | 'acquitted' | 'revoked' | 'expired';
   readonly severity: 'low' | 'medium' | 'high';
   readonly evidenceSummary: string;
   readonly defenseText: string | null;

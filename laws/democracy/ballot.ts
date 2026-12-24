@@ -355,15 +355,23 @@ export async function runFinalProposalBallot(options: {
         const r = typeof row.reason === 'string' && row.reason.trim() ? row.reason.trim().slice(0, 180) : '開票済';
         out.set(row.userId, { score: s, reason: r });
       }
+      if (out.size < items.length) {
+        throw new Error(`Incomplete citizen ballot batch response (${out.size}/${items.length} returned)`);
+      }
     } else if (typeof parsed.score === 'number' && Number.isFinite(parsed.score) && items.length === 1) {
       const only = items[0]!;
       out.set(only.slot.userId, {
         score: clampDiscreteScore(parsed.score),
         reason: typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 180) : '開票済',
       });
+    } else {
+      throw new Error('Malformed citizen ballot response (missing scores array)');
     }
     return out;
   };
+
+  // Buffer cache writes until probe drift verification passes so inconsistent batches NEVER poison SQLite cache!
+  const pendingCacheWrites = new Map<string, { contextHash: string; score: number; reason: string }>();
 
   const runBatch = async (batchObj: { items: SlotItem[]; probeUserId?: string }): Promise<void> => {
     try {
@@ -381,12 +389,11 @@ export async function runFinalProposalBallot(options: {
           reason: evalRes.reason,
           overriddenByHuman: false,
         });
-        storage.polityDb
-          .prepare(
-            `INSERT OR REPLACE INTO citizen_eval_cache (guild_id, proposal_key, user_id, context_hash, score, reason, evaluated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(guildId, proposalKey, item.slot.userId, item.contextHash, weightedScore, evalRes.reason, now);
+        pendingCacheWrites.set(item.slot.userId, {
+          contextHash: item.contextHash,
+          score: weightedScore,
+          reason: evalRes.reason,
+        });
       }
     } catch (error) {
       // Fail-closed: NEVER allow a proposal to pass when any citizen ballot batch failed!
@@ -404,8 +411,10 @@ export async function runFinalProposalBallot(options: {
     if (i > 0 && (!probeTarget || probeScores.length >= 2)) {
       let currentSum = 0;
       for (const entry of entriesByUser.values()) currentSum += entry.score;
+      // Match aggregateSocialScores 4-decimal rounding so IEEE-754 drift can NEVER self-reject an early stop!
+      const roundedSum = Math.round(currentSum * 10_000) / 10_000;
       const remaining = Math.max(0, totalActiveCitizens - entriesByUser.size);
-      if (remaining > 0 && (currentSum - 2 * remaining > 0 || currentSum + 2 * remaining <= 0)) {
+      if (remaining > 0 && (roundedSum - 2 * remaining > 0 || roundedSum + 2 * remaining <= 0)) {
         earlyStopped = true;
         break;
       }
@@ -418,12 +427,19 @@ export async function runFinalProposalBallot(options: {
     try {
       const r1 = (await evaluateBatchDirect([probeTarget])).get(probeTarget.slot.userId);
       const r2 = (await evaluateBatchDirect([probeTarget])).get(probeTarget.slot.userId);
-      if (r1 && Math.abs(r1.score - (r2?.score ?? 0)) < 1.5) {
+      if (r1 && r2 && Math.abs(r1.score - r2.score) < 1.5) {
+        const reVerifiedScore = scaleScoreForSlotSource(r1.score, probeTarget.slot.source);
+        const reVerifiedReason = `${r1.reason}（再検証済）`.slice(0, 180);
         entriesByUser.set(probeTarget.slot.userId, {
           userId: probeTarget.slot.userId,
-          score: scaleScoreForSlotSource(r1.score, probeTarget.slot.source),
-          reason: `${r1.reason}（再検証済）`.slice(0, 180),
+          score: reVerifiedScore,
+          reason: reVerifiedReason,
           overriddenByHuman: false,
+        });
+        pendingCacheWrites.set(probeTarget.slot.userId, {
+          contextHash: probeTarget.contextHash,
+          score: reVerifiedScore,
+          reason: reVerifiedReason,
         });
       } else {
         consistencyChecksPassed = false;
@@ -431,6 +447,19 @@ export async function runFinalProposalBallot(options: {
     } catch {
       consistencyChecksPassed = false;
     }
+  }
+
+  if (consistencyChecksPassed && pendingCacheWrites.size > 0) {
+    const insertStmt = storage.polityDb.prepare(
+      `INSERT OR REPLACE INTO citizen_eval_cache (guild_id, proposal_key, user_id, context_hash, score, reason, evaluated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const flushTx = storage.polityDb.transaction(() => {
+      for (const [uid, rec] of pendingCacheWrites.entries()) {
+        insertStmt.run(guildId, proposalKey, uid, rec.contextHash, rec.score, rec.reason, now);
+      }
+    });
+    flushTx();
   }
 
   const orderedEntries = allUserIds

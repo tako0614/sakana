@@ -35,9 +35,13 @@ import { persistCycleRun, rowToCycleRun } from './veto.js';
  * Step 4. Report    — Persist cycle summary & sync Web (Discord gets crisp proposal/enacted notices only).
  */
 
-const MAX_PENDING_PLANS = 15;
+export const MAX_PENDING_PLANS = 15;
 let cycleInProgress = false;
 let drainInProgress = false;
+
+export function isGovernanceLoopBusy(): boolean {
+  return cycleInProgress || drainInProgress;
+}
 
 export function readPendingAmendmentPlans(storage: PolityStorage, guildId: string): AmendmentPlan[] {
   const parsed = storage.getLawKv<unknown>('governance', `pending_amendment_plans:${guildId}`);
@@ -95,7 +99,10 @@ export async function finalizeVerifiedPatch(
     } else {
       // [3c] Final-Approval-Only Full Citizen Ballot (1x only, Score(Δ) > 0)
       const democracy = ctx.services.get<DemocracyLawApi>('democracy');
-      if (democracy) {
+      if (!democracy) {
+        status = 'ballot_rejected';
+        courtNotes = `${courtNotes} ／ 民主主義モジュール未接続のため安全側否決`;
+      } else {
         socialScore = await democracy.evaluateProposal(input.guildId, {
           proposalId: input.proposalId,
           title: input.title,
@@ -111,8 +118,26 @@ export async function finalizeVerifiedPatch(
         } else {
           status = 'reviewed_approved';
         }
-      } else {
-        status = 'reviewed_approved';
+      }
+    }
+  }
+
+  // [3d-pre] Register bundle with Watchdog BEFORE persisting `created_at_ms` so Watchdog's authoritative
+  // `firstSeenAtMs` (T1) and `proposals.created_at_ms` are aligned (eliminates T0/T1 24h window skew!).
+  let effectiveCreatedAtMs = now;
+  if (status === 'reviewed_approved') {
+    const wd = ctx.host.watchdog as {
+      call?: (op: string, payload: Record<string, unknown>) => Promise<{ firstSeenAtMs?: number }>;
+    } | null | undefined;
+    if (sandbox.bundleBase64 && sandbox.candidateCommit && typeof wd?.call === 'function') {
+      const imported = await wd.call('import_proposal_bundle', {
+        proposalId: input.proposalId,
+        baseCommit: input.baseCommit,
+        candidateCommit: sandbox.candidateCommit,
+        bundleBase64: sandbox.bundleBase64,
+      });
+      if (typeof imported?.firstSeenAtMs === 'number' && Number.isFinite(imported.firstSeenAtMs)) {
+        effectiveCreatedAtMs = Math.max(now, imported.firstSeenAtMs);
       }
     }
   }
@@ -134,7 +159,7 @@ export async function finalizeVerifiedPatch(
     courtApproved,
     courtNotes,
     socialScore,
-    createdAtMs: now,
+    createdAtMs: effectiveCreatedAtMs,
   };
   persistProposalRecord(ctx, storage, record);
 
@@ -146,17 +171,8 @@ export async function finalizeVerifiedPatch(
     payload: { proposalId: input.proposalId, tier, status, changedFiles: sandbox.changedFiles, testPassed: sandbox.testPassed, courtApproved, netScore: socialScore?.netScore ?? null },
   });
 
-  // [3d] Ship bundle to privileged Watchdog IPC & advance through isolated H_old Constitutional Gate
+  // [3d] Advance through isolated H_old Constitutional Gate
   if (status === 'reviewed_approved') {
-    const wd = ctx.host.watchdog as { call?: (op: string, payload: Record<string, unknown>) => Promise<unknown> } | null | undefined;
-    if (sandbox.bundleBase64 && sandbox.candidateCommit && typeof wd?.call === 'function') {
-      await wd.call('import_proposal_bundle', {
-        proposalId: input.proposalId,
-        baseCommit: input.baseCommit,
-        candidateCommit: sandbox.candidateCommit,
-        bundleBase64: sandbox.bundleBase64,
-      });
-    }
     const outcome = await advanceSingleProposal(ctx, storage, input.proposalId);
     return { ...record, status: outcome.status };
   }
@@ -275,7 +291,9 @@ export async function drainPendingAmendmentPlans(
           appendResumedProposalToCycleRun(ctx, storage, guildId, head.cycleRunId, prop);
         }
         const enactedNow = prop.status === 'enacted_post_veto' || prop.status === 'finalized';
-        if (enactedNow && rest.length > 0) {
+        // Re-read SQLite queue AFTER async enactment so concurrently appended plans are never lost on dying slot!
+        const liveRemaining = readPendingAmendmentPlans(storage, guildId);
+        if (enactedNow && liveRemaining.length > 0) {
           pausedForSlotSwitch = true;
           break;
         }
@@ -304,14 +322,14 @@ export async function runPeriodicGovernanceCycle(
   const triggerId = options.triggerId ?? 'periodic_governance_cycle';
   const triggerReason = options.reason ?? '定期統治サイクル：サーバー全体調査・運営・必要法改正を一括実行';
 
-  if (cycleInProgress) {
+  if (cycleInProgress || drainInProgress) {
     return {
       runId,
       guildId,
       triggerId,
       triggerReason,
       status: 'completed',
-      summary: '別の定期統治サイクルが実行中のためスキップしました。',
+      summary: '別の定期統治サイクルまたは継続改正が実行中のためスキップしました。',
       actions: [],
       initiatedProposalId: null,
       initiatedProposalIds: [],

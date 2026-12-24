@@ -38,7 +38,6 @@ export const governanceDefinition: ToolDefinition = {
             'proposal',
             'chronicle',
             'audit',
-            'subpolities',
             'cases',
             'search',
             'institutions',

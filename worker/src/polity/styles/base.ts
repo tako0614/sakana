@@ -93,6 +93,16 @@ export const BASE_CSS = `
   background: var(--subtle);
   text-decoration: none;
 }
+.logout-form {
+  display: inline;
+  margin: 0;
+}
+.nav-logout {
+  background: transparent;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
 .user-chip {
   display: inline-flex;
   align-items: center;

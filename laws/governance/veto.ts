@@ -90,40 +90,45 @@ export function persistCycleRun(ctx: LawExecutionContext, storage: PolityStorage
   }
 }
 
-async function executeUndo(guild: Guild | null, undo: GovernanceUndoPayload): Promise<boolean> {
-  if (!guild) return true;
+const CHANNEL_DELETE_UNDO_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+async function executeUndo(guild: Guild | null, undo: GovernanceUndoPayload, actionAtMs: number, nowMs: number): Promise<boolean> {
+  if (!guild) return false;
   try {
     if (undo.kind === 'delete_message') {
       const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
       if (ch && ch.isTextBased() && 'messages' in ch) {
         const msg = await ch.messages.fetch(undo.messageId).catch(() => null);
-        if (msg) await msg.delete().catch(() => {});
+        if (msg) await msg.delete();
       }
       return true;
     }
     if (undo.kind === 'delete_channel') {
+      // Safety guard: never auto-delete a channel that has existed > 72h and accumulated history.
+      if (nowMs - actionAtMs > CHANNEL_DELETE_UNDO_WINDOW_MS) return false;
       const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
       if (ch && 'delete' in ch) {
-        await ch.delete('Observer veto revert').catch(() => {});
+        await ch.delete('Observer veto revert');
       }
       return true;
     }
     if (undo.kind === 'restore_topic') {
       const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
-      if (ch && 'edit' in ch) await ch.edit({ topic: undo.previousTopic, reason: 'Observer veto revert' } as never);
+      if (!ch || !('edit' in ch)) return false;
+      await ch.edit({ topic: undo.previousTopic, reason: 'Observer veto revert' } as never);
       return true;
     }
     if (undo.kind === 'restore_name') {
       const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
-      if (ch && 'edit' in ch) await ch.edit({ name: undo.previousName, reason: 'Observer veto revert' } as never);
+      if (!ch || !('edit' in ch)) return false;
+      await ch.edit({ name: undo.previousName, reason: 'Observer veto revert' } as never);
       return true;
     }
     if (undo.kind === 'revert_role') {
       const member = await guild.members.fetch(undo.userId).catch(() => null);
-      if (member) {
-        if (undo.undoAction === 'remove') await member.roles.remove(undo.roleId, 'Observer veto revert');
-        else await member.roles.add(undo.roleId, 'Observer veto revert');
-      }
+      if (!member) return false;
+      if (undo.undoAction === 'remove') await member.roles.remove(undo.roleId, 'Observer veto revert');
+      else await member.roles.add(undo.roleId, 'Observer veto revert');
       return true;
     }
   } catch {
@@ -171,27 +176,40 @@ export async function recordCycleObserverVetoVote(
 
   let reverted = run.status === 'vetoed_reverted';
   let nextStatus = run.status;
-  let nextActions = [...run.actions];
+  const nextActions = [...run.actions];
 
   if (!reverted && reject > approve) {
+    const hasUndoableActions = run.actions.some((a) => Boolean(a.undo) && !a.reverted);
     const client = (ctx.host.discord as { client?: Client } | null)?.client;
     const guild = client?.isReady() ? await client.guilds.fetch(input.guildId).catch(() => null) : null;
-    nextActions = [];
-    for (const act of run.actions) {
+    const nowMs = ctx.now();
+    let allSucceeded = true;
+
+    // Replay undo actions in REVERSE chronological order so repeated edits restore original state!
+    for (let i = nextActions.length - 1; i >= 0; i -= 1) {
+      const act = nextActions[i]!;
       if (act.undo && !act.reverted) {
-        const undone = await executeUndo(guild, act.undo);
-        nextActions.push({ ...act, reverted: undone });
-      } else {
-        nextActions.push(act);
+        const undone = await executeUndo(guild, act.undo, act.atMs, nowMs);
+        nextActions[i] = { ...act, reverted: undone };
+        if (!undone) allSucceeded = false;
       }
     }
-    reverted = true;
-    nextStatus = 'vetoed_reverted';
-    ctx.host.auditAppend?.({
-      eventType: 'governance_cycle_vetoed_reverted',
-      guildId: input.guildId,
-      payload: { runId: run.runId, tally, revertedActions: nextActions.filter((a) => a.reverted).length },
-    });
+
+    if (!hasUndoableActions || allSucceeded) {
+      reverted = true;
+      nextStatus = 'vetoed_reverted';
+      ctx.host.auditAppend?.({
+        eventType: 'governance_cycle_vetoed_reverted',
+        guildId: input.guildId,
+        payload: { runId: run.runId, tally, revertedActions: nextActions.filter((a) => a.reverted).length },
+      });
+    } else {
+      ctx.host.auditAppend?.({
+        eventType: 'governance_cycle_veto_undo_incomplete',
+        guildId: input.guildId,
+        payload: { runId: run.runId, tally, revertedActions: nextActions.filter((a) => a.reverted).length },
+      });
+    }
   }
 
   persistCycleRun(ctx, storage, { ...run, status: nextStatus, actions: nextActions, vetoTally: tally });
@@ -202,6 +220,8 @@ export async function recordCycleObserverVetoVote(
     tally,
     message: reverted
       ? `Observer 拒否権が成立（維持 ${approve} / 拒否 ${reject}）し、対象措置を自動取消しました。`
-      : `投票を記録しました（維持 ${approve} / 拒否 ${reject}）。`,
+      : reject > approve
+        ? `Observer 拒否権が成立（維持 ${approve} / 拒否 ${reject}）しましたが、一部の Discord 取消が未完了のため再試行可能です。`
+        : `投票を記録しました（維持 ${approve} / 拒否 ${reject}）。`,
   };
 }

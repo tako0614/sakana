@@ -75,7 +75,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     const body = (await request.json()) as {
       guildId?: string;
       proposalId?: string;
-      entries?: Array<{ userId: string; score: number; reason: string; overriddenByHuman?: boolean }>;
+      entries?: Array<{ userId: string; score: number; reason: string; overriddenByHuman?: boolean; updatedAtMs?: number }>;
     };
     const guildId = String(body.guildId ?? '');
     const proposalId = String(body.proposalId ?? '');
@@ -85,15 +85,23 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       for (let i = 0; i < entries.length; i += 50) {
         const chunk = entries.slice(i, i + 50);
         await env.LAWS.batch(
-          chunk.map((e) =>
-            env.LAWS.prepare(`
+          chunk.map((e) => {
+            const entryTs = Number.isFinite(Number(e.updatedAtMs)) && Number(e.updatedAtMs) > 0 ? Number(e.updatedAtMs) : now;
+            return env.LAWS.prepare(`
               INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, reason, overridden_by_human, updated_at_ms)
               VALUES (?1,?2,?3,?4,?5,?6,?7)
               ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
                 score=excluded.score, reason=excluded.reason,
                 overridden_by_human=excluded.overridden_by_human, updated_at_ms=excluded.updated_at_ms
-            `).bind(guildId, proposalId, String(e.userId), Number(e.score ?? 0), String(e.reason ?? '').slice(0, 300), e.overriddenByHuman ? 1 : 0, now),
-          ),
+              WHERE (
+                excluded.overridden_by_human >= polity_proposal_citizen_evals.overridden_by_human
+                AND excluded.updated_at_ms >= polity_proposal_citizen_evals.updated_at_ms
+              ) OR (
+                excluded.overridden_by_human = 1
+                AND polity_proposal_citizen_evals.overridden_by_human = 0
+              )
+            `).bind(guildId, proposalId, String(e.userId), Number(e.score ?? 0), String(e.reason ?? '').slice(0, 300), e.overriddenByHuman ? 1 : 0, entryTs);
+          }),
         );
       }
     }
@@ -110,7 +118,8 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     };
     const guildId = String(body.guildId ?? '');
     const commitSha = String(body.commitSha ?? 'genesis');
-    const syncTs = Number.isFinite(Number(body.updatedAtMs)) && Number(body.updatedAtMs) > 0 ? Number(body.updatedAtMs) : Date.now();
+    const hasExplicitSyncTs = Number.isFinite(Number(body.updatedAtMs)) && Number(body.updatedAtMs) > 0;
+    const syncTs = hasExplicitSyncTs ? Number(body.updatedAtMs) : Date.now();
     const shouldFinalize = body.finalize !== false;
     const files = Array.isArray(body.files) ? body.files : [];
     const allowed = files
@@ -131,7 +140,9 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         ),
       );
     }
-    if (shouldFinalize && allowed.length > 0) {
+    // Prune stale files when finalizing a batch, including when the final chunk had 0 allowed files
+    // (as long as an explicit multi-chunk finalize timestamp was supplied so empty requests cannot wipe D1).
+    if (shouldFinalize && (allowed.length > 0 || (body.finalize === true && hasExplicitSyncTs))) {
       await env.LAWS.prepare(`DELETE FROM polity_code_files WHERE guild_id = ?1 AND updated_at_ms < ?2`).bind(guildId, syncTs).run();
     }
     return jsonResponse({ ok: true, syncedFiles: allowed.length, finalized: shouldFinalize });
@@ -216,6 +227,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       ON CONFLICT(guild_id, user_id) DO UPDATE SET
         human_text=excluded.human_text, auto_draft=excluded.auto_draft,
         max_chars=excluded.max_chars, updated_at_ms=excluded.updated_at_ms
+      WHERE excluded.updated_at_ms >= polity_citizen_contexts.updated_at_ms
     `)
       .bind(
         String(body.guildId),

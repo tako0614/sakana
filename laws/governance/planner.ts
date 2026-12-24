@@ -101,7 +101,14 @@ export async function runGovernancePlanner(
         messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: '{"ok":true}' });
         break;
       }
-      const out = await executeTool(tc.function.name, args);
+      let out: string;
+      try {
+        out = await executeTool(tc.function.name, args);
+      } catch (toolErr) {
+        const msg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+        actions.push({ tool: tc.function.name, ok: false, detail: `ツール実行エラー: ${msg.slice(0, 180)}`, atMs: ctx.now() });
+        out = JSON.stringify({ ok: false, error: msg.slice(0, 300) });
+      }
       messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: out.slice(0, 8500) });
     }
     if (finished) break;

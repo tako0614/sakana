@@ -204,10 +204,19 @@ export function renderSafeMarkdownWithToc(md: string): {
   let headingSeq = 0;
 
   const formatInline = (text: string): string => {
-    let s = esc(text);
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    const codeSpans: string[] = [];
+    let s = esc(String(text ?? '').replaceAll('\u0000', ''));
+    s = s.replace(/`([^`]+)`/g, (_m, code) => {
+      const idx = codeSpans.push(`<code>${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    // Reject protocol-relative `//evil.example` URLs: only allow `https://` or single-slash relative `/...`.
+    s = s.replace(
+      /\[([^\]]+)\]\(((?:https:\/\/|\/(?!\/))[^)\s"<>]+)\)/g,
+      '<a href="$2" rel="noopener noreferrer">$1</a>',
+    );
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/\[([^\]]+)\]\(((?:https:\/\/|\/)[^)\s]+)\)/g, '<a href="$2" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] ?? '');
     return s;
   };
 

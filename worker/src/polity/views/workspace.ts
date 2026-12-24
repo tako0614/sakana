@@ -160,6 +160,7 @@ export function renderRecordsWorkspaceView(input: {
   readonly tree: WorkspaceTreeData;
   readonly executiveRuns: readonly ExecutiveRunRow[];
   readonly isObserver: boolean;
+  readonly vetoed?: boolean;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const listHtml =
@@ -241,6 +242,7 @@ export function renderRecordsWorkspaceView(input: {
         <p class="muted mt-xs">定期統治サイクルの調査・実施履歴です。コード改正案・投票は「改正」タブに分離されています。</p>
       </div>
     </div>
+    ${input.vetoed ? '<div class="notice ok mt-md">Observer 拒否権の意思表示を記録しました。ホストへ同期後、反対が賛成を上回ると自動的に取り消されます。</div>' : ''}
     <div class="mt-md">${listHtml}</div>
   `;
 

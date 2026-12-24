@@ -172,7 +172,7 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
       summary: 'Text/Voice XP、/topランキング、日次通知、新規歓迎、oss!・きもち・よっきゅう応答を定義。',
       capabilities: ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
       schedules: [{ id: 'daily-leaderboard-check', intervalMs: 60_000, timeoutMs: 30_000 }],
-      eventTimeoutMs: 10_000,
+      eventTimeoutMs: 45_000,
     },
     api,
     commands: [
@@ -316,7 +316,7 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
 
       if (event.type === 'guildMemberAdd') {
         const member = event.raw as GuildMember | undefined;
-        if (!member || member.guild?.id !== COMMUNITY_LIFE_POLICY.welcomeGuildId) return;
+        if (!member || Boolean(event.isBot) || member.user?.bot || member.guild?.id !== COMMUNITY_LIFE_POLICY.welcomeGuildId) return;
         const ch = await member.guild.channels.fetch(COMMUNITY_LIFE_POLICY.welcomeChannelId).catch(() => null);
         if (ch && ch.isTextBased()) {
           await ch
@@ -341,10 +341,10 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
       const storage = ctx.host.storage as PolityStorage | null;
       if (!channelId || !client?.isReady() || !storage) return;
 
-      // Fire once per day at 00:00 JST (15:00 UTC) or local midnight when process TZ is JST.
-      const now = new Date(ctx.now());
-      if (now.getHours() !== 0 || now.getMinutes() !== 0) return;
-      const dayKey = now.toISOString().slice(0, 10);
+      // Fire once per JST day in the 00:00..00:14 JST window (explicit UTC+9, resilient to 1-min tick jitter).
+      const jst = new Date(ctx.now() + 9 * 60 * 60_000);
+      if (jst.getUTCHours() !== 0 || jst.getUTCMinutes() >= 15) return;
+      const dayKey = jst.toISOString().slice(0, 10);
       if (dayKey === lastLeaderboardDay) return;
       lastLeaderboardDay = dayKey;
 

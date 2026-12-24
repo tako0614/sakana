@@ -38,6 +38,11 @@ export const FLOOD_EXEMPT_CHANNEL_IDS: readonly string[] = [];
 interface SlidingEntry {
   readonly atMs: number;
   readonly normalized: string;
+  readonly hasMassPing: boolean;
+}
+
+function stripCodeSpans(text: string): string {
+  return text.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
 }
 
 export class PoliceRuleEngine {
@@ -46,7 +51,10 @@ export class PoliceRuleEngine {
   private lastPruneMs = 0;
 
   private pruneExpired(nowMs: number): void {
-    if (nowMs - this.lastPruneMs < 5 * 60_000 && this.userWindows.size <= 250 && this.userCooldowns.size <= 250) {
+    const overSoftCap = this.userWindows.size > 250 || this.userCooldowns.size > 250;
+    const overHardCap = this.userWindows.size > 2_000 || this.userCooldowns.size > 2_000;
+    const interval = overHardCap ? 0 : overSoftCap ? 10_000 : 5 * 60_000;
+    if (nowMs - this.lastPruneMs < interval) {
       return;
     }
     this.lastPruneMs = nowMs;
@@ -57,6 +65,18 @@ export class PoliceRuleEngine {
     }
     for (const [k, until] of this.userCooldowns.entries()) {
       if (nowMs >= until) this.userCooldowns.delete(k);
+    }
+    if (this.userWindows.size > 2_000) {
+      for (const k of this.userWindows.keys()) {
+        this.userWindows.delete(k);
+        if (this.userWindows.size <= 1_500) break;
+      }
+    }
+    if (this.userCooldowns.size > 2_000) {
+      for (const k of this.userCooldowns.keys()) {
+        this.userCooldowns.delete(k);
+        if (this.userCooldowns.size <= 1_500) break;
+      }
     }
   }
 
@@ -87,22 +107,24 @@ export class PoliceRuleEngine {
     }
 
     // 2. Sliding-window flood / duplicate spam / mass-mention disruption
+    const strippedForPing = stripCodeSpans(input.content);
+    const hasMassPing = strippedForPing.includes('@everyone') || strippedForPing.includes('@here');
     const list = (this.userWindows.get(key) ?? []).filter(
       (e) => input.nowMs - e.atMs <= POLICE_THRESHOLDS.duplicateWindowMs,
     );
-    list.push({ atMs: input.nowMs, normalized });
+    list.push({ atMs: input.nowMs, normalized, hasMassPing });
     this.userWindows.set(key, list.slice(-20));
 
     const inBurstWindow = list.filter((e) => input.nowMs - e.atMs <= POLICE_THRESHOLDS.shortBurstWindowMs);
     const duplicates = normalized.length >= 6 ? list.filter((e) => e.normalized === normalized) : [];
-    const hasMassPing = input.content.includes('@everyone') || input.content.includes('@here');
+    const massPingsInWindow = inBurstWindow.filter((e) => e.hasMassPing).length;
 
-    if (hasMassPing && inBurstWindow.length >= POLICE_THRESHOLDS.massMentionCount) {
+    if (hasMassPing && massPingsInWindow >= POLICE_THRESHOLDS.massMentionCount) {
       this.userCooldowns.set(key, input.nowMs + POLICE_THRESHOLDS.perUserCooldownMs);
       return {
         ruleId: 'police/mass-mention-abuse',
         severity: 'high',
-        evidenceSummary: `短時間での全体メンション連投を検知（${inBurstWindow.length}件/${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒）。`,
+        evidenceSummary: `短時間での全体メンション連投を検知（${massPingsInWindow}件/${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒）。`,
       };
     }
 

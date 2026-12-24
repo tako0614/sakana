@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadOrCreateSigningKey } from '../physics/signing.js';
-import { PolityStorage } from '../physics/storage.js';
 import { PolityWatchdog } from './index.js';
 import { WatchdogIpcServer } from './ipc.js';
 
@@ -18,9 +17,11 @@ function resolveRuntimeIds(): { uid?: number; gid?: number } {
     const gid = Number(execFileSync('id', ['-g', user], { encoding: 'utf8' }).trim());
     if (Number.isInteger(uid) && Number.isInteger(gid)) return { uid, gid };
   } catch (error) {
-    console.warn(`[watchdog:runner] Failed to resolve runtime user "${user}": ${String(error)}`);
+    console.error(`[watchdog:runner] FATAL: Failed to resolve POLITY_RUNTIME_USER "${user}": ${String(error)}`);
+    process.exit(1);
   }
-  return {};
+  console.error(`[watchdog:runner] FATAL: Invalid uid/gid for POLITY_RUNTIME_USER "${user}"`);
+  process.exit(1);
 }
 
 function main(): void {
@@ -28,7 +29,6 @@ function main(): void {
   const runtimeRootDir = process.env.POLITY_RUNTIME_ROOT?.trim() || resolve(REPO_ROOT, 'polity-runtime');
   const signingKey = loadOrCreateSigningKey();
   const socketPath = process.env.POLITY_WATCHDOG_SOCK?.trim() || join(runtimeRootDir, 'watchdog.sock');
-  const storage = new PolityStorage();
 
   const ids = resolveRuntimeIds();
 
@@ -54,11 +54,12 @@ function main(): void {
   }
 
   // Start Privileged IPC Signer & Enactment Server.
-  // ONLY this parent Watchdog process holds `signing.key`; child slot NEVER receives it.
+  // Watchdog stores verified Observer actions strictly in its own 0600 `verified-actions.jsonl`
+  // inside `runtimeRootDir` and NEVER opens child-owned `polity.sqlite` as root!
   const ipcServer = new WatchdogIpcServer({
     socketPath,
     watchdog,
-    storage,
+    storage: null,
     signingKey,
     socketMode: 0o660,
     socketGid: ids.gid,
@@ -89,7 +90,7 @@ function main(): void {
       POLITY_REPO_DIR: repoDir,
       POLITY_RUNTIME_ROOT: runtimeRootDir,
       POLITY_WATCHDOG_SOCK: socketPath,
-      ...(forwardedOpenAiKey ? { OPENAI_API_KEY: forwardedOpenAiKey, CREDENTIALS_DIRECTORY: '' } : {}),
+      ...(forwardedOpenAiKey ? { OPENAI_API_KEY: forwardedOpenAiKey } : {}),
     },
     onTransition: (ev) => {
       console.log(`[watchdog:runner] Slot transition kind=${ev.kind} slot=${ev.slot} commit=${ev.commit}${ev.reason ? ` reason=${ev.reason}` : ''}`);
@@ -102,7 +103,6 @@ function main(): void {
       .stopAll(10_000)
       .then(() => ipcServer.close())
       .finally(() => {
-        storage.close();
         process.exit(0);
       });
   };

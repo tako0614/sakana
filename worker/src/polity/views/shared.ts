@@ -159,6 +159,7 @@ export function statusPill(status: string): string {
   if (s === 'forbidden') return '<span class="pill pill-danger">物理層変更禁止</span>';
   if (s === 'rejected' || s === 'failed') return '<span class="pill pill-danger">却下</span>';
   if (s === 'rolled_back' || s === 'boot_rollback') return '<span class="pill pill-warn">ロールバック</span>';
+  if (s === 'rollback_conflict') return '<span class="pill pill-danger">ロールバック競合（要確認）</span>';
   if (s === 'expired') return '<span class="pill">期限終了</span>';
   return `<span class="pill pill-accent">${esc(status || '審査中')}</span>`;
 }

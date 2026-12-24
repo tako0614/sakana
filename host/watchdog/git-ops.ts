@@ -86,26 +86,30 @@ export function readMirrorToken(): string | null {
   return envTok || null;
 }
 
-function buildMirrorGitEnv(token?: string | null): NodeJS.ProcessEnv | undefined {
+function buildMirrorGitEnv(token?: string | null): NodeJS.ProcessEnv {
   const tok = token?.trim();
-  if (!tok) return undefined;
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+  };
+  if (!tok) return baseEnv;
   // Pass GitHub auth cleanly via GIT_CONFIG_* env vars — NEVER in CLI args or `.git/config`!
   const basic = Buffer.from(`x-access-token:${tok}`, 'utf8').toString('base64');
   return {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: '0',
+    ...baseEnv,
     GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
     GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
   };
 }
 
-export function runGit(cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv): string {
+export function runGit(cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv, timeoutMs?: number): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 16 * 1024 * 1024,
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
     ...(env ? { env } : {}),
   }).trim();
 }
@@ -198,21 +202,22 @@ export function syncVersionedPublicGitMirror(options: VersionedMirrorSyncOptions
   }
 
   const pushEnv = buildMirrorGitEnv(options.token);
+  const PUSH_TIMEOUT_MS = 30_000;
   try {
     // Push primary branch (`main` on `sakana-evex`): prefer clean fast-forward, allow force only on rewinds.
     try {
-      runGit(repoDir, ['push', publicMirrorRemote, `${commit}:refs/heads/${branch}`], pushEnv);
+      runGit(repoDir, ['push', publicMirrorRemote, `${commit}:refs/heads/${branch}`], pushEnv, PUSH_TIMEOUT_MS);
     } catch {
-      runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/${branch}`], pushEnv);
+      runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/${branch}`], pushEnv, PUSH_TIMEOUT_MS);
     }
     // Keep `polity-active` ref synced as well for backwards compatibility.
     if (branch !== 'polity-active') {
-      runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/polity-active`], pushEnv);
+      runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/polity-active`], pushEnv, PUSH_TIMEOUT_MS);
     }
     // Push annotated SemVer release tag (`vX.Y.Z`) + optional rollback preservation tag.
-    runGit(repoDir, ['push', '--force', publicMirrorRemote, `refs/tags/${version}:refs/tags/${version}`], pushEnv);
+    runGit(repoDir, ['push', '--force', publicMirrorRemote, `refs/tags/${version}:refs/tags/${version}`], pushEnv, PUSH_TIMEOUT_MS);
     if (archivedCommit && archiveTagName) {
-      runGit(repoDir, ['push', '--force', publicMirrorRemote, `refs/tags/${archiveTagName}:refs/tags/${archiveTagName}`], pushEnv);
+      runGit(repoDir, ['push', '--force', publicMirrorRemote, `refs/tags/${archiveTagName}:refs/tags/${archiveTagName}`], pushEnv, PUSH_TIMEOUT_MS);
     }
     return { pushed: true, version };
   } catch (error) {

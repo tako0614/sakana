@@ -12,15 +12,6 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan } from './api.js';
 
-export const DEFAULT_FULL_VERIFY_COMMAND: SandboxVerifyCommand = {
-  cmd: 'bash',
-  args: [
-    '-lc',
-    './node_modules/.bin/tsc -p tsconfig.json --noEmit && (test ! -f worker/tsconfig.json || ./node_modules/.bin/tsc -p worker/tsconfig.json --noEmit) && node --import ./node_modules/tsx/dist/loader.mjs host/boot.ts --health-check && node --import ./node_modules/tsx/dist/loader.mjs tests/check-constitution-and-watchdog.mjs',
-  ],
-  timeoutMs: 180_000,
-};
-
 const MAX_LEGISLATOR_TURNS = 24;
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [

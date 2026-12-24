@@ -32,6 +32,7 @@ function wrapMemoryCommands(): LawCommandSpec[] {
 
 export function createMemoryWikiLaw(): LawModule<MemoryWikiLawApi> {
   let lastSweepDay = '';
+  let stopSnapshots: (() => void) | null = null;
 
   return {
     manifest: {
@@ -53,7 +54,10 @@ export function createMemoryWikiLaw(): LawModule<MemoryWikiLawApi> {
         const client = event.rawClient as Client<true> | undefined;
         const guildIds = (event.guildIds as readonly string[] | undefined) ?? [];
         if (!client) return;
-        if (legacyMemoryEnabled()) startMemorySnapshots(client);
+        if (legacyMemoryEnabled()) {
+          stopSnapshots?.();
+          stopSnapshots = startMemorySnapshots(client);
+        }
         if (embedConfig.enabled && embedConfig.prewarm) {
           try {
             if (legacyMemoryEnabled() && guildIds.some((id) => hasVectors(id))) {
@@ -82,6 +86,10 @@ export function createMemoryWikiLaw(): LawModule<MemoryWikiLawApi> {
       if (dayKey === lastSweepDay) return;
       lastSweepDay = dayKey;
       await sweepMemoryVectors();
+    },
+    onShutdown() {
+      stopSnapshots?.();
+      stopSnapshots = null;
     },
   };
 }

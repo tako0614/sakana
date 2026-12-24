@@ -26,7 +26,7 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // Safe DOM TypeScript syntax highlighting (handles /* ... */ block comments cleanly)
+  // Safe DOM TypeScript syntax highlighting (scans strings BEFORE comments so 'constitution/**' is never treated as a block comment)
   const KEYWORDS = new Set([
     'import', 'export', 'from', 'const', 'let', 'var', 'function', 'async', 'await',
     'return', 'if', 'else', 'for', 'of', 'in', 'while', 'switch', 'case', 'break',
@@ -34,58 +34,86 @@ export const POLITY_CLIENT_JS = `(() => {
     'interface', 'type', 'readonly', 'class', 'extends', 'implements', 'private',
     'public', 'true', 'false', 'null', 'undefined', 'as', 'default', 'void'
   ]);
-  const TOKEN_RE = /(\\/\\/.*$|\\/\\*[\\s\\S]*?\\*\\/|'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\])*"|\`(?:\\\\.|[^\`\\\\])*\`|\\b\\d[\\d_.]*\\b|\\b[A-Za-z_$][A-Za-z0-9_$]*\\b)/g;
+  const appendTok = (cell, cls, text) => {
+    if (!text) return;
+    if (!cls) { cell.appendChild(document.createTextNode(text)); return; }
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = text;
+    cell.appendChild(span);
+  };
 
   let inBlockComment = false;
   document.querySelectorAll('td.lc[data-lang="ts"]').forEach((cell) => {
     const raw = cell.textContent || '';
     cell.textContent = '';
-    if (inBlockComment) {
-      const endIdx = raw.indexOf('*/');
-      if (endIdx === -1) {
-        const span = document.createElement('span');
-        span.className = 'tok-com';
-        span.textContent = raw;
-        cell.appendChild(span);
-        return;
+    let i = 0;
+    const len = raw.length;
+    while (i < len) {
+      if (inBlockComment) {
+        const endIdx = raw.indexOf('*/', i);
+        if (endIdx === -1) {
+          appendTok(cell, 'tok-com', raw.slice(i));
+          break;
+        }
+        appendTok(cell, 'tok-com', raw.slice(i, endIdx + 2));
+        inBlockComment = false;
+        i = endIdx + 2;
+        continue;
       }
-      const span = document.createElement('span');
-      span.className = 'tok-com';
-      span.textContent = raw.slice(0, endIdx + 2);
-      cell.appendChild(span);
-      inBlockComment = false;
-      const rest = raw.slice(endIdx + 2);
-      if (rest) cell.appendChild(document.createTextNode(rest));
-      return;
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (ch === '/' && next === '/') {
+        appendTok(cell, 'tok-com', raw.slice(i));
+        break;
+      }
+      if (ch === '/' && next === '*') {
+        const endIdx = raw.indexOf('*/', i + 2);
+        if (endIdx === -1) {
+          appendTok(cell, 'tok-com', raw.slice(i));
+          inBlockComment = true;
+          break;
+        }
+        appendTok(cell, 'tok-com', raw.slice(i, endIdx + 2));
+        i = endIdx + 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '\`') {
+        let j = i + 1;
+        while (j < len) {
+          if (raw[j] === '\\\\') { j += 2; continue; }
+          if (raw[j] === ch) { j += 1; break; }
+          j += 1;
+        }
+        appendTok(cell, 'tok-str', raw.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(raw[i - 1]))) {
+        let j = i + 1;
+        while (j < len && /[0-9_.]/.test(raw[j])) j += 1;
+        appendTok(cell, 'tok-num', raw.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < len && /[A-Za-z0-9_$]/.test(raw[j])) j += 1;
+        const tok = raw.slice(i, j);
+        const cls = KEYWORDS.has(tok) ? 'tok-kw' : /^[A-Z]/.test(tok) ? 'tok-type' : '';
+        appendTok(cell, cls, tok);
+        i = j;
+        continue;
+      }
+      let j = i + 1;
+      while (j < len) {
+        const c = raw[j];
+        if (c === '/' || c === "'" || c === '"' || c === '\`' || /[A-Za-z0-9_$]/.test(c)) break;
+        j += 1;
+      }
+      appendTok(cell, '', raw.slice(i, j));
+      i = j;
     }
-    const blockStart = raw.indexOf('/*');
-    const lineComment = raw.indexOf('//');
-    if (blockStart !== -1 && (lineComment === -1 || blockStart < lineComment) && raw.indexOf('*/', blockStart + 2) === -1) {
-      if (blockStart > 0) cell.appendChild(document.createTextNode(raw.slice(0, blockStart)));
-      const span = document.createElement('span');
-      span.className = 'tok-com';
-      span.textContent = raw.slice(blockStart);
-      cell.appendChild(span);
-      inBlockComment = true;
-      return;
-    }
-    let lastIdx = 0;
-    TOKEN_RE.lastIndex = 0;
-    let m;
-    while ((m = TOKEN_RE.exec(raw)) !== null) {
-      if (m.index > lastIdx) cell.appendChild(document.createTextNode(raw.slice(lastIdx, m.index)));
-      const tok = m[0];
-      const span = document.createElement('span');
-      if (tok.startsWith('//') || tok.startsWith('/*')) span.className = 'tok-com';
-      else if (tok.startsWith("'") || tok.startsWith('"') || tok.startsWith('\`')) span.className = 'tok-str';
-      else if (/^\\d/.test(tok)) span.className = 'tok-num';
-      else if (KEYWORDS.has(tok)) span.className = 'tok-kw';
-      else if (/^[A-Z]/.test(tok)) span.className = 'tok-type';
-      span.textContent = tok;
-      cell.appendChild(span);
-      lastIdx = m.index + tok.length;
-    }
-    if (lastIdx < raw.length) cell.appendChild(document.createTextNode(raw.slice(lastIdx)));
   });
 
   // Code Explorer Dual View toggle
@@ -193,22 +221,47 @@ export const POLITY_CLIENT_JS = `(() => {
       verifyStatusText.textContent = 'SHA-256 を検証中...';
       verifyBanner.className = 'surface verify-card';
       try {
-        const res = await fetch('/' + encodeURIComponent(guildId) + '/api/audit-chain');
-        const data = await res.json();
-        const blocks = data.blocks || [];
+        const blocks = [];
+        let afterSeq = 0;
+        let truncated = false;
+        for (let page = 0; page < 200; page += 1) {
+          const res = await fetch('/' + encodeURIComponent(guildId) + '/api/audit-chain?afterSeq=' + afterSeq);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const data = await res.json();
+          const chunk = Array.isArray(data.blocks) ? data.blocks : [];
+          if (chunk.length === 0) break;
+          blocks.push(...chunk);
+          afterSeq = Number(chunk[chunk.length - 1].seq || 0);
+          if (chunk.length < 500) break;
+          if (page === 199) truncated = true;
+        }
         if (blocks.length === 0) {
           verifyBanner.className = 'surface verify-card ok';
           verifyStatusText.textContent = '監査チェーンは空です（異常なし）。';
           return;
         }
         const GENESIS = '0'.repeat(64);
-        let expectedPrev = blocks[0].seq === 1 ? GENESIS : blocks[0].prevHash;
-        let prevSeq = blocks[0].seq - 1;
+        let expectedPrev = GENESIS;
+        let prevSeq = 0;
+        let skippedSeqs = 0;
         let brokenAt = null;
         for (const b of blocks) {
-          if (b.seq === prevSeq + 1 && b.prevHash !== expectedPrev) {
-            brokenAt = { seq: b.seq, reason: 'prevHash 不一致' };
+          if (b.seq <= prevSeq) {
+            brokenAt = { seq: b.seq, reason: 'seq 順序異常' };
             break;
+          }
+          if (b.seq === 1) {
+            if (b.prevHash !== GENESIS) {
+              brokenAt = { seq: b.seq, reason: 'genesis prevHash 不一致' };
+              break;
+            }
+          } else if (b.seq === prevSeq + 1) {
+            if (b.prevHash !== expectedPrev) {
+              brokenAt = { seq: b.seq, reason: 'prevHash 不一致' };
+              break;
+            }
+          } else {
+            skippedSeqs += (b.seq - prevSeq - 1);
           }
           const preimage = canonicalJson({
             createdAtMs: b.createdAtMs,
@@ -226,9 +279,13 @@ export const POLITY_CLIENT_JS = `(() => {
         if (brokenAt) {
           verifyBanner.className = 'surface verify-card fail';
           verifyStatusText.textContent = '整合性エラー: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
+        } else if (skippedSeqs > 0 || truncated) {
+          verifyBanner.className = 'surface verify-card ok';
+          verifyStatusText.textContent =
+            '各ブロックの SHA-256 一致（' + blocks.length + '件 / #' + blocks[0].seq + '〜#' + prevSeq + '・他ギルド等による未連続 ' + skippedSeqs + '件' + (truncated ? '・上限到達' : '') + '）';
         } else {
           verifyBanner.className = 'surface verify-card ok';
-          verifyStatusText.textContent = '検証一致: 全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
+          verifyStatusText.textContent = '完全検証一致: #1〜#' + prevSeq + ' の全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
         }
       } catch (err) {
         verifyBanner.className = 'surface verify-card fail';

@@ -7,7 +7,7 @@ Type=simple
 WorkingDirectory=/root/sakana
 # Public package is mounted separately from private identity registries.
 # The bot reads MIMIC_V6_SPEAKERS and MIMIC_V6_CHANNELS from its own environment.
-ExecStart=/root/sakana/.venv-llm/bin/python -u /root/sakana/releases/20261018T092730Z-6-luna-preview/src/mimic/server-6-luna.py \
+ExecStart=/root/sakana/.venv-llm/bin/python -u /root/sakana-polity/active/laws/society/vex-bot/mimic/server-6-luna.py \
   --model /root/sakana/mimic-v6-luna-preview \
   --port 8779 \
   --threads 3

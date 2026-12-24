@@ -353,13 +353,45 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
       const kind = action === 'audit' ? 'audit' : String(args.kind ?? 'chronicle');
       if (kind === 'audit') {
         const rows = db
-          .prepare(`SELECT seq, event_type, old_commit, new_commit, entry_hash, created_at_ms FROM audit_chain ORDER BY seq DESC LIMIT 25`)
-          .all();
+          .prepare(
+            `SELECT seq, event_type, old_commit, new_commit, entry_hash, created_at_ms
+             FROM audit_chain
+             WHERE guild_id = ? OR guild_id IS NULL
+             ORDER BY seq DESC
+             LIMIT 25`,
+          )
+          .all(guildId);
         return JSON.stringify({ auditChain: rows, webUrl: guildUrl(guildId, '/audit') }, null, 2);
       }
-      const docs = db
-        .prepare(`SELECT doc_key, kind, title, version, content_md, updated_at_ms FROM chronicle_docs WHERE guild_id = ? ORDER BY updated_at_ms DESC LIMIT 6`)
-        .all(guildId) as Array<Record<string, unknown>>;
+      const kindFilter =
+        kind === 'epochs'
+          ? 'epoch'
+          : kind === 'dossiers'
+            ? 'dossier'
+            : kind === 'sunset'
+              ? 'sunset'
+              : null;
+      const docs = (
+        kindFilter
+          ? db
+              .prepare(
+                `SELECT doc_key, kind, title, version, content_md, updated_at_ms
+                 FROM chronicle_docs
+                 WHERE guild_id = ? AND kind = ?
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 12`,
+              )
+              .all(guildId, kindFilter)
+          : db
+              .prepare(
+                `SELECT doc_key, kind, title, version, content_md, updated_at_ms
+                 FROM chronicle_docs
+                 WHERE guild_id = ?
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 6`,
+              )
+              .all(guildId)
+      ) as Array<Record<string, unknown>>;
       return JSON.stringify(
         {
           chronicles: docs.map((d) => ({

@@ -222,6 +222,36 @@ function resolveEditableCodePath(
   return { ok: true, relPath: rel, absPath: abs };
 }
 
+const PRIVILEGED_ROLE_PERMS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.BanMembers,
+  PermissionFlagsBits.KickMembers,
+  PermissionFlagsBits.ModerateMembers,
+  PermissionFlagsBits.ManageChannels,
+  PermissionFlagsBits.ManageMessages,
+  PermissionFlagsBits.ManageWebhooks,
+  PermissionFlagsBits.MentionEveryone,
+] as const;
+
+function isPrivilegedRole(role: { readonly managed: boolean; readonly id: string; readonly permissions: { has(p: bigint): boolean } }, guildId: string): boolean {
+  if (role.managed || role.id === guildId || role.id === observerRoleIdFor()) return true;
+  return PRIVILEGED_ROLE_PERMS.some((perm) => role.permissions.has(perm));
+}
+
+function isSafeArchiveRegex(pattern: string): boolean {
+  if (!pattern || pattern.length > 100) return false;
+  // Reject classic catastrophic backtracking constructs (nested quantifiers / backreferences)
+  if (/(?:\([^)]*[+*][^)]*\)[+*?{])|(?:[+*]\s*[+*])|(?:\\[1-9])/.test(pattern)) return false;
+  try {
+    new RegExp(pattern, 'i');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120): string[] {
   const cleanDir = String(dirRel || 'laws').trim().replace(/^\/+/, '').replace(/\\/g, '/').replace(/\/+$/, '');
   const roots = cleanDir === '.' || cleanDir === '' ? ['constitution', 'laws', 'worker/src/polity', 'tests'] : [cleanDir];
@@ -240,7 +270,7 @@ function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120)
         if (FORBIDDEN_PLANNER_PATHS.some((p) => rel === p || rel.startsWith(p))) continue;
         const st = statSync(full);
         if (st.isDirectory()) walk(full);
-        else if (isAmendableRepoPath(rel) && /\.(ts|js|mjs|md|json)$/.test(rel)) {
+        else if (isAmendableRepoPath(rel) && /\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) {
           out.push(rel);
           if (out.length >= maxFiles) return;
         }
@@ -293,15 +323,7 @@ export function createPlannerToolExecutor(input: {
         : [];
       const communityRoles = guild
         ? [...guild.roles.cache.values()]
-            .filter(
-              (r) =>
-                !r.managed &&
-                r.id !== guild.id &&
-                r.id !== observerRoleIdFor() &&
-                !r.permissions.has(PermissionFlagsBits.Administrator) &&
-                !r.permissions.has(PermissionFlagsBits.ManageGuild) &&
-                !r.permissions.has(PermissionFlagsBits.ManageRoles),
-            )
+            .filter((r) => !isPrivilegedRole(r, guild.id))
             .slice(0, 30)
             .map((r) => ({ id: r.id, name: r.name }))
         : [];
@@ -393,8 +415,12 @@ export function createPlannerToolExecutor(input: {
     if (name === 'read_channel_messages') {
       const channelId = String(args.channelId ?? '').trim();
       const limit = Math.max(1, Math.min(40, Number(args.limit ?? 20)));
+      // Strictly fail-closed if live Discord confirms this channel is private (never fall back to stale archive.sqlite!).
+      if (guild && !isPublicTextChannel(guild, channelId)) {
+        return JSON.stringify({ ok: false, error: '非公開チャンネルまたは存在しないチャンネルのため閲覧禁止です。' });
+      }
       let lines: string[] = [];
-      if (guild && isPublicTextChannel(guild, channelId)) {
+      if (guild) {
         const ch = guild.channels.cache.get(channelId);
         if (ch && ch.isTextBased() && 'messages' in ch) {
           const fetched = await ch.messages.fetch({ limit }).catch(() => null);
@@ -407,7 +433,7 @@ export function createPlannerToolExecutor(input: {
             .getArchiveDb(true)
             .prepare(
               `SELECT m.message_id, m.author_id, m.is_bot, m.content FROM messages m JOIN channels c ON c.channel_id = m.channel_id
-               WHERE m.guild_id = ? AND m.channel_id = ? AND c.is_private = 0 ORDER BY m.created_at DESC LIMIT ?`,
+               WHERE m.guild_id = ? AND m.channel_id = ? AND m.deleted = 0 AND c.is_private = 0 ORDER BY m.created_at DESC LIMIT ?`,
             )
             .all(guildId, channelId, limit) as Array<Record<string, unknown>>;
           lines = rows.reverse().map((r) => `[${r.message_id}] ${Number(r.is_bot) ? '[BOT]' : r.author_id}: ${String(r.content ?? '').slice(0, 240)}`);
@@ -427,7 +453,7 @@ export function createPlannerToolExecutor(input: {
           .getArchiveDb(true)
           .prepare(
             `SELECT m.channel_id, m.author_id, m.content FROM messages m JOIN channels c ON c.channel_id = m.channel_id
-             WHERE m.guild_id = ? AND c.is_private = 0 AND m.is_bot = 0 AND m.content LIKE ? ORDER BY m.created_at DESC LIMIT ?`,
+             WHERE m.guild_id = ? AND m.deleted = 0 AND c.is_private = 0 AND m.is_bot = 0 AND m.content LIKE ? ORDER BY m.created_at DESC LIMIT ?`,
           )
           .all(guildId, `%${query}%`, limit) as Array<Record<string, unknown>>;
         return wrapUntrustedData(
@@ -441,8 +467,12 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'analyze_archive_pattern') {
-      const pattern = String(args.pattern ?? '').trim().slice(0, 120);
+      const pattern = String(args.pattern ?? '').trim().slice(0, 100);
+      if (!pattern) return JSON.stringify({ ok: false, error: 'pattern を空にはできません。' });
       const isRegex = Boolean(args.isRegex);
+      if (isRegex && !isSafeArchiveRegex(pattern)) {
+        return JSON.stringify({ ok: false, error: '危険な正規表現（入れ子量指定子・後方参照・構文エラー）のため拒否しました。' });
+      }
       const days = Math.max(1, Math.min(90, Number(args.days ?? 30)));
       const sinceMs = Math.max(0, now - days * 24 * 60 * 60 * 1000);
       try {
@@ -450,15 +480,17 @@ export function createPlannerToolExecutor(input: {
           .getArchiveDb(true)
           .prepare(
             `SELECT m.channel_id, m.author_id, m.content FROM messages m JOIN channels c ON c.channel_id = m.channel_id
-             WHERE m.guild_id = ? AND c.is_private = 0 AND m.is_bot = 0 AND m.created_at >= ? ORDER BY m.created_at DESC LIMIT 3000`,
+             WHERE m.guild_id = ? AND m.deleted = 0 AND c.is_private = 0 AND m.is_bot = 0 AND m.created_at >= ? ORDER BY m.created_at DESC LIMIT 3000`,
           )
           .all(guildId, sinceMs) as Array<{ channel_id: string; author_id: string; content: string }>;
-        const matcher = isRegex ? (t: string) => new RegExp(pattern, 'i').test(t) : (t: string) => t.toLowerCase().includes(pattern.toLowerCase());
+        const compiledRegex = isRegex ? new RegExp(pattern, 'i') : null;
+        const lowerPattern = pattern.toLowerCase();
+        const matcher = compiledRegex ? (t: string) => compiledRegex.test(t) : (t: string) => t.toLowerCase().includes(lowerPattern);
         let exactHits = 0;
         const authors = new Set<string>();
         const samples: Array<{ channelId: string; snippet: string }> = [];
         for (const r of rows) {
-          const txt = String(r.content ?? '');
+          const txt = String(r.content ?? '').slice(0, 1000);
           if (!matcher(txt)) continue;
           exactHits += 1;
           authors.add(String(r.author_id));
@@ -513,11 +545,25 @@ export function createPlannerToolExecutor(input: {
       if (action === 'create') {
         const chName = String(args.name ?? '').trim().toLowerCase().replace(/[^a-z0-9ぁ-んァ-ヶ一-龠_-]+/g, '-').slice(0, 48);
         if (!chName) return JSON.stringify({ ok: false, error: 'invalid channel name' });
+        let safeParentId: string | undefined;
+        if (typeof args.parentId === 'string' && args.parentId.trim()) {
+          const parentCh = guild.channels.cache.get(args.parentId.trim());
+          const parentIsPublic = Boolean(
+            parentCh &&
+              parentCh.type === ChannelType.GuildCategory &&
+              'permissionsFor' in parentCh &&
+              parentCh.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel),
+          );
+          if (!parentIsPublic) {
+            return JSON.stringify({ ok: false, error: '非公開または無効なカテゴリ配下へのチャンネル作成は禁止です' });
+          }
+          safeParentId = parentCh!.id;
+        }
         const created = await guild.channels.create({
           name: chName,
           type: ChannelType.GuildText,
           topic: typeof args.topic === 'string' ? args.topic.slice(0, 400) : undefined,
-          parent: typeof args.parentId === 'string' && args.parentId ? args.parentId : undefined,
+          parent: safeParentId,
           reason: reasonText,
         });
         actions.push({ tool: name, target: created.id, ok: true, detail: `チャンネル作成 #${created.name}`, atMs: now, undo: { kind: 'delete_channel', channelId: created.id } });
@@ -536,7 +582,7 @@ export function createPlannerToolExecutor(input: {
       }
       if (action === 'rename') {
         const previousName = targetCh.name;
-        const newName = String(args.name ?? '').trim().slice(0, 48);
+        const newName = String(args.name ?? '').trim().toLowerCase().replace(/[^a-z0-9ぁ-んァ-ヶ一-龠_-]+/g, '-').slice(0, 48);
         if (!newName) return JSON.stringify({ ok: false, error: 'name required' });
         await targetCh.edit({ name: newName, reason: reasonText } as never);
         actions.push({ tool: name, target: channelId, ok: true, detail: `名称変更 -> #${newName}`, atMs: now, undo: { kind: 'restore_name', channelId, previousName } });
@@ -552,17 +598,9 @@ export function createPlannerToolExecutor(input: {
       const reasonText = String(args.reason ?? '定期統治による調整').slice(0, 200);
       if (!guild) return JSON.stringify({ ok: false, error: 'Discord unavailable' });
       const role = guild.roles.cache.get(roleId);
-      if (
-        !role ||
-        role.managed ||
-        role.id === guild.id ||
-        role.id === observerRoleIdFor() ||
-        role.permissions.has(PermissionFlagsBits.Administrator) ||
-        role.permissions.has(PermissionFlagsBits.ManageGuild) ||
-        role.permissions.has(PermissionFlagsBits.ManageRoles)
-      ) {
-        actions.push({ tool: name, target: roleId, ok: false, detail: '特権/Observerロール操作を憲法防御で拒否', atMs: now });
-        return JSON.stringify({ ok: false, error: '管理者・Observerロールは操作禁止です' });
+      if (!role || isPrivilegedRole(role, guild.id)) {
+        actions.push({ tool: name, target: roleId, ok: false, detail: '特権/モデレーター/Observerロール操作を憲法防御で拒否', atMs: now });
+        return JSON.stringify({ ok: false, error: '管理者・モデレーター・Observerロールは操作禁止です' });
       }
       const member = await guild.members.fetch(userId).catch(() => null);
       if (!member) return JSON.stringify({ ok: false, error: 'member not found' });
@@ -581,14 +619,17 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'queue_amendment') {
+      if (amendmentPlans.length >= 15) {
+        return JSON.stringify({ ok: false, error: '1ループあたりの改正登録上限（15件）に達しました。関連変更を1件に束ねてください。' });
+      }
       const kind = args.kind === 'protect' || args.kind === 'coordinate' || args.kind === 'repeal' ? args.kind : 'build';
       const rawPaths = Array.isArray(args.targetPaths) ? args.targetPaths.map((p) => String(p).trim().replace(/^\/+/, '')) : [];
       const forbidden = rawPaths.filter((p) => !isAmendableRepoPath(p));
       const targetPaths = rawPaths.filter((p) => isAmendableRepoPath(p));
-      if (rawPaths.length > 0 && targetPaths.length === 0) {
+      if (targetPaths.length === 0) {
         return JSON.stringify({
           ok: false,
-          error: `改正禁止パスのみが指定されました（host/**・秘密設定は物理的に変更不可）: ${forbidden.join(', ')}`,
+          error: `有効な改正対象パスを指定してください（constitution/**, laws/**, worker/src/polity/**, tests/**）${forbidden.length ? ` / 改正禁止パス: ${forbidden.join(', ')}` : ''}`,
         });
       }
       const plan: AmendmentPlan = {
@@ -596,7 +637,7 @@ export function createPlannerToolExecutor(input: {
         title: String(args.title ?? '定期法改正').slice(0, 120),
         problemStatement: String(args.problemStatement ?? '').slice(0, 600),
         evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
-        targetPaths: targetPaths.length > 0 ? targetPaths : ['laws/police/rules.ts'],
+        targetPaths,
       };
       amendmentPlans.push(plan);
       actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}`, atMs: now });

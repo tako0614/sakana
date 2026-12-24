@@ -254,6 +254,6 @@ export const WORKSPACE_CSS = `
   .steps-grid { grid-template-columns: 1fr; }
   .article-row > summary { grid-template-columns: 44px minmax(0, 1fr) 14px; padding: 14px 16px; }
   .article-text { padding: 0 16px 16px 16px; }
-  .nav-ext { display: none; }
+  .nav-ext:not(.nav-logout) { display: none; }
 }
 `;

@@ -92,18 +92,36 @@ export class CloudflarePhysicsBridge {
   }
 
   async pullPendingWebActions(guildId: string, sinceMs = 0, timeoutMs = 15_000): Promise<SignedHumanAction[]> {
-    if (!this.isConfigured()) return [];
+    const res = await this.pullPendingWebActionsWithFailures(guildId, sinceMs, timeoutMs);
+    return res.actions;
+  }
+
+  async pullPendingWebActionsWithFailures(
+    guildId: string,
+    sinceMs = 0,
+    timeoutMs = 15_000,
+  ): Promise<{ readonly actions: SignedHumanAction[]; readonly rawCount: number; readonly minRetryableFailureTs: number | null }> {
+    if (!this.isConfigured()) return { actions: [], rawCount: 0, minRetryableFailureTs: null };
     const url = `${this.baseUrl}/api/polity/actions?guildId=${encodeURIComponent(guildId)}&since=${sinceMs}`;
     const res = await fetch(url, {
       method: 'GET',
       signal: AbortSignal.timeout(timeoutMs),
       headers: { authorization: `Bearer ${this.apiToken}` },
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { actions: [], rawCount: 0, minRetryableFailureTs: null };
     const data = (await res.json().catch(() => null)) as { actions?: unknown[] } | null;
-    if (!data || !Array.isArray(data.actions)) return [];
+    if (!data || !Array.isArray(data.actions)) return { actions: [], rawCount: 0, minRetryableFailureTs: null };
 
+    const OBSERVER_KINDS = new Set([
+      'observer_vote_approve',
+      'observer_vote_reject',
+      'observer_rollback',
+      'observer_executive_approve',
+      'observer_executive_veto',
+    ]);
     const verified: SignedHumanAction[] = [];
+    let minRetryableFailureTs: number | null = null;
+
     for (const raw of data.actions) {
       if (!raw || typeof raw !== 'object') continue;
       const candidate = raw as SignedHumanAction;
@@ -111,15 +129,23 @@ export class CloudflarePhysicsBridge {
         try {
           const verifiedAction = await this.ipcClient.call<SignedHumanAction>('verify_web_action', { action: candidate });
           verified.push(verifiedAction);
-        } catch {
-          // Invalid signature rejected by privileged Watchdog.
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Distinguish transient Discord REST failure (retryable!) from forged HMAC signature (drop).
+          if (!/Invalid HMAC/i.test(msg) && typeof candidate.timestampMs === 'number' && Number.isFinite(candidate.timestampMs)) {
+            minRetryableFailureTs =
+              minRetryableFailureTs === null ? candidate.timestampMs : Math.min(minRetryableFailureTs, candidate.timestampMs);
+          }
         }
       } else if (this.signingKey && verifyHumanAction(candidate, this.signingKey)) {
-        this.storage.appendSignedHumanAction(candidate);
+        // Standalone mode: NEVER persist Observer actions before live Discord role re-verification in `boot.ts`!
+        if (!OBSERVER_KINDS.has(candidate.kind)) {
+          this.storage.appendSignedHumanAction(candidate);
+        }
         verified.push(candidate);
       }
     }
-    return verified;
+    return { actions: verified, rawCount: data.actions.length, minRetryableFailureTs };
   }
 
   recordVerifiedWebAction(payload: Omit<HumanActionPayload, 'source'>): SignedHumanAction {

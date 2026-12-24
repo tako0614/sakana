@@ -42,6 +42,23 @@ import {
 
 const POST_RATE_LIMIT_WINDOW_MS = 60_000;
 const POST_RATE_LIMIT_MAX = 10;
+const AUTO_CONTEXT_COOLDOWN_MS = 5 * 60_000;
+
+function safeDecodeUriComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function safeFormData(request: Request): Promise<FormData | null> {
+  try {
+    return await request.formData();
+  } catch {
+    return null;
+  }
+}
 
 async function isUserPostRateLimited(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
   const row = await env.LAWS.prepare(
@@ -50,6 +67,17 @@ async function isUserPostRateLimited(env: PolityEnv, guildId: string, userId: st
     .bind(guildId, userId, nowMs - POST_RATE_LIMIT_WINDOW_MS)
     .first<{ cnt: number }>();
   return Number(row?.cnt ?? 0) >= POST_RATE_LIMIT_MAX;
+}
+
+async function isAutoContextCoolingDown(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
+  const row = await env.LAWS.prepare(
+    `SELECT timestamp_ms FROM polity_signed_web_actions
+     WHERE guild_id = ?1 AND actor_user_id = ?2 AND kind = 'citizen_context_auto' AND timestamp_ms >= ?3
+     ORDER BY timestamp_ms DESC LIMIT 1`,
+  )
+    .bind(guildId, userId, nowMs - AUTO_CONTEXT_COOLDOWN_MS)
+    .first<{ timestamp_ms: number }>();
+  return Boolean(row?.timestamp_ms);
 }
 
 async function loadMeta<T>(env: PolityEnv, guildId: string, key: string): Promise<T | null> {
@@ -73,10 +101,20 @@ async function loadKernelAndLaws(
   readonly modules: LawModuleMeta[];
   readonly activeProposalCount: number;
 }> {
-  const [charter, lawsMeta, activePropRes] = await Promise.all([
+  const [charter, lawsMeta, activePropRow] = await Promise.all([
     loadMeta<CharterMeta>(env, guildId, 'charter'),
     loadMeta<{ activeCommit?: string; modules?: LawModuleMeta[] }>(env, guildId, 'laws'),
-    env.LAWS.prepare(`SELECT status FROM polity_proposals WHERE guild_id = ?1`).bind(guildId).all<{ status: string }>(),
+    env.LAWS.prepare(
+      `SELECT COUNT(*) AS cnt FROM polity_proposals
+       WHERE guild_id = ?1
+         AND LOWER(status) NOT IN (
+           'enacted','finalized','rejected','rolled_back','boot_rollback',
+           'ballot_rejected','court_rejected','sandbox_failed','forbidden',
+           'stale_conflict','expired','failed'
+         )`,
+    )
+      .bind(guildId)
+      .first<{ cnt: number }>(),
   ]);
   const kernel: KernelMeta = {
     activeCommit: charter?.activeCommit ?? lawsMeta?.activeCommit ?? 'genesis',
@@ -87,7 +125,7 @@ async function loadKernelAndLaws(
       ? `${charter.canonicalLawModel.provider}/${charter.canonicalLawModel.model}`
       : 'openai/gpt-6-luna',
   };
-  const activeProposalCount = (activePropRes.results ?? []).filter((r) => isProposalActive(r.status)).length;
+  const activeProposalCount = Number(activePropRow?.cnt ?? 0);
   return { kernel, charter, modules: lawsMeta?.modules ?? [], activeProposalCount };
 }
 
@@ -188,9 +226,11 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     return loginRedirect(new Request(loginUrl.toString()), env, guildId);
   }
 
-  if (subPath === '/logout' && (isRead || request.method === 'POST')) {
+  if (subPath === '/logout') {
+    if (request.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
+    if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     return new Response(null, {
-      status: 302,
+      status: 303,
       headers: {
         location: `/${guildId}`,
         'set-cookie': clearSessionCookie(url, guildId),
@@ -222,6 +262,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
           .bind(guildId)
           .all<AuditRow>();
     return jsonResponse({
+      hasMore: (results ?? []).length === 500,
       blocks: (results ?? []).map((b) => ({
         seq: Number(b.seq),
         guildId: b.guild_id,
@@ -252,11 +293,15 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
     const charterMeta = await loadMeta<CharterMeta>(env, guildId, 'charter');
     const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
-    const form = await request.formData();
+    const form = await safeFormData(request);
+    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const action = String(form.get('action') ?? 'auto');
     const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
     const isAuto = action === 'auto';
     const isDelete = !isAuto && (action === 'delete' || text.length === 0);
+    if (isAuto && (await isAutoContextCoolingDown(env, guildId, session.uid, now))) {
+      return jsonResponse({ error: '自動更新は5分に1回までです。少し待ってから再度お試しください。' }, 429);
+    }
     const kind = isAuto ? 'citizen_context_auto' : isDelete ? 'citizen_context_delete' : 'citizen_context_edit';
 
     const signed = await signWebAction(
@@ -308,13 +353,14 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
               updated_at_ms=excluded.updated_at_ms
           `).bind(guildId, session.uid, isDelete ? '' : text, maxChars, now),
     ]);
-    return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : 'saved=1'}`, 303);
+    return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : isDelete ? 'deleted=1' : 'saved=1'}`, 303);
   }
 
   const voteMatch = subPath.match(/^\/(?:changes|proposal)\/([^/]+)\/vote$/);
   if (request.method === 'POST' && voteMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
-    const proposalId = decodeURIComponent(voteMatch[1]!);
+    const proposalId = safeDecodeUriComponent(voteMatch[1]!);
+    if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
     if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
@@ -322,12 +368,23 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const obsMeta = await loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
     if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ投票できます。' }, 403);
 
+    const existingProp = await env.LAWS.prepare(
+      `SELECT status FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`,
+    )
+      .bind(guildId, proposalId)
+      .first<{ status: string }>();
+    if (!existingProp) return jsonResponse({ error: 'proposal not found' }, 404);
+    if (!isProposalActive(existingProp.status)) {
+      return jsonResponse({ error: 'この改正案はすでに終了しているため投票できません。' }, 409);
+    }
+
     const now = Date.now();
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
       return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
     }
 
-    const form = await request.formData();
+    const form = await safeFormData(request);
+    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const choice = String(form.get('choice') ?? '');
     if (!['approve', 'reject', 'rollback'].includes(choice)) return jsonResponse({ error: 'invalid choice' }, 400);
     const kind = choice === 'approve' ? 'observer_vote_approve' : choice === 'rollback' ? 'observer_rollback' : 'observer_vote_reject';
@@ -363,13 +420,14 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         signed.signature,
       )
       .run();
-    return redirectResponse(`/${guildId}/changes/${encodeURIComponent(proposalId)}`, 303);
+    return redirectResponse(`/${guildId}/changes/${encodeURIComponent(proposalId)}?voted=1`, 303);
   }
 
   const execVetoMatch = subPath.match(/^\/executive\/([^/]+)\/veto$/);
   if (request.method === 'POST' && execVetoMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
-    const runId = decodeURIComponent(execVetoMatch[1]!);
+    const runId = safeDecodeUriComponent(execVetoMatch[1]!);
+    if (!runId) return jsonResponse({ error: 'malformed run id' }, 400);
     if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/records`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
@@ -377,12 +435,23 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const obsMeta = await loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
     if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ拒否権を行使できます。' }, 403);
 
+    const existingRun = await env.LAWS.prepare(
+      `SELECT status FROM polity_executive_runs WHERE guild_id = ?1 AND run_id = ?2`,
+    )
+      .bind(guildId, runId)
+      .first<{ status: string }>();
+    if (!existingRun) return jsonResponse({ error: 'executive run not found' }, 404);
+    if (existingRun.status === 'vetoed_reverted') {
+      return jsonResponse({ error: 'この執行記録はすでに拒否・取消済みです。' }, 409);
+    }
+
     const now = Date.now();
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
       return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
     }
 
-    const form = await request.formData();
+    const form = await safeFormData(request);
+    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const choice = String(form.get('choice') ?? '');
     if (!['approve', 'veto'].includes(choice)) return jsonResponse({ error: 'invalid choice' }, 400);
     const signed = await signWebAction(
@@ -416,23 +485,35 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         signed.signature,
       )
       .run();
-    return redirectResponse(`/${guildId}/records`, 303);
+    return redirectResponse(`/${guildId}/records?vetoed=1`, 303);
   }
 
   const overrideMatch = subPath.match(/^\/(?:changes|proposal)\/([^/]+)\/override$/);
   if (request.method === 'POST' && overrideMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
-    const proposalId = decodeURIComponent(overrideMatch[1]!);
+    const proposalId = safeDecodeUriComponent(overrideMatch[1]!);
+    if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
     if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
+
+    const existingProp = await env.LAWS.prepare(
+      `SELECT status FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`,
+    )
+      .bind(guildId, proposalId)
+      .first<{ status: string }>();
+    if (!existingProp) return jsonResponse({ error: 'proposal not found' }, 404);
+    if (!isProposalActive(existingProp.status)) {
+      return jsonResponse({ error: 'この改正案はすでに終了しているため評価を上書きできません。' }, 409);
+    }
 
     const now = Date.now();
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
       return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
     }
 
-    const form = await request.formData();
+    const form = await safeFormData(request);
+    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const rawScore = Number(form.get('score') ?? 0);
     const score = Math.max(-2, Math.min(2, Math.round(Number.isFinite(rawScore) ? rawScore : 0)));
     const reason = String(form.get('reason') ?? '').trim().slice(0, 300);
@@ -474,7 +555,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
           score=excluded.score, reason=excluded.reason, overridden_by_human=1, updated_at_ms=excluded.updated_at_ms
       `).bind(guildId, proposalId, session.uid, score, reason || '本人による直接評価上書き', now),
     ]);
-    return redirectResponse(`/${guildId}/changes/${encodeURIComponent(proposalId)}`, 303);
+    return redirectResponse(`/${guildId}/changes/${encodeURIComponent(proposalId)}?overridden=1`, 303);
   }
 
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);
@@ -503,7 +584,8 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   // Tab 1: コード (`/<guildId>`, `/<guildId>/blob/<path>`, `/<guildId>/code/<path>`) — straight to live code!
   if (subPath === '/' || subPath.startsWith('/blob/') || subPath.startsWith('/code/')) {
     const isRoot = subPath === '/';
-    const requestedRaw = isRoot ? 'constitution/charter.ts' : decodeURIComponent(subPath.slice(6));
+    const requestedRaw = isRoot ? 'constitution/charter.ts' : safeDecodeUriComponent(subPath.slice(6));
+    if (requestedRaw === null) return jsonResponse({ error: 'malformed path encoding' }, 400);
     const normalized = normalizeAllowedCodePath(requestedRaw);
     if (!normalized) {
       return page(
@@ -574,7 +656,8 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   // Tab 1 (Chronicle): 白書・歴史 (`/<guildId>/chronicle` & `/<guildId>/chronicle/<docKey>`)
   if (subPath === '/chronicle' || subPath.startsWith('/chronicle/')) {
-    const requestedKey = subPath.startsWith('/chronicle/') ? decodeURIComponent(subPath.slice(11)) : '';
+    const requestedKey = subPath.startsWith('/chronicle/') ? safeDecodeUriComponent(subPath.slice(11)) : '';
+    if (requestedKey === null) return jsonResponse({ error: 'malformed chronicle key' }, 400);
     const tree = await loadWorkspaceTree(env, guildId);
     const targetKey = requestedKey || tree.docs[0]?.doc_key || '';
     const selectedDoc = targetKey
@@ -643,6 +726,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         tree,
         executiveRuns: execRes.results ?? [],
         isObserver,
+        vetoed: url.searchParams.get('vetoed') === '1',
       }),
     );
   }
@@ -666,7 +750,8 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   // Tab 2b: 改正詳細 (`/<guildId>/changes/<id>`)
   const propDetail = subPath.match(/^\/changes\/([^/]+)$/);
   if (propDetail) {
-    const proposalId = decodeURIComponent(propDetail[1]!);
+    const proposalId = safeDecodeUriComponent(propDetail[1]!);
+    if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
     const proposal = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
       .bind(guildId, proposalId)
       .first<ProposalRow>();
@@ -693,7 +778,16 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     return page(
       proposal.title,
       'changes',
-      renderProposalDetailView({ guildId, proposal, session, isObserver, myEval, returnTo: url.pathname }),
+      renderProposalDetailView({
+        guildId,
+        proposal,
+        session,
+        isObserver,
+        myEval,
+        voted: url.searchParams.get('voted') === '1',
+        overridden: url.searchParams.get('overridden') === '1',
+        returnTo: url.pathname,
+      }),
     );
   }
 
@@ -726,6 +820,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         charterMaxChars,
         myEvals: myEvalsRes.results ?? [],
         saved: url.searchParams.get('saved') === '1',
+        deleted: url.searchParams.get('deleted') === '1',
         autoTriggered: url.searchParams.get('auto') === '1',
         returnTo: url.pathname,
       }),

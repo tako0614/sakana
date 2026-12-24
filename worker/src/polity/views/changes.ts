@@ -111,10 +111,13 @@ export function renderProposalDetailView(input: {
   readonly session: Session | null;
   readonly isObserver: boolean;
   readonly myEval: CitizenEvalRow | null;
+  readonly voted?: boolean;
+  readonly overridden?: boolean;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const p = input.proposal;
+  const active = isProposalActive(p.status);
   const score = JSON.parse(p.social_score_json || '{}') as {
     netScore?: number;
     meanScore?: number;
@@ -124,6 +127,11 @@ export function renderProposalDetailView(input: {
   };
   const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
   const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
+  const currentScore = input.myEval ? Math.max(-2, Math.min(2, Math.round(Number(input.myEval.score) || 0))) : 0;
+  const existingReason = input.myEval?.overridden_by_human ? input.myEval.reason : '';
+
+  const scoreOption = (val: number, label: string) =>
+    `<option value="${val}"${currentScore === val ? ' selected' : ''}>${label}</option>`;
 
   const myEvalCard = input.session
     ? `<div class="surface surface-pad-sm">
@@ -136,17 +144,21 @@ export function renderProposalDetailView(input: {
               </div>`
             : '<p class="muted mt-xs">この案への個別評価はまだありません。必要なら下から直接指定できます。</p>'
         }
-        <form method="POST" action="${base}/changes/${esc(p.proposal_id)}/override" class="field-stack">
-          <select name="score" class="select" aria-label="評価スコア">
-            <option value="2">+2 強く賛成</option>
-            <option value="1">+1 賛成寄り</option>
-            <option value="0" selected>0 中立</option>
-            <option value="-1">-1 反対寄り</option>
-            <option value="-2">-2 強く反対</option>
-          </select>
-          <input type="text" name="reason" class="input" placeholder="理由（任意・300字以内）" maxlength="300">
-          <button type="submit" class="btn btn-sm btn-block">評価を上書き</button>
-        </form>
+        ${
+          active
+            ? `<form method="POST" action="${base}/changes/${esc(p.proposal_id)}/override" class="field-stack">
+                <select name="score" class="select" aria-label="評価スコア">
+                  ${scoreOption(2, '+2 強く賛成')}
+                  ${scoreOption(1, '+1 賛成寄り')}
+                  ${scoreOption(0, '0 中立')}
+                  ${scoreOption(-1, '-1 反対寄り')}
+                  ${scoreOption(-2, '-2 強く反対')}
+                </select>
+                <input type="text" name="reason" class="input" value="${esc(existingReason)}" placeholder="理由（任意・300字以内）" maxlength="300">
+                <button type="submit" class="btn btn-sm btn-block">評価を上書き</button>
+              </form>`
+            : '<p class="faint mt-sm">この改正案は終了しているため、評価の上書きは締め切られています。</p>'
+        }
       </div>`
     : `<div class="surface surface-pad-sm">
         <h3>自分の評価</h3>
@@ -158,14 +170,18 @@ export function renderProposalDetailView(input: {
     input.session && input.isObserver
       ? `<div class="surface surface-pad-sm">
           <div class="prop-top"><h3>Observer 確認</h3><span class="muted num">+${tally.approve ?? 0} / -${tally.reject ?? 0}</span></div>
-          <p class="muted mt-xs">${p.tier === 'constitutional' ? '憲法改正には明示的多数決（賛成 > 反対）が必要です。' : '反対が賛成を上回ると却下・ロールバックされ、無投票は可決となります。'}</p>
-          <form method="POST" action="${base}/changes/${esc(p.proposal_id)}/vote" class="field-stack">
-            <div class="btn-row">
-              <button type="submit" name="choice" value="approve" class="btn btn-sm">賛成 / 維持</button>
-              <button type="submit" name="choice" value="reject" class="btn btn-danger btn-sm">反対</button>
-            </div>
-            <button type="submit" name="choice" value="rollback" class="btn btn-secondary btn-sm btn-block">事後ロールバックを要請</button>
-          </form>
+          ${
+            active
+              ? `<p class="muted mt-xs">${p.tier === 'constitutional' ? '憲法改正には明示的多数決（賛成 > 反対）が必要です。' : '反対が賛成を上回ると却下・ロールバックされ、無投票は可決となります。'}</p>
+                <form method="POST" action="${base}/changes/${esc(p.proposal_id)}/vote" class="field-stack">
+                  <div class="btn-row">
+                    <button type="submit" name="choice" value="approve" class="btn btn-sm">賛成 / 維持</button>
+                    <button type="submit" name="choice" value="reject" class="btn btn-danger btn-sm">反対</button>
+                  </div>
+                  <button type="submit" name="choice" value="rollback" class="btn btn-secondary btn-sm btn-block">事後ロールバックを要請</button>
+                </form>`
+              : '<p class="faint mt-xs">この改正案は終了しているため、Observer 投票は締め切られています。</p>'
+          }
         </div>`
       : '';
 
@@ -181,6 +197,8 @@ export function renderProposalDetailView(input: {
           <span class="mono">${esc((p.base_commit || '').slice(0, 7))} → ${esc((p.candidate_commit || 'pending').slice(0, 7))}</span>
         </div>
       </div>
+      ${input.voted ? '<div class="notice ok">Observer 投票を記録しました。ホストへ同期され次第、開票・確認結果に反映されます。</div>' : ''}
+      ${input.overridden ? '<div class="notice ok">自分の直接評価を保存しました。ホストへ同期後、市民開票へ即時反映されます。</div>' : ''}
       <div class="review-grid">
         <div>
           ${p.court_notes ? `<div class="surface surface-pad-sm"><h3>憲法審査の所見</h3><p class="mt-xs">${esc(p.court_notes)}</p></div>` : ''}

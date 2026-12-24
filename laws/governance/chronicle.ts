@@ -102,6 +102,8 @@ async function compileRemainingHistoricalEpochs(
   if (startIdx >= epochCount) return [];
 
   const allStrata = archive.sampleHistoricalStrata(guildId, { epochCount, samplesPerEpoch: 32 });
+  // Never advance epoch_cursor to 8 when archive is still empty / catching up!
+  if (allStrata.length === 0) return [];
   const strataByIdx = new Map(allStrata.map((s) => [s.epochIndex, s]));
   const saveCursor = (v: number) => storage.setLawKv('governance', cursorKey, v, ctx.now());
 
@@ -195,20 +197,26 @@ export async function compileGovernanceChronicle(
   const previous = prevRow ? rowToDoc(prevRow) : null;
   const sinceMs = previous?.sourceCursorMs ?? Math.max(0, now - 7 * 24 * 60 * 60 * 1000);
   const recentMsgs = archive?.getRecentPublicMessages(guildId, { sinceMs: sinceMs + (previous ? 1 : 0), limit: 160, excludeBots: true }) ?? [];
-  const newestCursor = recentMsgs.reduce((acc, m) => Math.max(acc, m.createdAtMs), previous?.sourceCursorMs ?? now);
+  const newestCursor = recentMsgs.reduce(
+    (acc, m) => Math.max(acc, m.createdAtMs),
+    Math.max(previous?.sourceCursorMs ?? 0, atlas?.latestAtMs ?? 0),
+  );
+
+  const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
+  const lastCitizenCount = storage.getLawKv<number>('governance', `chronicle_citizen_count:${guildId}`) ?? -1;
+  const citizenCountChanged = (willRoot?.totalCitizens ?? 0) !== lastCitizenCount && (willRoot?.totalCitizens ?? 0) > 0;
 
   // Quiet-period cost guard: skip unnecessary LLM recompilation when whitepaper already exists,
-  // all historical epochs are already compiled, and activity since last whitepaper is minimal.
+  // all historical epochs are already compiled, citizen contexts haven't changed, and activity is minimal.
   if (
     previous &&
     compiledEpochs.length === 0 &&
+    !citizenCountChanged &&
     recentMsgs.length < MIN_NEW_MESSAGES_FOR_CHRONICLE &&
     (recentMsgs.length === 0 || now - previous.updatedAtMs < MAX_QUIET_REFRESH_MS)
   ) {
     return { whitepaper: previous, dossiers: [] };
   }
-
-  const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
   const willDigest = willRoot
     ? willRoot.entries.length > 0
       ? willRoot.entries.map((e, i) => `#${i + 1}: ${e.text.slice(0, 220)}`).join('\n')
@@ -300,5 +308,6 @@ export async function compileGovernanceChronicle(
     updatedAtMs: now,
   });
 
+  storage.setLawKv('governance', `chronicle_citizen_count:${guildId}`, willRoot?.totalCitizens ?? 0, now);
   return { whitepaper, dossiers: updatedDossiers };
 }

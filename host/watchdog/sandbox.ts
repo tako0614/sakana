@@ -3,10 +3,12 @@ import {
   accessSync,
   constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -102,8 +104,26 @@ function assertSafeRelativePath(sandboxDir: string, relPath: string): { abs: str
   }
   const resolved = resolve(sandboxDir, relPath);
   const rel = relative(sandboxDir, resolved).replace(/\\/g, '/');
-  if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel === '.git' || rel.startsWith('.git/') || rel === 'node_modules' || rel.startsWith('node_modules/')) {
+  if (
+    !rel ||
+    rel.startsWith('..') ||
+    isAbsolute(rel) ||
+    rel === '.git' ||
+    rel.startsWith('.git/') ||
+    rel === 'node_modules' ||
+    rel.startsWith('node_modules/') ||
+    rel === 'worker/node_modules' ||
+    rel.startsWith('worker/node_modules/')
+  ) {
     throw new Error(`Path escapes sandbox: ${relPath}`);
+  }
+  if (existsSync(resolved)) {
+    const realSandbox = realpathSync(sandboxDir);
+    const realTarget = realpathSync(resolved);
+    const realRel = relative(realSandbox, realTarget).replace(/\\/g, '/');
+    if (realRel.startsWith('..') || isAbsolute(realRel)) {
+      throw new Error(`Symlink escapes sandbox: ${relPath}`);
+    }
   }
   return { abs: resolved, normalizedRel: rel };
 }
@@ -137,9 +157,14 @@ export class ProposalSandboxSession {
 
     // Read-only shared clone into user-owned /tmp so unprivileged `polity-runtime`
     // NEVER requires write permission to root-owned repoDir/.git!
-    runGit(this.worktreeParent, ['clone', '--quiet', '--shared', '--no-checkout', this.repoDir, this.sandboxDir], this.gitEnv);
-    runGit(this.sandboxDir, ['checkout', '--quiet', '-b', this.branchName, this.baseCommit], this.gitEnv);
-    this.attachNodeModules();
+    try {
+      runGit(this.worktreeParent, ['clone', '--quiet', '--shared', '--no-checkout', this.repoDir, this.sandboxDir], this.gitEnv);
+      runGit(this.sandboxDir, ['checkout', '--quiet', '-b', this.branchName, this.baseCommit], this.gitEnv);
+      this.attachNodeModules();
+    } catch (err) {
+      rmSync(this.worktreeParent, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   private attachNodeModules(): void {
@@ -158,8 +183,11 @@ export class ProposalSandboxSession {
 
   private detachNodeModules(): void {
     for (const linkPath of [join(this.sandboxDir, 'node_modules'), join(this.sandboxDir, 'worker', 'node_modules')]) {
-      if (existsSync(linkPath)) {
+      try {
+        lstatSync(linkPath);
         rmSync(linkPath, { force: true });
+      } catch {
+        // Not present
       }
     }
   }
@@ -449,7 +477,11 @@ export class ProposalSandboxSession {
   }
 
   needsVerification(): boolean {
-    return this.dirtySinceLastVerify;
+    return this.dirtySinceLastVerify || !this.lastVerifyPassed;
+  }
+
+  hasPassedVerification(): boolean {
+    return !this.dirtySinceLastVerify && this.lastVerifyPassed;
   }
 
   commitAndFinalize(options: {
@@ -460,7 +492,11 @@ export class ProposalSandboxSession {
   }): SandboxPatchResult {
     try {
       if (this.dirtySinceLastVerify) {
-        this.runVerify(options.verifyCommand);
+        if (options.verifyCommand) {
+          this.runVerify(options.verifyCommand);
+        } else {
+          this.runSmartVerify();
+        }
       }
       this.detachNodeModules();
       runGit(this.sandboxDir, ['add', '-A'], this.gitEnv);
