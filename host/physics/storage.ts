@@ -228,6 +228,14 @@ export class PolityStorage {
         PRIMARY KEY (guild_id, user_id, chunk_index)
       );
       CREATE INDEX IF NOT EXISTS idx_will_chunks_guild ON will_index_chunks(guild_id, user_id);
+
+      CREATE TABLE IF NOT EXISTS processed_web_actions (
+        action_id TEXT PRIMARY KEY,
+        guild_id TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        processed_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_processed_web_actions_guild_ts ON processed_web_actions(guild_id, timestamp_ms DESC);
     `);
 
     // Optional SQLite FTS5 virtual table for fast Layer-2 keyword topic search over intact C(u).
@@ -345,6 +353,29 @@ export class PolityStorage {
       : this.polityDb.prepare(`SELECT COALESCE(SUM(estimated_usd), 0) AS total FROM ai_spend_ledger WHERE day_utc = ?`).get(dayUtc);
     const total = (row as { total?: unknown } | undefined)?.total;
     return typeof total === 'number' && Number.isFinite(total) ? total : 0;
+  }
+
+  hasProcessedWebAction(actionId: string): boolean {
+    const row = this.polityDb
+      .prepare(`SELECT 1 AS found FROM processed_web_actions WHERE action_id = ?`)
+      .get(actionId) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  markWebActionProcessed(actionId: string, guildId: string, timestampMs: number, processedAtMs = Date.now()): void {
+    this.polityDb
+      .prepare(
+        `INSERT OR IGNORE INTO processed_web_actions (action_id, guild_id, timestamp_ms, processed_at_ms)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(actionId, guildId, timestampMs, processedAtMs);
+  }
+
+  getLastProcessedWebActionTs(guildId: string): number {
+    const row = this.polityDb
+      .prepare(`SELECT MAX(timestamp_ms) AS max_ts FROM processed_web_actions WHERE guild_id = ?`)
+      .get(guildId) as { max_ts?: number | null } | undefined;
+    return typeof row?.max_ts === 'number' && Number.isFinite(row.max_ts) ? row.max_ts : 0;
   }
 
   getDatabaseDb(): Database.Database {

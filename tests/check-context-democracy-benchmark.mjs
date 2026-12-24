@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { classifyAmendmentTier } from '../constitution/amendment.ts';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import { createHostPolityStack } from '../host/boot.ts';
 import {
@@ -542,9 +543,14 @@ async function runBenchmarkSuite() {
     });
     assert.equal(jevNeg.score, -1.8);
 
-    // Real-time police deterministic flood check ($0, pure code)
+    // Real-time police deterministic flood check ($0, pure code) & Tier 2 protection for laws/police/**
+    assert.equal(
+      classifyAmendmentTier(['laws/police/rules.ts'], INITIAL_CONSTITUTION),
+      'restricted',
+      'Modifying real-time police rules MUST require Tier 2 (24h pre-veto window)',
+    );
     let matchedPolice = null;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       matchedPolice = policeApi.evaluateMessage({
         guildId: GUILD_ID,
         channelId: 'ch-test',
@@ -555,7 +561,44 @@ async function runBenchmarkSuite() {
       });
     }
     assert.ok(matchedPolice && matchedPolice.ruleId === 'police/short-burst-flood');
-    console.log('[PASS] Pillar 3d: Jev calibrated E[v] scoring & deterministic real-time police rules verified');
+
+    // Live $0 recalculation of an open proposal's ballot when a citizen overrides their score
+    storage.polityDb
+      .prepare(
+        `INSERT INTO proposals (
+          proposal_id, guild_id, tier, status, title, summary, proposer_domain,
+          base_commit, candidate_commit, branch_name, diff_text, changed_files_json,
+          test_passed, test_summary, court_approved, court_notes, social_score_json, created_at_ms
+        ) VALUES (?, ?, 'restricted', 'voting_window', 'テスト警察ルール', '検証', 'governance', 'base', 'cand', 'br', '+a', '["laws/police/rules.ts"]', 1, 'ok', 1, 'ok', ?, ?)`,
+      )
+      .run(
+        'prop-live-override',
+        GUILD_ID,
+        JSON.stringify({
+          totalActiveCitizens: 2,
+          evaluatedCitizens: 2,
+          netScore: 1,
+          meanScore: 0.5,
+          supportCount: 1,
+          opposeCount: 0,
+          neutralCount: 1,
+          severeHarmCount: 0,
+          recommended: true,
+          entries: [
+            { userId: 'c01', score: 1, reason: 'AI評価', overriddenByHuman: false },
+            { userId: 'c02', score: 0, reason: '中立', overriddenByHuman: false },
+          ],
+        }),
+        2_000_000,
+      );
+    contextApi.setHumanProposalOverride(GUILD_ID, 'prop-live-override', 'c02', -2, '実態と違うため強く反対');
+    const updatedPropRow = storage.polityDb
+      .prepare(`SELECT social_score_json FROM proposals WHERE proposal_id = 'prop-live-override'`)
+      .get();
+    const updatedBallot = JSON.parse(String(updatedPropRow.social_score_json));
+    assert.equal(updatedBallot.netScore, -1, 'Citizen override must live-recalculate netScore ($0) immediately');
+    assert.equal(updatedBallot.recommended, false, 'Negative live-recalculated netScore must mark proposal unrecommended');
+    console.log('[PASS] Pillar 3d: Jev calibrated E[v], Tier 2 police protection, $0 live override recalc & deterministic police rules verified');
 
     setPhysicsAiRequesterForTests(null);
     setPhysicsDecisionRequesterForTests(null);

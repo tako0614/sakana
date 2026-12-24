@@ -360,15 +360,19 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(watchdog.readState().activeCommit, prop.candidateCommit);
     console.log('[PASS] 3. Multi-turn tool-assisted Legislator self-healed verify failure and enacted patch');
 
-    // 4. Optional auto-draft C(u) helper respects human edits & deletions
+    // 4. Optional auto-draft C(u) helper stays opt-in reference only & respects human edits/deletions
     const contextApi = runtime.getService('democracy');
     contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（絶対優先）');
     const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 10);
     assert.equal(draftedCount, 1);
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-auto').source, 'auto_draft');
+    const autoSlot = contextApi.getCitizenContext(GUILD_ID, 'u-auto');
+    assert.ok(autoSlot.autoDraft.length > 0, 'Reference auto-draft should be stored for opt-in preview');
+    assert.equal(autoSlot.source, 'unknown', 'Opt-in reference draft must NEVER vote without citizen adoption');
+    assert.equal(autoSlot.effectiveText, '');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'u-auto'), false);
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').source, 'human');
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容/);
-    console.log('[PASS] 4. Optional C(u) auto-draft helper respects human sovereignty');
+    console.log('[PASS] 4. Optional C(u) auto-draft helper stays opt-in reference only & respects human sovereignty');
 
     // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
     const policeApi = runtime.getService('police');
@@ -460,7 +464,24 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       observerRoleId: OBSERVER_ROLE,
     });
     assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
-    console.log('[PASS] 6. Two-way Web OAuth action dispatch & live Charter/Laws metadata sync');
+    // Simulate later Discord edit + process restart (`sinceMs: 0`) -> persisted dedupe MUST NOT replay old Web action!
+    contextApi.setHumanContext(GUILD_ID, 'u-web-citizen', 'Discordから最新編集した内容');
+    await pollAndDispatchWebActions({
+      guildId: GUILD_ID,
+      sinceMs: 0,
+      cloudflare: mockBridge,
+      storage,
+      runtime,
+      signingKey: SIGNING_KEY,
+      discord: null,
+      observerRoleId: OBSERVER_ROLE,
+    });
+    assert.equal(
+      contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText,
+      'Discordから最新編集した内容',
+      'Persisted Web action dedupe must prevent replaying old Web edits across restarts',
+    );
+    console.log('[PASS] 6. Two-way Web OAuth action dispatch (at-most-once dedupe) & live Charter/Laws metadata sync');
 
     // 7. Strict Two-World Separation:
     //    (a) Real-time spam burst triggers $0 deterministic police case ONLY (ZERO governance AI calls!)
@@ -504,8 +525,30 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       };
     });
 
+    // Verify `@通報` without reply or mention NEVER files a self-incriminating case against the reporter!
+    const casesBeforeAmbiguousReport = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
+    let ambiguousReact = '';
+    await runtime.dispatchEvent({
+      type: 'messageCreate',
+      message: {
+        id: 'rep-ambiguous-1',
+        guildId: GUILD_ID,
+        channelId: 'ch-general',
+        authorId: 'good-reporter',
+        authorUsername: 'reporter',
+        authorIsBot: false,
+        content: '@通報 ちょっと困ってます',
+        createdAtMs: mockNow,
+        referenceMessageId: null,
+        isThreadStarter: false,
+        raw: { react: async (emoji) => { ambiguousReact = emoji; } },
+      },
+    });
+    assert.equal(storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c, casesBeforeAmbiguousReport);
+    assert.equal(ambiguousReact, '❓');
+
     const casesBeforeBurst = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 8; i += 1) {
       await runtime.dispatchEvent({
         type: 'messageCreate',
         message: {
@@ -526,6 +569,29 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const casesAfterBurst = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
     assert.equal(casesAfterBurst, casesBeforeBurst + 1, 'Real-time police must immediately file private case on flood burst');
     assert.equal(plannerAiCalls, 0, 'Real-time chat events must NEVER wake periodic governance AI!');
+
+    // High-severity mass-mention abuse immediately applies a provisional timeout sanction (revoked if acquitted via DM)
+    const sanctionsBeforePing = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_sanctions WHERE guild_id = ? AND status = 'active'`).get(GUILD_ID).c;
+    for (let i = 0; i < 2; i += 1) {
+      await runtime.dispatchEvent({
+        type: 'messageCreate',
+        message: {
+          id: `ping-abuse-${i}`,
+          guildId: GUILD_ID,
+          channelId: 'ch-general',
+          authorId: 'raider-77',
+          authorUsername: 'raider',
+          authorIsBot: false,
+          content: `@everyone raid ${i}`,
+          createdAtMs: mockNow + 20_000 + i * 500,
+          referenceMessageId: null,
+          isThreadStarter: false,
+          raw: null,
+        },
+      });
+    }
+    const sanctionsAfterPing = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_sanctions WHERE guild_id = ? AND status = 'active'`).get(GUILD_ID).c;
+    assert.equal(sanctionsAfterPing, sanctionsBeforePing + 1, 'High-severity mass-mention abuse must apply provisional cooldown timeout');
 
     // Now run periodic governance batch explicitly
     const cycleRun = await govApi.runGovernanceCycle(GUILD_ID, {

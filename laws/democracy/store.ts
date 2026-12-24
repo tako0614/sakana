@@ -38,10 +38,8 @@ export function rowToCitizenSlot(
   if (deletedAt !== null) {
     return { guildId, userId, humanText: '', autoDraft: '', effectiveText: '', source: 'unknown', maxChars, updatedAtMs: deletedAt };
   }
-  if (autoDraft.trim().length > 0) {
-    return { guildId, userId, humanText: '', autoDraft, effectiveText: autoDraft, source: 'auto_draft', maxChars, updatedAtMs: autoUpdated };
-  }
-  return { guildId, userId, humanText: '', autoDraft: '', effectiveText: '', source: 'unknown', maxChars, updatedAtMs: humanUpdated ?? autoUpdated };
+  // Auto-draft is strictly an opt-in reference helper (NEVER votes on the citizen's behalf until adopted & saved by the human).
+  return { guildId, userId, humanText: '', autoDraft, effectiveText: '', source: 'unknown', maxChars, updatedAtMs: humanUpdated ?? autoUpdated };
 }
 
 function syncSlotToWeb(ctx: LawExecutionContext | null, slot: CitizenContextSlot): void {
@@ -139,13 +137,14 @@ export function updateAutoDraftHelper(
          auto_updated_at_ms = excluded.auto_updated_at_ms`,
     )
     .run(guildId, userId, bounded, now);
+  syncSlotToWeb(ctx, getCitizenContext(storage, guildId, userId));
 }
 
 export function listActiveContexts(storage: PolityStorage, guildId: string, limit = 2000): CitizenContextSlot[] {
   const rows = storage.polityDb
     .prepare(
       `SELECT * FROM citizen_contexts
-       WHERE guild_id = ? AND (LENGTH(TRIM(human_text)) > 0 OR (deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0))
+       WHERE guild_id = ? AND LENGTH(TRIM(human_text)) > 0
        ORDER BY user_id ASC
        LIMIT ?`,
     )

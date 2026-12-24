@@ -17,6 +17,14 @@ import { observerRoleIdFor } from './brake.js';
 
 export function rowToCycleRun(r: Record<string, unknown>): GovernanceCycleRecord {
   const initiatedId = r.initiated_proposal_id ? String(r.initiated_proposal_id) : null;
+  const actions = JSON.parse(String(r.actions_json || '[]')) as GovernanceActionRecord[];
+  const ids = new Set<string>();
+  if (initiatedId) ids.add(initiatedId);
+  for (const act of actions) {
+    if (act.tool === 'legislate_amendment' && typeof act.target === 'string' && act.target.trim()) {
+      ids.add(act.target.trim());
+    }
+  }
   return {
     runId: String(r.run_id),
     guildId: String(r.guild_id),
@@ -24,9 +32,9 @@ export function rowToCycleRun(r: Record<string, unknown>): GovernanceCycleRecord
     triggerReason: String(r.trigger_reason),
     status: String(r.status) as GovernanceCycleRecord['status'],
     summary: String(r.summary ?? ''),
-    actions: JSON.parse(String(r.actions_json || '[]')) as GovernanceActionRecord[],
+    actions,
     initiatedProposalId: initiatedId,
-    initiatedProposalIds: initiatedId ? [initiatedId] : [],
+    initiatedProposalIds: [...ids],
     vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')) as GovernanceVetoTally,
     startedAtMs: Number(r.started_at_ms),
     finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
@@ -90,6 +98,13 @@ async function executeUndo(guild: Guild | null, undo: GovernanceUndoPayload): Pr
       if (ch && ch.isTextBased() && 'messages' in ch) {
         const msg = await ch.messages.fetch(undo.messageId).catch(() => null);
         if (msg) await msg.delete().catch(() => {});
+      }
+      return true;
+    }
+    if (undo.kind === 'delete_channel') {
+      const ch = await guild.channels.fetch(undo.channelId).catch(() => null);
+      if (ch && 'delete' in ch) {
+        await ch.delete('Observer veto revert').catch(() => {});
       }
       return true;
     }

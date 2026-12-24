@@ -69,7 +69,7 @@ function runGit(repoDir: string, args: readonly string[]): string {
 }
 
 const RESTRICTED_DIFF_PATTERN =
-  /^\+(?!\+\+).*(?:\bfileViolationCase\b|['"]discord\.moderate['"]|['"]discord\.roles['"]|['"]discord\.channels['"])/m;
+  /^\+(?!\+\+).*(?:\bfileViolationCase\b|\bfileCase\b|\bapplySanction\b|['"]discord\.moderate['"]|['"]discord\.roles['"]|['"]discord\.channels['"])/m;
 
 export function classifyAmendmentTier(
   changedFiles: readonly string[],
@@ -95,7 +95,12 @@ export function classifyAmendmentTier(
   }
 
   for (const file of changedFiles) {
-    if (file.startsWith('worker/') || file.endsWith('/api.ts') || file === 'laws/api.ts') {
+    if (
+      file.startsWith('laws/police/') ||
+      file.startsWith('worker/') ||
+      file.endsWith('/api.ts') ||
+      file === 'laws/api.ts'
+    ) {
       return 'restricted';
     }
   }

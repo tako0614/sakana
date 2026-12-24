@@ -542,3 +542,91 @@ export async function runFinalProposalBallot(options: {
     consistencyChecksPassed,
   });
 }
+
+/**
+ * Zero-cost live recalculation of a proposal's persisted `social_score_json`
+ * whenever a citizen submits an explicit Web/Discord score override during an open window.
+ */
+export function recalculateProposalBallotFromOverrides(
+  ctx: LawExecutionContext | null,
+  storage: PolityStorage,
+  guildId: string,
+  proposalId: string,
+): DeterministicSocialScore | null {
+  const row = storage.polityDb
+    .prepare(`SELECT * FROM proposals WHERE guild_id = ? AND proposal_id = ?`)
+    .get(guildId, proposalId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  let prev: Partial<DeterministicSocialScore> = {};
+  try {
+    prev = JSON.parse(String(row.social_score_json || '{}')) as Partial<DeterministicSocialScore>;
+  } catch {
+    prev = {};
+  }
+
+  const entryMap = new Map<string, CitizenEvaluationEntry>();
+  if (Array.isArray(prev.entries)) {
+    for (const e of prev.entries) {
+      if (e && typeof e.userId === 'string') {
+        entryMap.set(e.userId, {
+          userId: e.userId,
+          score: clampContinuousScore(Number(e.score ?? 0)),
+          reason: String(e.reason ?? ''),
+          overriddenByHuman: Boolean(e.overriddenByHuman),
+        });
+      }
+    }
+  }
+
+  const overrideRows = storage.polityDb
+    .prepare(`SELECT user_id, score, reason FROM citizen_overrides WHERE guild_id = ? AND proposal_id = ?`)
+    .all(guildId, proposalId) as Array<{ user_id: string; score: number; reason: string }>;
+  for (const ovr of overrideRows) {
+    entryMap.set(ovr.user_id, {
+      userId: ovr.user_id,
+      score: clampContinuousScore(ovr.score),
+      reason: ovr.reason || '本人による直接評価上書き',
+      overriddenByHuman: true,
+    });
+  }
+
+  const ordered = [...entryMap.values()].sort((a, b) => a.userId.localeCompare(b.userId));
+  const totalActiveCitizens = Math.max(Number(prev.totalActiveCitizens ?? 0), ordered.length);
+  const updated = aggregateSocialScores(ordered, {
+    totalActiveCitizens,
+    batchesExecuted: Number(prev.batchesExecuted ?? 0),
+    earlyStopped: Boolean(prev.earlyStopped),
+    consistencyChecksPassed: prev.consistencyChecksPassed !== false,
+  });
+
+  storage.polityDb
+    .prepare(`UPDATE proposals SET social_score_json = ? WHERE guild_id = ? AND proposal_id = ?`)
+    .run(JSON.stringify(updated), guildId, proposalId);
+
+  const portal = ctx?.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured()) {
+    void portal
+      .syncProposal({
+        guildId,
+        proposalId,
+        tier: String(row.tier),
+        status: String(row.status),
+        title: String(row.title),
+        summary: String(row.summary),
+        baseCommit: String(row.base_commit),
+        candidateCommit: row.candidate_commit ? String(row.candidate_commit) : null,
+        diffText: String(row.diff_text),
+        changedFiles: JSON.parse(String(row.changed_files_json || '[]')),
+        testPassed: Number(row.test_passed) === 1,
+        testSummary: String(row.test_summary),
+        courtApproved: Number(row.court_approved) === 1,
+        courtNotes: String(row.court_notes),
+        socialScore: updated,
+        createdAtMs: Number(row.created_at_ms),
+      })
+      .catch(() => {});
+  }
+
+  return updated;
+}

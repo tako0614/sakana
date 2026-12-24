@@ -189,11 +189,14 @@ async function runE2E() {
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 
-    // 2. Context Democracy: unified 1-slot C(u), human precedence, delete honors unknown, deterministic aggregation
+    // 2. Context Democracy: unified 1-slot C(u), opt-in reference auto-draft, human precedence, delete honors unknown
     const contextApi = runtime.getService('democracy');
     assert.ok(contextApi);
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '自動抽出ドラフト');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'auto_draft');
+    const draftOnlySlot = contextApi.getCitizenContext(GUILD_ID, 'user-a');
+    assert.equal(draftOnlySlot.autoDraft, '自動抽出ドラフト');
+    assert.equal(draftOnlySlot.source, 'unknown', 'Unadopted auto-draft must stay unknown until explicitly saved by the citizen');
+    assert.equal(draftOnlySlot.effectiveText, '');
     contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。過剰な制限は反対。');
     contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '上書き試行');
     assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');

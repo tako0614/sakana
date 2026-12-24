@@ -246,16 +246,19 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         return;
       }
 
-      // 3. Otherwise, run the single periodic governance batch ONLY when the persisted interval has elapsed!
+      // 3. Otherwise, run the single periodic governance batch ONLY when the persisted interval has elapsed.
+      //    On a brand-new install (`lastMs === 0`), seed the persisted clock first so the bot doesn't
+      //    fire an unannounced governance cycle 60 seconds after first boot (Observers can run `/govern run` anytime).
       const now = ctx.now();
       const lastMs = readLastCycleMs(guildId);
-      if (lastMs === 0 || now - lastMs >= INITIAL_CONSTITUTION.governanceCycleIntervalMs) {
+      if (lastMs === 0) {
+        writeLastCycleMs(guildId, now);
+        return;
+      }
+      if (now - lastMs >= INITIAL_CONSTITUTION.governanceCycleIntervalMs) {
         await api.runGovernanceCycle(guildId, {
           triggerId: 'periodic_governance_cycle',
-          reason:
-            lastMs === 0
-              ? '初回定期統治サイクル：サーバー全体調査・必要運営・法改正を一括実行'
-              : '定期統治周期到達：前回以降のログ・民意・警察実績を確認し必要事項を一括実行',
+          reason: '定期統治周期到達：前回以降のログ・民意・警察実績を確認し必要事項を一括実行',
         });
       }
     },

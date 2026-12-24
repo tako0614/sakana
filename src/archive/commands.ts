@@ -1044,7 +1044,7 @@ const CONTEXT_MAX_RANGE = 10;
 const contextCommand = {
   data: new SlashCommandBuilder()
     .setName('context')
-    .setDescription('メッセージの前後を並べて表示します (検索結果の文脈を追うため)')
+    .setDescription('【ログ検索】指定メッセージ前後の会話ログを並べて表示します')
     .setContexts(InteractionContextType.Guild)
     .addStringOption((option) => option
       .setName('message')

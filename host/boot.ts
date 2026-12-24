@@ -97,12 +97,18 @@ export async function pollAndDispatchWebActions(options: {
   readonly discord?: DiscordPhysicsGateway | null;
   readonly observerRoleId?: string | null;
 }): Promise<number> {
-  const pulled = await options.cloudflare.pullPendingWebActions(options.guildId, options.sinceMs).catch(() => []);
-  let maxTs = options.sinceMs;
+  const persistedCursor = options.storage.getLastProcessedWebActionTs(options.guildId);
+  const effectiveCursor = Math.max(options.sinceMs, persistedCursor);
+  const querySince = effectiveCursor > 0 ? effectiveCursor - 1 : 0;
+  const pulled = await options.cloudflare.pullPendingWebActions(options.guildId, querySince).catch(() => []);
+  let maxTs = effectiveCursor;
   const obsRoleId = options.observerRoleId?.trim() || null;
 
   for (const rawAction of pulled) {
     maxTs = Math.max(maxTs, rawAction.timestampMs);
+    if (options.storage.hasProcessedWebAction(rawAction.actionId)) {
+      continue;
+    }
     let finalAction: SignedHumanAction = rawAction;
 
     const isObserverAction =
@@ -134,6 +140,7 @@ export async function pollAndDispatchWebActions(options: {
     }
 
     await options.runtime.dispatchEvent({ type: 'webAction', action: finalAction });
+    options.storage.markWebActionProcessed(rawAction.actionId, rawAction.guildId, rawAction.timestampMs);
   }
   return maxTs;
 }

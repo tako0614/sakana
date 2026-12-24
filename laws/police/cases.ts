@@ -7,6 +7,7 @@ import type { PolityStorage } from '../../host/physics/storage.js';
 import type { PoliceCase, PoliceRuleStat, PoliceSanction } from './api.js';
 
 const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000;
+const STALE_CASE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 
 function getDiscordClient(ctx: LawExecutionContext | null): Client | null {
   const c = (ctx?.host.discord as { client?: Client } | null)?.client;
@@ -69,7 +70,7 @@ export async function filePoliceCase(
     if (user) {
       await user
         .send(
-          `【非公開通知】警察ルール \`${record.ruleId}\` に関する確認案件（ID: \`${record.caseId}\`）が受理されました。\n理由概要: ${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま弁明を返信してください（非公開で審査されます）。`,
+          `【非公開確認】警察ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）を検知しました。\n内容: ${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま返信してください（非公開で審理され、暫定制限が付いている場合は無罪判定で即時解除されます）。`,
         )
         .catch(() => {});
     }
@@ -207,6 +208,12 @@ export async function expireDuePoliceSanctions(ctx: LawExecutionContext | null, 
     }
     expiredCount += 1;
   }
+
+  // Also close stale unanswered cases older than 7 days so old cases never pile up indefinitely.
+  storage.polityDb
+    .prepare(`UPDATE law_cases SET status = 'expired', updated_at_ms = ? WHERE status = 'awaiting_defense' AND created_at_ms <= ?`)
+    .run(now, now - STALE_CASE_EXPIRY_MS);
+
   return expiredCount;
 }
 

@@ -343,7 +343,11 @@ export async function advanceSingleProposal(
     return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
   }
 
-  const failStatus = activation.rolledBack ? 'boot_rollback' : 'rejected';
+  const failStatus = activation.rolledBack
+    ? 'boot_rollback'
+    : activation.verdict.reason.toLowerCase().includes('ballot')
+      ? 'ballot_rejected'
+      : 'rejected';
   syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
   if (activation.rolledBack) await sendSimpleRuleNotice(ctx, row, 'rolled_back', activation.verdict.reason);
   return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };

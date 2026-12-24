@@ -11,7 +11,7 @@ import {
   restorePoliceSanctionsOnJoin,
   revokePoliceSanction,
 } from './cases.js';
-import { PoliceRuleEngine } from './rules.js';
+import { POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
 
 /**
  * Real-Time Police & Private-Defense Module (`laws/police`).
@@ -127,10 +127,22 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           (Boolean(reportRoleId) && trimmed.includes(`<@&${reportRoleId}>`));
         if (isReport) {
           const rawMsg = snap.raw as Message | undefined;
-          let targetUserId = snap.authorId;
+          let targetUserId: string | null = null;
           if (rawMsg?.reference?.messageId && 'messages' in rawMsg.channel) {
             const ref = await rawMsg.channel.messages.fetch(rawMsg.reference.messageId).catch(() => null);
-            if (ref && !ref.author.bot) targetUserId = ref.author.id;
+            if (ref && !ref.author.bot && ref.author.id !== snap.authorId) {
+              targetUserId = ref.author.id;
+            }
+          }
+          if (!targetUserId) {
+            const mentionMatches = [...trimmed.matchAll(/<@!?(\d{16,21})>/g)].map((m) => m[1]!);
+            const mentioned = mentionMatches.find((id) => id !== snap.authorId);
+            if (mentioned) targetUserId = mentioned;
+          }
+          if (!targetUserId) {
+            // Never file a case against the reporter themselves when target is ambiguous.
+            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
+            return;
           }
           await api.fileCase({
             guildId: snap.guildId,
@@ -156,7 +168,18 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         });
         if (!match) return;
 
-        await api.fileCase({
+        // Check whether the user already ignored a recent police DM case (repeat offender escalation)
+        const storage = getStorage();
+        const recentOpenCount = (
+          storage.polityDb
+            .prepare(
+              `SELECT COUNT(*) AS c FROM law_cases
+               WHERE guild_id = ? AND target_user_id = ? AND status = 'awaiting_defense' AND created_at_ms >= ?`,
+            )
+            .get(snap.guildId, snap.authorId, ctx.now() - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
+        )?.c ?? 0;
+
+        const filed = await api.fileCase({
           guildId: snap.guildId,
           ruleId: match.ruleId,
           targetUserId: snap.authorId,
@@ -165,6 +188,21 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           severity: match.severity,
           evidenceSummary: match.evidenceSummary,
         });
+
+        // Apply a brief provisional timeout ONLY for high severity, explicit banned-word, or repeat spam while ignoring DM.
+        // Acquittal via private DM defense immediately revokes this sanction.
+        const needsProvisionalCooldown =
+          match.severity === 'high' || match.ruleId === 'police/banned-word' || recentOpenCount > 0;
+        if (needsProvisionalCooldown) {
+          await api.applySanction({
+            guildId: snap.guildId,
+            caseId: filed.caseId,
+            targetUserId: snap.authorId,
+            kind: 'timeout',
+            durationMs: POLICE_THRESHOLDS.provisionalTimeoutMs,
+            reason: `暫定クールダウン（${match.ruleId}・DM弁明で無罪なら即時解除）`,
+          });
+        }
       }
     },
     async onSchedule(scheduleId, ctx) {

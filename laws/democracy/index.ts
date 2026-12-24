@@ -19,6 +19,7 @@ import {
   EVAL_BATCH_SIZE,
   expectedScoreFromJevChoice,
   rankEvaluatedCandidates,
+  recalculateProposalBallotFromOverrides,
   runFinalProposalBallot,
   sliceWillHitsWithOracle,
 } from './ballot.js';
@@ -44,7 +45,7 @@ export { aggregateSocialScores, buildDeterministicTopicTree, EVAL_BATCH_SIZE, ex
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
-  .setDescription('コンテキスト民主主義：あなたの1人1枠コンテキスト C(u) を確認・編集・削除します。')
+  .setDescription('【民意枠】あなたの1人1枠コンテキスト C(u) を確認・編集・削除します。')
   .addSubcommand((sc) => sc.setName('view').setDescription('現在の自分のコンテキスト枠を確認します'))
   .addSubcommand((sc) => sc.setName('edit').setDescription('自分のコンテキスト枠を編集します'))
   .addSubcommand((sc) => sc.setName('delete').setDescription('自分のコンテキスト枠を空（削除）にします'));
@@ -75,8 +76,13 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     deleteHumanContext: (guildId, userId) => deleteHumanContext(ctxRef, getStorage(), guildId, userId),
     updateAutoDraftHelper: (guildId, userId, draft) => updateAutoDraftHelper(ctxRef, getStorage(), guildId, userId, draft),
     listActiveContexts: (guildId, limit = 2000) => listActiveContexts(getStorage(), guildId, limit),
-    setHumanProposalOverride: (guildId, proposalId, userId, score, reason = '') =>
-      setHumanProposalOverride(ctxRef, getStorage(), guildId, proposalId, userId, score, reason),
+    setHumanProposalOverride: (guildId, proposalId, userId, score, reason = '') => {
+      setHumanProposalOverride(ctxRef, getStorage(), guildId, proposalId, userId, score, reason);
+      recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId);
+    },
+
+    recalculateProposalFromOverrides: (guildId, proposalId) =>
+      recalculateProposalBallotFromOverrides(ctxRef, getStorage(), guildId, proposalId),
 
     async runAutoDraftBatch(guildId, maxUsers = 25) {
       if (!ctxRef) return 0;
@@ -177,9 +183,13 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
 
           if (sub === 'view') {
             const slot = api.getCitizenContext(interaction.guildId, interaction.user.id);
+            const draftHint =
+              !slot.effectiveText && slot.autoDraft
+                ? '\n（公開発言から作られた参考下書きがあります。Web画面または `/mycontext edit` で確認・保存するまで投票には使われません）'
+                : '';
             const body = slot.effectiveText
-              ? `あなたのコンテキスト枠（${slot.source === 'human' ? '本人編集' : '自動抽出おまけ'} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
-              : `あなたのコンテキスト枠は現在空（未知）です（上限 ${slot.maxChars} 文字）。\`/mycontext edit\` で登録できます。`;
+              ? `あなたのコンテキスト枠（本人登録済み / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
+              : `あなたのコンテキスト枠は現在未登録（未知・棄権扱い / 上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` で登録できます。${draftHint}`;
             await interaction.reply({ content: webUrl ? `${body}\nWeb編集: ${webUrl}` : body, flags: MessageFlags.Ephemeral });
             return;
           }

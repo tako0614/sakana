@@ -426,7 +426,14 @@ export async function runGovernancePlanner(
           parent: typeof args.parentId === 'string' && args.parentId ? args.parentId : undefined,
           reason: reasonText,
         });
-        actions.push({ tool: name, target: created.id, ok: true, detail: `チャンネル作成 #${created.name}`, atMs: now });
+        actions.push({
+          tool: name,
+          target: created.id,
+          ok: true,
+          detail: `チャンネル作成 #${created.name}`,
+          atMs: now,
+          undo: { kind: 'delete_channel', channelId: created.id },
+        });
         return JSON.stringify({ ok: true, channelId: created.id, name: created.name });
       }
       const channelId = String(args.channelId ?? '').trim();
@@ -517,7 +524,7 @@ export async function runGovernancePlanner(
         '1. 現行法とリアルタイム警察条件は必ず read_code で constitution/**・laws/**（特に laws/police/rules.ts）の実コードで確認する。',
         '2. まず inspect_state と browse_will_tree / search_will で民意・警察の誤検知実績・過去の却下/Observer拒否履歴を確認し、同じ失敗を避ける。',
         '3. 警察ルールの追加・緩和・廃止、機能改善、Web UI 改善などコード改変が必要なら（複数件あっても）すべて queue_amendment で登録する。ルールを追加・変更する前は analyze_archive_pattern で過去ログへの誤爆有無を確かめる。',
-        '4. 必要なチャンネル整理・案内・一般ロール調整があればその場で実行する（過剰干渉や不要な告知は避ける）。',
+        '4. 必要なチャンネル整理・案内・一般ロール調整があればその場で実行する（過剰干渉や不要な告知は避ける。特に市民コンテキスト登録者 activeCitizensCount が 0 人の段階では、手動指示がない限り新規チャンネル作成や規制ルール追加を控えて調査・整備に留める）。',
         '5. すべて終えたら必ず finish_cycle(summary) を呼ぶ。',
       ].join('\n'),
     },

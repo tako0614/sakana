@@ -312,7 +312,14 @@ process.on('SIGTERM', () => process.exit(0));
     const compiled = await govApi.compileChronicle(GUILD_ID);
     assert.equal(compiled.dossiers.length, 1);
     assert.ok(govApi.listChronicleDocuments(GUILD_ID, 'epoch').length >= 1);
-    console.log('[PASS] Gap 1: Stratified full-log epochs, topic dossiers & whitepaper compilation');
+    // Quiet-period guard: once all 8 epochs are complete and 0 new messages arrive, compileChronicle skips redundant LLM work!
+    storage.polityDb
+      .prepare(`INSERT OR REPLACE INTO law_kv (domain, key, value_json, updated_at_ms) VALUES ('governance', ?, '8', ?)`)
+      .run(`epoch_cursor:${GUILD_ID}`, now);
+    const quietSkip = await govApi.compileChronicle(GUILD_ID);
+    assert.equal(quietSkip.whitepaper.version, compiled.whitepaper.version, 'Quiet period with 0 new messages must skip whitepaper recompilation');
+    assert.equal(quietSkip.dossiers.length, 0);
+    console.log('[PASS] Gap 1: Stratified full-log epochs, topic dossiers, whitepaper compilation & quiet-period skip');
 
     // Gap 2: Scalable Batched Equal-Bandwidth Context Democracy (25 citizens -> 3 batches, NOT 25 calls! + cache hit = 0 calls)
     const contextApi = runtime.getService('democracy');

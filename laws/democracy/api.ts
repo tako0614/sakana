@@ -114,5 +114,7 @@ export interface DemocracyLawApi {
     guildId: string,
     proposal: { readonly proposalId: string; readonly title: string; readonly summary: string; readonly diffText: string },
   ): Promise<DeterministicSocialScore>;
+  /** Zero-cost live recalculation of a proposal's persisted ballot when a citizen overrides their score. */
+  recalculateProposalFromOverrides(guildId: string, proposalId: string): DeterministicSocialScore | null;
   compareCandidates(guildId: string, candidates: readonly CandidateComparisonInput[]): Promise<CandidateComparisonResult>;
 }

@@ -441,10 +441,51 @@ async function runSecurityAndMinimalConsoleTests() {
       triggerReason: '新着発言40件到達',
       status: 'completed',
       summary: '議論状況を調査しチャンネルトピックを更新しました。',
-      actions: [{ tool: 'manage_channel', ok: true, detail: 'トピック更新', undo: { kind: 'restore_topic', channelId: 'c1', previousTopic: '' } }],
+      actions: [
+        { tool: 'manage_channel', ok: true, detail: 'トピック更新', undo: { kind: 'restore_topic', channelId: 'c1', previousTopic: '' } },
+        { tool: 'legislate_amendment', target: 'prop-enacted-1', ok: true, detail: '改正1 (finalized)' },
+        { tool: 'legislate_amendment', target: 'prop-rejected-1', ok: false, detail: '改正2 (ballot_rejected)' },
+      ],
+      initiatedProposalId: 'prop-enacted-1',
       vetoTally: { approve: 0, reject: 0 },
       startedAtMs: Date.now(),
       finishedAtMs: Date.now(),
+    });
+    await localBridge.pushJson('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-enacted-1',
+      tier: 'ordinary',
+      status: 'finalized',
+      title: '成立済みの改正テスト',
+      summary: '成立した案',
+      baseCommit: 'aaaaaaa',
+      candidateCommit: 'bbbbbbb',
+      diffText: '+export const ok = 1;',
+      changedFiles: ['laws/society/demo/index.ts'],
+      testPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      socialScore: { netScore: 3, supportCount: 2, opposeCount: 0 },
+      createdAtMs: Date.now() - 1000,
+    });
+    await localBridge.pushJson('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-rejected-1',
+      tier: 'restricted',
+      status: 'ballot_rejected',
+      title: '開票否決された下書き案',
+      summary: '投票前に開票で否決',
+      baseCommit: 'aaaaaaa',
+      candidateCommit: 'ccccccc',
+      diffText: '+export const no = 1;',
+      changedFiles: ['laws/police/rules.ts'],
+      testPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      socialScore: { netScore: -2, supportCount: 0, opposeCount: 1 },
+      createdAtMs: Date.now(),
     });
 
     const vetoForm = new FormData();
@@ -461,6 +502,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records`);
 
     // Tab 2 (`/changes`) must remain strictly proposals & voting ONLY (NO autonomous run logs!)
+    // and fold internal pre-vote rejections cleanly inside <details>.
     const changesOnlyHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env)).text();
@@ -468,8 +510,10 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(changesOnlyHtml.includes('住民投票'), false, 'Community polls must be removed');
     assert.equal(changesOnlyHtml.includes('自律統治ログ'), false, 'Autonomous governance logs must NOT clutter /changes');
     assert.equal(changesOnlyHtml.includes('activity_surge'), false, 'Executive run entries must live in /records, not /changes');
+    assert.match(changesOnlyHtml, /成立済みの改正テスト/);
+    assert.match(changesOnlyHtml, /投票前に内部審査（テスト・違憲審査・市民開票）で却下された案を見る（1件）/);
 
-    // Dedicated 国会記録 (`/<guildId>/records`) shows periodic governance cycles & Observer veto controls
+    // Dedicated 国会記録 (`/<guildId>/records`) shows periodic governance cycles, multi-proposal links & Observer veto controls
     const recordsRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env);
@@ -479,6 +523,8 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(recordsHtml, /国会記録/);
     assert.match(recordsHtml, /拒否・取消/);
     assert.match(recordsHtml, /activity_surge/);
+    assert.match(recordsHtml, /\/changes\/prop-enacted-1/);
+    assert.match(recordsHtml, /\/changes\/prop-rejected-1/);
 
     const actionsJson = await (
       await workerEntry.fetch(

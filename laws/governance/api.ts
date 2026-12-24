@@ -4,6 +4,7 @@ import type { DeterministicSocialScore } from '../democracy/api.js';
 
 export type GovernanceUndoPayload =
   | { readonly kind: 'delete_message'; readonly channelId: string; readonly messageId: string }
+  | { readonly kind: 'delete_channel'; readonly channelId: string }
   | { readonly kind: 'restore_topic'; readonly channelId: string; readonly previousTopic: string }
   | { readonly kind: 'restore_name'; readonly channelId: string; readonly previousName: string }
   | { readonly kind: 'revert_role'; readonly userId: string; readonly roleId: string; readonly undoAction: 'add' | 'remove' };

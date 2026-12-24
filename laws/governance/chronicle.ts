@@ -165,6 +165,9 @@ async function compileNextHistoricalEpoch(
   return doc;
 }
 
+const MIN_NEW_MESSAGES_FOR_CHRONICLE = 20;
+const MAX_QUIET_REFRESH_MS = 24 * 60 * 60 * 1000;
+
 export async function compileGovernanceChronicle(
   ctx: LawExecutionContext,
   storage: PolityStorage,
@@ -174,7 +177,7 @@ export async function compileGovernanceChronicle(
   const archive = ctx.services.get<ArchiveLawApi>('society/archive');
   const democracy = ctx.services.get<DemocracyLawApi>('democracy');
 
-  await compileNextHistoricalEpoch(ctx, storage, guildId).catch(() => null);
+  const compiledEpoch = await compileNextHistoricalEpoch(ctx, storage, guildId).catch(() => null);
 
   const atlas = archive?.getArchiveAtlas(guildId, now);
   const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 8);
@@ -182,8 +185,19 @@ export async function compileGovernanceChronicle(
   const prevRow = storage.polityDb.prepare(`SELECT * FROM chronicle_docs WHERE doc_key = ?`).get(docKey) as Record<string, unknown> | undefined;
   const previous = prevRow ? rowToDoc(prevRow) : null;
   const sinceMs = previous?.sourceCursorMs ?? Math.max(0, now - 7 * 24 * 60 * 60 * 1000);
-  const recentMsgs = archive?.getRecentPublicMessages(guildId, { sinceMs, limit: 160, excludeBots: true }) ?? [];
+  const recentMsgs = archive?.getRecentPublicMessages(guildId, { sinceMs: sinceMs + (previous ? 1 : 0), limit: 160, excludeBots: true }) ?? [];
   const newestCursor = recentMsgs.reduce((acc, m) => Math.max(acc, m.createdAtMs), previous?.sourceCursorMs ?? now);
+
+  // Quiet-period cost guard: skip unnecessary LLM recompilation when whitepaper already exists,
+  // no new historical epoch was compiled, and activity since last whitepaper is minimal.
+  if (
+    previous &&
+    !compiledEpoch &&
+    recentMsgs.length < MIN_NEW_MESSAGES_FOR_CHRONICLE &&
+    (recentMsgs.length === 0 || now - previous.updatedAtMs < MAX_QUIET_REFRESH_MS)
+  ) {
+    return { whitepaper: previous, dossiers: [] };
+  }
 
   const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
   const willDigest = willRoot

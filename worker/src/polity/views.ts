@@ -587,11 +587,25 @@ export function renderRecordsWorkspaceView(input: {
             .map((run) => {
               const actions = JSON.parse(run.actions_json || '[]') as Array<{
                 tool?: string;
+                target?: string;
                 ok?: boolean;
                 detail?: string;
                 undo?: unknown;
                 reverted?: boolean;
               }>;
+              const proposalIds = new Set<string>();
+              if (run.initiated_proposal_id) proposalIds.add(run.initiated_proposal_id);
+              for (const a of actions) {
+                if (a.tool === 'legislate_amendment' && typeof a.target === 'string' && a.target.trim()) {
+                  proposalIds.add(a.target.trim());
+                }
+              }
+              const proposalLinksHtml =
+                proposalIds.size > 0
+                  ? `<div class="mt-xs btn-row">${[...proposalIds]
+                      .map((pid, idx) => `<a class="quiet-link" href="${base}/changes/${esc(pid)}">起草された改正案${proposalIds.size > 1 ? ` #${idx + 1}` : ''}を見る →</a>`)
+                      .join('')}</div>`
+                  : '';
               const vetoTally = JSON.parse(run.veto_tally_json || '{"approve":0,"reject":0}') as {
                 approve?: number;
                 reject?: number;
@@ -638,11 +652,7 @@ export function renderRecordsWorkspaceView(input: {
                 </div>
                 <div class="prop-summary">${esc(run.summary)}</div>
                 ${actionsHtml}
-                ${
-                  run.initiated_proposal_id
-                    ? `<div class="mt-xs"><a class="quiet-link" href="${base}/changes/${esc(run.initiated_proposal_id)}">起草された改正案を見る →</a></div>`
-                    : ''
-                }
+                ${proposalLinksHtml}
                 ${vetoFormHtml}
               </div>`;
             })
@@ -687,8 +697,10 @@ export function renderChangesView(input: {
   readonly proposals: readonly ProposalRow[];
 }): string {
   const base = `/${esc(input.guildId)}`;
+  const PRE_VOTE_REJECTED = new Set(['sandbox_failed', 'court_rejected', 'ballot_rejected', 'forbidden']);
   const active = input.proposals.filter((p) => isProposalActive(p.status));
-  const history = input.proposals.filter((p) => !isProposalActive(p.status));
+  const resolved = input.proposals.filter((p) => !isProposalActive(p.status) && !PRE_VOTE_REJECTED.has(p.status));
+  const internalRejected = input.proposals.filter((p) => PRE_VOTE_REJECTED.has(p.status));
 
   const renderRowMeta = (p: ProposalRow) => {
     const tally = JSON.parse(p.tally_json || '{}') as { approve?: number; reject?: number };
@@ -702,6 +714,22 @@ export function renderChangesView(input: {
       <span>${formatJst(p.created_at_ms)}</span>
     </div>`;
   };
+
+  const renderListRows = (items: readonly ProposalRow[]) =>
+    `<div class="surface list-surface">
+      ${items
+        .map(
+          (p) => `<a class="list-row" href="${base}/changes/${esc(p.proposal_id)}">
+            <div class="prop-top">
+              <span class="prop-title">${esc(p.title)}</span>
+              ${statusPill(p.status)}
+            </div>
+            <div class="prop-summary">${esc(p.summary)}</div>
+            ${renderRowMeta(p)}
+          </a>`,
+        )
+        .join('')}
+    </div>`;
 
   const proposalsBlock =
     input.proposals.length === 0
@@ -735,26 +763,24 @@ export function renderChangesView(input: {
               </section>`
             : ''
         }${
-          history.length > 0
+          resolved.length > 0
             ? `<section class="block">
                 <div class="block-head">
-                  <h2>過去の改正履歴</h2>
-                  <span class="muted num">${history.length}件</span>
+                  <h2>成立・確定・取消された改正履歴</h2>
+                  <span class="muted num">${resolved.length}件</span>
                 </div>
-                <div class="surface list-surface">
-                  ${history
-                    .map(
-                      (p) => `<a class="list-row" href="${base}/changes/${esc(p.proposal_id)}">
-                        <div class="prop-top">
-                          <span class="prop-title">${esc(p.title)}</span>
-                          ${statusPill(p.status)}
-                        </div>
-                        <div class="prop-summary">${esc(p.summary)}</div>
-                        ${renderRowMeta(p)}
-                      </a>`,
-                    )
-                    .join('')}
-                </div>
+                ${renderListRows(resolved)}
+              </section>`
+            : ''
+        }${
+          internalRejected.length > 0
+            ? `<section class="block">
+                <details class="surface fold-card">
+                  <summary>投票前に内部審査（テスト・違憲審査・市民開票）で却下された案を見る（${internalRejected.length}件）</summary>
+                  <div class="fold-body">
+                    ${renderListRows(internalRejected)}
+                  </div>
+                </details>
               </section>`
             : ''
         }`;
@@ -1040,7 +1066,7 @@ export function renderContextView(input: {
           ? `<details class="surface fold-card mt-md">
               <summary>直近の公開発言から作られた参考下書きを見る</summary>
               <div class="fold-body">
-                <p class="muted">あくまで参考用の下書きです。下のボタンでエディタへ取り込まない限り反映されません。</p>
+                <p class="muted">あくまで参考用の下書きです。下のボタンでエディタへ取り込んで保存しない限り、投票・評価には反映されません。</p>
                 <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
                 <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ取り込む</button>
               </div>

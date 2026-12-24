@@ -10,7 +10,7 @@ import type { PoliceMessageInput, PoliceRuleMatch } from './api.js';
 
 export const POLICE_THRESHOLDS = {
   /** Messages from the same author within `shortBurstWindowMs` to flag rapid flood. */
-  shortBurstCount: 6,
+  shortBurstCount: 8,
   shortBurstWindowMs: 10_000,
   /** Identical normalized messages from the same author within `duplicateWindowMs`. */
   duplicateCount: 4,
@@ -19,6 +19,10 @@ export const POLICE_THRESHOLDS = {
   massMentionCount: 2,
   /** Per-user cooldown between automatic police cases (ms). */
   perUserCooldownMs: 3 * 60_000,
+  /** Short provisional timeout (ms) for high-severity / banned-word / repeat ignored-DM spam. */
+  provisionalTimeoutMs: 5 * 60_000,
+  /** Window (ms) in which an unanswered `awaiting_defense` case escalates repeat spam to provisional timeout. */
+  repeatEscalationWindowMs: 30 * 60_000,
 } as const;
 
 /**
