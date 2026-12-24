@@ -80,6 +80,8 @@ async function loadKernelAndLaws(
   ]);
   const kernel: KernelMeta = {
     activeCommit: charter?.activeCommit ?? lawsMeta?.activeCommit ?? 'genesis',
+    ...(charter?.activeVersion ? { activeVersion: charter.activeVersion } : {}),
+    ...(charter?.publicRepoUrl ? { publicRepoUrl: charter.publicRepoUrl } : {}),
     constitutionVersion: charter?.version ?? '2.0.0-unified-code',
     canonicalModel: charter?.canonicalLawModel
       ? `${charter.canonicalLawModel.provider}/${charter.canonicalLawModel.model}`

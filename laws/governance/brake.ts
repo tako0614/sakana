@@ -342,6 +342,7 @@ export async function advanceSingleProposal(
       newCommit: enactedCommit,
       payload: {
         proposalId,
+        version: activation.version ?? activation.state.activeVersion ?? null,
         tier: activation.verdict.tier,
         tally: activation.verdict.tally,
         rebasedFromCommit: activation.rebasedFromCommit ?? null,

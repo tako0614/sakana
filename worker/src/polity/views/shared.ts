@@ -6,6 +6,8 @@ import { esc } from '../security.ts';
 
 export interface CharterMeta {
   readonly version: string;
+  readonly activeVersion?: string;
+  readonly publicRepoUrl?: string;
   readonly activeCommit?: string;
   readonly canonicalLawModel?: { readonly provider: string; readonly model: string };
   readonly maxCitizenContextChars?: number;

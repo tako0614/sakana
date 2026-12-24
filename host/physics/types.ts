@@ -28,6 +28,7 @@ export type {
   HumanActionKind,
   HumanActionPayload,
   ObserverVoteTally,
+  PendingMirrorSync,
   SignedHumanAction,
   WatchdogSlotState,
 } from '../../constitution/types.js';

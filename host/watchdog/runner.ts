@@ -38,6 +38,7 @@ function main(): void {
     signingKey,
     entryRelPath: 'host/boot.ts',
     publicMirrorRemote: process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() || undefined,
+    publicMirrorBranch: process.env.POLITY_PUBLIC_MIRROR_BRANCH?.trim() || 'main',
     autoDeployWorker: process.env.POLITY_AUTO_DEPLOY_WORKER === '1',
     childUid: ids.uid,
     childGid: ids.gid,
@@ -45,10 +46,11 @@ function main(): void {
 
   if (!watchdog.readState()) {
     const state = watchdog.initializeGenesis();
-    console.log(`[watchdog:runner] Initialized Genesis slot=${state.activeSlot} commit=${state.activeCommit}`);
+    console.log(`[watchdog:runner] Initialized Genesis slot=${state.activeSlot} version=${state.activeVersion ?? 'v1.0.0'} commit=${state.activeCommit}`);
   } else {
     const state = watchdog.readState()!;
-    console.log(`[watchdog:runner] Resuming active slot=${state.activeSlot} commit=${state.activeCommit}`);
+    console.log(`[watchdog:runner] Resuming active slot=${state.activeSlot} version=${state.activeVersion ?? 'v1.0.0'} commit=${state.activeCommit}`);
+    watchdog.retryPendingMirrorSync(true);
   }
 
   // Start Privileged IPC Signer & Enactment Server.

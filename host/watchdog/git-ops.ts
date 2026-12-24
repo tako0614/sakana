@@ -1,20 +1,112 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 /**
- * Pure Git & Slot Materialization Operations (`host/watchdog/git-ops.ts`).
+ * Pure Git, SemVer Versioning & Slot Materialization Operations (`host/watchdog/git-ops.ts`).
  * Keeps `host/watchdog/index.ts` focused purely on slot state transitions,
  * health verification, and live child process supervision.
  */
 
-export function runGit(cwd: string, args: readonly string[]): string {
+export interface SemVerParts {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+}
+
+export type VersionBumpKind =
+  | 'genesis'
+  | 'ordinary'
+  | 'restricted'
+  | 'constitutional'
+  | 'rollback'
+  | 'revert'
+  | 'crash_rollback';
+
+export function parseSemVer(raw: string | null | undefined): SemVerParts | null {
+  const m = String(raw ?? '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) };
+}
+
+export function formatSemVer(v: SemVerParts): string {
+  return `v${v.major}.${v.minor}.${v.patch}`;
+}
+
+export function compareSemVer(a: SemVerParts, b: SemVerParts): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
+}
+
+/**
+ * Tier-mapped Semantic Versioning for live production code (`sakana-evex`):
+ *  - Genesis: v1.0.0
+ *  - Tier 1 (`ordinary`): PATCH bump (v1.0.0 -> v1.0.1)
+ *  - Tier 2 (`restricted` — police / Web / API contracts): MINOR bump (v1.0.1 -> v1.1.0)
+ *  - Tier 3 (`constitutional` — constitution/**): MAJOR bump (v1.1.0 -> v2.0.0)
+ *  - Rollback / Revert / Crash-rollback: PATCH bump with annotated changelog & archive tag
+ */
+export function bumpSemVer(currentVersion: string | null | undefined, kind: VersionBumpKind): string {
+  const cur = parseSemVer(currentVersion) ?? { major: 1, minor: 0, patch: 0 };
+  if (kind === 'genesis') return formatSemVer(cur);
+  if (kind === 'constitutional') return formatSemVer({ major: cur.major + 1, minor: 0, patch: 0 });
+  if (kind === 'restricted') return formatSemVer({ major: cur.major, minor: cur.minor + 1, patch: 0 });
+  return formatSemVer({ major: cur.major, minor: cur.minor, patch: cur.patch + 1 });
+}
+
+export function detectLatestSemVerTag(repoDir: string): string | null {
+  try {
+    const out = runGit(repoDir, ['tag', '-l', 'v*.*.*']);
+    let best: SemVerParts | null = null;
+    for (const line of out.split('\n')) {
+      const parsed = parseSemVer(line);
+      if (parsed && (!best || compareSemVer(parsed, best) > 0)) {
+        best = parsed;
+      }
+    }
+    return best ? formatSemVer(best) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readMirrorToken(): string | null {
+  const credDir = process.env.CREDENTIALS_DIRECTORY?.trim();
+  if (credDir) {
+    try {
+      const tok = readFileSync(join(credDir, 'github-mirror-token'), 'utf8').trim();
+      if (tok) return tok;
+    } catch {
+      // Fallback to env variable below.
+    }
+  }
+  const envTok = process.env.POLITY_PUBLIC_MIRROR_TOKEN?.trim();
+  return envTok || null;
+}
+
+function buildMirrorGitEnv(token?: string | null): NodeJS.ProcessEnv | undefined {
+  const tok = token?.trim();
+  if (!tok) return undefined;
+  // Pass GitHub auth cleanly via GIT_CONFIG_* env vars — NEVER in CLI args or `.git/config`!
+  const basic = Buffer.from(`x-access-token:${tok}`, 'utf8').toString('base64');
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
+
+export function runGit(cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 16 * 1024 * 1024,
+    ...(env ? { env } : {}),
   }).trim();
 }
 
@@ -46,27 +138,104 @@ export function isGitAncestor(repoDir: string, ancestorCommit: string, descendan
   }
 }
 
+export interface VersionedMirrorSyncOptions {
+  readonly repoDir: string;
+  readonly publicMirrorRemote: string | null;
+  readonly publicMirrorBranch?: string;
+  readonly commit: string;
+  readonly version: string;
+  readonly tagMessage: string;
+  readonly archivedCommit?: string | null;
+  readonly archiveTagName?: string | null;
+  readonly token?: string | null;
+}
+
+export interface VersionedMirrorSyncResult {
+  readonly pushed: boolean;
+  readonly skipped?: boolean;
+  readonly version: string;
+  readonly error?: string;
+}
+
+/**
+ * Creates local annotated SemVer tag (`vX.Y.Z`) + optional rollback archive tag, updates
+ * `refs/heads/polity-active`, and pushes cleanly to the live production mirror repo (`sakana-evex`).
+ * - Primary branch (`main` by default) pushes fast-forward first and falls back to `--force` only on rewinds.
+ * - Rolled-back commits are preserved forever via `archive/rollback-...` annotated tags.
+ * - Returns `{ pushed: false, error }` on transient network failures so Watchdog queues automatic retry.
+ */
+export function syncVersionedPublicGitMirror(options: VersionedMirrorSyncOptions): VersionedMirrorSyncResult {
+  const { repoDir, publicMirrorRemote, commit, version, tagMessage, archivedCommit, archiveTagName } = options;
+  const branch = (options.publicMirrorBranch ?? 'main').trim() || 'main';
+  const tagArgs = ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local'];
+
+  try {
+    runGit(repoDir, ['update-ref', 'refs/heads/polity-active', commit]);
+  } catch {
+    // Non-fatal if repo is bare or ref locked.
+  }
+
+  try {
+    runGit(repoDir, [...tagArgs, 'tag', '-f', '-a', version, '-m', tagMessage, commit]);
+    if (archivedCommit && archiveTagName) {
+      runGit(repoDir, [
+        ...tagArgs,
+        'tag',
+        '-f',
+        '-a',
+        archiveTagName,
+        '-m',
+        `Archived rolled-back commit ${archivedCommit}\nSuperseded by ${version} (${commit})\n\n${tagMessage}`,
+        archivedCommit,
+      ]);
+    }
+  } catch (error) {
+    console.warn(`[watchdog] Local SemVer tag creation failed (${version}): ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  if (!publicMirrorRemote) {
+    return { pushed: false, skipped: true, version };
+  }
+
+  const pushEnv = buildMirrorGitEnv(options.token);
+  try {
+    // Push primary branch (`main` on `sakana-evex`): prefer clean fast-forward, allow force only on rewinds.
+    try {
+      runGit(repoDir, ['push', publicMirrorRemote, `${commit}:refs/heads/${branch}`], pushEnv);
+    } catch {
+      runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/${branch}`], pushEnv);
+    }
+    // Keep `polity-active` ref synced as well for backwards compatibility.
+    if (branch !== 'polity-active') {
+      runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/polity-active`], pushEnv);
+    }
+    // Push annotated SemVer release tag (`vX.Y.Z`) + optional rollback preservation tag.
+    runGit(repoDir, ['push', '--force', publicMirrorRemote, `refs/tags/${version}:refs/tags/${version}`], pushEnv);
+    if (archivedCommit && archiveTagName) {
+      runGit(repoDir, ['push', '--force', publicMirrorRemote, `refs/tags/${archiveTagName}:refs/tags/${archiveTagName}`], pushEnv);
+    }
+    return { pushed: true, version };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.warn(`[watchdog] Public mirror push failed (${publicMirrorRemote} ${version}): ${msg}`);
+    return { pushed: false, version, error: msg.slice(0, 400) };
+  }
+}
+
 export function syncPublicGitMirror(
   repoDir: string,
   publicMirrorRemote: string | null,
   commit: string,
   label: string,
 ): boolean {
-  try {
-    runGit(repoDir, ['update-ref', 'refs/heads/polity-active', commit]);
-  } catch {
-    // Non-fatal if repo is bare or ref locked.
-  }
-  if (!publicMirrorRemote) return false;
-  try {
-    const safeTag = `polity-${label.replace(/[^a-zA-Z0-9._-]/g, '-')}-${Date.now()}`;
-    runGit(repoDir, ['push', '--force', publicMirrorRemote, `${commit}:refs/heads/polity-active`]);
-    runGit(repoDir, ['push', publicMirrorRemote, `${commit}:refs/tags/${safeTag}`]);
-    return true;
-  } catch (error) {
-    console.warn(`[watchdog] Public mirror push failed (${publicMirrorRemote}): ${error instanceof Error ? error.message : String(error)}`);
-    return false;
-  }
+  const safeTag = `polity-${label.replace(/[^a-zA-Z0-9._-]/g, '-')}-${Date.now()}`;
+  return syncVersionedPublicGitMirror({
+    repoDir,
+    publicMirrorRemote,
+    commit,
+    version: safeTag,
+    tagMessage: `Polity OS state transition (${label}): ${commit}`,
+  }).pushed;
 }
 
 export function materializeSlotCommit(

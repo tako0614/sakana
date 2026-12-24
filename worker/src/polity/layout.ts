@@ -5,6 +5,8 @@ export type ActiveTab = 'code' | 'changes' | 'context';
 
 export interface KernelMeta {
   readonly activeCommit: string;
+  readonly activeVersion?: string;
+  readonly publicRepoUrl?: string | null;
   readonly constitutionVersion: string;
   readonly canonicalModel: string;
 }
@@ -53,6 +55,14 @@ export function renderPageShell(opts: PageShellOptions): string {
   }
 
   const commitShort = opts.kernel.activeCommit ? opts.kernel.activeCommit.slice(0, 7) : 'genesis';
+  const versionLabel = opts.kernel.activeVersion ? `${opts.kernel.activeVersion} · ${commitShort}` : `${opts.kernel.constitutionVersion} · ${commitShort}`;
+  const repoUrl =
+    opts.kernel.publicRepoUrl && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.kernel.publicRepoUrl)
+      ? opts.kernel.publicRepoUrl
+      : null;
+  const repoFootHtml = repoUrl
+    ? `<a href="${esc(opts.kernel.activeVersion ? `${repoUrl}/tree/${encodeURIComponent(opts.kernel.activeVersion)}` : repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>`
+    : '';
   const wikiTopHtml = opts.wikiEnabled ? `<a class="nav-ext" href="${base}/wiki">記憶Wiki</a>` : '';
   const wikiFootHtml = opts.wikiEnabled ? `<a href="${base}/wiki">記憶Wiki</a>` : '';
 
@@ -85,7 +95,8 @@ export function renderPageShell(opts: PageShellOptions): string {
   <footer class="footer">
     <div class="footer-inner">
       <div class="footer-links">
-        <span class="mono">${esc(opts.kernel.constitutionVersion)} · ${esc(commitShort)} · ${esc(opts.kernel.canonicalModel)}</span>
+        <span class="mono">${esc(versionLabel)} · ${esc(opts.kernel.canonicalModel)}</span>
+        ${repoFootHtml}
         ${wikiFootHtml}
       </div>
       <div class="footer-right">

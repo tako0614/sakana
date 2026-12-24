@@ -15,6 +15,7 @@ import { CloudflarePhysicsBridge } from '../host/physics/cloudflare.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
+import { bumpSemVer } from '../host/watchdog/git-ops.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
@@ -1083,6 +1084,200 @@ async function main() {
     assert.equal(recordsLoginRes.status, 302);
     assert.equal(recordsLoginRes.headers.get('location'), `/${GUILD_ID}/login?next=${encodeURIComponent(`/${GUILD_ID}/records`)}`);
     console.log('[PASS] 13. Police atomic defense lock, 403 failed-sanction guard, Worker tally preservation & /records login route verified');
+
+    // 14. Tier-Mapped SemVer Versioning, Annotated Git Tags, Rollback Archive Tags, Mirror Retry & Web Version Link
+    assert.equal(bumpSemVer('v1.0.0', 'genesis'), 'v1.0.0');
+    assert.equal(bumpSemVer('v1.0.0', 'ordinary'), 'v1.0.1');
+    assert.equal(bumpSemVer('v1.0.1', 'restricted'), 'v1.1.0');
+    assert.equal(bumpSemVer('v1.1.0', 'constitutional'), 'v2.0.0');
+    assert.equal(bumpSemVer('v2.0.0', 'rollback'), 'v2.0.1');
+
+    const mirrorRepoDir = join(tmpRoot, 'mirror-src');
+    const mirrorRtDir = join(tmpRoot, 'mirror-rt');
+    const bareEvexDir = join(tmpRoot, 'sakana-evex.git');
+    mkdirSync(mirrorRepoDir, { recursive: true });
+    mkdirSync(bareEvexDir, { recursive: true });
+    git(bareEvexDir, ['init', '--bare']);
+    git(mirrorRepoDir, ['init']);
+    git(mirrorRepoDir, ['config', 'user.name', 'Test']);
+    git(mirrorRepoDir, ['config', 'user.email', 'test@local']);
+    cpSync(join(REPO_ROOT, 'constitution'), join(mirrorRepoDir, 'constitution'), { recursive: true });
+    mkdirSync(join(mirrorRepoDir, 'laws/society/demo'), { recursive: true });
+    mkdirSync(join(mirrorRepoDir, 'laws/police'), { recursive: true });
+    writeFileSync(join(mirrorRepoDir, 'package.json'), JSON.stringify({ name: 'semver-test', type: 'module' }));
+    writeFileSync(join(mirrorRepoDir, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(mirrorRepoDir, 'laws/society/demo/index.ts'), 'export const v = 1;\n');
+    writeFileSync(join(mirrorRepoDir, 'laws/police/rules.ts'), 'export const p = 1;\n');
+    execFileSync('ln', ['-s', join(REPO_ROOT, 'node_modules'), join(mirrorRepoDir, 'node_modules')]);
+    git(mirrorRepoDir, ['add', 'constitution', 'laws', 'package.json', '.gitignore']);
+    git(mirrorRepoDir, ['commit', '-m', 'genesis']);
+    const mGenesis = git(mirrorRepoDir, ['rev-parse', 'HEAD']);
+    git(mirrorRepoDir, ['remote', 'add', 'evex', bareEvexDir]);
+
+    const mWd = new PolityWatchdog({
+      repoDir: mirrorRepoDir,
+      runtimeRootDir: mirrorRtDir,
+      signingKey: SIGNING_KEY,
+      entryRelPath: 'constitution/runtime.ts',
+      publicMirrorRemote: 'evex',
+      publicMirrorBranch: 'main',
+    });
+    const mGenState = mWd.initializeGenesis(mGenesis);
+    assert.equal(mGenState.activeVersion, 'v1.0.0');
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/heads/main']), mGenesis);
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/tags/v1.0.0^{commit}']), mGenesis);
+
+    // Tier 1 ordinary enactment -> v1.0.1
+    const mPatch1 = createAndVerifyProposalPatch({
+      repoDir: mirrorRepoDir,
+      baseCommit: mGenesis,
+      proposalId: 'p-sv-1',
+      commitMessage: 'law: tier1 patch',
+      edits: [{ path: 'laws/society/demo/index.ts', op: 'write', content: 'export const v = 2;\n' }],
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+    });
+    const mRes1 = mWd.activateProposal(mPatch1.candidateCommit, {
+      proposalId: 'p-sv-1',
+      guildId: GUILD_ID,
+      proposerDomain: 'governance',
+      title: 'Tier1 Bump',
+      summary: 'patch bump test',
+      proposedAtMs: 1000,
+      evaluatedAtMs: 1000,
+      testsPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      observerRoleId: OBSERVER_ROLE,
+      signedActions: [],
+      mode: 'enact',
+    });
+    assert.equal(mRes1.ok, true);
+    assert.equal(mRes1.version, 'v1.0.1');
+    assert.equal(mRes1.mirrorPushed, true);
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/heads/main']), mPatch1.candidateCommit);
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/tags/v1.0.1^{commit}']), mPatch1.candidateCommit);
+    assert.match(git(bareEvexDir, ['tag', '-n20', 'v1.0.1']), /Tier1 Bump/);
+
+    // Tier 2 restricted enactment -> v1.1.0
+    const mPatch2 = createAndVerifyProposalPatch({
+      repoDir: mirrorRepoDir,
+      baseCommit: mPatch1.candidateCommit,
+      proposalId: 'p-sv-2',
+      commitMessage: 'law: tier2 police patch',
+      edits: [{ path: 'laws/police/rules.ts', op: 'write', content: 'export const p = 2;\n' }],
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+    });
+    const mRes2 = mWd.activateProposal(mPatch2.candidateCommit, {
+      proposalId: 'p-sv-2',
+      guildId: GUILD_ID,
+      proposerDomain: 'governance',
+      title: 'Tier2 Bump',
+      summary: 'minor bump test',
+      proposedAtMs: 1000,
+      evaluatedAtMs: 1000 + INITIAL_CONSTITUTION.restrictedPreVetoWindowMs + 1000,
+      testsPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      observerRoleId: OBSERVER_ROLE,
+      signedActions: [],
+      mode: 'enact',
+    });
+    assert.equal(mRes2.ok, true);
+    assert.equal(mRes2.version, 'v1.1.0');
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/tags/v1.1.0^{commit}']), mPatch2.candidateCommit);
+
+    // Post-veto rollback on latest commit -> v1.1.1 + archive tag preserving rolled-back commit!
+    const vetoVote = signHumanAction(
+      {
+        actionId: 'sv-veto-1',
+        kind: 'observer_rollback',
+        guildId: GUILD_ID,
+        actorUserId: 'obs-sv',
+        actorRoleIds: [OBSERVER_ROLE],
+        targetId: 'p-sv-2',
+        source: 'discord',
+        timestampMs: 2000,
+        data: {},
+      },
+      SIGNING_KEY,
+    );
+    const rbRes = mWd.evaluatePostVetoAndMaybeRollback({
+      proposalId: 'p-sv-2',
+      guildId: GUILD_ID,
+      proposerDomain: 'governance',
+      title: 'Tier2 Bump',
+      summary: 'rollback test',
+      proposedAtMs: 1000,
+      evaluatedAtMs: 3000,
+      testsPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      observerRoleId: OBSERVER_ROLE,
+      signedActions: [vetoVote],
+      mode: 'post_veto_check',
+      targetCommit: mPatch2.candidateCommit,
+    });
+    assert.equal(rbRes.rolledBack, true);
+    assert.equal(rbRes.state.activeVersion, 'v1.1.1');
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/heads/main']), mPatch1.candidateCommit);
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/tags/v1.1.1^{commit}']), mPatch1.candidateCommit);
+    const archiveTag = `archive/rollback-v1.1.1-${mPatch2.candidateCommit.slice(0, 7)}`;
+    assert.equal(git(bareEvexDir, ['rev-parse', `refs/tags/${archiveTag}^{commit}`]), mPatch2.candidateCommit);
+
+    // Transient mirror failure queues `pendingMirrorSync` and recovers cleanly on retry!
+    git(mirrorRepoDir, ['remote', 'set-url', 'evex', join(tmpRoot, 'nonexistent-bare-repo.git')]);
+    const mPatch3 = createAndVerifyProposalPatch({
+      repoDir: mirrorRepoDir,
+      baseCommit: mPatch1.candidateCommit,
+      proposalId: 'p-sv-3',
+      commitMessage: 'law: retry mirror test',
+      edits: [{ path: 'laws/society/demo/index.ts', op: 'write', content: 'export const v = 3;\n' }],
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+    });
+    const mRes3 = mWd.activateProposal(mPatch3.candidateCommit, {
+      proposalId: 'p-sv-3',
+      guildId: GUILD_ID,
+      proposerDomain: 'governance',
+      title: 'Retry Mirror',
+      summary: 'retry test',
+      proposedAtMs: 4000,
+      evaluatedAtMs: 4000,
+      testsPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: 'ok',
+      observerRoleId: OBSERVER_ROLE,
+      signedActions: [],
+      mode: 'enact',
+    });
+    assert.equal(mRes3.ok, true);
+    assert.equal(mRes3.mirrorPushed, false);
+    assert.equal(mRes3.state.pendingMirrorSync?.version, 'v1.1.2');
+    git(mirrorRepoDir, ['remote', 'set-url', 'evex', bareEvexDir]);
+    assert.equal(mWd.retryPendingMirrorSync(true), true);
+    assert.equal(mWd.readState().pendingMirrorSync, null);
+    assert.equal(git(bareEvexDir, ['rev-parse', 'refs/tags/v1.1.2^{commit}']), mPatch3.candidateCommit);
+
+    // Worker footer renders live `activeVersion` + GitHub `sakana-evex` tag link cleanly
+    await pushApi('/api/polity/meta', {
+      guildId: GUILD_ID,
+      key: 'charter',
+      value: {
+        version: '4.1.0',
+        activeVersion: 'v1.1.2',
+        publicRepoUrl: 'https://github.com/tako0614/sakana-evex',
+        activeCommit: mPatch3.candidateCommit,
+        maxCitizenContextChars: 3500,
+      },
+      updatedAtMs: Date.now(),
+    });
+    const footerHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env)).text();
+    assert.ok(footerHtml.includes('v1.1.2'), 'Footer must display activeVersion');
+    assert.ok(footerHtml.includes('https://github.com/tako0614/sakana-evex/tree/v1.1.2'), 'Footer must link to sakana-evex version tag');
+    console.log('[PASS] 14. Tier-mapped SemVer, annotated tags, rollback archive tags, mirror retry & Web GitHub link verified');
 
     d1.db.close();
     storage.close();

@@ -242,15 +242,28 @@ export interface GateVerdict {
 }
 export type ConstitutionalGateVerdict = GateVerdict;
 
+export interface PendingMirrorSync {
+  readonly commit: string;
+  readonly version: string;
+  readonly tagMessage: string;
+  readonly archivedCommit?: string | null;
+  readonly archiveTagName?: string | null;
+  readonly attempts: number;
+  readonly lastAttemptAtMs?: number;
+  readonly lastError?: string | null;
+}
+
 export interface WatchdogSlotState {
   readonly activeSlot: 'slot-a' | 'slot-b';
   readonly activeCommit: string;
+  readonly activeVersion?: string;
   readonly previousCommit: string | null;
   readonly commitHistory?: readonly string[];
   readonly enactedAtMs: number;
   readonly activeProposalId: string | null;
   readonly postVetoDeadlineMs: number | null;
   readonly lastRollbackReason: string | null;
+  readonly pendingMirrorSync?: PendingMirrorSync | null;
 }
 
 export interface LawScheduleSpec {

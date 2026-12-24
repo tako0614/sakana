@@ -2,18 +2,21 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { GateEvidence, GateVerdict, WatchdogSlotState } from '../physics/types.js';
+import type { GateEvidence, GateVerdict, PendingMirrorSync, WatchdogSlotState } from '../physics/types.js';
 import { buildSanitizedSandboxEnv } from './dev-env.js';
 import { runIsolatedConstitutionalGate } from './gate.js';
 import {
   atomicSymlink,
+  bumpSemVer,
+  detectLatestSemVerTag,
   importGitProposalBundle,
   isGitAncestor,
   materializeSlotCommit,
+  readMirrorToken,
   rebaseCommitOntoActive,
   revertCommitOnTop,
   runGit,
-  syncPublicGitMirror,
+  syncVersionedPublicGitMirror,
 } from './git-ops.js';
 
 export interface WatchdogConfig {
@@ -23,6 +26,8 @@ export interface WatchdogConfig {
   readonly healthCheckTimeoutMs?: number;
   readonly entryRelPath?: string;
   readonly publicMirrorRemote?: string;
+  readonly publicMirrorBranch?: string;
+  readonly publicMirrorToken?: string | null;
   readonly autoDeployWorker?: boolean;
   /** Optional OS uid/gid used to drop privileges during `verifySlotBootHealth` too (prevents running unverified code as root). */
   readonly childUid?: number;
@@ -34,6 +39,7 @@ export interface SlotActivationResult {
   readonly verdict: GateVerdict;
   readonly state: WatchdogSlotState;
   readonly rolledBack: boolean;
+  readonly version?: string;
   readonly rebasedFromCommit?: string;
   readonly staleConflict?: boolean;
   readonly mirrorPushed?: boolean;
@@ -80,6 +86,8 @@ export class PolityWatchdog {
   private readonly healthCheckTimeoutMs: number;
   private readonly entryRelPath: string;
   private readonly publicMirrorRemote: string | null;
+  private readonly publicMirrorBranch: string;
+  private readonly publicMirrorToken: string | null;
   private readonly autoDeployWorker: boolean;
   private readonly healthChildUid: number | undefined;
   private readonly healthChildGid: number | undefined;
@@ -102,10 +110,98 @@ export class PolityWatchdog {
     this.entryRelPath = config.entryRelPath ?? 'constitution/runtime.ts';
     const remote = (config.publicMirrorRemote ?? process.env.POLITY_PUBLIC_MIRROR_REMOTE ?? '').trim();
     this.publicMirrorRemote = remote || null;
+    this.publicMirrorBranch = (config.publicMirrorBranch ?? process.env.POLITY_PUBLIC_MIRROR_BRANCH ?? 'main').trim() || 'main';
+    this.publicMirrorToken = config.publicMirrorToken !== undefined ? config.publicMirrorToken : readMirrorToken();
     this.autoDeployWorker = config.autoDeployWorker ?? process.env.POLITY_AUTO_DEPLOY_WORKER === '1';
     this.healthChildUid = config.childUid;
     this.healthChildGid = config.childGid;
     mkdirSync(this.runtimeRootDir, { recursive: true });
+  }
+
+  private pushMirrorOrQueue(
+    state: WatchdogSlotState,
+    input: {
+      readonly commit: string;
+      readonly version: string;
+      readonly tagMessage: string;
+      readonly archivedCommit?: string | null;
+      readonly archiveTagName?: string | null;
+    },
+  ): { readonly pushed: boolean; readonly state: WatchdogSlotState } {
+    const syncRes = syncVersionedPublicGitMirror({
+      repoDir: this.repoDir,
+      publicMirrorRemote: this.publicMirrorRemote,
+      publicMirrorBranch: this.publicMirrorBranch,
+      commit: input.commit,
+      version: input.version,
+      tagMessage: input.tagMessage,
+      archivedCommit: input.archivedCommit,
+      archiveTagName: input.archiveTagName,
+      token: this.publicMirrorToken,
+    });
+    if (syncRes.pushed || syncRes.skipped) {
+      if (state.pendingMirrorSync) {
+        const cleared: WatchdogSlotState = { ...state, pendingMirrorSync: null };
+        this.writeState(cleared);
+        return { pushed: syncRes.pushed, state: cleared };
+      }
+      return { pushed: syncRes.pushed, state };
+    }
+    const pending: PendingMirrorSync = {
+      commit: input.commit,
+      version: input.version,
+      tagMessage: input.tagMessage,
+      ...(input.archivedCommit ? { archivedCommit: input.archivedCommit } : {}),
+      ...(input.archiveTagName ? { archiveTagName: input.archiveTagName } : {}),
+      attempts: 1,
+      lastAttemptAtMs: Date.now(),
+      lastError: syncRes.error ?? 'mirror push failed',
+    };
+    const queued: WatchdogSlotState = { ...state, pendingMirrorSync: pending };
+    this.writeState(queued);
+    return { pushed: false, state: queued };
+  }
+
+  /**
+   * Retries any previously failed mirror push to `sakana-evex` with bounded backoff
+   * so transient GitHub outages never leave production history out of sync.
+   */
+  retryPendingMirrorSync(force = false): boolean {
+    if (!this.publicMirrorRemote) return false;
+    const state = this.readState();
+    const pending = state?.pendingMirrorSync;
+    if (!state || !pending) return false;
+    const now = Date.now();
+    const backoffMs = Math.min(10 * 60_000, 30_000 * 2 ** Math.max(0, pending.attempts - 1));
+    if (!force && pending.lastAttemptAtMs && now - pending.lastAttemptAtMs < backoffMs) {
+      return false;
+    }
+    const syncRes = syncVersionedPublicGitMirror({
+      repoDir: this.repoDir,
+      publicMirrorRemote: this.publicMirrorRemote,
+      publicMirrorBranch: this.publicMirrorBranch,
+      commit: pending.commit,
+      version: pending.version,
+      tagMessage: pending.tagMessage,
+      archivedCommit: pending.archivedCommit,
+      archiveTagName: pending.archiveTagName,
+      token: this.publicMirrorToken,
+    });
+    if (syncRes.pushed) {
+      this.writeState({ ...state, pendingMirrorSync: null });
+      console.log(`[watchdog] Pending mirror sync recovered (${pending.version} -> ${this.publicMirrorRemote})`);
+      return true;
+    }
+    this.writeState({
+      ...state,
+      pendingMirrorSync: {
+        ...pending,
+        attempts: pending.attempts + 1,
+        lastAttemptAtMs: now,
+        lastError: syncRes.error ?? pending.lastError ?? 'mirror push failed',
+      },
+    });
+    return false;
   }
 
   private maybeDeployWorkerForSlot(slotDir: string, changedFiles: readonly string[]): { deployed: boolean; error?: string } {
@@ -303,19 +399,26 @@ export class PolityWatchdog {
     const health = this.verifySlotBootHealth(dir);
     if (!health.ok) throw new Error(`Genesis commit ${commit} failed health check: ${health.detail}`);
     atomicSymlink(dir, this.activeLinkPath);
-    const state: WatchdogSlotState = {
+    const activeVersion = detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0';
+    const baseState: WatchdogSlotState = {
       activeSlot: 'slot-a',
       activeCommit: commit,
+      activeVersion,
       previousCommit: null,
       commitHistory: [],
       enactedAtMs: Date.now(),
       activeProposalId: null,
       postVetoDeadlineMs: null,
       lastRollbackReason: null,
+      pendingMirrorSync: null,
     };
-    this.writeState(state);
-    syncPublicGitMirror(this.repoDir, this.publicMirrorRemote, commit, 'genesis');
-    return state;
+    this.writeState(baseState);
+    const synced = this.pushMirrorOrQueue(baseState, {
+      commit,
+      version: activeVersion,
+      tagMessage: `Polity OS Genesis ${activeVersion}\nCommit: ${commit}\nSeeded from upstream ideal genesis template.`,
+    });
+    return synced.state;
   }
 
   importProposalBundle(input: {
@@ -401,26 +504,49 @@ export class PolityWatchdog {
     const prevStack = [current.activeCommit, ...(current.commitHistory ?? [])].filter(
       (sha, idx, arr) => Boolean(sha) && arr.indexOf(sha) === idx,
     );
+    const bumpKind =
+      verdict.tier === 'constitutional' ? 'constitutional' : verdict.tier === 'restricted' ? 'restricted' : 'ordinary';
+    const nextVersion = bumpSemVer(current.activeVersion ?? detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0', bumpKind);
     const nextState: WatchdogSlotState = {
       activeSlot: nextSlot,
       activeCommit: effectiveCommit,
+      activeVersion: nextVersion,
       previousCommit: current.activeCommit,
       commitHistory: prevStack.slice(0, 20),
       enactedAtMs: now,
       activeProposalId: evidence.proposalId,
       postVetoDeadlineMs: verdict.requiresPostVetoWindowMs > 0 ? now + verdict.requiresPostVetoWindowMs : null,
       lastRollbackReason: null,
+      pendingMirrorSync: null,
     };
     this.writeState(nextState);
-    const mirrorPushed = syncPublicGitMirror(this.repoDir, this.publicMirrorRemote, effectiveCommit, `enacted-${evidence.proposalId}`);
+    const tagLines = [
+      `${nextVersion}: ${evidence.title || evidence.proposalId}`,
+      '',
+      `Tier: ${verdict.tier}`,
+      `Proposal: ${evidence.proposalId}`,
+      `Commit: ${current.activeCommit.slice(0, 7)} -> ${effectiveCommit.slice(0, 7)}`,
+      `Observer Tally: approve=${verdict.tally.approve}, reject=${verdict.tally.reject}`,
+      ...(evidence.socialBallot
+        ? [`Citizen Ballot: netScore=${evidence.socialBallot.netScore} (+${evidence.socialBallot.supportCount}/-${evidence.socialBallot.opposeCount}/=${evidence.socialBallot.neutralCount})`]
+        : []),
+      ...(evidence.summary ? ['', evidence.summary.slice(0, 600)] : []),
+      ...(verdict.changedFiles.length > 0 ? ['', `Files: ${verdict.changedFiles.slice(0, 20).join(', ')}`] : []),
+    ];
+    const mirrorRes = this.pushMirrorOrQueue(nextState, {
+      commit: effectiveCommit,
+      version: nextVersion,
+      tagMessage: tagLines.join('\n'),
+    });
     const workerRes = this.maybeDeployWorkerForSlot(nextDir, verdict.changedFiles);
     return {
       ok: true,
       verdict,
-      state: nextState,
+      state: mirrorRes.state,
       rolledBack: false,
+      version: nextVersion,
       rebasedFromCommit,
-      mirrorPushed,
+      mirrorPushed: mirrorRes.pushed,
       workerDeployed: workerRes.deployed,
       ...(workerRes.error ? { workerDeployError: workerRes.error } : {}),
     };
@@ -468,10 +594,24 @@ export class PolityWatchdog {
 
     if (isLatestCommit && targetPrev) {
       const rolledState = this.forceRollback(verdict.reason);
-      const mirrorPushed = syncPublicGitMirror(this.repoDir, this.publicMirrorRemote, rolledState.activeCommit, `rollback-${evidence.proposalId}`);
+      const nextVersion = rolledState.activeVersion ?? bumpSemVer(current.activeVersion ?? 'v1.0.0', 'rollback');
+      const archiveTag = `archive/rollback-${nextVersion}-${current.activeCommit.slice(0, 7)}`;
+      const mirrorRes = this.pushMirrorOrQueue(rolledState, {
+        commit: rolledState.activeCommit,
+        version: nextVersion,
+        tagMessage: [
+          `${nextVersion}: [ROLLBACK] ${evidence.proposalId}`,
+          '',
+          `Rolled back: ${current.activeCommit.slice(0, 7)} -> ${rolledState.activeCommit.slice(0, 7)}`,
+          `Observer Tally: approve=${verdict.tally.approve}, reject=${verdict.tally.reject}`,
+          `Reason: ${verdict.reason}`,
+        ].join('\n'),
+        archivedCommit: current.activeCommit,
+        archiveTagName: archiveTag,
+      });
       const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${targetPrev}`]).split('\n').map((s) => s.trim()).filter(Boolean);
       this.maybeDeployWorkerForSlot(this.slotDir(rolledState.activeSlot), diffBack);
-      return { rolledBack: true, verdict, state: rolledState, mirrorPushed };
+      return { rolledBack: true, verdict, state: mirrorRes.state, mirrorPushed: mirrorRes.pushed };
     }
 
     if (isGitAncestor(this.repoDir, targetCommit, current.activeCommit)) {
@@ -481,21 +621,34 @@ export class PolityWatchdog {
         const nextDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, nextSlot, this.slotDir(nextSlot), rev.revertCommit);
         if (this.verifySlotBootHealth(nextDir).ok) {
           atomicSymlink(nextDir, this.activeLinkPath);
+          const nextVersion = bumpSemVer(current.activeVersion ?? detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0', 'revert');
           const nextState: WatchdogSlotState = {
             activeSlot: nextSlot,
             activeCommit: rev.revertCommit,
+            activeVersion: nextVersion,
             previousCommit: current.activeCommit,
             commitHistory: [current.activeCommit, ...(current.commitHistory ?? [])].slice(0, 20),
             enactedAtMs: Date.now(),
             activeProposalId: null,
             postVetoDeadlineMs: null,
             lastRollbackReason: verdict.reason,
+            pendingMirrorSync: null,
           };
           this.writeState(nextState);
-          const mirrorPushed = syncPublicGitMirror(this.repoDir, this.publicMirrorRemote, rev.revertCommit, `revert-${evidence.proposalId}`);
+          const mirrorRes = this.pushMirrorOrQueue(nextState, {
+            commit: rev.revertCommit,
+            version: nextVersion,
+            tagMessage: [
+              `${nextVersion}: [REVERT] ${evidence.proposalId}`,
+              '',
+              `Reverted commit: ${targetCommit.slice(0, 7)} on top of ${current.activeCommit.slice(0, 7)} -> ${rev.revertCommit.slice(0, 7)}`,
+              `Observer Tally: approve=${verdict.tally.approve}, reject=${verdict.tally.reject}`,
+              `Reason: ${verdict.reason}`,
+            ].join('\n'),
+          });
           const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${rev.revertCommit}`]).split('\n').map((s) => s.trim()).filter(Boolean);
           this.maybeDeployWorkerForSlot(nextDir, diffBack);
-          return { rolledBack: true, verdict, state: nextState, mirrorPushed };
+          return { rolledBack: true, verdict, state: mirrorRes.state, mirrorPushed: mirrorRes.pushed };
         }
         rmSync(nextDir, { recursive: true, force: true });
       }
@@ -512,15 +665,18 @@ export class PolityWatchdog {
     const prevDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, prevSlot, this.slotDir(prevSlot), targetPrev);
     atomicSymlink(prevDir, this.activeLinkPath);
     const remainingHistory = (current.commitHistory ?? []).filter((sha) => sha !== targetPrev && sha !== current.activeCommit);
+    const nextVersion = bumpSemVer(current.activeVersion ?? detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0', 'rollback');
     const nextState: WatchdogSlotState = {
       activeSlot: prevSlot,
       activeCommit: targetPrev,
+      activeVersion: nextVersion,
       previousCommit: remainingHistory[0] ?? null,
       commitHistory: remainingHistory,
       enactedAtMs: Date.now(),
       activeProposalId: null,
       postVetoDeadlineMs: null,
       lastRollbackReason: reason,
+      pendingMirrorSync: null,
     };
     this.writeState(nextState);
     return nextState;
@@ -579,10 +735,12 @@ export class PolityWatchdog {
       ...options.env,
       POLITY_ACTIVE_COMMIT: state.activeCommit,
       POLITY_ACTIVE_SLOT: state.activeSlot,
+      POLITY_ACTIVE_VERSION: state.activeVersion ?? 'v1.0.0',
     };
     if (options.stripSecretsFromChild) {
       delete childEnv.POLITY_SIGNING_KEY;
       delete childEnv.POLITY_SIGNING_KEY_PATH;
+      delete childEnv.POLITY_PUBLIC_MIRROR_TOKEN;
     }
     const child = spawn(process.execPath, ['--import', tsxImport, entry], {
       cwd: slotDir,
@@ -604,11 +762,19 @@ export class PolityWatchdog {
 
       const latest = this.readState();
       if (code !== 0 && aliveMs < crashGraceMs && latest?.previousCommit) {
+        const crashedCommit = latest.activeCommit;
         const reason = `Runtime startup crash after ${aliveMs}ms (code=${code}, signal=${signal})`;
         console.error(`[watchdog] ${reason}. Rolling back to ${latest.previousCommit}.`);
         this.recentCrashTimestamps.push(nowMs);
         const rolled = this.forceRollback(reason);
-        syncPublicGitMirror(this.repoDir, this.publicMirrorRemote, rolled.activeCommit, 'crash-rollback');
+        const nextVersion = rolled.activeVersion ?? bumpSemVer(latest.activeVersion ?? 'v1.0.0', 'crash_rollback');
+        this.pushMirrorOrQueue(rolled, {
+          commit: rolled.activeCommit,
+          version: nextVersion,
+          tagMessage: `${nextVersion}: [CRASH-ROLLBACK]\n\nCrashed commit: ${crashedCommit.slice(0, 7)} -> restored ${rolled.activeCommit.slice(0, 7)}\nReason: ${reason}`,
+          archivedCommit: crashedCommit,
+          archiveTagName: `archive/crash-rollback-${nextVersion}-${crashedCommit.slice(0, 7)}`,
+        });
         options.onTransition?.({ kind: 'crash_rollback', slot: rolled.activeSlot, commit: rolled.activeCommit, reason });
         this.startActiveProcess(options);
         return;
@@ -654,6 +820,7 @@ export class PolityWatchdog {
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(() => {
       if (this.transitionInFlight) return;
+      this.retryPendingMirrorSync(false);
       const latest = this.readState();
       if (!latest || latest.activeCommit === this.runningCommit) return;
       this.transitionInFlight = true;

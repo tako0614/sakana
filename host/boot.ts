@@ -33,6 +33,33 @@ function detectActiveCommit(repoDir: string): string {
   }
 }
 
+function detectActiveVersion(repoDir: string): string {
+  if (process.env.POLITY_ACTIVE_VERSION?.trim()) {
+    return process.env.POLITY_ACTIVE_VERSION.trim();
+  }
+  try {
+    const exact = execFileSync('git', ['describe', '--tags', '--exact-match', '--match', 'v*.*.*'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (exact) return exact;
+  } catch {
+    // Fallback when HEAD is untagged.
+  }
+  return 'v1.0.0';
+}
+
+function detectPublicRepoUrl(): string | null {
+  const explicit = process.env.POLITY_PUBLIC_MIRROR_URL?.trim();
+  if (explicit && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(explicit.replace(/\/+$/, ''))) {
+    return explicit.replace(/\/+$/, '');
+  }
+  const remote = process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() ?? '';
+  const m = remote.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/);
+  return m ? `https://github.com/${m[1]}` : null;
+}
+
 export function appendAuditToStorage(
   storage: PolityStorage,
   entry: {
@@ -196,12 +223,16 @@ export async function syncWebPortalMetadata(options: {
   const runtimeStatus = options.runtime.getStatus();
 
   // 1. Executable Constitution Kernel Parameters (pure code, zero prose duplication)
+  const activeVersion = detectActiveVersion(repoDir);
+  const publicRepoUrl = detectPublicRepoUrl();
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
       key: 'charter',
       value: {
         version: INITIAL_CONSTITUTION.version,
+        activeVersion,
+        ...(publicRepoUrl ? { publicRepoUrl } : {}),
         activeCommit,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
         canonicalBallotModel: INITIAL_CONSTITUTION.canonicalBallotModel,
