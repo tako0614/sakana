@@ -70,14 +70,21 @@ export function detectPromptInjection(input: string): PromptInjectionAnalysis {
  * Neutralizes delimiter/tag breakouts inside untrusted human text before placing
  * it inside a nonce-fenced `<UNTRUSTED_...>` envelope.
  */
+/** Replaces unpaired UTF-16 surrogates (e.g. from `.slice()` splitting an emoji) with U+FFFD so strict JSON APIs never 400. */
+export function toWellFormedUtf16(input: string): string {
+  return input.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
+
 export function sanitizeUntrustedText(input: string, maxChars = 4000): string {
   const { cleaned } = stripInvisibleAndBidi(input);
-  return cleaned
-    .replace(/<\|/g, '< |')
-    .replace(/\|>/g, '| >')
-    .replace(/<\/?UNTRUSTED_/gi, '[TAG_STRIPPED_')
-    .replace(/```/g, "'''")
-    .slice(0, maxChars);
+  return toWellFormedUtf16(
+    cleaned
+      .replace(/<\|/g, '< |')
+      .replace(/\|>/g, '| >')
+      .replace(/<\/?UNTRUSTED_/gi, '[TAG_STRIPPED_')
+      .replace(/```/g, "'''")
+      .slice(0, maxChars),
+  );
 }
 
 export interface UntrustedEnvelope {

@@ -12,6 +12,7 @@ import type {
   DecisionRequest,
   DecisionResponse,
 } from './types.js';
+import { toWellFormedUtf16 } from './prompt-guard.js';
 
 /**
  * Pure AI Provider Wire Adapters (`host/physics/ai-providers.ts`).
@@ -153,6 +154,11 @@ export function sanitizeToolConversation(messages: readonly AiMessage[]): AiMess
   return cleaned;
 }
 
+/** Serializes JSON safely by replacing any lone UTF-16 surrogates (e.g. sliced emoji) so strict UTF-8 APIs never return HTTP 400. */
+function safeJsonStringify(value: unknown): string {
+  return JSON.stringify(value, (_k, v) => (typeof v === 'string' ? toWellFormedUtf16(v) : v));
+}
+
 export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, signal: AbortSignal): Promise<AiResponse> {
   const apiKey = readCredential('OPENAI_API_KEY', 'openai-api-key');
   if (!apiKey) {
@@ -219,7 +225,7 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
         redirect: 'error',
         signal,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
+        body: safeJsonStringify({
           model: spec.model,
           input,
           store: false,
@@ -348,7 +354,7 @@ export async function callChatCompletions(
       method: 'POST',
       signal,
       headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
-      body: JSON.stringify({
+      body: safeJsonStringify({
         model: spec.model,
         messages: cleanMessages,
         stream: false,
@@ -428,7 +434,7 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
     });
   }
   const endpoint = req.spec.baseUrl?.trim() || 'https://openrouter.ai/api/alpha/decisions';
-  const bodyStr = JSON.stringify({ model: req.spec.model, state: req.state, questions: req.questions });
+  const bodyStr = safeJsonStringify({ model: req.spec.model, state: req.state, questions: req.questions });
   let res: Response | null = null;
   let lastErr: unknown;
   for (let attempt = 0; attempt <= 2; attempt++) {
