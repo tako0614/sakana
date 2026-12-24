@@ -11,11 +11,11 @@ import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { BrakeOutcome, ProposalRecord } from './api.js';
 
 /**
- * Constitutional Gate Bridge, Watchdog A/B Enactment & Observer DM -> Web Notice (`laws/governance/brake.ts`).
+ * Constitutional Gate Bridge, Watchdog A/B Enactment & Governance Channel Notice (`laws/governance/brake.ts`).
  *
  * - Single privileged Watchdog path: ALWAYS invokes `ctx.host.watchdog.call(...)` (Watchdog IPC).
- * - Needs NO dedicated Discord parliament/court/record channels: notifies Observers via private DM
- *   with a direct link button to the Web Console (`/changes/<id>`, `/records`).
+ * - Posts concise Observer voting/enactment/rollback/action notices with Web link buttons to the
+ *   single configured governance notice channel (`#記録`), while police sanctions/appeals stay strictly in private DMs.
  */
 
 export function observerRoleIdFor(): string | null {
@@ -23,65 +23,31 @@ export function observerRoleIdFor(): string | null {
 }
 
 export function noticeChannelIdFor(): string | null {
-  // Optional legacy/test override ONLY — production needs zero governance channels (uses Observer DM -> Web).
-  return (
+  const raw =
     process.env.POLITY_NOTICE_CHANNEL_ID ??
     process.env.POLITY_PARLIAMENT_CHANNEL_ID ??
-    process.env.GOVERNANCE_CHANNEL_ID ??
-    ''
-  ).trim() || null;
+    process.env.GOVERNANCE_CHANNEL_ID;
+  if (raw !== undefined) return raw.trim() || null;
+  return POLITY_CONFIG.discord.noticeChannelId.trim() || null;
 }
 
-export async function notifyObserversByDm(
+export async function postGovernanceChannelNotice(
   ctx: LawExecutionContext,
-  guildId: string,
   payload: { readonly content: string; readonly components?: readonly ActionRowBuilder<ButtonBuilder>[] },
-): Promise<number> {
+): Promise<boolean> {
   const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  const roleId = observerRoleIdFor();
-  if (!client || !roleId) return 0;
-
-  const guild =
-    client.guilds?.cache?.get?.(guildId) ??
-    (await client.guilds?.fetch?.(guildId).catch(() => null));
-  if (!guild?.members) return 0;
-
-  type DmCapableMember = {
-    readonly id: string;
-    readonly user?: { readonly bot?: boolean };
-    readonly roles?: { readonly cache?: { has(id: string): boolean } } | readonly string[];
-    readonly send?: (p: unknown) => Promise<unknown>;
-  };
-
-  let members: Iterable<DmCapableMember> = [];
-  if (typeof guild.members.fetch === 'function') {
-    const fetched = await guild.members.fetch().catch(() => null);
-    if (fetched && typeof (fetched as { values?: () => Iterable<DmCapableMember> }).values === 'function') {
-      members = (fetched as { values: () => Iterable<DmCapableMember> }).values();
-    }
-  } else if (guild.members.cache && typeof guild.members.cache.values === 'function') {
-    members = guild.members.cache.values() as unknown as Iterable<DmCapableMember>;
-  }
-
-  let sentCount = 0;
-  for (const m of members) {
-    if (sentCount >= 20) break;
-    if (m.user?.bot) continue;
-    const hasRole = Array.isArray(m.roles)
-      ? m.roles.includes(roleId)
-      : Boolean(m.roles && typeof m.roles === 'object' && 'cache' in m.roles && m.roles.cache?.has(roleId));
-    if (!hasRole || typeof m.send !== 'function') continue;
-    const ok = await m
-      .send({
-        content: payload.content,
-        ...(payload.components ? { components: [...payload.components] } : {}),
-        allowedMentions: { parse: [] },
-      })
-      .then(() => true)
-      .catch(() => false);
-    if (ok) sentCount += 1;
-  }
-  return sentCount;
+  const channelId = noticeChannelIdFor();
+  if (!client?.isReady?.() || !channelId) return false;
+  const ch = await client.channels?.fetch?.(channelId).catch(() => null);
+  if (!ch || !ch.isTextBased() || ch.isDMBased()) return false;
+  return await ch
+    .send({
+      content: payload.content,
+      ...(payload.components ? { components: [...payload.components] } : {}),
+      allowedMentions: { parse: [] },
+    })
+    .then(() => true)
+    .catch(() => false);
 }
 
 export function persistProposalRecord(
@@ -241,17 +207,7 @@ async function sendSimpleRuleNotice(
     ),
   ];
 
-  // Primary notification path: private DM to Observers pointing to the Web Console (no dedicated Discord channels needed).
-  await notifyObserversByDm(ctx, guildId, { content: lines.join('\n'), components });
-
-  // Optional legacy/test channel mirror ONLY when explicitly configured via env var.
-  const channelId = noticeChannelIdFor();
-  if (channelId) {
-    const ch = await client.channels?.fetch?.(channelId).catch(() => null);
-    if (ch && ch.isTextBased() && !ch.isDMBased()) {
-      await ch.send({ content: lines.join('\n'), components, allowedMentions: { parse: [] } }).catch(() => null);
-    }
-  }
+  await postGovernanceChannelNotice(ctx, { content: lines.join('\n'), components });
 }
 
 async function syncProposalStatus(

@@ -14,7 +14,7 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
-import { advanceAllOpenProposals, advanceSingleProposal, notifyObserversByDm, persistProposalRecord } from './brake.js';
+import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord, postGovernanceChannelNotice } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
 import { draftPatchInSandbox } from './legislator.js';
@@ -423,7 +423,7 @@ export async function runPeriodicGovernanceCycle(
     cycleInProgress = false;
   }
 
-  // Step 4: Final persist & Web sync — notify Observers via DM -> Web `/records` ONLY when reversible admin actions ran.
+  // Step 4: Final persist & Web sync — post to the single governance notice channel ONLY when reversible admin actions ran.
   const completed = saveCycle(status, ctx.now());
   const reversibleCount = actions.filter((a) => a.ok && Boolean(a.undo)).length;
   if (status === 'completed' && reversibleCount > 0) {
@@ -433,14 +433,14 @@ export async function runPeriodicGovernanceCycle(
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で実施内容を確認・取消').setURL(recordsUrl),
     );
-    await notifyObserversByDm(ctx, guildId, {
+    await postGovernanceChannelNotice(ctx, {
       content: [
         `**[統治サイクル実施] 運営措置 ${reversibleCount}件を実行しました**`,
         summary.replace(/\s+/g, ' ').trim().slice(0, 220),
         `確認・拒否（自動取消）は Web から: ${recordsUrl}`,
       ].join('\n'),
       components: [row],
-    }).catch(() => 0);
+    }).catch(() => false);
   }
   ctx.host.auditAppend?.({
     eventType: 'governance_cycle_completed',
