@@ -1994,10 +1994,13 @@ async function main() {
       const rt19Host = {
         repoDir,
         activeCommit: genesisCommit,
-        canonicalAi: async () => ({
+        canonicalAi: async (req) => ({
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: '元発言を確認し誤解と認定、無罪。' }),
+          text:
+            req?.role === 'report_initial_adjudication'
+              ? JSON.stringify({ guilty: true, timeoutMinutes: 60, reason: '一次審査で暴言違反と認定・処罰適用。' })
+              : JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: '元発言の文脈を確認し誤解と認定、無罪・処罰取消。' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -2078,7 +2081,7 @@ async function main() {
           },
         },
       });
-      assert.match(appealVerdictText, /無罪・解除/, '/appeal submit must adjudicate private defense even without DM');
+      assert.match(appealVerdictText, /無罪・処罰取消/, '/appeal submit must adjudicate appeal even without DM');
 
       // 19b. Planner per-cycle caps on direct Discord actions
       const fakeGuild19 = {
@@ -2484,7 +2487,7 @@ async function main() {
       );
       assert.equal(myCasesRes.status, 200);
 
-      // Verify Police module handles signed `citizen_case_defense` Web Action end-to-end
+      // Verify Police module handles immediate `sanctioned` filing + signed `citizen_case_defense` Web appeal (and blocks duplicate re-appeal!)
       const policeWebApi = depStack.runtime.getService('police');
       const webCase = await policeWebApi.fileCase({
         guildId: GUILD_ID,
@@ -2493,6 +2496,7 @@ async function main() {
         severity: 'medium',
         evidenceSummary: 'テスト検知',
       });
+      assert.equal(webCase.status, 'sanctioned', 'Filed violation case must default immediately to sanctioned');
       await depStack.runtime.dispatchEvent({
         type: 'webAction',
         action: {
@@ -2504,15 +2508,19 @@ async function main() {
           targetId: webCase.caseId,
           source: 'web_oauth',
           timestampMs: Date.now(),
-          data: { caseId: webCase.caseId, defense: 'Web裁判所からの非公開弁明テスト' },
+          data: { caseId: webCase.caseId, defense: 'Web裁判所からの異議申し立てテスト' },
           signature: 'sig',
         },
       });
       const adjudicatedRow = storage.polityDb
         .prepare(`SELECT status, defense_text FROM law_cases WHERE case_id = ?`)
         .get(webCase.caseId);
-      assert.notEqual(adjudicatedRow.status, 'awaiting_defense', 'citizen_case_defense webAction must adjudicate the case');
-      assert.equal(adjudicatedRow.defense_text, 'Web裁判所からの非公開弁明テスト');
+      assert.equal(adjudicatedRow.defense_text, 'Web裁判所からの異議申し立てテスト');
+      assert.equal(
+        await policeWebApi.submitPrivateDefense(webCase.caseId, 'u-web-court-1', '二重異議テスト'),
+        null,
+        'Duplicate re-appeal on an already-appealed case must be rejected',
+      );
 
       // Verify High-Frequency Quiet Patrol (`laws/police/patrol.ts`):
       // - Zero `post_notice` tool (patrol NEVER posts unsolicited chat messages!)

@@ -298,7 +298,7 @@ export async function runPolicePatrol(
                 const dupUser = storage.polityDb
                   .prepare(
                     `SELECT case_id FROM law_cases
-                     WHERE guild_id = ? AND target_user_id = ? AND status IN ('awaiting_defense', 'adjudicating') AND created_at_ms >= ?
+                     WHERE guild_id = ? AND target_user_id = ? AND status IN ('sanctioned', 'awaiting_defense', 'adjudicating') AND created_at_ms >= ?
                      LIMIT 1`,
                   )
                   .get(guildId, msg.authorId, now - PATROL_USER_DEDUP_WINDOW_MS) as { case_id?: string } | undefined;

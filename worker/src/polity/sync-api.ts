@@ -290,7 +290,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         caseId,
         String(body.ruleId ?? ''),
         String(body.targetUserId ?? ''),
-        String(body.status ?? 'awaiting_defense'),
+        String(body.status ?? 'sanctioned'),
         String(body.severity ?? 'medium'),
         String(body.evidenceSummary ?? '').slice(0, 1000),
         body.defenseText != null ? String(body.defenseText).slice(0, 2000) : null,

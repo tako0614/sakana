@@ -330,16 +330,19 @@ export async function handleHumanPostAction(input: {
 
     // Strictly verify ownership (`target_user_id = session.uid`) so zero IDOR is possible.
     const existingCase = await env.LAWS.prepare(
-      `SELECT status FROM polity_police_cases WHERE guild_id = ?1 AND case_id = ?2 AND target_user_id = ?3`,
+      `SELECT status, defense_text, created_at_ms FROM polity_police_cases WHERE guild_id = ?1 AND case_id = ?2 AND target_user_id = ?3`,
     )
       .bind(guildId, caseId, session.uid)
-      .first<{ status: string }>();
+      .first<{ status: string; defense_text: string | null; created_at_ms: number }>();
     if (!existingCase) return jsonResponse({ error: 'case not found' }, 404);
-    if (existingCase.status !== 'awaiting_defense') {
-      return jsonResponse({ error: 'この案件はすでに審理中または完了しています。' }, 409);
+    const alreadyAppealed = Boolean(existingCase.defense_text && existingCase.defense_text.trim().length > 0);
+    const appealableStatus = existingCase.status === 'sanctioned' || existingCase.status === 'awaiting_defense';
+    const now = Date.now();
+    const withinWindow = now - Number(existingCase.created_at_ms || 0) <= 7 * 24 * 60 * 60 * 1000;
+    if (!appealableStatus || alreadyAppealed || !withinWindow) {
+      return jsonResponse({ error: 'この案件はすでに再審済み・確定済み、または異議申し立て期限（7日）を過ぎています。' }, 409);
     }
 
-    const now = Date.now();
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
       return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
     }
@@ -347,7 +350,7 @@ export async function handleHumanPostAction(input: {
     const form = await safeFormData(request);
     if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const defense = String(form.get('defense') ?? '').trim().slice(0, 1800);
-    if (!defense) return jsonResponse({ error: '弁明内容を入力してください。' }, 400);
+    if (!defense) return jsonResponse({ error: '異議申し立て内容を入力してください。' }, 400);
 
     const signed = await signWebAction(
       {
@@ -382,7 +385,9 @@ export async function handleHumanPostAction(input: {
       env.LAWS.prepare(`
         UPDATE polity_police_cases
         SET status = 'adjudicating', defense_text = ?1, updated_at_ms = ?2
-        WHERE guild_id = ?3 AND case_id = ?4 AND target_user_id = ?5 AND status = 'awaiting_defense'
+        WHERE guild_id = ?3 AND case_id = ?4 AND target_user_id = ?5
+          AND status IN ('sanctioned', 'awaiting_defense')
+          AND (defense_text IS NULL OR TRIM(defense_text) = '')
       `).bind(defense, now, guildId, caseId, session.uid),
     ]);
     return redirectResponse(`/${guildId}/court?appealed=1`, 303);

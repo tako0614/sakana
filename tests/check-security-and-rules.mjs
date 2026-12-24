@@ -575,18 +575,18 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(parliamentFullHtml, /\/parliament\/prop-enacted-1/);
     assert.match(parliamentFullHtml, /\/parliament\/prop-rejected-1/);
 
-    // Tab 3: 裁判所 (`/<guildId>/court`) privacy isolation, IDOR block & signed Web private defense submission
+    // Tab 3: 裁判所 (`/<guildId>/court`) privacy isolation, IDOR block & appeal-for-acquittal submission
     await localBridge.pushJson('/api/polity/police-case', {
       guildId: GUILD_ID,
       caseId: 'case-web-secret-1',
       ruleId: 'police/flood',
       targetUserId: 'u-web-1',
-      status: 'awaiting_defense',
+      status: 'sanctioned',
       severity: 'medium',
       evidenceSummary: 'PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED',
       defenseText: null,
       verdictReason: '',
-      activeSanctionSummary: 'タイムアウト: 暫定30分',
+      activeSanctionSummary: 'タイムアウト: 30分',
       activeSanctionExpiresAtMs: Date.now() + 1_800_000,
       createdAtMs: Date.now(),
       updatedAtMs: Date.now(),

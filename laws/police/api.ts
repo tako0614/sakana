@@ -20,7 +20,7 @@ export interface PoliceCase {
   readonly targetUserId: string;
   readonly channelId: string | null;
   readonly messageId: string | null;
-  readonly status: 'awaiting_defense' | 'adjudicating' | 'sanctioned' | 'acquitted' | 'revoked' | 'expired';
+  readonly status: 'sanctioned' | 'adjudicating' | 'acquitted' | 'revoked' | 'awaiting_defense' | 'expired';
   readonly severity: 'low' | 'medium' | 'high';
   readonly evidenceSummary: string;
   readonly defenseText: string | null;
@@ -64,6 +64,8 @@ export interface PoliceLawApi {
     readonly messageId?: string | null;
     readonly severity: 'low' | 'medium' | 'high';
     readonly evidenceSummary: string;
+    readonly initialStatus?: 'sanctioned' | 'acquitted';
+    readonly initialVerdictReason?: string;
   }): Promise<PoliceCase>;
   submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<PoliceCase | null>;
   applySanction(input: {

@@ -178,14 +178,17 @@ export function approvalPill(approvalPct: number | null): string {
   return '<span class="pill num">中立 50%</span>';
 }
 
-export function caseStatusPill(status: string): string {
+export function caseStatusPill(status: string, hasDefense = false): string {
   const s = String(status || '').toLowerCase();
-  if (s === 'acquitted') return '<span class="pill pill-ok">無罪・解除</span>';
-  if (s === 'sanctioned') return '<span class="pill pill-danger">違反認定</span>';
-  if (s === 'awaiting_defense') return '<span class="pill pill-accent">弁明受付中</span>';
-  if (s === 'adjudicating') return '<span class="pill pill-warn">独立司法審理中</span>';
+  if (s === 'acquitted') return '<span class="pill pill-ok">無罪・処罰取消</span>';
+  if (s === 'sanctioned') {
+    return hasDefense
+      ? '<span class="pill pill-danger">違反確定（異議棄却）</span>'
+      : '<span class="pill pill-danger">違反・処罰済</span>';
+  }
+  if (s === 'adjudicating') return '<span class="pill pill-warn">再審中</span>';
+  if (s === 'awaiting_defense') return '<span class="pill pill-accent">違反・異議受付中</span>';
   if (s === 'revoked') return '<span class="pill">取消済</span>';
-  if (s === 'expired') return '<span class="pill">期限終了</span>';
   return `<span class="pill">${esc(status)}</span>`;
 }
 

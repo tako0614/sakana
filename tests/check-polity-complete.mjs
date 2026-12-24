@@ -546,7 +546,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       createdAtMs: mockNow + 1000,
       raw: { reply: async (txt) => { dmReply = txt; } },
     });
-    assert.match(dmReply, /無罪・解除/);
+    assert.match(dmReply, /無罪・処罰取消/);
     const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
     assert.equal(sancRow.status, 'revoked');
 
