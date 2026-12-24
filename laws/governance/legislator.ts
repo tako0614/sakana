@@ -12,7 +12,7 @@ import {
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { AmendmentPlan } from './api.js';
 
-const MAX_LEGISLATOR_TURNS = 24;
+const MAX_LEGISLATOR_TURNS = 30;
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   {
@@ -252,8 +252,10 @@ export async function draftPatchInSandbox(
 
     let submittedMeta: { title: string; summary: string } | null = null;
     let aborted = false;
+    let abortReason = '';
 
     for (let step = 0; step < MAX_LEGISLATOR_TURNS; step++) {
+      const remainingTurns = MAX_LEGISLATOR_TURNS - step - 1;
       const aiRes = await ctx.host.canonicalAi({
         spec: INITIAL_CONSTITUTION.canonicalLawModel,
         tools: LEGISLATOR_TOOLS,
@@ -382,7 +384,8 @@ export async function draftPatchInSandbox(
             }
             case 'abort_proposal':
               aborted = true;
-              toolOut = { ok: true, aborted: true, reason: String(args.reason ?? '') };
+              abortReason = String(args.reason ?? 'aborted by legislator').slice(0, 260);
+              toolOut = { ok: true, aborted: true, reason: abortReason };
               break;
             default:
               toolOut = { ok: false, error: `Unknown tool: ${call.function.name}` };
@@ -390,13 +393,29 @@ export async function draftPatchInSandbox(
         } catch (toolErr) {
           toolOut = { ok: false, error: toolErr instanceof Error ? toolErr.message : String(toolErr) };
         }
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(toolOut).slice(0, 12_000) });
+        const turnNotice =
+          !submittedMeta && !aborted && remainingTurns <= 4
+            ? { _turnBudgetWarning: `残り ${remainingTurns} ターンです。編集と run_verify を完了して submit_proposal（または困難なら abort_proposal）を呼んでください。` }
+            : null;
+        const payload = turnNotice && toolOut && typeof toolOut === 'object' ? { ...(toolOut as Record<string, unknown>), ...turnNotice } : toolOut;
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(payload).slice(0, 12_000) });
       }
 
       if (submittedMeta || aborted) break;
     }
 
-    if (!submittedMeta || aborted) return null;
+    if (!submittedMeta || aborted) {
+      const finalReason = aborted
+        ? abortReason || 'legislator called abort_proposal'
+        : `turn limit (${MAX_LEGISLATOR_TURNS}) reached before submit_proposal`;
+      ctx.log('warn', 'Legislator exited without submitting proposal', { proposalId, title: plan.title, reason: finalReason });
+      ctx.host.auditAppend?.({
+        eventType: 'proposal_draft_aborted',
+        guildId,
+        payload: { proposalId, title: plan.title, reason: finalReason },
+      });
+      return null;
+    }
 
     if (session.needsVerification()) {
       runVerificationGate();

@@ -50,7 +50,7 @@ export async function runGovernancePlanner(
         '国会の役割は「現状・歴史・全市民コンテキスト {C(u)}・警察実績・現行コードの調査」と「必要なコード・ルール改正案（queue_amendment）の登録」のみです。チャンネルへの勝手な告知投稿やチャンネル・ロール改変は行いません（現場監視・パトロール対処は警察法 `laws/police/**` の責務です）。',
         `憲法条文（constitution/charter.ts）: ${articlesSummary}`,
         '手順:',
-        '1. inspect_state・browse_will_tree・search_will・read_code で現状・民意・警察実績・過去の却下履歴・現行コードを確認する。',
+        '1. inspect_state・browse_will_tree・search_will・read_code で現状・民意・警察実績・過去の却下履歴・現行コードを確認する。アクティブ市民のコンテキスト {C(u)} は自動更新・手動編集を問わず憲法第2条により等しく1人1票の有効な民意であり、「自動生成だから無視する」といった過剰な自己検閲はしない（最終的な賛否は Step 3 の市民最終開票で確定する）。',
         '2. 必要なコード改正・警察/パトロールルール整備・不要ルール廃止はすべて queue_amendment で登録する（連動する同一 Tier の変更は 1 件にまとめ、Tier や論点が異なるものは別々に登録。警察ルール追加・変更の前は analyze_archive_pattern で過去ログ誤爆を実測する）。明確な根拠がない不要な改正は起案しない。',
         '3. 終えたら finish_cycle(summary) を呼ぶ。',
       ].join('\n'),

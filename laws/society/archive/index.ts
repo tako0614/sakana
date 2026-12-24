@@ -618,6 +618,100 @@ function querySingleAuthorPublicMessages(
   }
 }
 
+function queryAuthorDeepHistory(
+  storage: PolityStorage | null,
+  guildId: string,
+  authorId: string,
+  options: { readonly maxMessages?: number } = {},
+): ArchivedPublicMessage[] {
+  const db = openMessagesDb(storage);
+  if (!db || !authorId) return [];
+  try {
+    const schema = inspectSchema(db);
+    const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
+    if (pub.impossible) return [];
+    const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+    const maxMessages = Math.max(10, Math.min(120, options.maxMessages ?? 96));
+    const recentLimit = Math.min(40, Math.floor(maxMessages * 0.42));
+    const substantiveLimit = Math.min(36, Math.floor(maxMessages * 0.36));
+    const strataCount = Math.max(2, maxMessages - recentLimit - substantiveLimit);
+
+    const seen = new Map<string, Record<string, unknown>>();
+    const addRows = (rows: Array<Record<string, unknown>>) => {
+      for (const r of rows) {
+        const mid = String(r.message_id ?? r.id ?? '');
+        if (!mid || seen.has(mid)) continue;
+        seen.set(mid, r);
+      }
+    };
+
+    // 1. Recent substantive messages (captures current state & active themes; >=6 matches active-author threshold)
+    const recentRows = db
+      .prepare(
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+         FROM messages m
+         ${pub.joinClause}
+         WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} AND ${pub.whereClause}
+           AND LENGTH(TRIM(m.content)) >= 6
+         ORDER BY m.created_at DESC
+         LIMIT ?`,
+      )
+      .all(guildId, authorId, ...pub.params, recentLimit) as Array<Record<string, unknown>>;
+    addRows(recentRows);
+
+    // 2. Longest / most substantive messages across all time (where citizens articulate opinions, values & wishes!)
+    const substantiveRows = db
+      .prepare(
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+         FROM messages m
+         ${pub.joinClause}
+         WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} AND ${pub.whereClause}
+           AND LENGTH(TRIM(m.content)) >= 30
+         ORDER BY LENGTH(TRIM(m.content)) DESC, m.created_at DESC
+         LIMIT ?`,
+      )
+      .all(guildId, authorId, ...pub.params, substantiveLimit) as Array<Record<string, unknown>>;
+    addRows(substantiveRows);
+
+    // 3. Chronologically stratified samples across earliest..latest public history for long-term depth
+    const spanRow = db
+      .prepare(
+        `SELECT MIN(m.created_at) AS min_ts, MAX(m.created_at) AS max_ts
+         FROM messages m
+         ${pub.joinClause}
+         WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} AND ${pub.whereClause}
+           AND LENGTH(TRIM(m.content)) >= 12`,
+      )
+      .get(guildId, authorId, ...pub.params) as { min_ts?: number | null; max_ts?: number | null } | undefined;
+    const minTs = Number(spanRow?.min_ts ?? 0);
+    const maxTs = Number(spanRow?.max_ts ?? 0);
+    if (minTs > 0 && maxTs > minTs) {
+      const seekStmt = db.prepare(
+        `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at
+         FROM messages m
+         ${pub.joinClause}
+         WHERE m.guild_id = ? AND m.author_id = ? AND m.deleted = 0 ${botClause} AND ${pub.whereClause}
+           AND LENGTH(TRIM(m.content)) >= 12 AND m.created_at >= ?
+         ORDER BY m.created_at ASC
+         LIMIT 1`,
+      );
+      const span = maxTs - minTs;
+      for (let i = 0; i < strataCount; i += 1) {
+        const probe = minTs + Math.floor(((i + 0.5) * span) / strataCount);
+        const hit = seekStmt.get(guildId, authorId, ...pub.params, probe) as Record<string, unknown> | undefined;
+        if (hit) addRows([hit]);
+      }
+    }
+
+    const combined = [...seen.values()]
+      .sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0))
+      .slice(-maxMessages);
+    return mapRows(combined);
+  } catch {
+    return [];
+  }
+}
+
 export function createArchiveLaw(): LawModule<ArchiveLawApi> {
   let storageRef: PolityStorage | null = null;
   let lastSweepDay = '';
@@ -638,6 +732,8 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
     sampleActiveAuthorMessages: (guildId, options) => queryActiveAuthorMessageSamples(storageRef, guildId, options),
     getAuthorPublicMessages: (guildId, authorId, limit, sinceMs) =>
       querySingleAuthorPublicMessages(storageRef, guildId, authorId, limit, sinceMs),
+    sampleAuthorDeepHistory: (guildId, authorId, options) =>
+      queryAuthorDeepHistory(storageRef, guildId, authorId, options),
   };
 
   return {

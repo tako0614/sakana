@@ -82,4 +82,10 @@ export interface ArchiveLawApi {
     },
   ): AuthorPublicMessageSample[];
   getAuthorPublicMessages?(guildId: string, authorId: string, limit?: number, sinceMs?: number): ArchivedPublicMessage[];
+  /** Deep stratified + substantive + recent public history sample for rich initial citizen context synthesis. */
+  sampleAuthorDeepHistory?(
+    guildId: string,
+    authorId: string,
+    options?: { readonly maxMessages?: number },
+  ): ArchivedPublicMessage[];
 }

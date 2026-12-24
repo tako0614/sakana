@@ -311,17 +311,14 @@ export function createPlannerToolExecutor(input: {
       const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 8);
       const dossierDocs = listChronicleDocs(storage, guildId, 'dossier').slice(0, 6);
       const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
-      const activeHumanCount = activeSlots.filter((s) => s.source === 'human').length;
-      const activeAutoCount = activeSlots.filter((s) => s.source === 'auto_draft').length;
       const ctxStatsRow = storage.polityDb
         .prepare(
           `SELECT
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS totalHumanRows,
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS totalAutoRows,
+             SUM(CASE WHEN deleted_at_ms IS NULL AND (LENGTH(TRIM(human_text)) > 0 OR LENGTH(TRIM(auto_draft)) > 0) THEN 1 ELSE 0 END) AS totalActiveOrDormantRows,
              SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedCount
            FROM citizen_contexts WHERE guild_id = ?`,
         )
-        .get(guildId) as { totalHumanRows?: number; totalAutoRows?: number; deletedCount?: number } | undefined;
+        .get(guildId) as { totalActiveOrDormantRows?: number; deletedCount?: number } | undefined;
       return wrapUntrustedData(
         'GUILD_GOVERNANCE_STATE',
         JSON.stringify({
@@ -331,9 +328,9 @@ export function createPlannerToolExecutor(input: {
           communityRoles,
           activeCitizensCount: willRoot?.totalCitizens ?? activeSlots.length,
           citizenContextStats: {
-            activeHumanCount,
-            activeAutoDraftCount: activeAutoCount,
-            dormantCount: Math.max(0, Number(ctxStatsRow?.totalHumanRows ?? 0) + Number(ctxStatsRow?.totalAutoRows ?? 0) - activeSlots.length),
+            activeEqualWeightVoters: activeSlots.length,
+            ballotWeightRule: '全アクティブ市民（自動更新・手動編集いずれも）等しく重み 1.0（1人1票）',
+            dormantCount: Math.max(0, Number(ctxStatsRow?.totalActiveOrDormantRows ?? 0) - activeSlots.length),
             deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
           },
           willTreeOverview: willRoot
@@ -342,11 +339,10 @@ export function createPlannerToolExecutor(input: {
                   nodeId: c.nodeId,
                   citizenCount: c.citizenCount,
                   sharePercent: c.sharePercent,
-                  samples: c.sampleSnippets.map((s) => s.text.slice(0, 100)),
+                  samples: c.sampleSnippets.map((s) => s.text.slice(0, 140)),
                 })),
                 directEntries: willRoot.entries.slice(0, 15).map((e) => ({
-                  source: e.source,
-                  text: e.text.slice(0, 140),
+                  text: e.text.slice(0, 180),
                 })),
               }
             : null,

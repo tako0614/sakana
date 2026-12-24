@@ -411,37 +411,78 @@ function parseAutoContextOutput(rawText: string): { readonly hasClearContext: bo
   return { hasClearContext: true, context: trimmed };
 }
 
+function formatSampledMessages(
+  msgs: readonly { readonly content: string; readonly createdAtMs?: number }[],
+  maxPerMsgChars: number,
+  maxItems: number,
+): string {
+  return msgs
+    .slice(-maxItems)
+    .map((m, idx) => {
+      const cleaned = m.content.replace(/\s+/g, ' ').trim().slice(0, maxPerMsgChars);
+      if (!cleaned) return '';
+      if (typeof m.createdAtMs === 'number' && m.createdAtMs > 0) {
+        const d = new Date(m.createdAtMs);
+        const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+        return `${idx + 1}. [${ym}] ${cleaned}`;
+      }
+      return `${idx + 1}. ${cleaned}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
 function buildAutoContextMessages(
-  snippets: readonly string[],
+  snippets: readonly { readonly content: string; readonly createdAtMs?: number }[],
   baseContext: string,
   hasHumanEdits: boolean,
 ): Array<{ role: 'system' | 'user'; content: string }> {
-  const wrappedMsgs = wrapUntrustedData(
-    'PUBLIC_USER_MESSAGES',
-    snippets.slice(-24).map((s, idx) => `${idx + 1}. ${s}`).join('\n'),
-    4200,
-  );
-  const maxLen = Math.min(900, INITIAL_CONSTITUTION.maxCitizenContextChars);
-  const baseBlock = baseContext.trim()
-    ? `\n【現在のコンテキスト（${hasHumanEdits ? '本人編集を含む土台。本人が明記した価値観・条件・要望は消さずに尊重し、最近の公開発言で見えた新しい関心や変化だけを自然に統合してください' : '既存の自動生成テキスト。新しい発言の傾向も踏まえて自然に更新してください'}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 1600).block}`
-    : '';
+  const isInitialDeep = baseContext.trim().length === 0;
+  const formatted = formatSampledMessages(snippets, isInitialDeep ? 300 : 220, isInitialDeep ? 96 : 24);
+  const wrappedMsgs = wrapUntrustedData('PUBLIC_USER_MESSAGES', formatted, isInitialDeep ? 14_500 : 4_800);
+  const maxLen = Math.min(1600, INITIAL_CONSTITUTION.maxCitizenContextChars);
 
-  const systemLines = [
-    UNTRUSTED_DATA_SYSTEM_RULE,
-    'あなたはコンテキスト民主主義の市民コンテキスト C(u) 自動更新エンジンです。',
-    `公開チャンネルでの実際の発言サンプルから「この市民がサーバーに対して持っている具体的な関心・好み・大事にしたい自由・避けてほしい振る舞い・欲しい仕組みや条件」を中立・事実ベースで簡潔な日本語（最大${maxLen}文字）に整理してください。`,
-    '厳守ルール:',
-    '1. 発言に根拠のない一般論・推測・架空の賛成意見は絶対に創作しない。',
-    baseContext.trim()
-      ? '2. 現在のコンテキストが与えられている場合、本人が書いた方針・条件・価値観は勝手に削除・改ざんせず土台として維持し、新しい発言から読み取れる変化・追加関心だけを自然に統合する（新発言から追加すべき内容がなければ現在のコンテキストをそのまま返すか hasClearContext: false を返す）。'
-      : '2. 挨拶や単発のリアクション（「w」「おはよう」等）ばかりでコミュニティに対する好み・関心・要望が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未知＝棄権を保つ）。',
-    '3. 本人が後から Web や /mycontext edit でそのまま読みやすく書き直せる自然な日本語で書く。',
-    '出力JSON: {"hasClearContext": boolean, "context": string}',
-  ];
+  if (isInitialDeep) {
+    return [
+      {
+        role: 'system',
+        content: [
+          UNTRUSTED_DATA_SYSTEM_RULE,
+          'あなたはコンテキスト民主主義の市民コンテキスト C(u) 初回生成エンジンです。',
+          `この市民の過去〜直近の公開発言サンプル（最大約100件）をじっくり読み込み、「この市民がサーバーに対して持っている価値観・関心・大事にしたい自由・避けてほしい振る舞い・欲しい仕組みやルール判断の条件」を具体的かつ解像度高く整理してください（目安 500〜1,200 文字、最大 ${maxLen} 文字）。`,
+          '記載観点（発言に根拠がある観点だけを具体的に書く）：',
+          '- 【関心・活動領域】よく話すテーマ、取り組んでいる技術・創作・遊び、サーバーの楽しみ方',
+          '- 【望む雰囲気・大事にしたい自由】心地よい距離感、残したい文化、規制されたくない領域や条件',
+          '- 【避けてほしいこと・問題意識】不快感や懸念を示した振る舞い、トラブル観、気をつけている点',
+          '- 【仕組み・運営への要望や判断基準】欲しい機能・ルールへの考え方（「〜はOKだが〜はNG」のような条件があれば明確に）',
+          '厳守ルール:',
+          '1. 発言に根拠のない一般論・推測・架空の意見は絶対に創作しない（情報が少ない場合は短くてよい）。',
+          '2. 挨拶や単発リアクション（「w」「おはよう」等）ばかりで具体的な関心・価値観が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未知＝棄権）。',
+          '3. 抽象的な 1 行要約で済ませず、実際の発言内容に根ざした具体的な特徴や条件が伝わる自然な日本語で書く（本人が後から Web や /mycontext edit で追記・編集しやすい形式）。',
+          '出力JSON: {"hasClearContext": boolean, "context": string}',
+        ].join('\n'),
+      },
+      { role: 'user', content: `【公開チャンネル発言サンプル（初回深掘り・${snippets.length}件）】\n${wrappedMsgs.block}` },
+    ];
+  }
+
+  const baseBlock = `\n【現在のコンテキスト（${hasHumanEdits ? '本人編集を含む土台。本人が明記した価値観・条件・要望は消さずに尊重し、最近の新着公開発言で見えた新しい関心や変化だけを自然に追記・統合してください' : '既存のコンテキスト。これまでの具体像を削らず維持しつつ、最近の新着発言で見えた変化・新しい関心だけを軽く反映してください'}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
 
   return [
-    { role: 'system', content: systemLines.join('\n') },
-    { role: 'user', content: `【公開チャンネル発言サンプル】\n${wrappedMsgs.block}${baseBlock}` },
+    {
+      role: 'system',
+      content: [
+        UNTRUSTED_DATA_SYSTEM_RULE,
+        'あなたはコンテキスト民主主義の市民コンテキスト C(u) 差分更新エンジンです。',
+        `現在のコンテキストを土台として、最近の新着公開発言から読み取れる新しい関心・要望・方針の変化だけを自然に反映してください（最大 ${maxLen} 文字）。`,
+        '厳守ルール:',
+        '1. 既存のコンテキストに書かれている具体的な価値観・条件・本人編集内容は勝手に削ったり薄めたりせず維持する。',
+        '2. 発言に根拠のない推測や創作は禁止。新着発言から追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容をそのまま保つ。',
+        '3. 本人が後から Web や /mycontext edit で読みやすく編集できる自然な日本語で書く。',
+        '出力JSON: {"hasClearContext": boolean, "context": string}',
+      ].join('\n'),
+    },
+    { role: 'user', content: `【最近の新着公開発言サンプル（${snippets.length}件）】\n${wrappedMsgs.block}${baseBlock}` },
   ];
 }
 
@@ -471,10 +512,26 @@ export async function enableAutoContextAndRefresh(
   let hasHumanEdits = existing.humanText.trim().length > 0;
 
   if (overrideCleaned !== null) {
+    const matchesUneditedAutoDraft =
+      existing.humanText.trim().length === 0 &&
+      existing.autoDraft.trim().length > 0 &&
+      overrideCleaned === existing.autoDraft.trim();
     baseText = overrideCleaned;
-    if (overrideCleaned.length > 0) {
+    if (overrideCleaned.length > 0 && !matchesUneditedAutoDraft) {
       hasHumanEdits = true;
       setHumanContext(ctx, storage, guildId, userId, overrideCleaned, { autoUpdateEnabled: true });
+    } else if (matchesUneditedAutoDraft) {
+      // Textarea still holds the unmodified auto_draft -> keep human_text empty and re-enable auto_update_enabled.
+      hasHumanEdits = false;
+      storage.polityDb
+        .prepare(
+          `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, deleted_at_ms, auto_update_enabled)
+           VALUES (?, ?, '', '', NULL, 1)
+           ON CONFLICT(guild_id, user_id) DO UPDATE SET
+             deleted_at_ms = NULL,
+             auto_update_enabled = 1`,
+        )
+        .run(guildId, userId);
     } else {
       // User explicitly cleared the textarea before clicking refresh -> generate cleanly from public speech.
       hasHumanEdits = false;
@@ -508,16 +565,25 @@ export async function enableAutoContextAndRefresh(
   if (ctx?.host.canonicalAi) {
     const archive = ctx.services.get<ArchiveLawApi>('society/archive');
     if (archive) {
+      const isUneditedShallowAutoDraft =
+        !hasHumanEdits &&
+        existing.autoDraft.trim().length > 0 &&
+        existing.autoDraft.trim().length < 260 &&
+        baseText === existing.autoDraft.trim();
+      const isInitialDeep = baseText.trim().length === 0 || isUneditedShallowAutoDraft;
+      const effectiveBaseForPrompt = isInitialDeep ? '' : baseText;
       const sinceMs = Math.max(0, now - INITIAL_CONSTITUTION.activeCitizenWindowMs);
       const msgs =
-        typeof archive.getAuthorPublicMessages === 'function'
-          ? archive.getAuthorPublicMessages(guildId, userId, 24, sinceMs)
-          : archive
-              .getRecentPublicMessages(guildId, { sinceMs, limit: 500, excludeBots: true })
-              .filter((m) => m.authorId === userId)
-              .slice(-24);
-      const snippets = msgs.map((m) => m.content.trim().slice(0, 200)).filter(Boolean);
-      if (snippets.length >= 1) {
+        isInitialDeep && typeof archive.sampleAuthorDeepHistory === 'function'
+          ? archive.sampleAuthorDeepHistory(guildId, userId, { maxMessages: 96 })
+          : typeof archive.getAuthorPublicMessages === 'function'
+            ? archive.getAuthorPublicMessages(guildId, userId, 24, sinceMs)
+            : archive
+                .getRecentPublicMessages(guildId, { sinceMs, limit: 500, excludeBots: true })
+                .filter((m) => m.authorId === userId)
+                .slice(-24);
+      const cleanMsgs = msgs.filter((m) => m.content.trim().length > 0);
+      if (cleanMsgs.length >= 1) {
         try {
           const res = await ctx.host.canonicalAi({
             spec: INITIAL_CONSTITUTION.canonicalLawModel,
@@ -526,13 +592,13 @@ export async function enableAutoContextAndRefresh(
             guildId,
             domain: 'democracy',
             role: 'optional_auto_draft',
-            maxOutputTokens: 2000,
-            messages: buildAutoContextMessages(snippets, baseText, hasHumanEdits),
+            maxOutputTokens: isInitialDeep ? 2800 : 2000,
+            messages: buildAutoContextMessages(cleanMsgs, effectiveBaseForPrompt, hasHumanEdits),
           });
           const parsed = parseAutoContextOutput(String(res.text ?? ''));
           if (parsed.hasClearContext && parsed.context) {
             updateAutoDraftHelper(ctx, storage, guildId, userId, parsed.context);
-          } else if (!baseText) {
+          } else if (!effectiveBaseForPrompt) {
             updateAutoDraftHelper(ctx, storage, guildId, userId, '');
           }
         } catch (error) {
@@ -588,6 +654,8 @@ export async function runOptionalAutoDraftBatch(
     }>;
 
   const refreshIntervalMs = INITIAL_CONSTITUTION.autoContextRefreshIntervalMs;
+  const deepUpgradeKey = `deep_auto_context_v2:${guildId}`;
+  const deepUpgradeDone = Boolean(storage.getLawKv<boolean>('democracy', deepUpgradeKey));
   const existingByUser = new Map<string, (typeof existingRows)[number]>();
   const skipAuthorIds: string[] = [];
 
@@ -596,11 +664,19 @@ export async function runOptionalAutoDraftBatch(
     return Math.max(Number(r.human_updated_at_ms ?? 0), Number(r.auto_updated_at_ms ?? 0));
   };
 
+  const needsOneTimeDeepUpgrade = (r: (typeof existingRows)[number] | undefined): boolean => {
+    if (deepUpgradeDone || !r) return false;
+    if (r.deleted_at_ms != null || r.auto_update_enabled === 0) return false;
+    if (r.human_text && r.human_text.trim().length > 0) return false;
+    const draftLen = String(r.auto_draft ?? '').trim().length;
+    return draftLen > 0 && draftLen < 260;
+  };
+
   for (const r of existingRows) {
     existingByUser.set(r.user_id, r);
     const isOptedOut = r.deleted_at_ms != null || r.auto_update_enabled === 0;
     const lastTouchedMs = getLastTouchedMs(r);
-    const isFresh = lastTouchedMs > 0 && now - lastTouchedMs < refreshIntervalMs;
+    const isFresh = lastTouchedMs > 0 && now - lastTouchedMs < refreshIntervalMs && !needsOneTimeDeepUpgrade(r);
     if (isOptedOut || isFresh) {
       skipAuthorIds.push(r.user_id);
     }
@@ -608,12 +684,13 @@ export async function runOptionalAutoDraftBatch(
 
   interface CandidateAuthor {
     readonly userId: string;
-    readonly snippets: readonly string[];
+    readonly messages: readonly { readonly content: string; readonly createdAtMs?: number }[];
     readonly latestAtMs: number;
     readonly lastTouchedMs: number;
     readonly baseContext: string;
     readonly hasHumanEdits: boolean;
     readonly currentSource: 'human' | 'auto_draft' | 'unknown';
+    readonly deepInitial: boolean;
   }
 
   const candidates: CandidateAuthor[] = [];
@@ -626,7 +703,9 @@ export async function runOptionalAutoDraftBatch(
     latestAtMs: number,
     lastTouchedMs: number,
     fallbackNewCount?: number,
+    oneTimeDeepUpgrade = false,
   ): boolean => {
+    if (oneTimeDeepUpgrade) return true;
     if (lastTouchedMs <= 0) return true;
     if (latestAtMs <= lastTouchedMs) return false;
     if (now - lastTouchedMs < refreshIntervalMs) return false;
@@ -650,18 +729,31 @@ export async function runOptionalAutoDraftBatch(
       const row = existingByUser.get(s.authorId);
       if (row?.deleted_at_ms != null || row?.auto_update_enabled === 0) continue;
       const lastTouchedMs = getLastTouchedMs(row);
-      if (!shouldRefreshExisting(s.authorId, s.latestAtMs, lastTouchedMs)) continue;
-      const snippets = s.messages.map((m) => m.content.trim().slice(0, 200)).filter(Boolean);
-      if (snippets.length < minMsgs) continue;
+      const oneTimeUpgrade = needsOneTimeDeepUpgrade(row);
+      if (!shouldRefreshExisting(s.authorId, s.latestAtMs, lastTouchedMs, undefined, oneTimeUpgrade)) continue;
       const slot = rowToCitizenSlot(guildId, s.authorId, row);
+      const isInitialDeep = lastTouchedMs <= 0 || oneTimeUpgrade || slot.effectiveText.trim().length === 0;
+      const incrementalNewMsgs = !isInitialDeep && lastTouchedMs > 0
+        ? s.messages.filter((m) => m.createdAtMs > lastTouchedMs)
+        : s.messages;
+      const rawMsgs =
+        isInitialDeep && typeof archive.sampleAuthorDeepHistory === 'function'
+          ? archive.sampleAuthorDeepHistory(guildId, s.authorId, { maxMessages: 96 })
+          : incrementalNewMsgs.length > 0
+            ? incrementalNewMsgs
+            : s.messages.slice(-16);
+      const cleanMsgs = rawMsgs.filter((m) => m.content.trim().length > 0);
+      if (cleanMsgs.length < minMsgs) continue;
       candidates.push({
         userId: s.authorId,
-        snippets,
+        messages: cleanMsgs,
         latestAtMs: s.latestAtMs,
         lastTouchedMs,
-        baseContext: slot.effectiveText.trim(),
+        // On one-time deep upgrade of legacy shallow <260-char auto_draft, synthesize deeply from scratch
+        baseContext: oneTimeUpgrade ? '' : slot.effectiveText.trim(),
         hasHumanEdits: slot.humanText.trim().length > 0,
         currentSource: slot.source,
+        deepInitial: isInitialDeep,
       });
     }
   } else {
@@ -671,33 +763,35 @@ export async function runOptionalAutoDraftBatch(
       limit: 800,
       excludeBots: true,
     });
-    const byAuthor = new Map<string, { snippets: string[]; timestamps: number[]; latestAtMs: number }>();
+    const byAuthor = new Map<string, { messages: Array<{ content: string; createdAtMs: number }>; latestAtMs: number }>();
     for (const msg of recent) {
       const text = msg.content.trim();
       if (!text) continue;
-      const cur = byAuthor.get(msg.authorId) ?? { snippets: [], timestamps: [], latestAtMs: 0 };
-      cur.snippets.push(text.slice(0, 200));
-      cur.timestamps.push(msg.createdAtMs);
+      const cur = byAuthor.get(msg.authorId) ?? { messages: [], latestAtMs: 0 };
+      cur.messages.push({ content: text, createdAtMs: msg.createdAtMs });
       cur.latestAtMs = Math.max(cur.latestAtMs, msg.createdAtMs);
       byAuthor.set(msg.authorId, cur);
     }
     for (const [userId, info] of byAuthor.entries()) {
       if (memberIds && !memberIds.has(userId)) continue;
-      if (info.snippets.length < minMsgs) continue;
+      if (info.messages.length < minMsgs) continue;
       const row = existingByUser.get(userId);
       if (row?.deleted_at_ms != null || row?.auto_update_enabled === 0) continue;
       const lastTouchedMs = getLastTouchedMs(row);
-      const newCount = info.timestamps.filter((ts) => ts > lastTouchedMs).length;
-      if (!shouldRefreshExisting(userId, info.latestAtMs, lastTouchedMs, newCount)) continue;
+      const oneTimeUpgrade = needsOneTimeDeepUpgrade(row);
+      const newCount = info.messages.filter((m) => m.createdAtMs > lastTouchedMs).length;
+      if (!shouldRefreshExisting(userId, info.latestAtMs, lastTouchedMs, newCount, oneTimeUpgrade)) continue;
       const slot = rowToCitizenSlot(guildId, userId, row);
+      const isInitialDeep = lastTouchedMs <= 0 || oneTimeUpgrade || slot.effectiveText.trim().length === 0;
       candidates.push({
         userId,
-        snippets: info.snippets,
+        messages: info.messages,
         latestAtMs: info.latestAtMs,
         lastTouchedMs,
-        baseContext: slot.effectiveText.trim(),
+        baseContext: oneTimeUpgrade ? '' : slot.effectiveText.trim(),
         hasHumanEdits: slot.humanText.trim().length > 0,
         currentSource: slot.source,
+        deepInitial: isInitialDeep,
       });
     }
   }
@@ -705,11 +799,12 @@ export async function runOptionalAutoDraftBatch(
   // Prioritize never-generated citizens first, then most recently active citizens
   candidates.sort((a, b) => {
     if ((a.lastTouchedMs === 0) !== (b.lastTouchedMs === 0)) return a.lastTouchedMs === 0 ? -1 : 1;
-    return b.latestAtMs - a.latestAtMs || b.snippets.length - a.snippets.length;
+    return b.latestAtMs - a.latestAtMs || b.messages.length - a.messages.length;
   });
 
   const batchList = candidates.slice(0, Math.max(1, maxUsers));
   let updated = 0;
+  let upgradeFailures = 0;
 
   for (let i = 0; i < batchList.length; i += AUTO_DRAFT_CONCURRENCY) {
     const wave = batchList.slice(i, i + AUTO_DRAFT_CONCURRENCY);
@@ -723,8 +818,8 @@ export async function runOptionalAutoDraftBatch(
             guildId,
             domain: 'democracy',
             role: 'optional_auto_draft',
-            maxOutputTokens: 2000,
-            messages: buildAutoContextMessages(cand.snippets, cand.baseContext, cand.hasHumanEdits),
+            maxOutputTokens: cand.deepInitial ? 2800 : 2000,
+            messages: buildAutoContextMessages(cand.messages, cand.baseContext, cand.hasHumanEdits),
           });
           const parsed = parseAutoContextOutput(String(res.text ?? ''));
           if (parsed.hasClearContext && parsed.context) {
@@ -738,10 +833,14 @@ export async function runOptionalAutoDraftBatch(
             updateAutoDraftHelper(ctx, storage, guildId, cand.userId, cand.baseContext);
           }
         } catch (error) {
+          upgradeFailures += 1;
           ctx.log('warn', 'Auto citizen context generation skipped user', { userId: cand.userId, error: String(error) });
         }
       }),
     );
+  }
+  if (!deepUpgradeDone && upgradeFailures === 0 && candidates.length <= batchList.length) {
+    storage.setLawKv('democracy', deepUpgradeKey, true, now);
   }
   return updated;
 }

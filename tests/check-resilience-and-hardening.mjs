@@ -22,7 +22,7 @@ import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
 import { runFinalProposalBallot, summarizeDiffForBallot } from '../laws/democracy/ballot.ts';
-import { deleteHumanContext, setHumanContext } from '../laws/democracy/store.ts';
+import { deleteHumanContext, enableAutoContextAndRefresh, getCitizenContext, runOptionalAutoDraftBatch, setHumanContext, updateAutoDraftHelper } from '../laws/democracy/store.ts';
 import { browseLayer2WillTree, cosineSimilarity, searchLayer2Will, syncLayer2TopicIndex } from '../laws/democracy/topic-index.ts';
 import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governance/court.ts';
 import { createPlannerToolExecutor, MAX_CHANNEL_MUTATIONS_PER_CYCLE, MAX_DIRECT_NOTICES_PER_CYCLE, MAX_ROLE_MUTATIONS_PER_CYCLE } from '../laws/governance/planner-tools.ts';
@@ -2724,6 +2724,172 @@ async function main() {
         else process.env.POLITY_NOTICE_CHANNEL_ID = prevNoticeCh;
       }
       console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context, /rules, 3-tab Web UI, #ルール sync & channel notices verified');
+    }
+
+    // 21. Deep Initial Auto-Context Generation + Lightweight Incremental Refresh + Equal-Weight Planner State
+    {
+      const p21Guild = 'guild-p21-deep-ctx';
+      const baseMs = 1_750_000_000_000;
+      const dayMs = 24 * 60 * 60_000;
+      const archDb21 = new Database(storage.paths.archiveDbPath);
+      archDb21.prepare(`INSERT OR REPLACE INTO channels (channel_id, guild_id, parent_id, name, type, is_thread, is_private, message_count, updated_at) VALUES (?, ?, NULL, 'general-21', 0, 0, 0, 120, ?)`).run('ch-pub-21', p21Guild, baseMs);
+      archDb21.prepare(`INSERT OR REPLACE INTO channels (channel_id, guild_id, parent_id, name, type, is_thread, is_private, message_count, updated_at) VALUES (?, ?, NULL, 'secret-21', 0, 0, 1, 5, ?)`).run('ch-priv-21', p21Guild, baseMs);
+
+      const ins21 = archDb21.prepare(`INSERT OR REPLACE INTO messages (message_id, guild_id, channel_id, author_id, is_bot, content, created_at, deleted) VALUES (?, ?, ?, ?, 0, ?, ?, 0)`);
+      // u-deep: 120 historical+recent public messages spanning 180 days (including long substantive opinions early on!) + 1 private message that MUST be excluded
+      for (let i = 0; i < 120; i++) {
+        const ts = baseMs - (180 - Math.floor((i * 179) / 119)) * dayMs + i * 1000;
+        const body =
+          i === 10 || i === 35
+            ? `長期的な価値観テスト#${i}: 雑談の自由は大事にしたいけれど連投荒らしや個人晒しは絶対に止めてほしいし、技術チャンネルは落ち着いて議論できる空気を維持したい`
+            : `通常の公開メッセージ記録 #${i} でサーバーの話題に参加中`;
+        ins21.run(`m21-deep-${i}`, p21Guild, 'ch-pub-21', 'u-deep', body, ts);
+      }
+      ins21.run('m21-priv-1', p21Guild, 'ch-priv-21', 'u-deep', '非公開チャンネルの秘密発言PRIVATE_P21_SECRETこれは絶対に拾わない', baseMs - dayMs);
+
+      // u-shallow: legacy shallow (<260 chars) pure auto_draft that should auto-upgrade once
+      for (let i = 0; i < 15; i++) {
+        ins21.run(`m21-sh-${i}`, p21Guild, 'ch-pub-21', 'u-shallow', `シャロー利用者の過去発言 #${i}：創作やボット開発の自由な実験場が好きです`, baseMs - (20 - i) * dayMs);
+      }
+      updateAutoDraftHelper(null, storage, p21Guild, 'u-shallow', '雑談好きで創作に関心がある。');
+      // u-human: manual context -> must NOT be overwritten by one-time shallow upgrade even if short!
+      for (let i = 0; i < 6; i++) {
+        ins21.run(`m21-hu-${i}`, p21Guild, 'ch-pub-21', 'u-human', `手動編集ユーザーの発言 #${i} テストです`, baseMs - (6 - i) * dayMs);
+      }
+      setHumanContext({ now: () => baseMs - dayMs, services: { get: () => undefined } }, storage, p21Guild, 'u-human', '手動で書いた短いポリシー', { autoUpdateEnabled: true });
+
+      const arch21 = createArchiveLaw();
+      const rt21 = new ConstitutionalRuntime({
+        modules: [arch21],
+        host: { repoDir, activeCommit: genesisCommit, canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }), storage, discord: null, cloudflare: null, watchdog: null },
+      });
+      await rt21.reconcileAll();
+
+      // 21a. sampleAuthorDeepHistory returns recent + substantive long + stratified old public messages, never private
+      const deepSample = arch21.api.sampleAuthorDeepHistory(p21Guild, 'u-deep', { maxMessages: 96 });
+      assert.ok(deepSample.length >= 45 && deepSample.length <= 96, `Expected deep sample 45..96, got ${deepSample.length}`);
+      assert.equal(deepSample.some((m) => m.content.includes('PRIVATE_P21_SECRET')), false, 'sampleAuthorDeepHistory MUST NEVER include private channel messages');
+      assert.equal(deepSample.some((m) => m.content.includes('長期的な価値観テスト#10')), true, 'sampleAuthorDeepHistory MUST capture long substantive historical messages');
+      assert.ok(deepSample[0].createdAtMs < baseMs - 100 * dayMs, 'sampleAuthorDeepHistory MUST reach back into older stratified history');
+
+      // 21b. runOptionalAutoDraftBatch uses deep initial prompt for new user + one-time upgrade for legacy shallow auto_draft, skipping recent human edit
+      let clock21 = baseMs;
+      const aiCalls21 = [];
+      const ctx21 = {
+        domain: 'democracy',
+        capabilities: new Set(['db.polity.read', 'db.polity.write', 'db.archive.read']),
+        services: { get: (d) => (d === 'society/archive' ? arch21.api : undefined), listDomains: () => ['society/archive'] },
+        host: {
+          repoDir,
+          activeCommit: genesisCommit,
+          canonicalAi: async (req) => {
+            aiCalls21.push(req);
+            const userPrompt = String(req.messages[1]?.content ?? '');
+            const isDeep = userPrompt.includes('初回深掘り');
+            return {
+              provider: 'openai',
+              model: 'gpt-6-luna',
+              text: JSON.stringify({
+                hasClearContext: true,
+                context: isDeep
+                  ? '【関心・活動領域】技術議論や創作活動を活発に楽しんでいる。【望む雰囲気・大事にしたい自由】雑談の自由や試行錯誤できる空気を大事にしたい。【避けてほしいこと】連投荒らしや個人晒しは厳しく防いでほしい。【運営への要望】技術チャンネルの落ち着きを保ちつつ、過度な規制は避けてほしい。'.repeat(2)
+                  : '【更新済み】直近の新着発言で追加されたイベント企画への関心も反映済み。'.repeat(5),
+              }),
+              toolCalls: [],
+              finishReason: 'stop',
+              usage: { promptTokens: 200, completionTokens: 120, cachedTokens: 0, estimatedUsd: 0.001 },
+            };
+          },
+          storage,
+          discord: null,
+          cloudflare: null,
+          watchdog: null,
+        },
+        now: () => clock21,
+        log: () => {},
+      };
+
+      const count1 = await runOptionalAutoDraftBatch(ctx21, storage, p21Guild, 50);
+      assert.equal(count1, 2, 'Initial batch must deep-generate u-deep AND one-time upgrade shallow u-shallow (skipping fresh u-human)');
+      assert.equal(aiCalls21.length, 2);
+      assert.ok(aiCalls21.every((c) => c.maxOutputTokens === 2800 && String(c.messages[1].content).includes('初回深掘り')), 'Initial + shallow-upgrade must both use deep prompt & 2800 tokens');
+      assert.equal(storage.getLawKv('democracy', `deep_auto_context_v2:${p21Guild}`), true, 'One-time deep upgrade marker must be persisted after clean completion');
+      assert.equal(getCitizenContext(storage, p21Guild, 'u-human').effectiveText, '手動で書いた短いポリシー', 'Human-edited context must NOT be clobbered by one-time shallow upgrade');
+      assert.ok(getCitizenContext(storage, p21Guild, 'u-deep').effectiveText.length >= 260);
+      assert.ok(getCitizenContext(storage, p21Guild, 'u-shallow').effectiveText.length >= 260);
+
+      // 21c. Subsequent refresh after 8 days + 12 new messages uses lightweight incremental merge (NOT deep re-scan!)
+      clock21 = baseMs + 8 * dayMs;
+      for (let i = 0; i < 12; i++) {
+        ins21.run(`m21-new-${i}`, p21Guild, 'ch-pub-21', 'u-deep', `新着のイベント企画に関する追加発言 #${i} です`, baseMs + (1 + i * 0.5) * dayMs);
+      }
+      aiCalls21.length = 0;
+      const count2 = await runOptionalAutoDraftBatch(ctx21, storage, p21Guild, 50);
+      assert.equal(count2, 1, 'Incremental batch must only refresh u-deep who got >=10 new messages after 7d');
+      assert.equal(aiCalls21.length, 1);
+      assert.equal(aiCalls21[0].maxOutputTokens, 2000, 'Incremental refresh must stay lightweight (maxOutputTokens=2000)');
+      assert.ok(String(aiCalls21[0].messages[1].content).includes('最近の新着公開発言サンプル（12件）'), 'Incremental refresh must feed ONLY the 12 newly arrived messages');
+
+      // 21d. Web "今すぐ公開発言を反映" on unedited shallow auto_draft triggers deep upgrade without stamping human_text
+      updateAutoDraftHelper(null, storage, p21Guild, 'u-web-sh', '浅い旧ドラフト');
+      for (let i = 0; i < 5; i++) {
+        ins21.run(`m21-wsh-${i}`, p21Guild, 'ch-pub-21', 'u-web-sh', `Webボタン再生成テストの十分な長さの発言 #${i}`, baseMs + 7 * dayMs + i * 1000);
+      }
+      aiCalls21.length = 0;
+      const webUpgraded = await enableAutoContextAndRefresh(ctx21, storage, p21Guild, 'u-web-sh', { baseTextOverride: '浅い旧ドラフト' });
+      assert.equal(aiCalls21.length, 1);
+      assert.ok(String(aiCalls21[0].messages[1].content).includes('初回深掘り'), 'Unedited shallow auto_draft must trigger deep regeneration on Web refresh');
+      assert.equal(webUpgraded.humanText, '', 'Unedited auto_draft submitted via Web action=auto must NOT be copied into humanText');
+      assert.ok(webUpgraded.effectiveText.length >= 260);
+
+      // 21e. Planner inspect_state exposes unified activeEqualWeightVoters without splitting auto vs human
+      const p21Planner = createPlannerToolExecutor({
+        ctx: {
+          domain: 'governance',
+          capabilities: new Set(['db.polity.read', 'db.archive.read']),
+          services: {
+            get: (d) =>
+              d === 'society/archive'
+                ? arch21.api
+                : d === 'democracy'
+                  ? {
+                      listActiveContexts: () => [
+                        getCitizenContext(storage, p21Guild, 'u-deep'),
+                        getCitizenContext(storage, p21Guild, 'u-human'),
+                      ],
+                      browseWillTree: async () => ({
+                        totalCitizens: 2,
+                        entries: [
+                          { userId: 'u-deep', text: getCitizenContext(storage, p21Guild, 'u-deep').effectiveText, source: 'auto_draft' },
+                          { userId: 'u-human', text: getCitizenContext(storage, p21Guild, 'u-human').effectiveText, source: 'human' },
+                        ],
+                        children: [],
+                      }),
+                    }
+                  : undefined,
+            listDomains: () => ['society/archive', 'democracy'],
+          },
+          host: ctx21.host,
+          now: () => clock21,
+          log: () => {},
+        },
+        storage,
+        guildId: p21Guild,
+        guild: null,
+        reason: 'p21-test',
+        actions: [],
+        amendmentPlans: [],
+      });
+      const rawStateOut = await p21Planner('inspect_state', {});
+      const stateMatch = rawStateOut.match(/\{[\s\S]*\}/);
+      assert.ok(stateMatch, 'inspect_state must return JSON inside untrusted-data wrapper');
+      const stateJson = JSON.parse(stateMatch[0]);
+      assert.equal(stateJson.citizenContextStats.activeEqualWeightVoters, 2);
+      assert.equal('activeHumanCount' in stateJson.citizenContextStats, false, 'inspect_state must not split human vs auto counts');
+      assert.equal('activeAutoDraftCount' in stateJson.citizenContextStats, false, 'inspect_state must not split human vs auto counts');
+      assert.equal(stateJson.willTreeOverview.directEntries.every((e) => !('source' in e)), true, 'directEntries must not label auto_draft vs human');
+      archDb21.close();
+      console.log('[PASS] 21. Deep initial auto-context (96-msg history), one-time shallow upgrade, lightweight incremental refresh & equal-weight planner state verified');
     }
 
     d1.db.close();
