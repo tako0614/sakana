@@ -1,5 +1,6 @@
 import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type Client, type Message } from 'discord.js';
 import { POLITY_CONFIG } from '../../config.js';
+import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
@@ -14,6 +15,7 @@ import {
   restorePoliceSanctionsOnJoin,
   revokePoliceSanction,
 } from './cases.js';
+import { runPolicePatrol } from './patrol.js';
 import { computeEscalatedTimeout, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
 
 const appealCommand = new SlashCommandBuilder()
@@ -73,16 +75,35 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     expireDueSanctions: () => expireDuePoliceSanctions(ctxRef, getStorage()),
     restoreSanctionsOnJoin: (guildId, userId) => restorePoliceSanctionsOnJoin(ctxRef, getStorage(), guildId, userId),
     getCaseStats: (guildId) => getPoliceCaseStats(getStorage(), guildId),
+    runPatrol: (guildId, options) => {
+      if (!ctxRef) throw new Error('Police not initialized');
+      return runPolicePatrol(ctxRef, getStorage(), guildId, options);
+    },
   };
 
   return {
     manifest: {
       domain: 'police',
-      title: 'リアルタイム警察・非公開弁明執行機関',
-      version: '4.1.0',
-      summary: '決定論的コード条件（連投・禁止ワード・大量メンション）によるリアルタイム保護と、非公開DM・/appeal弁明・最小制裁の執行を担う。',
-      capabilities: ['discord.read', 'discord.send', 'discord.commands', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'ai.canonical', 'audit.append'],
-      schedules: [{ id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 }],
+      title: 'リアルタイム警察・高頻度パトロール・非公開弁明執行機関',
+      version: '4.2.0',
+      summary: '決定論的コード条件によるリアルタイム保護、30分ごとの静かな高頻度パトロール（公開メッセージ送信なし）、非公開DM・/appeal・Web裁判所弁明を担う。',
+      capabilities: [
+        'discord.read',
+        'discord.send',
+        'discord.channels',
+        'discord.commands',
+        'discord.moderate',
+        'discord.roles',
+        'db.polity.read',
+        'db.polity.write',
+        'db.archive.read',
+        'ai.canonical',
+        'audit.append',
+      ],
+      schedules: [
+        { id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 },
+        { id: 'patrol-sweep', intervalMs: INITIAL_CONSTITUTION.patrolIntervalMs, timeoutMs: 90_000 },
+      ],
       eventTimeoutMs: 45_000,
     },
     api,
@@ -462,6 +483,14 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       ctxRef = ctx;
       if (scheduleId === 'expire-sanctions') {
         await api.expireDueSanctions();
+      } else if (scheduleId === 'patrol-sweep') {
+        const client = (ctx.host.discord as { client?: Client } | null)?.client;
+        const guilds = client?.isReady?.() ? [...client.guilds.cache.keys()] : [];
+        for (const gid of guilds) {
+          await api.runPatrol(gid).catch((err) => {
+            ctx.log('warn', 'Police patrol sweep failed', { guildId: gid, error: String(err) });
+          });
+        }
       }
     },
   };

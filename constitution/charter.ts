@@ -102,6 +102,12 @@ export interface ConstitutionalPolicy {
   /** Persisted interval between periodic governance batch cycles (ms). Default: 6 hours. */
   readonly governanceCycleIntervalMs: number;
 
+  /** Interval between high-frequency quiet police patrol sweeps (ms). Default: 30 minutes. */
+  readonly patrolIntervalMs: number;
+
+  /** Minimum new substantive public messages since last patrol cursor before invoking AI ($0 skip otherwise). */
+  readonly patrolMinNewMessages: number;
+
   /**
    * Equal Context Bandwidth `B` per citizen slot `C(u)` (in characters).
    * Active citizens get automatic context generation/updates; human edits/deletes
@@ -194,6 +200,8 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   willSliceMinHits: 20,
   maxWillSliceCallsPerCycle: 2,
   governanceCycleIntervalMs: Number(process.env.POLITY_GOVERNANCE_INTERVAL_MS) || 6 * 60 * 60 * 1000,
+  patrolIntervalMs: Number(process.env.POLITY_PATROL_INTERVAL_MS) || 30 * 60 * 1000,
+  patrolMinNewMessages: 5,
   maxCitizenContextChars: 2000,
   activeCitizenWindowMs: 30 * 24 * 60 * 60 * 1000,
   activeManualContextWindowMs: 90 * 24 * 60 * 60 * 1000,

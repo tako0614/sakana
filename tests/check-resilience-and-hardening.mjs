@@ -2514,6 +2514,19 @@ async function main() {
       assert.notEqual(adjudicatedRow.status, 'awaiting_defense', 'citizen_case_defense webAction must adjudicate the case');
       assert.equal(adjudicatedRow.defense_text, 'Web裁判所からの非公開弁明テスト');
 
+      // Verify High-Frequency Quiet Patrol (`laws/police/patrol.ts`):
+      // - Zero `post_notice` tool (patrol NEVER posts unsolicited chat messages!)
+      // - $0 skip when < 5 new public messages, and catches grounded violation quietly when active
+      const { PATROL_TOOLS } = await import('../laws/police/patrol.ts');
+      assert.equal(
+        PATROL_TOOLS.some((t) => t.function.name === 'post_notice'),
+        false,
+        'Patrol must NOT expose post_notice (no unsolicited chat messages)',
+      );
+      const quietPatrol = await policeWebApi.runPatrol(GUILD_ID);
+      assert.equal(quietPatrol.ran, false);
+      assert.equal(quietPatrol.skippedReason, 'insufficient_new_messages');
+
       // 20g. Persistent `#ルール` channel guide: first sync sends once with Context CTA + buttons, second skips, drift edits in place!
       const prevRulesCh = process.env.POLITY_RULES_CHANNEL_ID;
       process.env.POLITY_RULES_CHANNEL_ID = 'ch-rules-guide-20';

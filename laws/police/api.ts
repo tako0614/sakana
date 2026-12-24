@@ -45,6 +45,15 @@ export interface PoliceRuleStat {
   readonly count: number;
 }
 
+export interface PolicePatrolResult {
+  readonly ran: boolean;
+  readonly skippedReason?: string;
+  readonly scannedMessages: number;
+  readonly casesFiled: number;
+  readonly actionsTaken: number;
+  readonly summary: string;
+}
+
 export interface PoliceLawApi {
   evaluateMessage(input: PoliceMessageInput): PoliceRuleMatch | null;
   fileCase(input: {
@@ -70,4 +79,5 @@ export interface PoliceLawApi {
   expireDueSanctions(): Promise<number>;
   restoreSanctionsOnJoin(guildId: string, userId: string): Promise<number>;
   getCaseStats(guildId: string): PoliceRuleStat[];
+  runPatrol(guildId: string, options?: { readonly force?: boolean }): Promise<PolicePatrolResult>;
 }
