@@ -455,7 +455,7 @@ async function runE2E() {
     const putRes = await handlePolityNativeRequest(putReq, mockEnv, new URL(putReq.url));
     assert.equal(putRes.status, 200);
 
-    const viewUrl = new URL(`https://sakana.takos.jp/${GUILD_ID}/changes/${encodeURIComponent(proposed.proposalId)}`);
+    const viewUrl = new URL(`https://sakana.takos.jp/${GUILD_ID}/parliament/${encodeURIComponent(proposed.proposalId)}`);
     const viewRes = await handlePolityNativeRequest(new Request(viewUrl), mockEnv, viewUrl);
     assert.equal(viewRes.status, 200);
     const html = await viewRes.text();

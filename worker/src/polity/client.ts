@@ -204,6 +204,36 @@ export const POLITY_CLIENT_JS = `(() => {
     }, 3000);
   }
 
+  // Auto-poll /api/my-cases when redirected to /court?appealed=1 (or pending adjudication) so verdict appears automatically
+  const courtPanel = document.getElementById('court-cases-panel');
+  if (
+    courtPanel &&
+    pageGuildId &&
+    (new URLSearchParams(window.location.search).get('appealed') === '1' ||
+      courtPanel.getAttribute('data-has-pending') === '1')
+  ) {
+    const initialCaseUpdated = Number(courtPanel.getAttribute('data-updated-at') || '0');
+    let courtAttempts = 0;
+    const courtTimer = window.setInterval(async () => {
+      courtAttempts += 1;
+      if (courtAttempts > 20) {
+        window.clearInterval(courtTimer);
+        return;
+      }
+      try {
+        const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/my-cases', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && !data.hasPending && Number(data.latestUpdatedAtMs || 0) > initialCaseUpdated) {
+          window.clearInterval(courtTimer);
+          window.location.replace(window.location.pathname);
+        }
+      } catch {
+        // Ignore transient network errors while polling
+      }
+    }, 3000);
+  }
+
   // Whitepaper TOC scrollspy
   const tocLinks = Array.from(document.querySelectorAll('.reading-toc .toc-link'));
   if (tocLinks.length > 0 && 'IntersectionObserver' in window) {

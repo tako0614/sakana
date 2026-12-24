@@ -185,7 +185,7 @@ async function sendSimpleRuleNotice(
   const proposalId = String(row.proposal_id);
   const guildId = String(row.guild_id);
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-  const url = portal?.proposalUrl(guildId, proposalId) ?? `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/changes/${encodeURIComponent(proposalId)}`;
+  const url = portal?.proposalUrl(guildId, proposalId) ?? `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/parliament/${encodeURIComponent(proposalId)}`;
   const prefix =
     kind === 'voting'
       ? '改正案・Observer 確認'

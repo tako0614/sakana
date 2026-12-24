@@ -62,6 +62,7 @@ function createSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0015_polity_court_cases.sql'), 'utf8'));
   const bindStmt = (sql, params = []) => {
     const ordered = [];
     const normalizedSql = sql.replace(/\?(\d+)/g, (_m, n) => {
@@ -1340,7 +1341,7 @@ async function main() {
       },
       updatedAtMs: Date.now(),
     });
-    const footerHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env)).text();
+    const footerHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env)).text();
     assert.ok(footerHtml.includes('v1.1.2'), 'Footer must display activeVersion');
     assert.ok(footerHtml.includes('https://github.com/tako0614/sakana-evex/tree/v1.1.2'), 'Footer must link to sakana-evex version tag');
     console.log('[PASS] 14. Tier-mapped SemVer, annotated tags, rollback archive tags, mirror retry & Web GitHub link verified');
@@ -2124,18 +2125,21 @@ async function main() {
         actions: actions19,
         amendmentPlans: [],
       });
-      for (let i = 0; i < MAX_DIRECT_NOTICES_PER_CYCLE; i++) {
-        assert.equal(JSON.parse(await exec19('post_notice', { channelId: 'ch-open', content: `notice ${i}` })).ok, true);
+      // Parliament Planner strictly separates powers: direct admin mutations (post_notice / manage_channel / manage_community_role)
+      // are refused in Parliament (patrol/field actions belong to `laws/police/**`, not Parliament)!
+      assert.equal(JSON.parse(await exec19('post_notice', { channelId: 'ch-open', content: 'notice 0' })).ok, false, 'Parliament planner must refuse direct post_notice');
+      assert.equal(JSON.parse(await exec19('manage_channel', { action: 'update_topic', channelId: 'ch-open', topic: 't0', reason: 'r' })).ok, false, 'Parliament planner must refuse direct manage_channel');
+      assert.equal(JSON.parse(await exec19('manage_community_role', { userId: 'u1', roleId: 'r-comm', action: 'add', reason: 'r' })).ok, false, 'Parliament planner must refuse direct manage_community_role');
+
+      // Sandbox `listFiles` handles single file paths without throwing ENOTDIR!
+      const { ProposalSandboxSession } = await import('../host/watchdog/sandbox.ts');
+      const enotdirSandbox = new ProposalSandboxSession({ repoDir, baseCommit: genesisCommit, proposalId: 'p-enotdir-test' });
+      try {
+        const listedSingle = enotdirSandbox.listFiles('constitution/charter.ts');
+        assert.deepEqual(listedSingle, ['constitution/charter.ts'], 'listFiles on a file path must return [rel] instead of ENOTDIR');
+      } finally {
+        enotdirSandbox.close();
       }
-      assert.equal(JSON.parse(await exec19('post_notice', { channelId: 'ch-open', content: 'overflow' })).ok, false, 'post_notice must cap per-cycle spam');
-      for (let i = 0; i < MAX_CHANNEL_MUTATIONS_PER_CYCLE; i++) {
-        assert.equal(JSON.parse(await exec19('manage_channel', { action: 'update_topic', channelId: 'ch-open', topic: `t${i}`, reason: 'r' })).ok, true);
-      }
-      assert.equal(JSON.parse(await exec19('manage_channel', { action: 'update_topic', channelId: 'ch-open', topic: 'overflow', reason: 'r' })).ok, false, 'manage_channel must cap per-cycle mutations');
-      for (let i = 0; i < MAX_ROLE_MUTATIONS_PER_CYCLE; i++) {
-        assert.equal(JSON.parse(await exec19('manage_community_role', { userId: 'u1', roleId: 'r-comm', action: 'add', reason: 'r' })).ok, true);
-      }
-      assert.equal(JSON.parse(await exec19('manage_community_role', { userId: 'u1', roleId: 'r-comm', action: 'add', reason: 'r' })).ok, false, 'manage_community_role must cap per-cycle mutations');
 
       // 19c. Community-life SQLite voice session persistence across Watchdog slot restart + zero personal hardcodes in genesis source
       const communityLifeSrc = readFileSync(join(REPO_ROOT, 'laws/society/community-life/index.ts'), 'utf8');
@@ -2192,10 +2196,10 @@ async function main() {
         startedAtMs: Date.now(),
         finishedAtMs: Date.now(),
       });
-      const recordsHtml19 = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`), env)).text();
-      assert.match(recordsHtml19, /ほか 3 件の措置を表示/, '/records must expose actions beyond 6 inside expandable <details>');
-      assert.match(recordsHtml19, /action-item-9/, '9th action must be rendered and never silently truncated');
-      console.log('[PASS] 19. Police ref.content evidence + /appeal, Planner caps, SQLite voice persistence, unified Observer auth, command cleanup & /records full actions verified');
+      const parliamentHtml19 = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env)).text();
+      assert.match(parliamentHtml19, /定期審議サイクルの実行ログを見る/, '/parliament must tuck periodic cycle logs into quiet foldable <details>');
+      assert.match(parliamentHtml19, /9件の操作を実施/, 'Cycle summary must remain accessible in foldable log');
+      console.log('[PASS] 19. Police ref.content evidence + /appeal, Parliament separation + ENOTDIR sandbox guard, SQLite voice persistence, unified Observer auth & /parliament verified');
     }
 
     // 20. P0 Private Role-Channel Isolation, Chronicle Hash & Dossier Pruning, Departed-Member Web Block,
@@ -2461,15 +2465,54 @@ async function main() {
       const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
       assert.ok(lastField && /コンテキスト編集/.test(lastField.name), '/rules embed must end with context editing guidance');
 
-      // 20f. Clean 3-tab Web UI (`コード` / `改正` / `コンテキスト`) with zero "自分の枠"
+      // 20f. Clean 4-tab Web UI (`コード` / `国会` / `裁判所` / `コンテキスト`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
       const rootWebRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
       assert.equal(rootWebRes.status, 200);
       const rootWebHtml = await rootWebRes.text();
       assert.equal(rootWebHtml.includes('自分の枠'), false, 'Web UI must not use "自分の枠"');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">コンテキスト</a>`), '3-tab nav must label the context tab "コンテキスト"');
+      assert.equal(rootWebHtml.includes(`href="/${GUILD_ID}/changes">改正`), false, 'Old "改正" nav tab must be removed');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/parliament">国会`), '4-tab nav must include "国会"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/court">裁判所</a>`), '4-tab nav must include "裁判所"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">コンテキスト</a>`), '4-tab nav must include "コンテキスト"');
       const ctxPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/context`), env);
       const ctxHtml = await ctxPageRes.text();
       assert.equal(ctxHtml.includes('自分の枠'), false, '/context page must not contain "自分の枠"');
+      assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/my-cases`), env)).status, 401);
+      const myCasesRes = await workerEntry.fetch(
+        new Request(`https://sakana.takos.jp/${GUILD_ID}/api/my-cases`, { headers: { cookie: `sk_session_${GUILD_ID}=${delToken}` } }),
+        env,
+      );
+      assert.equal(myCasesRes.status, 200);
+
+      // Verify Police module handles signed `citizen_case_defense` Web Action end-to-end
+      const policeWebApi = depStack.runtime.getService('police');
+      const webCase = await policeWebApi.fileCase({
+        guildId: GUILD_ID,
+        ruleId: 'police/flood',
+        targetUserId: 'u-web-court-1',
+        severity: 'medium',
+        evidenceSummary: 'テスト検知',
+      });
+      await depStack.runtime.dispatchEvent({
+        type: 'webAction',
+        action: {
+          actionId: 'web-def-test-20',
+          kind: 'citizen_case_defense',
+          guildId: GUILD_ID,
+          actorUserId: 'u-web-court-1',
+          actorRoleIds: [],
+          targetId: webCase.caseId,
+          source: 'web_oauth',
+          timestampMs: Date.now(),
+          data: { caseId: webCase.caseId, defense: 'Web裁判所からの非公開弁明テスト' },
+          signature: 'sig',
+        },
+      });
+      const adjudicatedRow = storage.polityDb
+        .prepare(`SELECT status, defense_text FROM law_cases WHERE case_id = ?`)
+        .get(webCase.caseId);
+      assert.notEqual(adjudicatedRow.status, 'awaiting_defense', 'citizen_case_defense webAction must adjudicate the case');
+      assert.equal(adjudicatedRow.defense_text, 'Web裁判所からの非公開弁明テスト');
 
       // 20g. Persistent `#ルール` channel guide: first sync sends once with Context CTA + buttons, second skips, drift edits in place!
       const prevRulesCh = process.env.POLITY_RULES_CHANNEL_ID;

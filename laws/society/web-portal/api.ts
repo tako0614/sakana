@@ -1,6 +1,8 @@
 export interface WebPortalSyncApi {
   isConfigured(): boolean;
   proposalUrl(guildId: string, proposalId: string): string | null;
+  parliamentUrl(guildId: string): string | null;
+  courtUrl(guildId: string): string | null;
   contextUrl(guildId: string): string | null;
   chronicleUrl(guildId: string): string | null;
   auditUrl(guildId: string): string | null;
@@ -20,5 +22,6 @@ export interface WebPortalSyncApi {
   syncChronicle(payload: Record<string, unknown>): Promise<boolean>;
   syncAuditBlock(payload: Record<string, unknown>): Promise<boolean>;
   syncCitizenContext(payload: Record<string, unknown>): Promise<boolean>;
+  syncPoliceCase(payload: Record<string, unknown>): Promise<boolean>;
   syncExecutiveRun(payload: Record<string, unknown>): Promise<boolean>;
 }

@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { ChannelType, PermissionFlagsBits, type Guild } from 'discord.js';
+import { PermissionFlagsBits, type Guild } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
@@ -114,54 +114,6 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
       name: 'list_repo_files',
       description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する（host/** は不可）。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'post_notice',
-      description: '公開チャンネルへ案内・整理メッセージを投稿する（全体メンション禁止、Observer拒否権で自動削除可能）。',
-      parameters: {
-        type: 'object',
-        properties: { channelId: { type: 'string' }, content: { type: 'string' }, pin: { type: 'boolean' } },
-        required: ['channelId', 'content'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'manage_channel',
-      description: '公開チャンネルの作成・トピック更新・名称変更を行う（削除禁止、Observer拒否権で自動復元可能）。',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['create', 'update_topic', 'rename'] },
-          channelId: { type: 'string' },
-          name: { type: 'string' },
-          topic: { type: 'string' },
-          parentId: { type: 'string' },
-          reason: { type: 'string' },
-        },
-        required: ['action', 'reason'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'manage_community_role',
-      description: '一般コミュニティロールの付与・解除を行う（管理者・Observerロールは禁止、Observer拒否権で復元可能）。',
-      parameters: {
-        type: 'object',
-        properties: {
-          userId: { type: 'string' },
-          roleId: { type: 'string' },
-          action: { type: 'string', enum: ['add', 'remove'] },
-          reason: { type: 'string' },
-        },
-        required: ['userId', 'roleId', 'action', 'reason'],
-      },
     },
   },
   {
@@ -284,14 +236,6 @@ function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120)
   return [...new Set(out)].sort();
 }
 
-function sanitizeNoticeText(text: string): string {
-  return String(text ?? '')
-    .replace(/@everyone/gi, '@\u200beveryone')
-    .replace(/@here/gi, '@\u200bhere')
-    .trim()
-    .slice(0, 1800);
-}
-
 function offlinePublicChannelSql(db: ReturnType<PolityStorage['getArchiveDb']>): {
   join: string;
   where: string;
@@ -337,9 +281,6 @@ export function createPlannerToolExecutor(input: {
 }): (name: string, args: Record<string, unknown>) => Promise<string> {
   const { ctx, storage, guildId, guild, reason, actions, amendmentPlans } = input;
   let sliceWillCalls = 0;
-  let noticeCalls = 0;
-  let channelMutationCalls = 0;
-  let roleMutationCalls = 0;
 
   return async (name: string, args: Record<string, unknown>): Promise<string> => {
     const now = ctx.now();
@@ -593,118 +534,11 @@ export function createPlannerToolExecutor(input: {
       return JSON.stringify({ files: listEditableRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') });
     }
 
-    if (name === 'post_notice') {
-      if (noticeCalls >= MAX_DIRECT_NOTICES_PER_CYCLE) {
-        actions.push({ tool: name, target: String(args.channelId ?? ''), ok: false, detail: `1サイクルの投稿上限（${MAX_DIRECT_NOTICES_PER_CYCLE}件）超過`, atMs: now });
-        return JSON.stringify({ ok: false, error: `1サイクルあたりの公開投稿は最大 ${MAX_DIRECT_NOTICES_PER_CYCLE} 件までです。` });
-      }
-      const channelId = String(args.channelId ?? '').trim();
-      const content = sanitizeNoticeText(String(args.content ?? ''));
-      if (!channelId || !content || !guild || !isPublicTextChannel(guild, channelId)) {
-        actions.push({ tool: name, target: channelId, ok: false, detail: '公開チャンネルでないか未接続', atMs: now });
-        return JSON.stringify({ ok: false, error: '公開テキストチャンネルのみ投稿可能' });
-      }
-      const ch = guild.channels.cache.get(channelId);
-      if (ch && ch.isTextBased() && 'send' in ch) {
-        noticeCalls += 1;
-        const sent = await ch.send({ content });
-        if (args.pin && 'pin' in sent) await sent.pin().catch(() => {});
-        actions.push({ tool: name, target: channelId, ok: true, detail: content.slice(0, 140), atMs: now, undo: { kind: 'delete_message', channelId, messageId: sent.id } });
-        return JSON.stringify({ ok: true, messageId: sent.id });
-      }
-      return JSON.stringify({ ok: false, error: 'send unavailable' });
-    }
-
-    if (name === 'manage_channel') {
-      if (channelMutationCalls >= MAX_CHANNEL_MUTATIONS_PER_CYCLE) {
-        actions.push({ tool: name, target: String(args.channelId ?? args.name ?? ''), ok: false, detail: `1サイクルのチャンネル操作上限（${MAX_CHANNEL_MUTATIONS_PER_CYCLE}件）超過`, atMs: now });
-        return JSON.stringify({ ok: false, error: `1サイクルあたりのチャンネル作成・変更は最大 ${MAX_CHANNEL_MUTATIONS_PER_CYCLE} 件までです。` });
-      }
-      const action = String(args.action ?? '');
-      const reasonText = String(args.reason ?? '定期統治による整理').slice(0, 200);
-      if (!guild) return JSON.stringify({ ok: false, error: 'Discord unavailable' });
-      if (action === 'create') {
-        const chName = String(args.name ?? '').trim().toLowerCase().replace(/[^a-z0-9ぁ-んァ-ヶ一-龠_-]+/g, '-').slice(0, 48);
-        if (!chName) return JSON.stringify({ ok: false, error: 'invalid channel name' });
-        let safeParentId: string | undefined;
-        if (typeof args.parentId === 'string' && args.parentId.trim()) {
-          const parentCh = guild.channels.cache.get(args.parentId.trim());
-          const parentIsPublic = Boolean(
-            parentCh &&
-              parentCh.type === ChannelType.GuildCategory &&
-              'permissionsFor' in parentCh &&
-              parentCh.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel),
-          );
-          if (!parentIsPublic) {
-            return JSON.stringify({ ok: false, error: '非公開または無効なカテゴリ配下へのチャンネル作成は禁止です' });
-          }
-          safeParentId = parentCh!.id;
-        }
-        channelMutationCalls += 1;
-        const created = await guild.channels.create({
-          name: chName,
-          type: ChannelType.GuildText,
-          topic: typeof args.topic === 'string' ? args.topic.slice(0, 400) : undefined,
-          parent: safeParentId,
-          reason: reasonText,
-        });
-        actions.push({ tool: name, target: created.id, ok: true, detail: `チャンネル作成 #${created.name}`, atMs: now, undo: { kind: 'delete_channel', channelId: created.id } });
-        return JSON.stringify({ ok: true, channelId: created.id, name: created.name });
-      }
-      const channelId = String(args.channelId ?? '').trim();
-      if (!isPublicTextChannel(guild, channelId)) return JSON.stringify({ ok: false, error: '非公開チャンネルは変更禁止' });
-      const targetCh = guild.channels.cache.get(channelId);
-      if (!targetCh || !('edit' in targetCh)) return JSON.stringify({ ok: false, error: 'channel not editable' });
-      if (action === 'update_topic') {
-        channelMutationCalls += 1;
-        const previousTopic = 'topic' in targetCh ? String(targetCh.topic ?? '') : '';
-        const topic = String(args.topic ?? '').slice(0, 400);
-        await targetCh.edit({ topic, reason: reasonText } as never);
-        actions.push({ tool: name, target: channelId, ok: true, detail: `トピック更新: ${topic.slice(0, 100)}`, atMs: now, undo: { kind: 'restore_topic', channelId, previousTopic } });
-        return JSON.stringify({ ok: true });
-      }
-      if (action === 'rename') {
-        channelMutationCalls += 1;
-        const previousName = targetCh.name;
-        const newName = String(args.name ?? '').trim().toLowerCase().replace(/[^a-z0-9ぁ-んァ-ヶ一-龠_-]+/g, '-').slice(0, 48);
-        if (!newName) return JSON.stringify({ ok: false, error: 'name required' });
-        await targetCh.edit({ name: newName, reason: reasonText } as never);
-        actions.push({ tool: name, target: channelId, ok: true, detail: `名称変更 -> #${newName}`, atMs: now, undo: { kind: 'restore_name', channelId, previousName } });
-        return JSON.stringify({ ok: true });
-      }
-      return JSON.stringify({ ok: false, error: 'unsupported channel action' });
-    }
-
-    if (name === 'manage_community_role') {
-      if (roleMutationCalls >= MAX_ROLE_MUTATIONS_PER_CYCLE) {
-        actions.push({ tool: name, target: String(args.roleId ?? ''), ok: false, detail: `1サイクルのロール操作上限（${MAX_ROLE_MUTATIONS_PER_CYCLE}件）超過`, atMs: now });
-        return JSON.stringify({ ok: false, error: `1サイクルあたりのコミュニティロール調整は最大 ${MAX_ROLE_MUTATIONS_PER_CYCLE} 件までです。` });
-      }
-      const userId = String(args.userId ?? '').trim();
-      const roleId = String(args.roleId ?? '').trim();
-      const action = String(args.action ?? '');
-      const reasonText = String(args.reason ?? '定期統治による調整').slice(0, 200);
-      if (!guild) return JSON.stringify({ ok: false, error: 'Discord unavailable' });
-      const role = guild.roles.cache.get(roleId);
-      if (!role || isPrivilegedRole(role, guild.id)) {
-        actions.push({ tool: name, target: roleId, ok: false, detail: '特権/モデレーター/Observerロール操作を憲法防御で拒否', atMs: now });
-        return JSON.stringify({ ok: false, error: '管理者・モデレーター・Observerロールは操作禁止です' });
-      }
-      const member = await guild.members.fetch(userId).catch(() => null);
-      if (!member) return JSON.stringify({ ok: false, error: 'member not found' });
-      roleMutationCalls += 1;
-      if (action === 'add') await member.roles.add(roleId, reasonText);
-      else if (action === 'remove') await member.roles.remove(roleId, reasonText);
-      else return JSON.stringify({ ok: false, error: 'invalid role action' });
-      actions.push({
-        tool: name,
-        target: `${userId}:${role.name}`,
-        ok: true,
-        detail: `${action} @${role.name}: ${reasonText}`,
-        atMs: now,
-        undo: { kind: 'revert_role', userId, roleId, undoAction: action === 'add' ? 'remove' : 'add' },
+    if (name === 'post_notice' || name === 'manage_channel' || name === 'manage_community_role') {
+      return JSON.stringify({
+        ok: false,
+        error: '国会（governance）では直接の告知・チャンネル・ロール操作を行いません。必要なら警察/パトロール法（laws/police/**）の改正案として queue_amendment で起草してください。',
       });
-      return JSON.stringify({ ok: true });
     }
 
     if (name === 'queue_amendment') {

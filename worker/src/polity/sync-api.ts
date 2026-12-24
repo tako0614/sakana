@@ -262,6 +262,50 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     return jsonResponse({ ok: true });
   }
 
+  if (request.method === 'PUT' && url.pathname === '/api/polity/police-case') {
+    const body = (await request.json()) as Record<string, unknown>;
+    const guildId = String(body.guildId ?? '');
+    const caseId = String(body.caseId ?? '');
+    if (!guildId || !caseId) return jsonResponse({ error: 'missing guildId or caseId' }, 400);
+    await env.LAWS.prepare(`
+      INSERT INTO polity_police_cases (
+        guild_id, case_id, rule_id, target_user_id, status, severity,
+        evidence_summary, defense_text, verdict_reason,
+        active_sanction_summary, active_sanction_expires_at_ms, created_at_ms, updated_at_ms
+      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+      ON CONFLICT(guild_id, case_id) DO UPDATE SET
+        rule_id=excluded.rule_id,
+        status=excluded.status,
+        severity=excluded.severity,
+        evidence_summary=excluded.evidence_summary,
+        defense_text=COALESCE(excluded.defense_text, polity_police_cases.defense_text),
+        verdict_reason=excluded.verdict_reason,
+        active_sanction_summary=excluded.active_sanction_summary,
+        active_sanction_expires_at_ms=excluded.active_sanction_expires_at_ms,
+        updated_at_ms=excluded.updated_at_ms
+      WHERE excluded.updated_at_ms >= polity_police_cases.updated_at_ms
+    `)
+      .bind(
+        guildId,
+        caseId,
+        String(body.ruleId ?? ''),
+        String(body.targetUserId ?? ''),
+        String(body.status ?? 'awaiting_defense'),
+        String(body.severity ?? 'medium'),
+        String(body.evidenceSummary ?? '').slice(0, 1000),
+        body.defenseText != null ? String(body.defenseText).slice(0, 2000) : null,
+        String(body.verdictReason ?? '').slice(0, 500),
+        String(body.activeSanctionSummary ?? '').slice(0, 300),
+        typeof body.activeSanctionExpiresAtMs === 'number' && Number.isFinite(body.activeSanctionExpiresAtMs)
+          ? Number(body.activeSanctionExpiresAtMs)
+          : null,
+        Number(body.createdAtMs ?? Date.now()),
+        Number(body.updatedAtMs ?? Date.now()),
+      )
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
   if (request.method === 'PUT' && url.pathname === '/api/polity/executive-run') {
     const body = (await request.json()) as Record<string, unknown>;
     await env.LAWS.prepare(`

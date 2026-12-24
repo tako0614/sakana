@@ -18,12 +18,12 @@ import { POLITY_CSS } from './styles.ts';
 import { handleHostSyncApi } from './sync-api.ts';
 import {
   renderAuditWorkspaceView,
-  renderChangesView,
   renderChronicleWorkspaceView,
   renderCodeBlobView,
   renderContextView,
+  renderCourtView,
+  renderParliamentView,
   renderProposalDetailView,
-  renderRecordsWorkspaceView,
   type AuditRow,
   type CharterMeta,
   type ChronicleRow,
@@ -33,6 +33,8 @@ import {
   type CodeFileSummary,
   type ExecutiveRunRow,
   type LawModuleMeta,
+  type PoliceCaseRow,
+  type PoliceCaseStatRow,
   type ProposalRow,
   type WorkspaceTreeData,
 } from './views.ts';
@@ -150,8 +152,9 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (oldPolity && isRead) {
     const gid = oldPolity[1]!;
     const tail = oldPolity[2] || '';
-    if (tail === '/proposals') return redirectResponse(`/${gid}/changes`, 302);
-    if (tail.startsWith('/proposal/')) return redirectResponse(`/${gid}/changes/${tail.slice(10)}`, 302);
+    if (tail === '/proposals' || tail === '/changes') return redirectResponse(`/${gid}/parliament`, 302);
+    if (tail.startsWith('/proposal/')) return redirectResponse(`/${gid}/parliament/${tail.slice(10)}`, 302);
+    if (tail.startsWith('/changes/')) return redirectResponse(`/${gid}/parliament/${tail.slice(9)}`, 302);
     return redirectResponse(`/${gid}${tail}`, 302);
   }
 
@@ -162,8 +165,10 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
 
   if (isRead) {
     if (subPath === '/rules') return redirectResponse(`/${guildId}`, 302);
-    if (subPath === '/proposals') return redirectResponse(`/${guildId}/changes`, 302);
-    if (subPath.startsWith('/proposal/')) return redirectResponse(`/${guildId}/changes/${subPath.slice(10)}`, 302);
+    if (subPath === '/proposals' || subPath === '/changes') return redirectResponse(`/${guildId}/parliament`, 302);
+    if (subPath === '/records') return redirectResponse(`/${guildId}/parliament#sessions`, 302);
+    if (subPath.startsWith('/proposal/')) return redirectResponse(`/${guildId}/parliament/${subPath.slice(10)}`, 302);
+    if (subPath.startsWith('/changes/')) return redirectResponse(`/${guildId}/parliament/${subPath.slice(9)}`, 302);
     if (subPath === '/code') return redirectResponse(`/${guildId}/blob/constitution/charter.ts`, 302);
   }
 
@@ -252,6 +257,24 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       hasAutoDraft: Boolean(row?.auto_draft && row.auto_draft.trim().length > 0),
       hasEffectiveText: effective.length > 0,
       autoUpdateEnabled: row?.auto_update_enabled === 0 ? false : true,
+    });
+  }
+
+  // 6c. Authenticated Private Court Cases Status API (strictly `target_user_id = session.uid`)
+  if (isRead && subPath === '/api/my-cases') {
+    if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
+    const res = await env.LAWS.prepare(
+      `SELECT case_id, status, updated_at_ms FROM polity_police_cases
+       WHERE guild_id = ?1 AND target_user_id = ?2 ORDER BY updated_at_ms DESC LIMIT 20`,
+    )
+      .bind(guildId, session.uid)
+      .all<{ case_id: string; status: string; updated_at_ms: number }>()
+      .catch(() => ({ results: [] as Array<{ case_id: string; status: string; updated_at_ms: number }> }));
+    const rows = res.results ?? [];
+    const latestUpdatedAtMs = rows.reduce((mx, r) => Math.max(mx, Number(r.updated_at_ms || 0)), 0);
+    return jsonResponse({
+      latestUpdatedAtMs,
+      hasPending: rows.some((r) => r.status === 'adjudicating'),
     });
   }
 
@@ -385,10 +408,12 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     return page('監査ログ', 'code', renderAuditWorkspaceView({ guildId, tree, auditBlocks: auditRes.results ?? [] }));
   }
 
-  // Tab 1 (Records): 国会記録
-  if (subPath === '/records') {
-    const [tree, execRes, obsMeta] = await Promise.all([
-      loadWorkspaceTree(env, guildId),
+  // Tab 2: 国会 (`/<guildId>/parliament`) — unified legislative proposals + periodic governance records
+  if (subPath === '/parliament') {
+    const [propRes, execRes, obsMeta] = await Promise.all([
+      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
+        .bind(guildId)
+        .all<ProposalRow>(),
       env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 30`)
         .bind(guildId)
         .all<ExecutiveRunRow>()
@@ -397,11 +422,11 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     ]);
     const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
     return page(
-      '国会記録',
-      'code',
-      renderRecordsWorkspaceView({
+      '国会',
+      'parliament',
+      renderParliamentView({
         guildId,
-        tree,
+        proposals: propRes.results ?? [],
         executiveRuns: execRes.results ?? [],
         isObserver,
         vetoed: url.searchParams.get('vetoed') === '1',
@@ -409,16 +434,8 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     );
   }
 
-  // Tab 2: 改正一覧
-  if (subPath === '/changes') {
-    const propRes = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
-      .bind(guildId)
-      .all<ProposalRow>();
-    return page('改正', 'changes', renderChangesView({ guildId, proposals: propRes.results ?? [] }));
-  }
-
-  // Tab 2b: 改正詳細
-  const propDetail = subPath.match(/^\/changes\/([^/]+)$/);
+  // Tab 2b: 議案詳細 (`/<guildId>/parliament/<proposalId>`)
+  const propDetail = subPath.match(/^\/parliament\/([^/]+)$/);
   if (propDetail) {
     const proposalId = safeDecodeUriComponent(propDetail[1]!);
     if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
@@ -428,8 +445,8 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     if (!proposal) {
       return page(
         '404',
-        'changes',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された改正案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/changes">改正一覧に戻る</a></div></div></div>`,
+        'parliament',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/parliament">国会に戻る</a></div></div></div>`,
         404,
       );
     }
@@ -447,7 +464,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
     return page(
       proposal.title,
-      'changes',
+      'parliament',
       renderProposalDetailView({
         guildId,
         proposal,
@@ -455,6 +472,46 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         isObserver,
         myEval,
         voted: url.searchParams.get('voted') === '1',
+        returnTo: url.pathname,
+      }),
+    );
+  }
+
+  // Tab 3: 裁判所 (`/<guildId>/court`) — constitutional review rulings, anonymized enforcement stats & private personal appeals
+  if (subPath === '/court') {
+    const [rulingsRes, statsRes, myCasesRes] = await Promise.all([
+      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 40`)
+        .bind(guildId)
+        .all<ProposalRow>(),
+      env.LAWS.prepare(
+        `SELECT rule_id, status, COUNT(*) AS cnt FROM polity_police_cases WHERE guild_id = ?1 GROUP BY rule_id, status`,
+      )
+        .bind(guildId)
+        .all<PoliceCaseStatRow>()
+        .catch(() => ({ results: [] as PoliceCaseStatRow[] })),
+      session
+        ? env.LAWS.prepare(
+            `SELECT case_id, rule_id, status, severity, evidence_summary, defense_text, verdict_reason,
+                    active_sanction_summary, active_sanction_expires_at_ms, created_at_ms, updated_at_ms
+             FROM polity_police_cases
+             WHERE guild_id = ?1 AND target_user_id = ?2
+             ORDER BY created_at_ms DESC LIMIT 20`,
+          )
+            .bind(guildId, session.uid)
+            .all<PoliceCaseRow>()
+            .catch(() => ({ results: [] as PoliceCaseRow[] }))
+        : Promise.resolve({ results: [] as PoliceCaseRow[] }),
+    ]);
+    return page(
+      '裁判所',
+      'court',
+      renderCourtView({
+        guildId,
+        session,
+        myCases: myCasesRes.results ?? [],
+        courtRulings: rulingsRes.results ?? [],
+        caseStats: statsRes.results ?? [],
+        appealed: url.searchParams.get('appealed') === '1',
         returnTo: url.pathname,
       }),
     );

@@ -229,8 +229,9 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             ? [
                 new ActionRowBuilder<ButtonBuilder>().addComponents(
                   new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コンテキストを編集').setURL(`${rulesUrl}/context`),
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コードを見る').setURL(rulesUrl),
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正案を見る').setURL(`${rulesUrl}/changes`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会').setURL(`${rulesUrl}/parliament`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(`${rulesUrl}/court`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード').setURL(rulesUrl),
                 ),
               ]
             : undefined;
@@ -258,17 +259,17 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
             const rulesUrl = portal?.rulesUrl(interaction.guildId);
             const lines = [
-              `**定期統治ステータス**（周期: ${intervalHours}時間ごと / 前回: ${lastMs > 0 ? new Date(lastMs).toISOString() : '未実行'}）`,
+              `**定期審議ステータス**（周期: ${intervalHours}時間ごと / 前回: ${lastMs > 0 ? new Date(lastMs).toISOString() : '未実行'} / 実行中: ${isGovernanceLoopBusy() ? 'はい' : 'いいえ'}）`,
               `直近のサイクル (${runs.length}件):`,
               ...(runs.length > 0
-                ? runs.map((r) => `- \`${r.runId}\` (${r.status}, 措置${r.actions.length}件, 拒否権 +${r.vetoTally.approve}/-${r.vetoTally.reject}): ${r.summary.slice(0, 90)}`)
+                ? runs.map((r) => `- \`${r.runId}\` (${r.status}, 提出議案 ${r.initiatedProposalIds.length}件): ${r.summary.slice(0, 100)}`)
                 : ['- まだ実行記録はありません']),
             ];
             const components = rulesUrl
               ? [
                   new ActionRowBuilder<ButtonBuilder>().addComponents(
-                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正・Observer 投票').setURL(`${rulesUrl}/changes`),
-                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会記録・拒否権').setURL(`${rulesUrl}/records`),
+                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会（議案・投票）').setURL(`${rulesUrl}/parliament`),
+                    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所（違憲審査・統計）').setURL(`${rulesUrl}/court`),
                   ),
                 ]
               : undefined;
@@ -285,17 +286,55 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             await interaction.reply({ content: '手動実行は Observer ロール保持者のみ実行できます。', flags: MessageFlags.Ephemeral });
             return;
           }
-          const focus = interaction.options.getString('focus')?.trim() || '手動実行：サーバー全体を確認し、やるべき運営・法改正をすべて実行する';
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-          const run = await api.runGovernanceCycle(interaction.guildId, {
-            triggerId: 'manual_govern_request',
-            reason: focus,
+          if (isGovernanceLoopBusy()) {
+            await interaction.reply({
+              content: '現在すでに定期審議サイクルが実行中です。完了後に `/govern status` または Web 国会で確認してください。',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+          const focus = interaction.options.getString('focus')?.trim() || '手動実行：サーバー全体・民意・現行コードを確認し、必要な法改正を審議・起案する';
+          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+          const parliamentUrl = portal?.parliamentUrl?.(interaction.guildId) ?? (portal?.rulesUrl(interaction.guildId) ? `${portal.rulesUrl(interaction.guildId)}/parliament` : null);
+          const startComponents = parliamentUrl
+            ? [
+                new ActionRowBuilder<ButtonBuilder>().addComponents(
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 国会を開く').setURL(parliamentUrl),
+                ),
+              ]
+            : undefined;
+          // Acknowledge immediately (< 1s) so multi-minute sandbox/ballot cycles NEVER hit the 60s command timeout!
+          await interaction.reply({
+            content: '定期審議サイクルをバックグラウンドで開始しました（調査・テスト検証のため数分かかります）。完了時に通知します。',
+            ...(startComponents ? { components: startComponents } : {}),
+            flags: MessageFlags.Ephemeral,
           });
-          const remainingPending = api.listPendingAmendments(interaction.guildId).length;
-          const pendingNote = remainingPending > 0 ? ` / スロット切替後に継続予定 ${remainingPending} 件` : '';
-          await interaction.editReply({
-            content: `定期統治サイクル完了（\`${run.runId}\`, 措置 ${run.actions.length} 件, 提出改正 ${run.initiatedProposalIds.length} 件${pendingNote}）:\n${run.summary.slice(0, 600)}`,
-          });
+          const targetGuildId = interaction.guildId;
+          void api
+            .runGovernanceCycle(targetGuildId, {
+              triggerId: 'manual_govern_request',
+              reason: focus,
+            })
+            .then(async (run) => {
+              const remainingPending = api.listPendingAmendments(targetGuildId).length;
+              const pendingNote = remainingPending > 0 ? ` / スロット切替後に継続予定 ${remainingPending} 件` : '';
+              await interaction
+                .followUp({
+                  content: `定期審議サイクル完了（\`${run.runId}\`, 状態: ${run.status}, 提出議案 ${run.initiatedProposalIds.length} 件${pendingNote}）:\n${run.summary.slice(0, 600)}`,
+                  ...(startComponents ? { components: startComponents } : {}),
+                  flags: MessageFlags.Ephemeral,
+                })
+                .catch(() => {});
+            })
+            .catch(async (err) => {
+              ctx.log('warn', 'Background /govern run failed', { guildId: targetGuildId, error: String(err) });
+              await interaction
+                .followUp({
+                  content: `定期審議サイクルでエラーが発生しました: ${String(err).slice(0, 300)}`,
+                  flags: MessageFlags.Ephemeral,
+                })
+                .catch(() => {});
+            });
         },
       },
     ],

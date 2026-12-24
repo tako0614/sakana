@@ -309,82 +309,86 @@ export async function draftPatchInSandbox(
         }
 
         let toolOut: unknown;
-        switch (call.function.name) {
-          case 'list_files':
-            toolOut = { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') };
-            break;
-          case 'read_file':
-            toolOut = session.readFile(
-              String(args.path ?? ''),
-              typeof args.startLine === 'number' ? args.startLine : 1,
-              typeof args.endLine === 'number' ? args.endLine : 300,
-            );
-            break;
-          case 'search_code':
-            toolOut = session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.');
-            break;
-          case 'browse_will_tree':
-            toolOut = democracy
-              ? await democracy.browseWillTree(guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined)
-              : { totalCitizens: 0, node: null, children: [], entries: [] };
-            break;
-          case 'search_will':
-            toolOut = democracy
-              ? await democracy.searchWill(guildId, String(args.query ?? ''), typeof args.limit === 'number' ? args.limit : 20)
-              : [];
-            break;
-          case 'write_file':
-            toolOut = session.writeFile(String(args.path ?? ''), String(args.content ?? ''));
-            break;
-          case 'edit_file':
-            toolOut = session.editFile(
-              String(args.path ?? ''),
-              String(args.target ?? ''),
-              String(args.replacement ?? ''),
-              Boolean(args.replaceAll),
-            );
-            break;
-          case 'delete_file':
-            toolOut = session.deleteFile(String(args.path ?? ''));
-            break;
-          case 'git_diff':
-            toolOut = session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined);
-            break;
-          case 'run_check': {
-            const checkName = String(args.check ?? 'full_verify') as SandboxDevCheckName;
-            toolOut =
-              checkName === 'full_verify' && options.verifyCommand
-                ? session.runVerify(options.verifyCommand)
-                : session.runDevCheck(checkName);
-            break;
-          }
-          case 'run_test_file':
-            toolOut = session.runTestFile(String(args.path ?? ''));
-            break;
-          case 'run_verify':
-            toolOut = runVerificationGate();
-            break;
-          case 'submit_proposal': {
-            if (session.needsVerification()) {
-              const check = runVerificationGate();
-              if (!check.ok) {
-                toolOut = { ok: false, error: 'Verification failed! Fix all errors before submitting.', summary: check.summary };
-                break;
-              }
+        try {
+          switch (call.function.name) {
+            case 'list_files':
+              toolOut = { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') };
+              break;
+            case 'read_file':
+              toolOut = session.readFile(
+                String(args.path ?? ''),
+                typeof args.startLine === 'number' ? args.startLine : 1,
+                typeof args.endLine === 'number' ? args.endLine : 300,
+              );
+              break;
+            case 'search_code':
+              toolOut = session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.');
+              break;
+            case 'browse_will_tree':
+              toolOut = democracy
+                ? await democracy.browseWillTree(guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined)
+                : { totalCitizens: 0, node: null, children: [], entries: [] };
+              break;
+            case 'search_will':
+              toolOut = democracy
+                ? await democracy.searchWill(guildId, String(args.query ?? ''), typeof args.limit === 'number' ? args.limit : 20)
+                : [];
+              break;
+            case 'write_file':
+              toolOut = session.writeFile(String(args.path ?? ''), String(args.content ?? ''));
+              break;
+            case 'edit_file':
+              toolOut = session.editFile(
+                String(args.path ?? ''),
+                String(args.target ?? ''),
+                String(args.replacement ?? ''),
+                Boolean(args.replaceAll),
+              );
+              break;
+            case 'delete_file':
+              toolOut = session.deleteFile(String(args.path ?? ''));
+              break;
+            case 'git_diff':
+              toolOut = session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined);
+              break;
+            case 'run_check': {
+              const checkName = String(args.check ?? 'full_verify') as SandboxDevCheckName;
+              toolOut =
+                checkName === 'full_verify' && options.verifyCommand
+                  ? session.runVerify(options.verifyCommand)
+                  : session.runDevCheck(checkName);
+              break;
             }
-            submittedMeta = {
-              title: String(args.title ?? plan.title).slice(0, 120),
-              summary: String(args.summary ?? plan.problemStatement).slice(0, 600),
-            };
-            toolOut = { ok: true, submitted: true };
-            break;
+            case 'run_test_file':
+              toolOut = session.runTestFile(String(args.path ?? ''));
+              break;
+            case 'run_verify':
+              toolOut = runVerificationGate();
+              break;
+            case 'submit_proposal': {
+              if (session.needsVerification()) {
+                const check = runVerificationGate();
+                if (!check.ok) {
+                  toolOut = { ok: false, error: 'Verification failed! Fix all errors before submitting.', summary: check.summary };
+                  break;
+                }
+              }
+              submittedMeta = {
+                title: String(args.title ?? plan.title).slice(0, 120),
+                summary: String(args.summary ?? plan.problemStatement).slice(0, 600),
+              };
+              toolOut = { ok: true, submitted: true };
+              break;
+            }
+            case 'abort_proposal':
+              aborted = true;
+              toolOut = { ok: true, aborted: true, reason: String(args.reason ?? '') };
+              break;
+            default:
+              toolOut = { ok: false, error: `Unknown tool: ${call.function.name}` };
           }
-          case 'abort_proposal':
-            aborted = true;
-            toolOut = { ok: true, aborted: true, reason: String(args.reason ?? '') };
-            break;
-          default:
-            toolOut = { ok: false, error: `Unknown tool: ${call.function.name}` };
+        } catch (toolErr) {
+          toolOut = { ok: false, error: toolErr instanceof Error ? toolErr.message : String(toolErr) };
         }
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(toolOut).slice(0, 12_000) });
       }

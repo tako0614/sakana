@@ -90,7 +90,7 @@ export function renderContextView(input: {
           <div class="surface list-surface">
             ${input.myEvals
               .map(
-                (e) => `<a class="list-row" href="${base}/changes/${esc(e.proposal_id)}">
+                (e) => `<a class="list-row" href="${base}/parliament/${esc(e.proposal_id)}">
                   <div class="prop-top"><span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>${approvalPill(e.score)}</div>
                   <div class="prop-summary">${esc(e.reason)}</div>
                 </a>`,

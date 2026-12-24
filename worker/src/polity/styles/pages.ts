@@ -403,4 +403,38 @@ export const PAGES_CSS = `
 .toc-mobile { display: none; margin-bottom: 18px; }
 .toc-mobile > summary { cursor: pointer; padding: 12px 16px; font-size: 13.5px; font-weight: 550; color: var(--ink); }
 .toc-mobile-body { padding: 0 16px 16px; border-top: 1px solid var(--border-soft); }
+
+/* ---------- Screen 5: Court (裁判所) ---------- */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.stat-box { padding: 16px 18px; }
+.stat-label { font-size: 12px; color: var(--muted); }
+.stat-num { margin-top: 4px; font-size: 22px; font-weight: 700; color: var(--ink); letter-spacing: -0.02em; }
+.stat-ok { color: var(--ok); }
+.stat-danger { color: var(--danger); }
+
+.court-case-card p { margin: 4px 0 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.7; white-space: pre-wrap; }
+.court-note { padding: 10px 14px; border-radius: var(--radius-md); background: var(--canvas); border: 1px solid var(--border-soft); }
+.court-label { display: block; font-size: 12.5px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }
+.court-textarea {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--paper);
+  color: var(--ink);
+  padding: 12px 14px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.7;
+  resize: vertical;
+  min-height: 96px;
+}
+.court-textarea:focus { outline: none; border-color: var(--accent); }
+@media (max-width: 720px) {
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 `;

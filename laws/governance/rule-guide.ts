@@ -102,8 +102,9 @@ export interface RenderedRuleGuidePayload {
 export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | null): RenderedRuleGuidePayload {
   const origin = (webBaseUrl ?? POLITY_CONFIG.web.publicUrl).trim().replace(/\/+$/, '');
   const rulesUrl = `${origin}/${encodeURIComponent(guildId)}`;
+  const parliamentUrl = `${rulesUrl}/parliament`;
+  const courtUrl = `${rulesUrl}/court`;
   const contextUrl = `${rulesUrl}/context`;
-  const changesUrl = `${rulesUrl}/changes`;
 
   const itemBlocks = SERVER_RULE_GUIDE_ITEMS.map(
     (item) => `**${item.title}**\n${item.lines.join('\n')}`,
@@ -112,14 +113,14 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
   const helpBlock = [
     '### 困ったとき',
     '- **違反を通報する**：該当メッセージに返信して `@通報`',
-    '- **誤検知・異議申し立て**：Bot からの非公開 DM に返信、または `/appeal submit`（問題なければ制限を即時解除）',
+    `- **誤検知・異議申し立て**：Bot からの非公開 DM に返信、\`/appeal submit\`、または [Web 裁判所（本人非公開）](<${courtUrl}>)（問題なければ制限を即時解除）`,
   ].join('\n');
 
   const contextCtaBlock = [
     '### コンテキストの編集',
     'ルールへの要望やサーバーに望む雰囲気は、あなたのコンテキストから次のルール見直し・採決（1人1票）に反映されます。',
     `普段の公開発言から自動で更新され、自分で書き換えた内容を保ちつつ自動更新を続けることも、手動固定や停止もできます → [コンテキストを編集する](<${contextUrl}>)（または \`/mycontext\`）`,
-    `-# 稼働コードと連動して自動更新されます。 [稼働コード](<${rulesUrl}>) · [改正履歴](<${changesUrl}>)`,
+    `-# 稼働コードと連動して自動更新されます。 [稼働コード](<${rulesUrl}>) · [国会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>)`,
   ].join('\n');
 
   const sections = [
@@ -140,12 +141,13 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コンテキストを編集').setURL(contextUrl),
-    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コードを見る').setURL(rulesUrl),
-    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正履歴').setURL(changesUrl),
+    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会').setURL(parliamentUrl),
+    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(courtUrl),
+    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード').setURL(rulesUrl),
   );
 
   const contentHash = createHash('sha256')
-    .update(`${content}|${contextUrl}|${rulesUrl}|${changesUrl}`)
+    .update(`${content}|${contextUrl}|${rulesUrl}|${parliamentUrl}|${courtUrl}`)
     .digest('hex');
 
   return { content, contentHash, components: [row] };

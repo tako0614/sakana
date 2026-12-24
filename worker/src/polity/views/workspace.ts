@@ -7,13 +7,12 @@ import {
   type AuditRow,
   type ChronicleRow,
   type CodeFileRow,
-  type ExecutiveRunRow,
   type WorkspaceTreeData,
 } from './shared.ts';
 
 /**
  * Tab 1 Workspace Views (`worker/src/polity/views/workspace.ts`):
- * Code Blob Explorer, Chronicle Whitepaper, Audit Chain, and 国会記録 (`/records`).
+ * Code Blob Explorer, Chronicle Whitepaper, and Audit Chain.
  */
 
 export function renderCodeBlobView(input: {
@@ -153,101 +152,4 @@ export function renderAuditWorkspaceView(input: {
   `;
 
   return wrapUnifiedWorkspace({ treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'audit' }), mainHtml });
-}
-
-export function renderRecordsWorkspaceView(input: {
-  readonly guildId: string;
-  readonly tree: WorkspaceTreeData;
-  readonly executiveRuns: readonly ExecutiveRunRow[];
-  readonly isObserver: boolean;
-  readonly vetoed?: boolean;
-}): string {
-  const base = `/${esc(input.guildId)}`;
-  const listHtml =
-    input.executiveRuns.length > 0
-      ? `<div class="surface list-surface">
-          ${input.executiveRuns
-            .map((run) => {
-              const actions = JSON.parse(run.actions_json || '[]') as Array<{
-                tool?: string;
-                target?: string;
-                ok?: boolean;
-                detail?: string;
-                undo?: unknown;
-                reverted?: boolean;
-              }>;
-              const proposalIds = new Set<string>();
-              if (run.initiated_proposal_id) proposalIds.add(run.initiated_proposal_id);
-              for (const a of actions) {
-                if (a.tool === 'legislate_amendment' && typeof a.target === 'string' && a.target.trim()) {
-                  proposalIds.add(a.target.trim());
-                }
-              }
-              const proposalLinksHtml =
-                proposalIds.size > 0
-                  ? `<div class="mt-xs btn-row">${[...proposalIds]
-                      .map((pid, idx) => `<a class="quiet-link" href="${base}/changes/${esc(pid)}">起草された改正案${proposalIds.size > 1 ? ` #${idx + 1}` : ''}を見る →</a>`)
-                      .join('')}</div>`
-                  : '';
-              const vetoTally = JSON.parse(run.veto_tally_json || '{"approve":0,"reject":0}') as { approve?: number; reject?: number };
-              const hasReversible = actions.some((a) => Boolean(a.undo));
-              const isReverted = run.status === 'vetoed_reverted';
-              const statusBadge = isReverted
-                ? '<span class="pill pill-warn">拒否・取消済み</span>'
-                : run.status === 'failed'
-                  ? '<span class="pill pill-danger">エラー</span>'
-                  : run.status === 'running'
-                    ? '<span class="pill pill-accent">実行中</span>'
-                    : '<span class="pill pill-ok">完了</span>';
-              const renderActionLi = (a: (typeof actions)[number]) =>
-                `<li><code>${esc(a.tool)}</code> ${a.reverted ? '<span class="muted">[取消済]</span> ' : ''}${esc(a.detail ?? '')}</li>`;
-              const actionsHtml =
-                actions.length > 0
-                  ? `<ul class="exec-actions">${actions.slice(0, 6).map(renderActionLi).join('')}</ul>${
-                      actions.length > 6
-                        ? `<details class="mt-xs"><summary class="faint">ほか ${actions.length - 6} 件の措置を表示</summary><ul class="exec-actions mt-xs">${actions.slice(6).map(renderActionLi).join('')}</ul></details>`
-                        : ''
-                    }`
-                  : '';
-              const vetoFormHtml =
-                input.isObserver && hasReversible && !isReverted
-                  ? `<form method="POST" action="${base}/executive/${esc(run.run_id)}/veto" class="btn-row mt-sm">
-                      <button type="submit" name="choice" value="approve" class="btn btn-secondary btn-sm">維持 (+${vetoTally.approve ?? 0})</button>
-                      <button type="submit" name="choice" value="veto" class="btn btn-danger btn-sm">拒否・取消 (-${vetoTally.reject ?? 0})</button>
-                    </form>`
-                  : hasReversible
-                    ? `<div class="faint mt-xs num">Observer拒否権: 維持 ${vetoTally.approve ?? 0} / 拒否 ${vetoTally.reject ?? 0}</div>`
-                    : '';
-
-              return `<div class="exec-run-row">
-                <div class="prop-top">
-                  <div><code class="mono">${esc(run.trigger_id)}</code><span class="muted ml-xs">${esc(run.trigger_reason)}</span></div>
-                  <div class="repo-meta">${statusBadge}<span class="faint num">${formatJst(run.started_at_ms)}</span></div>
-                </div>
-                <div class="prop-summary">${esc(run.summary)}</div>
-                ${actionsHtml}
-                ${proposalLinksHtml}
-                ${vetoFormHtml}
-              </div>`;
-            })
-            .join('')}
-        </div>`
-      : '<div class="surface surface-pad muted">まだ定期統治サイクルの記録はありません。</div>';
-
-  const mainHtml = `
-    <div class="crumb-bar">
-      <div class="crumb-path"><a href="${base}">Sakana</a><span>/</span><span class="crumb-current">国会記録</span></div>
-      <div class="repo-meta"><span class="faint num">全 ${input.executiveRuns.length} 件</span></div>
-    </div>
-    <div class="surface verify-card">
-      <div>
-        <div class="verify-title">国会記録</div>
-        <p class="muted mt-xs">定期統治サイクルの調査・実施履歴です。コード改正案・投票は「改正」タブに分離されています。</p>
-      </div>
-    </div>
-    ${input.vetoed ? '<div class="notice ok mt-md">Observer 拒否権の意思表示を記録しました。ホストへ同期後、反対が賛成を上回ると自動的に取り消されます。</div>' : ''}
-    <div class="mt-md">${listHtml}</div>
-  `;
-
-  return wrapUnifiedWorkspace({ treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'records' }), mainHtml });
 }

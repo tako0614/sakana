@@ -1,7 +1,8 @@
-import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type Message } from 'discord.js';
+import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type Client, type Message } from 'discord.js';
 import { POLITY_CONFIG } from '../../config.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import type { SignedHumanAction } from '../../host/physics/types.js';
 import type { PoliceLawApi } from './api.js';
 import {
   adjudicatePrivateDefense,
@@ -208,6 +209,32 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               `【非公開審理結果】案件 \`${verdict.caseId}\`：\`${verdict.status === 'acquitted' ? '無罪・解除' : '違反認定'}\`\n理由: ${verdict.verdictReason ?? ''}`,
             )
             .catch(() => {});
+        }
+        return;
+      }
+
+      if (event.type === 'webAction') {
+        const action = event.action as SignedHumanAction | undefined;
+        if (!action || action.kind !== 'citizen_case_defense') return;
+        const caseId = String(action.targetId || action.data?.caseId || '').trim();
+        const defense = String(action.data?.defense ?? '').trim();
+        if (!caseId || !defense) return;
+        const storage = getStorage();
+        const ownsCase = storage.polityDb
+          .prepare(`SELECT case_id FROM law_cases WHERE guild_id = ? AND case_id = ? AND target_user_id = ? AND status = 'awaiting_defense'`)
+          .get(action.guildId, caseId, action.actorUserId) as { case_id?: string } | undefined;
+        if (!ownsCase?.case_id) return;
+        const verdict = await api.submitPrivateDefense(caseId, action.actorUserId, defense);
+        if (verdict) {
+          const client = (ctx.host.discord as { client?: Client } | null)?.client;
+          if (client?.isReady?.() && client.users?.fetch) {
+            const user = await client.users.fetch(action.actorUserId).catch(() => null);
+            await user
+              ?.send(
+                `【非公開審理結果】Web 裁判所から提出された弁明の審理が完了しました。\n案件 \`${verdict.caseId}\`：\`${verdict.status === 'acquitted' ? '無罪・解除' : '違反認定'}\`\n理由: ${verdict.verdictReason ?? ''}`,
+              )
+              .catch(() => {});
+          }
         }
         return;
       }

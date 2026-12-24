@@ -197,27 +197,40 @@ export class ProposalSandboxSession {
   }
 
   listFiles(dirRelPath = 'laws', maxFiles = 150): string[] {
-    const base = dirRelPath === '.' || dirRelPath === '' ? this.sandboxDir : assertSafeRelativePath(this.sandboxDir, dirRelPath).abs;
-    if (!existsSync(base)) return [];
-    const results: string[] = [];
-    const walk = (dir: string) => {
-      if (results.length >= maxFiles) return;
-      for (const entry of readdirSync(dir)) {
-        if (entry === '.git' || entry === 'node_modules' || entry === 'dist') continue;
-        const full = join(dir, entry);
-        const rel = relative(this.sandboxDir, full).replace(/\\/g, '/');
-        if (isForbiddenSecretOrHostPath(rel)) continue;
-        const st = statSync(full);
-        if (st.isDirectory()) {
-          walk(full);
-        } else {
-          results.push(rel);
-          if (results.length >= maxFiles) return;
-        }
+    try {
+      const cleanDir = String(dirRelPath ?? '.').trim();
+      const base =
+        cleanDir === '.' || cleanDir === ''
+          ? this.sandboxDir
+          : assertSafeRelativePath(this.sandboxDir, cleanDir).abs;
+      if (!existsSync(base)) return [];
+      const baseStat = statSync(base);
+      if (!baseStat.isDirectory()) {
+        const rel = relative(this.sandboxDir, base).replace(/\\/g, '/');
+        return isForbiddenSecretOrHostPath(rel) ? [] : [rel];
       }
-    };
-    walk(base);
-    return results.sort();
+      const results: string[] = [];
+      const walk = (dir: string) => {
+        if (results.length >= maxFiles) return;
+        for (const entry of readdirSync(dir)) {
+          if (entry === '.git' || entry === 'node_modules' || entry === 'dist') continue;
+          const full = join(dir, entry);
+          const rel = relative(this.sandboxDir, full).replace(/\\/g, '/');
+          if (isForbiddenSecretOrHostPath(rel)) continue;
+          const st = statSync(full);
+          if (st.isDirectory()) {
+            walk(full);
+          } else {
+            results.push(rel);
+            if (results.length >= maxFiles) return;
+          }
+        }
+      };
+      walk(base);
+      return results.sort();
+    } catch {
+      return [];
+    }
   }
 
   readFile(relPath: string, startLine = 1, endLine = 300): { ok: boolean; content?: string; error?: string } {
@@ -227,6 +240,7 @@ export class ProposalSandboxSession {
         return { ok: false, error: `Access denied to protected/secret path: ${normalizedRel}` };
       }
       if (!existsSync(abs)) return { ok: false, error: `File not found: ${relPath}` };
+      if (statSync(abs).isDirectory()) return { ok: false, error: `Path is a directory (use list_files): ${relPath}` };
       const lines = readFileSync(abs, 'utf8').split('\n');
       const s = Math.max(1, Math.floor(startLine));
       const e = Math.min(lines.length, Math.max(s, Math.floor(endLine)));
@@ -237,23 +251,27 @@ export class ProposalSandboxSession {
     }
   }
 
-  searchCode(query: string, dirRelPath = 'laws', maxHits = 40): { ok: boolean; hits: string[] } {
-    const needle = query.trim();
-    if (!needle) return { ok: true, hits: [] };
-    const files = this.listFiles(dirRelPath, 350);
-    const hits: string[] = [];
-    for (const file of files) {
-      if (hits.length >= maxHits) break;
-      if (!/\.(ts|js|mjs|md|json|sql)$/.test(file)) continue;
-      const lines = readFileSync(join(this.sandboxDir, file), 'utf8').split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i]!.includes(needle)) {
-          hits.push(`${file}:${i + 1}: ${lines[i]!.trim().slice(0, 140)}`);
-          if (hits.length >= maxHits) break;
+  searchCode(query: string, dirRelPath = 'laws', maxHits = 40): { ok: boolean; hits: string[]; error?: string } {
+    try {
+      const needle = query.trim();
+      if (!needle) return { ok: true, hits: [] };
+      const files = this.listFiles(dirRelPath, 350);
+      const hits: string[] = [];
+      for (const file of files) {
+        if (hits.length >= maxHits) break;
+        if (!/\.(ts|js|mjs|md|json|sql)$/.test(file)) continue;
+        const lines = readFileSync(join(this.sandboxDir, file), 'utf8').split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i]!.includes(needle)) {
+            hits.push(`${file}:${i + 1}: ${lines[i]!.trim().slice(0, 140)}`);
+            if (hits.length >= maxHits) break;
+          }
         }
       }
+      return { ok: true, hits };
+    } catch (error) {
+      return { ok: false, hits: [], error: error instanceof Error ? error.message : String(error) };
     }
-    return { ok: true, hits };
   }
 
   writeFile(relPath: string, content: string, allowHost = false): { ok: boolean; error?: string } {

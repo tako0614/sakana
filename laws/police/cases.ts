@@ -5,6 +5,7 @@ import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceCase, PoliceRuleStat, PoliceSanction } from './api.js';
 import { computeEscalatedTimeout, POLICE_SANCTION_LADDER } from './rules.js';
 
@@ -16,6 +17,57 @@ const PRIOR_OFFENSE_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 function getDiscordClient(ctx: LawExecutionContext | null): Client | null {
   const c = (ctx?.host.discord as { client?: Client } | null)?.client;
   return c?.isReady() ? c : null;
+}
+
+export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: PolityStorage, caseId: string): void {
+  const portal = ctx?.services.get<WebPortalSyncApi>('society/web-portal');
+  if (!portal?.isConfigured() || typeof portal.syncPoliceCase !== 'function') return;
+  const row = storage.polityDb
+    .prepare(
+      `SELECT case_id, guild_id, rule_id, target_user_id, status, severity,
+              evidence_summary, defense_text, verdict_json, created_at_ms, updated_at_ms
+       FROM law_cases WHERE case_id = ?`,
+    )
+    .get(caseId) as Record<string, unknown> | undefined;
+  if (!row) return;
+  const now = ctx?.now() ?? Date.now();
+  let verdictReason = '';
+  if (row.verdict_json) {
+    try {
+      const parsed = JSON.parse(String(row.verdict_json)) as { reason?: unknown };
+      if (typeof parsed.reason === 'string') verdictReason = parsed.reason.slice(0, 500);
+    } catch {
+      // ignore malformed verdict json
+    }
+  }
+  const activeSanction = storage.polityDb
+    .prepare(
+      `SELECT kind, reason, expires_at_ms FROM law_sanctions
+       WHERE guild_id = ? AND case_id = ? AND status = 'active' AND expires_at_ms > ?
+       ORDER BY expires_at_ms DESC LIMIT 1`,
+    )
+    .get(String(row.guild_id), caseId, now) as { kind?: string; reason?: string; expires_at_ms?: number } | undefined;
+  const activeSanctionSummary = activeSanction
+    ? `${activeSanction.kind === 'role' ? 'ロール制限' : 'タイムアウト'}: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
+    : '';
+  const activeSanctionExpiresAtMs = activeSanction?.expires_at_ms ? Number(activeSanction.expires_at_ms) : null;
+  void portal
+    .syncPoliceCase({
+      guildId: String(row.guild_id),
+      caseId: String(row.case_id),
+      ruleId: String(row.rule_id),
+      targetUserId: String(row.target_user_id),
+      status: String(row.status),
+      severity: String(row.severity),
+      evidenceSummary: String(row.evidence_summary ?? ''),
+      defenseText: row.defense_text != null ? String(row.defense_text) : null,
+      verdictReason,
+      activeSanctionSummary,
+      activeSanctionExpiresAtMs,
+      createdAtMs: Number(row.created_at_ms ?? now),
+      updatedAtMs: Math.max(Number(row.updated_at_ms ?? 0), now),
+    })
+    .catch(() => {});
 }
 
 export async function escalateSevereCaseToNoticeChannel(
@@ -141,15 +193,19 @@ export async function filePoliceCase(
     );
 
   // Strictly private DM notification (never publicly shame a citizen).
-  // Citizens with DMs disabled can check & submit private defenses anytime via `/appeal`.
+  // Citizens can submit private defenses via DM reply, `/appeal`, or the private Web Court portal.
   let dmDelivered = false;
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  const courtUrl =
+    portal?.courtUrl?.(record.guildId) ??
+    `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(record.guildId)}/court`;
   const client = getDiscordClient(ctx);
-  if (client) {
+  if (client && client.users?.fetch) {
     const user = await client.users.fetch(record.targetUserId).catch(() => null);
     if (user) {
       dmDelivered = await user
         .send(
-          `【非公開確認】警察ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）を検知しました。\n内容:\n${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま返信するか、サーバー内で非公開コマンド \`/appeal submit\` を実行してください（暫定制限が付いている場合は無罪判定で即時解除されます）。`,
+          `【非公開確認】警察ルール \`${record.ruleId}\`（案件ID: \`${record.caseId}\`）を検知しました。\n内容:\n${record.evidenceSummary}\n誤検知や事情がある場合は、このDMへそのまま返信・\`/appeal submit\`・または Web 裁判所（本人非公開: ${courtUrl} ）から弁明できます（暫定制限が付いている場合は無罪判定で即時解除されます）。`,
         )
         .then(() => true)
         .catch(() => false);
@@ -161,6 +217,7 @@ export async function filePoliceCase(
     guildId: record.guildId,
     payload: { caseId: record.caseId, ruleId: record.ruleId, severity: record.severity, dmDelivered },
   });
+  syncPoliceCaseToWeb(ctx, storage, record.caseId);
   return record;
 }
 
@@ -266,6 +323,7 @@ export async function applyPoliceSanction(
     guildId: record.guildId,
     payload: { sanctionId: record.sanctionId, caseId: record.caseId, kind: record.kind, status: finalStatus, expiresAtMs: record.expiresAtMs },
   });
+  syncPoliceCaseToWeb(ctx, storage, record.caseId);
   return { ...record, status: finalStatus };
 }
 
@@ -304,6 +362,7 @@ export async function revokePoliceSanction(
     guildId: String(row.guild_id),
     payload: { sanctionId, reason },
   });
+  syncPoliceCaseToWeb(ctx, storage, String(row.case_id));
   return true;
 }
 
@@ -332,15 +391,22 @@ export async function expireDuePoliceSanctions(ctx: LawExecutionContext | null, 
       );
     }
     expiredCount += 1;
+    syncPoliceCaseToWeb(ctx, storage, String(row.case_id));
   }
 
   // Recover cases stuck in `adjudicating` after an unclean process crash, and expire stale unanswered cases (>7d).
   storage.polityDb
     .prepare(`UPDATE law_cases SET status = 'awaiting_defense', updated_at_ms = ? WHERE status = 'adjudicating' AND updated_at_ms <= ?`)
     .run(now, now - STALE_ADJUDICATING_RECOVERY_MS);
+  const expiredCaseRows = storage.polityDb
+    .prepare(`SELECT case_id FROM law_cases WHERE status = 'awaiting_defense' AND created_at_ms <= ?`)
+    .all(now - STALE_CASE_EXPIRY_MS) as Array<{ case_id: string }>;
   storage.polityDb
     .prepare(`UPDATE law_cases SET status = 'expired', updated_at_ms = ? WHERE status = 'awaiting_defense' AND created_at_ms <= ?`)
     .run(now, now - STALE_CASE_EXPIRY_MS);
+  for (const ec of expiredCaseRows) {
+    syncPoliceCaseToWeb(ctx, storage, ec.case_id);
+  }
 
   return expiredCount;
 }
@@ -548,6 +614,7 @@ export async function adjudicatePrivateDefense(
     guildId: String(row.guild_id),
     payload: { caseId, status, recommendedTimeoutMinutes, recommendBanOrKick },
   });
+  syncPoliceCaseToWeb(ctx, storage, caseId);
 
   return {
     caseId,

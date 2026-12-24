@@ -191,12 +191,12 @@ export async function handleHumanPostAction(input: {
     return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : isDelete ? 'deleted=1' : 'saved=1'}`, 303);
   }
 
-  const voteMatch = subPath.match(/^\/(?:changes|proposal)\/([^/]+)\/vote$/);
+  const voteMatch = subPath.match(/^\/(?:parliament|changes|proposal)\/([^/]+)\/vote$/);
   if (voteMatch) {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     const proposalId = safeDecodeUriComponent(voteMatch[1]!);
     if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
-    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/changes/${proposalId}`)}`);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/parliament/${proposalId}`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
@@ -208,7 +208,7 @@ export async function handleHumanPostAction(input: {
       .first<{ status: string }>();
     if (!existingProp) return jsonResponse({ error: 'proposal not found' }, 404);
     if (!isProposalActive(existingProp.status)) {
-      return jsonResponse({ error: 'この改正案はすでに終了しているため投票できません。' }, 409);
+      return jsonResponse({ error: 'この議案はすでに終了しているため投票できません。' }, 409);
     }
 
     const now = Date.now();
@@ -253,7 +253,7 @@ export async function handleHumanPostAction(input: {
         signed.signature,
       )
       .run();
-    return redirectResponse(`/${guildId}/changes/${encodeURIComponent(proposalId)}?voted=1`, 303);
+    return redirectResponse(`/${guildId}/parliament/${encodeURIComponent(proposalId)}?voted=1`, 303);
   }
 
   const execVetoMatch = subPath.match(/^\/executive\/([^/]+)\/veto$/);
@@ -261,7 +261,7 @@ export async function handleHumanPostAction(input: {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     const runId = safeDecodeUriComponent(execVetoMatch[1]!);
     if (!runId) return jsonResponse({ error: 'malformed run id' }, 400);
-    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/records`)}`);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/parliament#sessions`)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
@@ -316,7 +316,76 @@ export async function handleHumanPostAction(input: {
         signed.signature,
       )
       .run();
-    return redirectResponse(`/${guildId}/records?vetoed=1`, 303);
+    return redirectResponse(`/${guildId}/parliament?vetoed=1#sessions`, 303);
+  }
+
+  const courtDefenseMatch = subPath.match(/^\/court\/cases\/([^/]+)\/defense$/);
+  if (courtDefenseMatch) {
+    if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
+    const caseId = safeDecodeUriComponent(courtDefenseMatch[1]!);
+    if (!caseId) return jsonResponse({ error: 'malformed case id' }, 400);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/court`)}`);
+    const signingKey = env.POLITY_SIGNING_KEY;
+    if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
+
+    // Strictly verify ownership (`target_user_id = session.uid`) so zero IDOR is possible.
+    const existingCase = await env.LAWS.prepare(
+      `SELECT status FROM polity_police_cases WHERE guild_id = ?1 AND case_id = ?2 AND target_user_id = ?3`,
+    )
+      .bind(guildId, caseId, session.uid)
+      .first<{ status: string }>();
+    if (!existingCase) return jsonResponse({ error: 'case not found' }, 404);
+    if (existingCase.status !== 'awaiting_defense') {
+      return jsonResponse({ error: 'この案件はすでに審理中または完了しています。' }, 409);
+    }
+
+    const now = Date.now();
+    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
+      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+    }
+
+    const form = await safeFormData(request);
+    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
+    const defense = String(form.get('defense') ?? '').trim().slice(0, 1800);
+    if (!defense) return jsonResponse({ error: '弁明内容を入力してください。' }, 400);
+
+    const signed = await signWebAction(
+      {
+        actionId: `web-def-${now}-${crypto.randomUUID().slice(0, 8)}`,
+        kind: 'citizen_case_defense',
+        guildId,
+        actorUserId: session.uid,
+        actorRoleIds: [],
+        targetId: caseId,
+        source: 'web_oauth',
+        timestampMs: now,
+        data: { caseId, defense },
+      },
+      signingKey,
+    );
+    await env.LAWS.batch([
+      env.LAWS.prepare(`
+        INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+      `).bind(
+        signed.actionId,
+        signed.kind,
+        signed.guildId,
+        signed.actorUserId,
+        JSON.stringify(signed.actorRoleIds),
+        signed.targetId,
+        signed.source,
+        signed.timestampMs,
+        JSON.stringify(signed.data),
+        signed.signature,
+      ),
+      env.LAWS.prepare(`
+        UPDATE polity_police_cases
+        SET status = 'adjudicating', defense_text = ?1, updated_at_ms = ?2
+        WHERE guild_id = ?3 AND case_id = ?4 AND target_user_id = ?5 AND status = 'awaiting_defense'
+      `).bind(defense, now, guildId, caseId, session.uid),
+    ]);
+    return redirectResponse(`/${guildId}/court?appealed=1`, 303);
   }
 
   return null;

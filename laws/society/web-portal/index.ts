@@ -22,7 +22,15 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     isConfigured: () => Boolean(bridgeRef?.isConfigured()),
     proposalUrl: (guildId, proposalId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/changes/${encodeURIComponent(proposalId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/parliament/${encodeURIComponent(proposalId)}` : null;
+    },
+    parliamentUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/parliament` : null;
+    },
+    courtUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/court` : null;
     },
     contextUrl: (guildId) => {
       const base = basePublicUrl();
@@ -76,6 +84,10 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     async syncCitizenContext(payload) {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/context', payload)).ok;
+    },
+    async syncPoliceCase(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/police-case', payload)).ok;
     },
     async syncExecutiveRun(payload) {
       if (!bridgeRef?.isConfigured()) return false;

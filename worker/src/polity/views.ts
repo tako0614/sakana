@@ -14,9 +14,12 @@ export {
   type CodeFileSummary,
   type ExecutiveRunRow,
   type LawModuleMeta,
+  type PoliceCaseRow,
+  type PoliceCaseStatRow,
   type ProposalRow,
   type WorkspaceTreeData,
 } from './views/shared.ts';
-export { renderAuditWorkspaceView, renderChronicleWorkspaceView, renderCodeBlobView, renderRecordsWorkspaceView } from './views/workspace.ts';
-export { renderChangesView, renderProposalDetailView } from './views/changes.ts';
+export { renderAuditWorkspaceView, renderChronicleWorkspaceView, renderCodeBlobView } from './views/workspace.ts';
+export { renderParliamentView, renderProposalDetailView } from './views/parliament.ts';
+export { renderCourtView } from './views/court.ts';
 export { renderContextView } from './views/context.ts';

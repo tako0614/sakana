@@ -112,6 +112,26 @@ export interface ExecutiveRunRow {
   readonly finished_at_ms: number | null;
 }
 
+export interface PoliceCaseRow {
+  readonly case_id: string;
+  readonly rule_id: string;
+  readonly status: string;
+  readonly severity: string;
+  readonly evidence_summary: string;
+  readonly defense_text: string | null;
+  readonly verdict_reason: string;
+  readonly active_sanction_summary: string;
+  readonly active_sanction_expires_at_ms: number | null;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface PoliceCaseStatRow {
+  readonly rule_id: string;
+  readonly status: string;
+  readonly cnt: number;
+}
+
 export interface WorkspaceTreeData {
   readonly files: readonly CodeFileSummary[];
   readonly docs: readonly ChronicleSummary[];
@@ -156,6 +176,23 @@ export function approvalPill(approvalPct: number | null): string {
   if (pct > 50) return `<span class="pill pill-ok num">賛成 ${pct}%</span>`;
   if (pct < 50) return `<span class="pill pill-danger num">賛成 ${pct}%</span>`;
   return '<span class="pill num">中立 50%</span>';
+}
+
+export function caseStatusPill(status: string): string {
+  const s = String(status || '').toLowerCase();
+  if (s === 'acquitted') return '<span class="pill pill-ok">無罪・解除</span>';
+  if (s === 'sanctioned') return '<span class="pill pill-danger">違反認定</span>';
+  if (s === 'awaiting_defense') return '<span class="pill pill-accent">弁明受付中</span>';
+  if (s === 'adjudicating') return '<span class="pill pill-warn">独立司法審理中</span>';
+  if (s === 'revoked') return '<span class="pill">取消済</span>';
+  if (s === 'expired') return '<span class="pill">期限終了</span>';
+  return `<span class="pill">${esc(status)}</span>`;
+}
+
+export function severityLabel(severity: string): string {
+  if (severity === 'high') return '重大';
+  if (severity === 'low') return '軽微';
+  return '通常';
 }
 
 export function docKindLabel(kind: string): string {
@@ -232,7 +269,7 @@ export function renderDiffBlocks(base: string, diffText: string): string {
 export function renderUnifiedTreeHtml(
   guildId: string,
   tree: WorkspaceTreeData,
-  active: { kind: 'blob'; path: string } | { kind: 'chronicle'; docKey: string } | { kind: 'records' } | { kind: 'audit' },
+  active: { kind: 'blob'; path: string } | { kind: 'chronicle'; docKey: string } | { kind: 'audit' },
 ): string {
   const base = `/${esc(guildId)}`;
   const constitutionFiles = tree.files.filter((f) => f.path.startsWith('constitution/'));
@@ -298,7 +335,8 @@ export function renderUnifiedTreeHtml(
     <div class="tree-section">
       ${hasCharter ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'constitution/charter.ts' ? ' active' : ''}" href="${base}/blob/constitution/charter.ts"><span>現行憲法</span><span class="faint">charter</span></a>` : ''}
       ${hasPoliceRules ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'laws/police/rules.ts' ? ' active' : ''}" href="${base}/blob/laws/police/rules.ts"><span>警察・禁止条件</span><span class="faint">rules</span></a>` : ''}
-      <a class="tree-root-link" href="${base}/changes"><span>改正案・投票</span></a>
+      <a class="tree-root-link" href="${base}/parliament"><span>国会</span><span class="faint">議案・記録</span></a>
+      <a class="tree-root-link" href="${base}/court"><span>裁判所</span><span class="faint">審査・弁明</span></a>
       <a class="tree-root-link" href="${base}/context"><span>コンテキスト</span></a>
     </div>
 
@@ -332,10 +370,6 @@ export function renderUnifiedTreeHtml(
         <summary><span>chronicle/</span><span class="faint num">${tree.docs.length}</span></summary>
         <div class="tree-children">${renderDocLinks(tree.docs) || '<span class="faint">準備中</span>'}</div>
       </details>
-    </div>
-
-    <div class="tree-section">
-      <a class="tree-root-link${active.kind === 'records' ? ' active' : ''}" href="${base}/records"><span>国会記録</span></a>
     </div>
 
     <div class="tree-section">

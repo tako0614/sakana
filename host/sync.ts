@@ -445,6 +445,66 @@ export async function syncWebPortalMetadata(options: {
         storage.setLawKv('host', `ctx_sync_watermark_v2:${options.guildId}`, maxCtxTs + 1, now);
       }
 
+      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark:${options.guildId}`) ?? 0;
+      const caseRows = storage.polityDb
+        .prepare(
+          `SELECT case_id, guild_id, rule_id, target_user_id, status, severity,
+                  evidence_summary, defense_text, verdict_json, created_at_ms, updated_at_ms
+           FROM law_cases
+           WHERE guild_id = ? AND updated_at_ms >= ?
+           ORDER BY updated_at_ms ASC
+           LIMIT 250`,
+        )
+        .all(options.guildId, lastCaseSyncMs) as Array<Record<string, unknown>>;
+      let caseAllOk = true;
+      let maxCaseTs = lastCaseSyncMs;
+      for (const lc of caseRows) {
+        const caseId = String(lc.case_id);
+        let verdictReason = '';
+        if (lc.verdict_json) {
+          try {
+            const parsed = JSON.parse(String(lc.verdict_json)) as { reason?: unknown };
+            if (typeof parsed.reason === 'string') verdictReason = parsed.reason.slice(0, 500);
+          } catch {
+            // ignore malformed verdict json
+          }
+        }
+        const activeSanction = storage.polityDb
+          .prepare(
+            `SELECT kind, reason, expires_at_ms FROM law_sanctions
+             WHERE guild_id = ? AND case_id = ? AND status = 'active' AND expires_at_ms > ?
+             ORDER BY expires_at_ms DESC LIMIT 1`,
+          )
+          .get(options.guildId, caseId, now) as { kind?: string; reason?: string; expires_at_ms?: number } | undefined;
+        const activeSanctionSummary = activeSanction
+          ? `${activeSanction.kind === 'role' ? 'ロール制限' : 'タイムアウト'}: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
+          : '';
+        const activeSanctionExpiresAtMs = activeSanction?.expires_at_ms ? Number(activeSanction.expires_at_ms) : null;
+        const rowUpdatedMs = Number(lc.updated_at_ms ?? now);
+        const res = await options.cloudflare
+          .pushJson('/api/polity/police-case', {
+            guildId: options.guildId,
+            caseId,
+            ruleId: String(lc.rule_id ?? ''),
+            targetUserId: String(lc.target_user_id ?? ''),
+            status: String(lc.status ?? 'awaiting_defense'),
+            severity: String(lc.severity ?? 'medium'),
+            evidenceSummary: String(lc.evidence_summary ?? ''),
+            defenseText: lc.defense_text != null ? String(lc.defense_text) : null,
+            verdictReason,
+            activeSanctionSummary,
+            activeSanctionExpiresAtMs,
+            createdAtMs: Number(lc.created_at_ms ?? now),
+            updatedAtMs: rowUpdatedMs,
+          })
+          .catch(() => ({ ok: false }));
+        if (res.ok) maxCaseTs = Math.max(maxCaseTs, rowUpdatedMs);
+        else caseAllOk = false;
+      }
+      if (caseAllOk && caseRows.length > 0) {
+        storage.setLawKv('host', `police_cases_sync_watermark:${options.guildId}`, maxCaseTs + 1, now);
+      }
+
       if (typeof storage.pruneOldProcessedWebActions === 'function') {
         storage.pruneOldProcessedWebActions(now - 30 * 24 * 60 * 60_000);
       }

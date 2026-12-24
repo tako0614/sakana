@@ -37,6 +37,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0012_executive_veto.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0015_polity_court_cases.sql'), 'utf8'));
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];
@@ -329,13 +330,25 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(homeHtml, /worker\/src\/polity\//);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
 
-    // Tab 2: 改正 (`/<guildId>/changes`) — dedicated proposals view
-    const changesRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env);
-    assert.equal(changesRes.status, 200);
-    const changesHtml = await changesRes.text();
-    assert.equal(changesHtml.includes('style="'), false);
-    assert.match(changesHtml, /まだ改正案は提出されていません/);
-    assert.equal(changesHtml.includes('verify-chain-btn'), false, 'Changes view must not mix in audit verifier');
+    // Tab 2: 国会 (`/<guildId>/parliament`) — unified legislative proposals + periodic governance sessions
+    const parliamentRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env);
+    assert.equal(parliamentRes.status, 200);
+    const parliamentHtml = await parliamentRes.text();
+    assert.equal(parliamentHtml.includes('style="'), false);
+    assert.match(parliamentHtml, /現在、審議・投票中の議案はありません/);
+    assert.equal(parliamentHtml.includes('verify-chain-btn'), false, 'Parliament view must not mix in audit verifier');
+
+    // Legacy `/changes` & `/records` redirect cleanly to `/parliament`
+    assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env)).status, 302);
+    assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`), env)).status, 302);
+
+    // Tab 3: 裁判所 (`/<guildId>/court`) — public constitutional rulings & anonymized stats (zero PII when logged out)
+    const courtPublicRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env);
+    assert.equal(courtPublicRes.status, 200);
+    const courtPublicHtml = await courtPublicRes.text();
+    assert.equal(courtPublicHtml.includes('style="'), false);
+    assert.match(courtPublicHtml, /違憲審査・憲法判断/);
+    assert.match(courtPublicHtml, /公開晒し禁止/);
 
     // Tab 1 (Chronicle): 白書 (`/<guildId>/chronicle`) inside unified workspace
     const chronicleRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/chronicle`), env);
@@ -463,7 +476,7 @@ async function runSecurityAndMinimalConsoleTests() {
     );
     const propDetailHtml = await (
       await workerEntry.fetch(
-        new Request(`https://sakana.takos.jp/${GUILD_ID}/changes/prop-demo`, {
+        new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/prop-demo`, {
           headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
         }),
         env,
@@ -544,32 +557,90 @@ async function runSecurityAndMinimalConsoleTests() {
       env,
     );
     assert.equal(vetoRes.status, 303);
-    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/records?vetoed=1`);
+    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/parliament?vetoed=1#sessions`);
 
-    // Tab 2 (`/changes`) must remain strictly proposals & voting ONLY (NO autonomous run logs!)
-    // and fold internal pre-vote rejections cleanly inside <details>.
-    const changesOnlyHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`, {
-      headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-    }), env)).text();
-    assert.equal(changesOnlyHtml.includes('style="'), false);
-    assert.equal(changesOnlyHtml.includes('住民投票'), false, 'Community polls must be removed');
-    assert.equal(changesOnlyHtml.includes('自律統治ログ'), false, 'Autonomous governance logs must NOT clutter /changes');
-    assert.equal(changesOnlyHtml.includes('activity_surge'), false, 'Executive run entries must live in /records, not /changes');
-    assert.match(changesOnlyHtml, /成立済みの改正テスト/);
-    assert.match(changesOnlyHtml, /投票前に内部審査（テスト・違憲審査・市民開票）で却下された案を見る（1件）/);
-
-    // Dedicated 国会記録 (`/<guildId>/records`) shows periodic governance cycles, multi-proposal links & Observer veto controls
-    const recordsRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`, {
+    // Tab 2: 国会 (`/<guildId>/parliament`) unifies proposals, voting, periodic governance sessions & Observer veto controls
+    const parliamentFullRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env);
-    assert.equal(recordsRes.status, 200);
-    const recordsHtml = await recordsRes.text();
-    assert.equal(recordsHtml.includes('style="'), false);
-    assert.match(recordsHtml, /国会記録/);
-    assert.match(recordsHtml, /拒否・取消/);
-    assert.match(recordsHtml, /activity_surge/);
-    assert.match(recordsHtml, /\/changes\/prop-enacted-1/);
-    assert.match(recordsHtml, /\/changes\/prop-rejected-1/);
+    assert.equal(parliamentFullRes.status, 200);
+    const parliamentFullHtml = await parliamentFullRes.text();
+    assert.equal(parliamentFullHtml.includes('style="'), false);
+    assert.equal(parliamentFullHtml.includes('住民投票'), false, 'Community polls must be removed');
+    assert.match(parliamentFullHtml, /成立済みの改正テスト/);
+    assert.match(parliamentFullHtml, /投票前に内部審査（テスト・違憲審査・市民開票）で却下された議案を見る（1件）/);
+    assert.match(parliamentFullHtml, /定期審議サイクルの実行ログを見る/);
+    assert.match(parliamentFullHtml, /拒否・取消/);
+    assert.match(parliamentFullHtml, /activity_surge/);
+    assert.match(parliamentFullHtml, /\/parliament\/prop-enacted-1/);
+    assert.match(parliamentFullHtml, /\/parliament\/prop-rejected-1/);
+
+    // Tab 3: 裁判所 (`/<guildId>/court`) privacy isolation, IDOR block & signed Web private defense submission
+    await localBridge.pushJson('/api/polity/police-case', {
+      guildId: GUILD_ID,
+      caseId: 'case-web-secret-1',
+      ruleId: 'police/flood',
+      targetUserId: 'u-web-1',
+      status: 'awaiting_defense',
+      severity: 'medium',
+      evidenceSummary: 'PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED',
+      defenseText: null,
+      verdictReason: '',
+      activeSanctionSummary: 'タイムアウト: 暫定30分',
+      activeSanctionExpiresAtMs: Date.now() + 1_800_000,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    });
+    // Public (logged-out) Court page MUST NOT leak private evidence, but DOES show anonymized stats & constitutional rulings
+    const courtAnonHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env)).text();
+    assert.equal(courtAnonHtml.includes('PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED'), false, 'Logged-out /court must NEVER leak private case evidence');
+    assert.match(courtAnonHtml, /police\/flood/);
+    assert.match(courtAnonHtml, /成立済みの改正テスト/);
+
+    // Another logged-in citizen (`u-other-99`) MUST NOT see `u-web-1`'s case and gets 404 on defense POST (anti-IDOR)
+    const otherToken = await signSession(
+      { g: GUILD_ID, uid: 'u-other-99', name: 'OtherUser', avatar: null, exp: Math.floor(Date.now() / 1000) + 3600 },
+      SESSION_SECRET,
+    );
+    const courtOtherHtml = await (
+      await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`, { headers: { cookie: `sk_session_${GUILD_ID}=${otherToken}` } }), env)
+    ).text();
+    assert.equal(courtOtherHtml.includes('PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED'), false, 'Other users must NEVER see someone else private police case');
+    const idorForm = new FormData();
+    idorForm.set('defense', 'forged defense');
+    assert.equal(
+      (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/court/cases/case-web-secret-1/defense`, {
+            method: 'POST',
+            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${otherToken}` },
+            body: idorForm,
+          }),
+          env,
+        )
+      ).status,
+      404,
+      'Non-owner defense POST must return 404 (anti-IDOR)',
+    );
+
+    // Accused citizen (`u-web-1`) sees their private case & submits Web private defense
+    const courtOwnerHtml = await (
+      await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`, { headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` } }), env)
+    ).text();
+    assert.match(courtOwnerHtml, /PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED/);
+    assert.match(courtOwnerHtml, /\/court\/cases\/case-web-secret-1\/defense/);
+    const defForm = new FormData();
+    defForm.set('defense', 'ログ貼り付けの誤爆でした。');
+    const defRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/court/cases/case-web-secret-1/defense`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: defForm,
+      }),
+      env,
+    );
+    assert.equal(defRes.status, 303);
+    assert.equal(defRes.headers.get('location'), `/${GUILD_ID}/court?appealed=1`);
 
     const actionsJson = await (
       await workerEntry.fetch(
@@ -579,8 +650,9 @@ async function runSecurityAndMinimalConsoleTests() {
         env,
       )
     ).json();
-    assert.equal(actionsJson.actions.length, 2);
-    console.log('[PASS] 5. Minimal 3-screen Worker Console (法 / 改正 / 自分の枠, 2B enforced, strict CSP, zero inline styles, CSRF & OAuth)');
+    assert.equal(actionsJson.actions.length, 3);
+    assert.equal(actionsJson.actions[2].kind, 'citizen_case_defense');
+    console.log('[PASS] 5. 4-tab Worker Console (コード / 国会 / 裁判所 / コンテキスト, strict CSP, privacy & anti-IDOR, CSRF & OAuth)');
 
     await runtime.shutdown();
     storage.close();
