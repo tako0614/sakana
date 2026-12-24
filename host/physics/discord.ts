@@ -279,6 +279,26 @@ export class DiscordPhysicsGateway {
       });
     });
 
+    this.client.on(Events.ChannelUpdate, (_oldCh, newCh) => {
+      if (!('guildId' in newCh) || !newCh.guildId || !this.isAllowedGuild(newCh.guildId)) return;
+      this.emit({
+        type: 'channelUpdate',
+        guildId: newCh.guildId,
+        channelId: newCh.id,
+        raw: newCh,
+      });
+    });
+
+    this.client.on(Events.ChannelDelete, (ch) => {
+      if (!('guildId' in ch) || !ch.guildId || !this.isAllowedGuild(ch.guildId)) return;
+      this.emit({
+        type: 'channelDelete',
+        guildId: ch.guildId,
+        channelId: ch.id,
+        raw: ch,
+      });
+    });
+
     this.client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.guildId && !this.isAllowedGuild(interaction.guildId)) return;
       const roleIds = extractRoleIds(interaction);

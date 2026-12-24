@@ -77,6 +77,20 @@ export class PhysicsAiClient {
     }
   }
 
+  /** Allows society adapters (e.g. multipart Vex chat, arbiter, emotion/desire) to share the exact same daily budget brake. */
+  assertExternalBudget(role: string, provider: AiProviderKind, model: string): void {
+    this.assertWithinDailyBudget(role, provider, model);
+  }
+
+  /** Records external society AI usage into the unified `ai_spend_ledger`. */
+  recordExternalSpend(
+    meta: { guildId?: string | null; domain: string; role: string; provider: AiProviderKind; model: string },
+    usage: { promptTokens: number; completionTokens: number; cachedTokens: number; estimatedUsd: number },
+    status: 'ok' | 'error' = 'ok',
+  ): void {
+    this.recordSpend(meta, usage, status);
+  }
+
   private recordSpend(
     meta: { guildId?: string | null; domain: string; role: string; provider: AiProviderKind; model: string },
     usage: { promptTokens: number; completionTokens: number; cachedTokens: number; estimatedUsd: number },

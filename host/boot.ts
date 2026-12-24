@@ -5,6 +5,7 @@ import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
+import { setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
@@ -49,6 +50,21 @@ export function createHostPolityStack(options: {
   const ipcClient = options.ipcClient ?? null;
   const storage = options.storage ?? new PolityStorage();
   const ai = new PhysicsAiClient({ storage });
+  // Route legacy society adapters (arbiter, emotion/desire, multipart chat) into the unified Polity budget & spend ledger.
+  setExternalAiBudgetHook({
+    assertWithinBudget: (meta) => ai.assertExternalBudget(meta.role ?? 'society_ai', meta.provider, meta.model),
+    recordUsage: (meta) =>
+      ai.recordExternalSpend(
+        { guildId: meta.guildId ?? null, domain: 'society', role: meta.role ?? 'society_ai', provider: meta.provider, model: meta.model },
+        {
+          promptTokens: meta.promptTokens,
+          completionTokens: meta.completionTokens,
+          cachedTokens: meta.cachedTokens,
+          estimatedUsd: meta.estimatedUsd,
+        },
+        meta.status,
+      ),
+  });
   const cloudflare =
     options.cloudflare !== undefined
       ? options.cloudflare

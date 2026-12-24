@@ -229,8 +229,23 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     });
   }
 
-  // 7. Authenticated Human POST Actions
+  // 6b. Authenticated Citizen Context Status JSON API (used by `/context?auto=1` auto-polling)
   const session = await getAuthenticatedSession(request, env, guildId);
+  if (isRead && subPath === '/api/my-context') {
+    if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
+    const row = await env.LAWS.prepare(
+      `SELECT human_text, auto_draft, updated_at_ms FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
+    )
+      .bind(guildId, session.uid)
+      .first<{ human_text: string; auto_draft: string; updated_at_ms: number }>();
+    return jsonResponse({
+      updatedAtMs: Number(row?.updated_at_ms ?? 0),
+      hasHumanText: Boolean(row?.human_text && row.human_text.trim().length > 0),
+      hasAutoDraft: Boolean(row?.auto_draft && row.auto_draft.trim().length > 0),
+    });
+  }
+
+  // 7. Authenticated Human POST Actions
   const postResp = await handleHumanPostAction({ request, env, url, guildId, subPath, session });
   if (postResp) return postResp;
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);

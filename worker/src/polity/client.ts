@@ -178,6 +178,32 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
+  // Auto-poll /api/my-context when redirected to /context?auto=1 so freshly generated C(u) appears automatically
+  const ctxForm = document.getElementById('citizen-context-form');
+  const pageGuildId = document.body.getAttribute('data-guild-id') || '';
+  if (ctxForm && pageGuildId && new URLSearchParams(window.location.search).get('auto') === '1') {
+    const initialUpdatedAt = Number(ctxForm.getAttribute('data-updated-at') || '0');
+    let attempts = 0;
+    const pollTimer = window.setInterval(async () => {
+      attempts += 1;
+      if (attempts > 15) {
+        window.clearInterval(pollTimer);
+        return;
+      }
+      try {
+        const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/my-context', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.hasAutoDraft && Number(data.updatedAtMs || 0) > initialUpdatedAt) {
+          window.clearInterval(pollTimer);
+          window.location.replace(window.location.pathname);
+        }
+      } catch {
+        // Ignore transient network errors while polling
+      }
+    }, 3000);
+  }
+
   // Whitepaper TOC scrollspy
   const tocLinks = Array.from(document.querySelectorAll('.reading-toc .toc-link'));
   if (tocLinks.length > 0 && 'IntersectionObserver' in window) {

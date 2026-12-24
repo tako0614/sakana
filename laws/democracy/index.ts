@@ -352,6 +352,22 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
       if (event.type === 'webAction') {
         const action = event.action as SignedHumanAction | undefined;
         if (!action) return;
+        if (
+          action.kind === 'citizen_context_edit' ||
+          action.kind === 'citizen_context_auto' ||
+          action.kind === 'citizen_context_delete'
+        ) {
+          // Verify live guild membership so departed/banned users with stale cookies cannot mutate contexts.
+          const memberIds = await refreshMemberIds(action.guildId);
+          if (memberIds && !memberIds.has(action.actorUserId)) {
+            ctx.host.auditAppend?.({
+              eventType: 'departed_member_web_action_ignored',
+              guildId: action.guildId,
+              payload: { actionId: action.actionId, kind: action.kind },
+            });
+            return;
+          }
+        }
         if (action.kind === 'citizen_context_edit') {
           api.setHumanContext(action.guildId, action.actorUserId, String(action.data.text ?? ''));
         } else if (action.kind === 'citizen_context_auto') {

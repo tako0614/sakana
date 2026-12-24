@@ -1,8 +1,11 @@
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
+import type { DemocracyLawApi } from '../democracy/api.js';
+import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS } from '../police/rules.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
@@ -16,6 +19,13 @@ import {
   runPeriodicGovernanceCycle,
 } from './cycle.js';
 import { recordCycleObserverVetoVote, rowToCycleRun } from './veto.js';
+
+const rulesCommand = new SlashCommandBuilder()
+  .setName('rules')
+  .setDescription('現在有効なサーバールール（警察条件・禁止語・進行中の改正・民意枠）をわかりやすく表示します')
+  .addBooleanOption((o) =>
+    o.setName('public').setDescription('true にするとチャンネル全体に表示します（既定はあなただけに表示）').setRequired(false),
+  );
 
 const governCommand = new SlashCommandBuilder()
   .setName('govern')
@@ -165,6 +175,76 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
     },
     api,
     commands: [
+      {
+        name: 'rules',
+        dataJson: rulesCommand.toJSON() as unknown as Record<string, unknown>,
+        async execute(rawInteraction, ctx) {
+          ctxRef = ctx;
+          const interaction = rawInteraction as ChatInputCommandInteraction;
+          if (!interaction.guildId) {
+            await interaction.reply({ content: 'サーバー内で実行してください。', flags: MessageFlags.Ephemeral });
+            return;
+          }
+          const isPublic = interaction.options.getBoolean('public') === true;
+          const storage = getStorage();
+          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+          const democracy = ctx.services.get<DemocracyLawApi>('democracy');
+          const openPlaceholders = OPEN_PROPOSAL_STATUSES_LIST.map(() => '?').join(',');
+          const openProps = storage.polityDb
+            .prepare(
+              `SELECT proposal_id, title, status FROM proposals WHERE guild_id = ? AND LOWER(status) IN (${openPlaceholders}) ORDER BY created_at_ms DESC LIMIT 5`,
+            )
+            .all(interaction.guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as Array<{ proposal_id: string; title: string; status: string }>;
+          const activeCitizenCount = democracy ? democracy.listActiveContexts(interaction.guildId, 2000).length : 0;
+
+          const policeLines = [
+            `- 禁止ワード: ${BANNED_WORDS.length > 0 ? `${BANNED_WORDS.length}件設定中` : 'なし（初期状態）'}`,
+            `- 短時間連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.shortBurstCount} 件以上`,
+            `- 同一文連投: ${POLICE_THRESHOLDS.duplicateWindowMs / 1000}秒に ${POLICE_THRESHOLDS.duplicateCount} 回以上`,
+            `- 全体メンション連投: ${POLICE_THRESHOLDS.shortBurstWindowMs / 1000}秒に ${POLICE_THRESHOLDS.massMentionCount} 件以上`,
+            ...(FLOOD_EXEMPT_CHANNEL_IDS.length > 0
+              ? [`- 連投制限免除チャンネル: ${FLOOD_EXEMPT_CHANNEL_IDS.map((id) => `<#${id}>`).join(' ')}`]
+              : []),
+            `- 検知時の弁明: 非公開 DM 返信 または \`/appeal submit\`（無罪なら暫定制限を即時解除）`,
+          ];
+          const democracyLines = [
+            `- 現在のアクティブ有権者: **${activeCitizenCount} 名**（直近30日の発言者 / 90日以内の手動枠）`,
+            `- 採決ルール: 関係ある市民の加重賛成率 **0%〜100%**（**50%超** で可決・無関係は棄権）`,
+            `- 枠の確認・編集: \`/mycontext view\` / \`/mycontext edit\` / \`/mycontext auto\``,
+          ];
+          const proposalLines =
+            openProps.length > 0
+              ? openProps.map((p) => `- **${p.title}** (\`${p.status}\`)`)
+              : ['- 現在進行中の改正案はありません'];
+
+          const embed = new EmbedBuilder()
+            .setColor('#111827')
+            .setTitle('📜 現在のサーバールール・統治概要')
+            .setDescription('すべてのルールは検証可能なコードとして稼働しています。詳しくは Vex に聞くか Web から確認できます。')
+            .addFields(
+              { name: '🛡️ リアルタイム警察の自動条件', value: policeLines.join('\n') },
+              { name: '🗳️ コンテキスト民主主義', value: democracyLines.join('\n') },
+              { name: `⚖️ 進行中の改正案 (${openProps.length}件)`, value: proposalLines.join('\n') },
+            );
+
+          const rulesUrl = portal?.rulesUrl(interaction.guildId);
+          const components = rulesUrl
+            ? [
+                new ActionRowBuilder<ButtonBuilder>().addComponents(
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード・憲法').setURL(rulesUrl),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('改正案・投票').setURL(`${rulesUrl}/changes`),
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('自分の枠を編集').setURL(`${rulesUrl}/context`),
+                ),
+              ]
+            : undefined;
+
+          await interaction.reply({
+            embeds: [embed],
+            ...(components ? { components } : {}),
+            ...(isPublic ? {} : { flags: MessageFlags.Ephemeral }),
+          });
+        },
+      },
       {
         name: 'govern',
         dataJson: governCommand.toJSON() as unknown as Record<string, unknown>,

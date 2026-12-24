@@ -9,6 +9,50 @@ import {
 
 export type { ChatMessage, ModelChoice, ModelMessage, ModelResponse, ModelUsage, ReasoningOptions, ToolDefinition } from './types.js';
 
+export interface ExternalAiBudgetHook {
+  assertWithinBudget(meta: { readonly guildId?: string | null; readonly role?: string | null; readonly provider: 'openai' | 'openrouter' | 'openrouter-decisions'; readonly model: string }): void;
+  recordUsage(meta: {
+    readonly guildId?: string | null;
+    readonly role?: string | null;
+    readonly provider: 'openai' | 'openrouter' | 'openrouter-decisions';
+    readonly model: string;
+    readonly promptTokens: number;
+    readonly completionTokens: number;
+    readonly cachedTokens: number;
+    readonly estimatedUsd: number;
+    readonly status: 'ok' | 'error';
+  }): void;
+}
+
+let externalBudgetHook: ExternalAiBudgetHook | null = null;
+
+export function setExternalAiBudgetHook(hook: ExternalAiBudgetHook | null): void {
+  externalBudgetHook = hook;
+}
+
+export function assertExternalAiBudget(meta: {
+  readonly guildId?: string | null;
+  readonly role?: string | null;
+  readonly provider: 'openai' | 'openrouter' | 'openrouter-decisions';
+  readonly model: string;
+}): void {
+  externalBudgetHook?.assertWithinBudget(meta);
+}
+
+export function recordExternalAiUsage(meta: {
+  readonly guildId?: string | null;
+  readonly role?: string | null;
+  readonly provider: 'openai' | 'openrouter' | 'openrouter-decisions';
+  readonly model: string;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cachedTokens: number;
+  readonly estimatedUsd: number;
+  readonly status: 'ok' | 'error';
+}): void {
+  externalBudgetHook?.recordUsage(meta);
+}
+
 const directOpenAI = process.env.SAKANA_AI_PROVIDER === 'openai';
 function openAIKey(): string {
   const dir = process.env.CREDENTIALS_DIRECTORY;
@@ -329,17 +373,30 @@ export async function requestModel({ signal: externalSignal, model = providerCon
   guildId = null,role = 'chat',runId = null,retries = 0,budgetId = null,consumeRequest,beforeSend,ignoreProviders = [],
   maxPrice = null,providerPrefs = {} }: RequestModelOptions): Promise<ModelResponse> {
   if (!Number.isInteger(retries) || retries < 0) throw new Error('retries must be a nonnegative integer');
+  assertExternalAiBudget({ guildId, role, provider: directOpenAI ? 'openai' : 'openrouter', model: directOpenAI ? providerConfig.model : model });
   if (directOpenAI) {
     // Pinned route, even for old jobs with model and fallback names persisted in SQLite.
     for (let attempt = 0; ; attempt++) {
       try {
-        return await requestOpenAIResponses({
+        const res = await requestOpenAIResponses({
           apiKey: providerConfig.apiKey, signal: externalSignal, messages, tools: tools ?? null, jsonOnly,
           maxOutputTokens, timeoutMs, deadlineAt, guildId, role, runId, budgetId,
           ...(maxPrice ? { maxPrice, serviceTier: 'flex' as const } : {}),
           ...(reasoning ? { reasoning } : {}), ...(beforeSend ? { beforeSend } : {}),
           ...(consumeRequest ? { consumeRequest } : {}),
         });
+        recordExternalAiUsage({
+          guildId,
+          role,
+          provider: 'openai',
+          model: res.model || providerConfig.model,
+          promptTokens: res.usage.prompt_tokens ?? 0,
+          completionTokens: res.usage.completion_tokens ?? 0,
+          cachedTokens: res.usage.prompt_cache_hit_tokens ?? 0,
+          estimatedUsd: Number.isFinite(res.usage.cost) ? Number(res.usage.cost) : 0,
+          status: 'ok',
+        });
+        return res;
       } catch (error) {
         if (!(error instanceof OpenAIResponsesError) || !error.retryable || attempt >= retries) throw error;
         const wait = Math.max(error.retryAfterMs, 500 * 2 ** attempt);
@@ -423,6 +480,17 @@ export async function requestModel({ signal: externalSignal, model = providerCon
         if (isRecord(first) && first.finish_reason === 'length') throw Object.assign(new Error('AI output was truncated'),{provider:normalized.provider});
         const result = modelResponse(normalized);
         if (free && !Number.isFinite(result.usage.cost)) { noCharge = true; finishStatus = 'verified_free'; }
+        recordExternalAiUsage({
+          guildId,
+          role,
+          provider: 'openrouter',
+          model: result.model || route,
+          promptTokens: result.usage.prompt_tokens ?? 0,
+          completionTokens: result.usage.completion_tokens ?? 0,
+          cachedTokens: result.usage.prompt_cache_hit_tokens ?? 0,
+          estimatedUsd: Number.isFinite(result.usage.cost) ? Number(result.usage.cost) : 0,
+          status: 'ok',
+        });
         return result;
       } catch (error) {
         if (!sent) { noCharge = true; finishStatus = 'cancelled'; }

@@ -93,7 +93,7 @@ export function renderContextView(input: {
             : ''
       }
 
-      <form method="POST" action="${base}/context" class="surface editor-card">
+      <form method="POST" action="${base}/context" class="surface editor-card" id="citizen-context-form" data-updated-at="${Number(input.row?.updated_at_ms ?? 0)}">
         <div class="editor-top">
           <div><strong>${esc(input.session.name)}</strong>${statusBadgeHtml}<span class="faint ml-xs">最終更新 ${formatJst(input.row?.updated_at_ms)}</span></div>
           <span id="citizen-context-counter" class="muted mono">${editorValue.length} / ${maxChars}</span>

@@ -241,6 +241,14 @@ function appliedTags(channel: GuildBasedChannel): string {
   return names.length > 0 ? ` ${names.join(' ')} ` : '';
 }
 
+function isChannelPrivateForStorage(channel: GuildBasedChannel): boolean {
+  if (channel.type === ChannelType.PrivateThread) return true;
+  if (isThreadType(channel.type)) return false;
+  const everyone = channel.guild?.roles?.everyone;
+  if (!everyone) return false;
+  return !canRead(channel, everyone);
+}
+
 function channelRow(channel: GuildBasedChannel): ChannelInput {
   return {
     channel_id: channel.id,
@@ -249,7 +257,7 @@ function channelRow(channel: GuildBasedChannel): ChannelInput {
     name: channel.name ?? '',
     type: channel.type,
     is_thread: isThreadType(channel.type) ? 1 : 0,
-    is_private: channel.type === ChannelType.PrivateThread ? 1 : 0,
+    is_private: isChannelPrivateForStorage(channel) ? 1 : 0,
     applied_tags: appliedTags(channel),
     // スレッドに topic は無い。フォーラム本体とテキストチャンネルだけが持つ。
     topic: String(('topic' in channel ? channel.topic : null) ?? '').slice(0, 500)
@@ -1082,6 +1090,37 @@ const RECORD_REACTION_USERS = !['0', 'false', 'no', 'off']
 // users.fetch() は絵文字1つにつき API 1回で、大量に付いた絵文字の全員は
 // 「誰が押した？」の答えとしても要らない (数の話になる)。
 const REACTION_USER_CAP = 25;
+
+export function syncLiveChannelUpdate(channel: GuildBasedChannel): void {
+  const guildId = channel.guildId ?? channel.guild?.id;
+  if (!guildId || !getGuildState(guildId)) return;
+  try {
+    upsertChannel(channelRow(channel));
+  } catch (error) {
+    console.error('Failed to sync live channel update:', error);
+  }
+}
+
+export function markLiveChannelDeleted(channelId: string, guildId: string): void {
+  if (!channelId || !guildId || !getGuildState(guildId)) return;
+  try {
+    const existing = getChannelState(channelId);
+    if (!existing) return;
+    upsertChannel({
+      channel_id: channelId,
+      guild_id: guildId,
+      parent_id: existing.parent_id,
+      name: existing.name ?? '',
+      type: existing.type ?? 0,
+      is_thread: existing.is_thread ?? 0,
+      is_private: 1,
+      applied_tags: existing.applied_tags ?? '',
+      topic: existing.topic ?? '',
+    });
+  } catch (error) {
+    console.error('Failed to mark live channel deleted:', error);
+  }
+}
 
 export async function syncLiveReactions(message: Message | PartialMessage | null | undefined): Promise<void> {
   if (!message?.guildId) return;

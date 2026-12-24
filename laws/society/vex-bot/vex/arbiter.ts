@@ -1,4 +1,4 @@
-// 自発参加の審判。判定モデル (安い一次ふるい) を通った場面を、小さな LLM が実際の会話の履歴と記憶の概要を読んで決める。
+// 自発参加の審判。判定モデル (安い一次ふるい) を通った場面を、小さな LLM が実際の会話の履歴を読んで決める。
 //
 // 判定モデルは「入るべきか」の見分けが弱く (docs/vex.md: AUC 0.66、実際の履歴で入る場面の 4 分の 3 は的外れ)、
 // 質問や文脈を足しても良くならなかった。そこで、ふるいを通った場面だけ、会話の流れを読める LLM に聞く。
@@ -33,7 +33,7 @@ const RUBRIC_AMBIENT = [
   'あなたは Discord サーバーの常連 AI「vex」。いま、誰にも呼ばれていない会話に、自分から口を挟んでよいかを決める。',
   '口を挟むのは、最後の数件の発言の中に、次のどれかがあるときだけ:',
   '1. vex・bot・AI に向けた呼びかけ・質問・指示 (名前が無くても、AI に向けて言っているもの)。',
-  '2. 誰かが答えを求めている質問・頼みごと (疑問形・「教えて」「知ってる？」など) で、まだ誰も答えておらず、vex の記憶か調べもので答えられる。',
+  '2. 誰かが答えを求めている質問・頼みごと (疑問形・「教えて」「知ってる？」など) で、まだ誰も答えておらず、過去ログ検索か調べもので答えられる。',
   '3. 明らかな事実や技術の間違いがあり、訂正できる。',
   '',
   '次は入らない: 独り言・愚痴・状況の実況 (「PC が壊れた」「後で試す」)・感想・同意・笑い・挨拶・人どうしの議論の途中・',
@@ -53,11 +53,6 @@ const RUBRIC_CONTINUATION = [
   '',
   '出力は JSON 1 つだけ: {"ask": "向けられたと判断した根拠の発言を 30 字以内で引用 (向いていないなら空)", "join": true か false}'
 ].join('\n');
-
-/** 記憶の概要 (Memory Wiki 廃止のため常に空)。 */
-export function memoryOverview(_guildId: string, _now = Date.now()): string {
-  return '';
-}
 
 /** 審判の答え (JSON) を読む。読めない・根拠 (ask) の引用が無い入るは、「入らない」。reason は根拠の引用。 */
 export function parseVerdict(text: unknown): { join: boolean; reason: string } {
@@ -79,9 +74,7 @@ type Request = typeof requestModel;
 export async function arbitrate(input: ArbiterInput, { request = requestModel, now = Date.now }: { request?: Request; now?: () => number } = {}): Promise<Verdict | null> {
   const started = now();
   const model = AGENT_ENGINES[DEFAULT_AGENT_ENGINE]!;
-  const overview = memoryOverview(input.guildId, started);
   const user = [
-    overview ? `## vex の記憶の概要 (vex が知っていること)\n${overview}\n` : '',
     '## 会話 (古い順。最後の行が判定する発言)',
     ...input.lines,
     input.kind === 'continuation' && input.speaker ? `\n(最後の発言は ${input.speaker}。直前に vex が答えた相手)` : ''

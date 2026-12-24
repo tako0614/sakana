@@ -31,10 +31,14 @@ import { createPoliceLaw } from '../laws/police/index.ts';
 import { PoliceRuleEngine } from '../laws/police/rules.ts';
 import { canManageIndex } from '../laws/society/archive/lib/permissions.ts';
 import { createCommunityLifeLaw } from '../laws/society/community-life/index.ts';
+import { createArchiveLaw } from '../laws/society/archive/index.ts';
+import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
+import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
+import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
 import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
 import { isProposalActive } from '../worker/src/polity/views.ts';
-import { signSession } from '../worker/src/polity/auth.ts';
+import { allowedGuildIds, signSession, siteOrigin } from '../worker/src/polity/auth.ts';
 import workerEntry from '../worker/src/index.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -2143,6 +2147,266 @@ async function main() {
       assert.match(recordsHtml19, /ほか 3 件の措置を表示/, '/records must expose actions beyond 6 inside expandable <details>');
       assert.match(recordsHtml19, /action-item-9/, '9th action must be rendered and never silently truncated');
       console.log('[PASS] 19. Police ref.content evidence + /appeal, Planner caps, SQLite voice persistence, unified Observer auth, command cleanup & /records full actions verified');
+    }
+
+    // 20. P0 Private Role-Channel Isolation, Chronicle Hash & Dossier Pruning, Departed-Member Web Block,
+    //     Unified Society AI Budget Hook, Web `/api/my-context` Auto-Poll Endpoint & Discord `/rules` Command!
+    {
+      // 20a. P0 Private Role-Restricted Channel Isolation (even when archive.sqlite has stale `is_private = 0`!)
+      const p20Guild = '333333333333333333';
+      const archDb = storage.getArchiveDb();
+      archDb.exec(`
+        CREATE TABLE IF NOT EXISTS channels (
+          channel_id TEXT PRIMARY KEY,
+          guild_id TEXT NOT NULL,
+          parent_id TEXT,
+          name TEXT,
+          type INTEGER DEFAULT 0,
+          is_thread INTEGER DEFAULT 0,
+          is_private INTEGER DEFAULT 0,
+          message_count INTEGER DEFAULT 0,
+          updated_at INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+          message_id TEXT PRIMARY KEY,
+          guild_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          author_id TEXT NOT NULL,
+          is_bot INTEGER DEFAULT 0,
+          content TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          deleted INTEGER DEFAULT 0
+        );
+      `);
+      // Both channels have `is_private = 0` in DB (the exact legacy bug for role-restricted staff channels!)
+      archDb.prepare(`INSERT OR REPLACE INTO channels (channel_id, guild_id, parent_id, name, type, is_thread, is_private, message_count, updated_at) VALUES (?, ?, NULL, 'general', 0, 0, 0, 1, 1000)`).run('ch-pub-20', p20Guild);
+      archDb.prepare(`INSERT OR REPLACE INTO channels (channel_id, guild_id, parent_id, name, type, is_thread, is_private, message_count, updated_at) VALUES (?, ?, NULL, 'staff-secret', 0, 0, 0, 1, 1000)`).run('ch-staff-20', p20Guild);
+      archDb.prepare(`INSERT OR REPLACE INTO messages (message_id, guild_id, channel_id, author_id, is_bot, content, created_at, deleted) VALUES (?, ?, ?, 'u-pub', 0, '公開雑談の安全な発言テスト', 5000, 0)`).run('m-pub-20', p20Guild, 'ch-pub-20');
+      archDb.prepare(`INSERT OR REPLACE INTO messages (message_id, guild_id, channel_id, author_id, is_bot, content, created_at, deleted) VALUES (?, ?, ?, 'u-staff', 0, '運営限定の機密トークSECRET999', 5001, 0)`).run('m-staff-20', p20Guild, 'ch-staff-20');
+
+      const everyoneRole = { id: p20Guild };
+      const meMember = { id: 'bot-self' };
+      const mkCh = (id, allowEveryone) => ({
+        id,
+        type: 0,
+        isTextBased: () => true,
+        permissionsFor: (target) => ({
+          has: () => (target === everyoneRole ? allowEveryone : true),
+        }),
+      });
+      const liveGuild20 = {
+        id: p20Guild,
+        roles: { everyone: everyoneRole, cache: new Map() },
+        members: { me: meMember },
+        channels: { cache: new Map([['ch-pub-20', mkCh('ch-pub-20', true)], ['ch-staff-20', mkCh('ch-staff-20', false)]]) },
+      };
+      const fakeVisClient = { guilds: { cache: new Map([[p20Guild, liveGuild20]]) } };
+      setVisibilityClient(fakeVisClient);
+      try {
+        const arch20 = createArchiveLaw();
+        const rt20 = new ConstitutionalRuntime({
+          modules: [arch20],
+          host: { repoDir, activeCommit: genesisCommit, canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }), storage, discord: null, cloudflare: null, watchdog: null },
+        });
+        await rt20.reconcileAll();
+        const recent20 = arch20.api.getRecentPublicMessages(p20Guild, { limit: 50 });
+        assert.equal(recent20.length, 1, 'Live visibility MUST exclude role-restricted staff channel even if DB is_private=0');
+        assert.equal(recent20[0].id, 'm-pub-20');
+        assert.equal(arch20.api.searchPublicMessages(p20Guild, 'SECRET999').length, 0, 'searchPublicMessages MUST NEVER leak private role channel');
+
+        // Planner `search_archive` & `analyze_archive_pattern` must ALSO block private channel leak!
+        const planner20 = createPlannerToolExecutor({
+          ctx: {
+            domain: 'governance',
+            capabilities: new Set(['db.archive.read']),
+            services: { get: (d) => (d === 'society/archive' ? arch20.api : undefined), listDomains: () => ['society/archive'] },
+            host: { repoDir, activeCommit: genesisCommit, canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }), storage, discord: null, cloudflare: null, watchdog: null },
+            now: () => 10_000,
+            log: () => {},
+          },
+          storage,
+          guildId: p20Guild,
+          guild: liveGuild20,
+          reason: 'privacy-test',
+          actions: [],
+          amendmentPlans: [],
+        });
+        const searchOut = await planner20('search_archive', { query: 'SECRET999' });
+        assert.equal(searchOut.includes('機密トーク'), false, 'Planner search_archive MUST NEVER leak private role channel');
+        assert.equal(searchOut.includes('SECRET999'), false, 'Planner search_archive MUST NEVER leak private role channel');
+        const patOut = await planner20('analyze_archive_pattern', { pattern: 'SECRET999', days: 30 });
+        assert.equal(patOut.includes('機密トーク'), false, 'Planner analyze_archive_pattern MUST NEVER leak private role channel body');
+        assert.equal(patOut.includes('"exactHits":0'), true, 'Planner analyze_archive_pattern MUST report 0 hits for private role channel');
+        assert.equal(patOut.includes('"messagesScanned":1'), true, 'Planner analyze_archive_pattern MUST only scan the 1 public channel message');
+      } finally {
+        setVisibilityClient(null);
+      }
+
+      // Offline parent-channel privacy defense-in-depth: PublicThread (is_private=0) under private parent (is_private=1) MUST be excluded!
+      archDb.prepare(`INSERT OR REPLACE INTO channels (channel_id, guild_id, parent_id, name, type, is_thread, is_private, message_count, updated_at) VALUES (?, ?, NULL, 'staff-parent', 0, 0, 1, 0, 1000)`).run('ch-staff-parent', p20Guild);
+      archDb.prepare(`INSERT OR REPLACE INTO channels (channel_id, guild_id, parent_id, name, type, is_thread, is_private, message_count, updated_at) VALUES (?, ?, 'ch-staff-parent', 'staff-thread', 11, 1, 0, 1, 1000)`).run('ch-staff-thread', p20Guild);
+      archDb.prepare(`INSERT OR REPLACE INTO messages (message_id, guild_id, channel_id, author_id, is_bot, content, created_at, deleted) VALUES (?, ?, ?, 'u-staff', 0, '非公開親配下スレッドの機密THREAD777', 5002, 0)`).run('m-staff-thread', p20Guild, 'ch-staff-thread');
+      {
+        const archOffline = createArchiveLaw();
+        const rtOff = new ConstitutionalRuntime({
+          modules: [archOffline],
+          host: { repoDir, activeCommit: genesisCommit, canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }), storage, discord: null, cloudflare: null, watchdog: null },
+        });
+        await rtOff.reconcileAll();
+        assert.equal(archOffline.api.searchPublicMessages(p20Guild, 'THREAD777').length, 0, 'Offline query MUST exclude public thread inside private parent channel');
+      }
+
+      // 20b. Chronicle content-hash detects in-place C(u) edit (same citizen count!) + caps dossiers at 10
+      const chronGuild = '444444444444444444';
+      setHumanContext(null, storage, chronGuild, 'u-ch-1', '方針A：静かな開発鯖にしたい');
+      let chronCalls = 0;
+      const chronCtx = {
+        domain: 'governance',
+        capabilities: new Set(['ai.canonical', 'db.polity.read', 'db.polity.write']),
+        services: {
+          get: (d) =>
+            d === 'democracy'
+              ? {
+                  listActiveContexts: () => [{ guildId: chronGuild, userId: 'u-ch-1', humanText: '', autoDraft: '', effectiveText: storage.polityDb.prepare(`SELECT human_text FROM citizen_contexts WHERE guild_id = ? AND user_id = 'u-ch-1'`).get(chronGuild)?.human_text ?? '', source: 'human', maxChars: 2000, updatedAtMs: 1000 }],
+                  browseWillTree: async () => ({ totalCitizens: 1, node: null, children: [], entries: [{ userId: 'u-ch-1', source: 'human', text: storage.polityDb.prepare(`SELECT human_text FROM citizen_contexts WHERE guild_id = ? AND user_id = 'u-ch-1'`).get(chronGuild)?.human_text ?? '' }] }),
+                }
+              : undefined,
+          listDomains: () => ['democracy'],
+        },
+        host: {
+          repoDir,
+          activeCommit: genesisCommit,
+          canonicalAi: async () => {
+            chronCalls += 1;
+            return {
+              provider: 'openai',
+              model: 'm',
+              text: JSON.stringify({
+                whitepaperMd: `# 白書 v${chronCalls}`,
+                dossiers: Array.from({ length: 3 }, (_, i) => ({ topic: `t-${chronCalls}-${i}`, title: `資料${chronCalls}-${i}`, contentMd: '本文' })),
+              }),
+              toolCalls: [],
+              finishReason: 'stop',
+              usage: { promptTokens: 50, completionTokens: 50, cachedTokens: 0, estimatedUsd: 0.0001 },
+            };
+          },
+          storage,
+          discord: null,
+          cloudflare: null,
+          watchdog: null,
+        },
+        now: () => 100_000 + chronCalls * 1000,
+        log: () => {},
+      };
+      const w1 = await compileGovernanceChronicle(chronCtx, storage, chronGuild);
+      assert.equal(w1.whitepaper.version, 1);
+      // Same citizen count (1), NO edit -> skips!
+      const wSkip = await compileGovernanceChronicle(chronCtx, storage, chronGuild);
+      assert.equal(wSkip.whitepaper.version, 1, 'Unchanged C(u) hash with 0 new messages should skip');
+      // Same citizen count (1), EDIT C(u) text -> MUST detect hash change and recompile!
+      setHumanContext(null, storage, chronGuild, 'u-ch-1', '方針B：雑談チャンネルを増やしてほしい');
+      const w2 = await compileGovernanceChronicle(chronCtx, storage, chronGuild);
+      assert.equal(w2.whitepaper.version, 2, 'Editing existing C(u) with same citizen count MUST trigger whitepaper recompile');
+      // Seed 12 dossiers and trigger another compile -> pruned to <= 10!
+      for (let i = 0; i < 12; i++) {
+        storage.polityDb
+          .prepare(`INSERT OR REPLACE INTO chronicle_docs (doc_key, guild_id, kind, title, content_md, version, source_cursor_ms, updated_at_ms) VALUES (?, ?, 'dossier', ?, 'body', 1, 0, ?)`)
+          .run(`dossier:${chronGuild}:old-${i}`, chronGuild, `Old ${i}`, 1000 + i);
+      }
+      setHumanContext(null, storage, chronGuild, 'u-ch-1', '方針C：さらに更新');
+      await compileGovernanceChronicle(chronCtx, storage, chronGuild);
+      const dossierCount = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM chronicle_docs WHERE guild_id = ? AND kind = 'dossier'`).get(chronGuild).c;
+      assert.ok(dossierCount <= 10, `Dossiers must be pruned to <= 10 (got ${dossierCount})`);
+
+      // 20c. Departed member Web action rejected + POLITY_* auth env support
+      assert.deepEqual(allowedGuildIds({ POLITY_ALLOWED_GUILD_IDS: '1255359848644608035,222222222222222222' }), ['1255359848644608035', '222222222222222222']);
+      assert.equal(siteOrigin({ POLITY_SITE_ORIGIN: 'https://polity.example/' }, new URL('https://fallback.example/x')), 'https://polity.example');
+      const depStack = createHostPolityStack({
+        storage,
+        discord: {
+          client: {
+            isReady: () => true,
+            guilds: {
+              fetch: async () => ({
+                members: {
+                  fetch: async () => new Map([['u-still-in', { id: 'u-still-in', user: { bot: false } }]]),
+                },
+              }),
+            },
+          },
+        },
+        cloudflare: null,
+        ipcClient: null,
+      });
+      await depStack.runtime.reconcileAll();
+      await depStack.runtime.dispatchEvent({
+        type: 'webAction',
+        action: {
+          actionId: 'wa-departed-20',
+          kind: 'citizen_context_edit',
+          guildId: GUILD_ID,
+          actorUserId: 'u-departed-20',
+          actorRoleIds: [],
+          targetId: 'u-departed-20',
+          source: 'web_oauth',
+          timestampMs: Date.now(),
+          data: { text: '脱退後の不正書き込み' },
+          signature: 'a'.repeat(64),
+        },
+      });
+      assert.equal(
+        depStack.runtime.getService('democracy').getCitizenContext(GUILD_ID, 'u-departed-20').effectiveText,
+        '',
+        'Departed/banned user with stale cookie MUST NOT mutate citizen_contexts on host',
+      );
+
+      // 20d. Unified society AI budget hook blocks calls over daily budget & records external usage
+      const tinyAi = new PhysicsAiClient({ storage, dailyBudgetUsd: 0.0001 });
+      setExternalAiBudgetHook({
+        assertWithinBudget: (m) => tinyAi.assertExternalBudget(m.role ?? 'society', m.provider, m.model),
+        recordUsage: (m) =>
+          tinyAi.recordExternalSpend(
+            { guildId: m.guildId ?? null, domain: 'society', role: m.role ?? 'society', provider: m.provider, model: m.model },
+            { promptTokens: m.promptTokens, completionTokens: m.completionTokens, cachedTokens: m.cachedTokens, estimatedUsd: m.estimatedUsd },
+            m.status,
+          ),
+      });
+      try {
+        recordExternalAiUsage({ role: 'emotion-decision', provider: 'openrouter-decisions', model: 'typesafe/jev-1.14', promptTokens: 10, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.001, status: 'ok' });
+        assert.throws(() => assertExternalAiBudget({ role: 'emotion-decision', provider: 'openrouter-decisions', model: 'typesafe/jev-1.14' }), /Daily AI budget exceeded/);
+      } finally {
+        setExternalAiBudgetHook(null);
+      }
+
+      // 20e. Web `/api/my-context` endpoint & Discord `/rules` command
+      assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/my-context`), env)).status, 401);
+      const myCtxRes = await workerEntry.fetch(
+        new Request(`https://sakana.takos.jp/${GUILD_ID}/api/my-context`, { headers: { cookie: `sk_session_${GUILD_ID}=${delToken}` } }),
+        env,
+      );
+      assert.equal(myCtxRes.status, 200);
+      const myCtxJson = await myCtxRes.json();
+      assert.equal(typeof myCtxJson.updatedAtMs, 'number');
+      assert.equal(typeof myCtxJson.hasAutoDraft, 'boolean');
+
+      const cmdNames20 = depStack.runtime.getCommandJsonList().map((c) => c.name);
+      assert.equal(cmdNames20.includes('rules'), true, '/rules command must be registered');
+      let rulesEmbed = null;
+      await depStack.runtime.dispatchEvent({
+        type: 'interaction',
+        kind: 'command',
+        nameOrId: 'rules',
+        raw: {
+          guildId: GUILD_ID,
+          user: { id: 'u-still-in' },
+          options: { getBoolean: () => false },
+          reply: async (payload) => {
+            rulesEmbed = payload.embeds?.[0]?.toJSON?.() ?? null;
+          },
+        },
+      });
+      assert.ok(rulesEmbed && /サーバールール/.test(rulesEmbed.title), '/rules command must render current server rules embed');
+      console.log('[PASS] 20. P0 private channel isolation, chronicle hash/pruning, departed web block, unified AI budget, /api/my-context & /rules verified');
     }
 
     d1.db.close();

@@ -8,6 +8,8 @@ import type { PolityStorage } from '../../host/physics/storage.js';
 import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
+import type { ArchiveLawApi } from '../society/archive/api.js';
+import { publicChannels } from '../society/archive/lib/visibility.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
 import { observerRoleIdFor } from './brake.js';
 import { listChronicleDocs } from './chronicle.js';
@@ -290,6 +292,30 @@ function sanitizeNoticeText(text: string): string {
     .slice(0, 1800);
 }
 
+function offlinePublicChannelSql(db: ReturnType<PolityStorage['getArchiveDb']>): {
+  join: string;
+  where: string;
+} {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(channels)`).all() as Array<{ name: string }>;
+    if (cols.some((c) => c.name === 'parent_id')) {
+      return {
+        join: 'LEFT JOIN channels c ON c.channel_id = m.channel_id LEFT JOIN channels pc ON pc.channel_id = c.parent_id',
+        where: 'COALESCE(c.is_private, 0) = 0 AND COALESCE(pc.is_private, 0) = 0',
+      };
+    }
+    if (cols.length > 0) {
+      return {
+        join: 'LEFT JOIN channels c ON c.channel_id = m.channel_id',
+        where: 'COALESCE(c.is_private, 0) = 0',
+      };
+    }
+  } catch {
+    // Fallback below
+  }
+  return { join: '', where: '1 = 1' };
+}
+
 function isPublicTextChannel(guild: Guild, channelId: string): boolean {
   const ch = guild.channels.cache.get(channelId);
   if (!ch || !('permissionsFor' in ch) || !ch.isTextBased()) return false;
@@ -432,11 +458,12 @@ export function createPlannerToolExecutor(input: {
       }
       if (lines.length === 0) {
         try {
-          const rows = storage
-            .getArchiveDb(true)
+          const archDb = storage.getArchiveDb(true);
+          const pub = offlinePublicChannelSql(archDb);
+          const rows = archDb
             .prepare(
-              `SELECT m.message_id, m.author_id, m.is_bot, m.content FROM messages m JOIN channels c ON c.channel_id = m.channel_id
-               WHERE m.guild_id = ? AND m.channel_id = ? AND m.deleted = 0 AND c.is_private = 0 ORDER BY m.created_at DESC LIMIT ?`,
+              `SELECT m.message_id, m.author_id, m.is_bot, m.content FROM messages m ${pub.join}
+               WHERE m.guild_id = ? AND m.channel_id = ? AND m.deleted = 0 AND ${pub.where} ORDER BY m.created_at DESC LIMIT ?`,
             )
             .all(guildId, channelId, limit) as Array<Record<string, unknown>>;
           lines = rows.reverse().map((r) => `[${r.message_id}] ${Number(r.is_bot) ? '[BOT]' : r.author_id}: ${String(r.content ?? '').slice(0, 240)}`);
@@ -452,13 +479,36 @@ export function createPlannerToolExecutor(input: {
       const limit = Math.max(1, Math.min(25, Number(args.limit ?? 12)));
       if (!query) return '（検索語なし）';
       try {
-        const rows = storage
-          .getArchiveDb(true)
-          .prepare(
-            `SELECT m.channel_id, m.author_id, m.content FROM messages m JOIN channels c ON c.channel_id = m.channel_id
-             WHERE m.guild_id = ? AND m.deleted = 0 AND c.is_private = 0 AND m.is_bot = 0 AND m.content LIKE ? ORDER BY m.created_at DESC LIMIT ?`,
-          )
-          .all(guildId, `%${query}%`, limit) as Array<Record<string, unknown>>;
+        // Always route through ArchiveLawApi / live public-channel allowlist so private role-only channels NEVER leak!
+        const archiveApi = ctx.services.get<ArchiveLawApi>('society/archive');
+        if (archiveApi && typeof archiveApi.searchPublicMessages === 'function') {
+          const hits = archiveApi.searchPublicMessages(guildId, query, limit);
+          return wrapUntrustedData(
+            'ARCHIVE_SEARCH',
+            hits.map((r) => `[ch:${r.channelId} u:${r.authorId}] ${r.content.slice(0, 200)}`).join('\n') || '（一致なし）',
+            4500,
+          ).block;
+        }
+        const livePubIds = guild ? publicChannels(guildId, guild) : null;
+        if (livePubIds && livePubIds.length === 0) return '（一致なし）';
+        const archDb = storage.getArchiveDb(true);
+        const pub = offlinePublicChannelSql(archDb);
+        const rows = livePubIds
+          ? (archDb
+              .prepare(
+                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                 WHERE m.guild_id = ? AND m.deleted = 0 AND m.is_bot = 0 AND m.channel_id IN (${livePubIds.map(() => '?').join(',')}) AND m.content LIKE ?
+                 ORDER BY m.created_at DESC LIMIT ?`,
+              )
+              .all(guildId, ...livePubIds, `%${query}%`, limit) as Array<Record<string, unknown>>)
+          : (archDb
+              .prepare(
+                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                 ${pub.join}
+                 WHERE m.guild_id = ? AND m.deleted = 0 AND ${pub.where} AND m.is_bot = 0 AND m.content LIKE ?
+                 ORDER BY m.created_at DESC LIMIT ?`,
+              )
+              .all(guildId, `%${query}%`, limit) as Array<Record<string, unknown>>);
         return wrapUntrustedData(
           'ARCHIVE_SEARCH',
           rows.map((r) => `[ch:${r.channel_id} u:${r.author_id}] ${String(r.content ?? '').slice(0, 200)}`).join('\n') || '（一致なし）',
@@ -479,13 +529,32 @@ export function createPlannerToolExecutor(input: {
       const days = Math.max(1, Math.min(90, Number(args.days ?? 30)));
       const sinceMs = Math.max(0, now - days * 24 * 60 * 60 * 1000);
       try {
-        const rows = storage
-          .getArchiveDb(true)
-          .prepare(
-            `SELECT m.channel_id, m.author_id, m.content FROM messages m JOIN channels c ON c.channel_id = m.channel_id
-             WHERE m.guild_id = ? AND m.deleted = 0 AND c.is_private = 0 AND m.is_bot = 0 AND m.created_at >= ? ORDER BY m.created_at DESC LIMIT 3000`,
-          )
-          .all(guildId, sinceMs) as Array<{ channel_id: string; author_id: string; content: string }>;
+        const livePubIds = guild ? publicChannels(guildId, guild) : null;
+        if (livePubIds && livePubIds.length === 0) {
+          return wrapUntrustedData(
+            'ARCHIVE_PATTERN',
+            JSON.stringify({ pattern, daysScanned: days, messagesScanned: 0, exactHits: 0, distinctAuthors: 0, samples: [] }),
+            4000,
+          ).block;
+        }
+        const archDb = storage.getArchiveDb(true);
+        const pub = offlinePublicChannelSql(archDb);
+        const rows = livePubIds
+          ? (archDb
+              .prepare(
+                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                 WHERE m.guild_id = ? AND m.deleted = 0 AND m.is_bot = 0 AND m.channel_id IN (${livePubIds.map(() => '?').join(',')}) AND m.created_at >= ?
+                 ORDER BY m.created_at DESC LIMIT 3000`,
+              )
+              .all(guildId, ...livePubIds, sinceMs) as Array<{ channel_id: string; author_id: string; content: string }>)
+          : (archDb
+              .prepare(
+                `SELECT m.channel_id, m.author_id, m.content FROM messages m
+                 ${pub.join}
+                 WHERE m.guild_id = ? AND m.deleted = 0 AND ${pub.where} AND m.is_bot = 0 AND m.created_at >= ?
+                 ORDER BY m.created_at DESC LIMIT 3000`,
+              )
+              .all(guildId, sinceMs) as Array<{ channel_id: string; author_id: string; content: string }>);
         const compiledRegex = isRegex ? new RegExp(pattern, 'i') : null;
         const lowerPattern = pattern.toLowerCase();
         const matcher = compiledRegex ? (t: string) => compiledRegex.test(t) : (t: string) => t.toLowerCase().includes(lowerPattern);

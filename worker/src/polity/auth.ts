@@ -18,6 +18,9 @@ export interface AuthEnv {
   readonly MEMORY_SESSION_SECRET?: string;
   readonly POLITY_SIGNING_KEY?: string;
   readonly DEFAULT_GUILD_ID?: string;
+  readonly POLITY_ALLOWED_GUILD_IDS?: string;
+  readonly POLITY_SITE_ORIGIN?: string;
+  /** Legacy fallbacks preserved for existing deployments. */
   readonly MEMORY_GUILD_IDS?: string;
   readonly MEMORY_GUILD_ID?: string;
   readonly MEMORY_SITE_ORIGIN?: string;
@@ -68,7 +71,7 @@ export function resolveSessionSecret(env: AuthEnv): string {
 }
 
 export function allowedGuildIds(env: AuthEnv): string[] {
-  const raw = [env.DEFAULT_GUILD_ID, env.MEMORY_GUILD_IDS, env.MEMORY_GUILD_ID]
+  const raw = [env.DEFAULT_GUILD_ID, env.POLITY_ALLOWED_GUILD_IDS, env.MEMORY_GUILD_IDS, env.MEMORY_GUILD_ID]
     .filter(Boolean)
     .join(',');
   const ids = raw
@@ -131,7 +134,7 @@ export function authConfigured(env: AuthEnv): boolean {
 }
 
 export function siteOrigin(env: AuthEnv, url: URL): string {
-  return (env.MEMORY_SITE_ORIGIN ?? '').replace(/\/+$/, '') || url.origin;
+  return (env.POLITY_SITE_ORIGIN ?? env.MEMORY_SITE_ORIGIN ?? '').replace(/\/+$/, '') || url.origin;
 }
 
 export function safePolityNextPath(next: string | null | undefined, guildId: string): string {

@@ -5,7 +5,7 @@
 // 判定モデルは 1 回 0.5 秒・約 $0.000005 で、「夜道怖すぎて動けない」を 恐れ 0.98 と読む (DeBERTa は悲しみ 0.51 を 1 位にしていた)。
 // 感情の無い発言 (「おはよう」「LINEJSって何？」) は全部低い値になるので、neutral として「落ち着いている」と出す。
 import type { EmotionResult } from './emotion-image.js';
-import { providerConfig, requestModel } from '../../shared/ai/provider.js';
+import { assertExternalAiBudget, providerConfig, recordExternalAiUsage, requestModel } from '../../shared/ai/provider.js';
 import type { ModelResponse } from '../../shared/ai/types.js';
 
 /** 感情の ID → [日本語名, 「書き手が〜」の説明]。順序は画像の表と同じ (Plutchik の 8 感情)。 */
@@ -116,6 +116,7 @@ export async function askProbabilities(text: string, questions: Questions, { con
   let lastError: unknown = new Error('no emotion model is available');
   for (const model of config.models) {
     if ((skipUntil.get(model) ?? 0) > now()) continue;
+    assertExternalAiBudget({ role: 'emotion-decision', provider: 'openrouter-decisions', model });
     try {
       const response = await fetchImpl(config.endpoint, {
         method: 'POST',
@@ -124,7 +125,18 @@ export async function askProbabilities(text: string, questions: Questions, { con
         signal: AbortSignal.timeout(config.timeoutMs)
       });
       if (!response.ok) throw Object.assign(new Error(`Decisions API HTTP ${response.status}`), { status: response.status });
-      return readProbabilities(await response.json(), Object.keys(questions));
+      const probs = readProbabilities(await response.json(), Object.keys(questions));
+      recordExternalAiUsage({
+        role: 'emotion-decision',
+        provider: 'openrouter-decisions',
+        model,
+        promptTokens: Math.ceil(text.length / 2),
+        completionTokens: 0,
+        cachedTokens: 0,
+        estimatedUsd: 0.00001,
+        status: 'ok',
+      });
+      return probs;
     } catch (error) {
       lastError = error;
       skipUntil.set(model, now() + SKIP_MS);

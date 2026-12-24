@@ -60,6 +60,8 @@ export type PhysicalEvent =
   | { readonly type: 'voiceStateUpdate'; readonly guildId: string; readonly userId: string; readonly isBot: boolean; readonly oldChannelId: string | null; readonly newChannelId: string | null; readonly raw: unknown }
   | { readonly type: 'guildMemberAdd'; readonly guildId: string; readonly userId: string; readonly isBot: boolean; readonly raw: unknown }
   | { readonly type: 'guildMemberRemove'; readonly guildId: string; readonly userId: string; readonly isBot: boolean; readonly raw: unknown }
+  | { readonly type: 'channelUpdate'; readonly guildId: string; readonly channelId: string; readonly raw: unknown }
+  | { readonly type: 'channelDelete'; readonly guildId: string; readonly channelId: string; readonly raw: unknown }
   | { readonly type: 'interaction'; readonly guildId: string | null; readonly userId: string; readonly roleIds: readonly string[]; readonly kind: 'command' | 'autocomplete' | 'button' | 'select' | 'modal'; readonly nameOrId: string; readonly signedAction?: SignedHumanAction; readonly raw: unknown }
   | { readonly type: 'directMessage'; readonly messageId: string; readonly userId: string; readonly username: string; readonly content: string; readonly createdAtMs: number; readonly raw: unknown }
   | { readonly type: 'webAction'; readonly action: SignedHumanAction };
