@@ -24,7 +24,7 @@ export const POLITY_CONFIG = {
     allowedGuildIds: ['1255359848644608035'] as readonly string[],
     leaveUnallowedGuilds: true,
     observerRoleId: '1255803402898898964',
-    noticeChannelId: '1582004640839376977',
+    noticeChannelId: '1582004643012288718',
     rulesChannelId: '1255365538130034750',
     reportRoleId: '1582004474871021630',
     archiveAdminUserIds: ['1406999581971058888'] as readonly string[],

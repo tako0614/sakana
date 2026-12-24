@@ -14,8 +14,8 @@ import type { BrakeOutcome, ProposalRecord } from './api.js';
  * Constitutional Gate Bridge, Watchdog A/B Enactment & Governance Channel Notice (`laws/governance/brake.ts`).
  *
  * - Single privileged Watchdog path: ALWAYS invokes `ctx.host.watchdog.call(...)` (Watchdog IPC).
- * - Posts concise Observer voting/enactment/rollback/action notices with Web link buttons to the
- *   single configured governance notice channel (`#記録`), while police sanctions/appeals stay strictly in private DMs.
+ * - Posts concise Observer voting/enactment/rollback notices with Web link buttons to the
+ *   configured voting channel (`#投票`), while police sanctions/appeals stay strictly in private DMs.
  */
 
 export function observerRoleIdFor(): string | null {
@@ -38,8 +38,14 @@ export async function postGovernanceChannelNotice(
   const client = (ctx.host.discord as { client?: Client } | null)?.client;
   const channelId = noticeChannelIdFor();
   if (!client?.isReady?.() || !channelId) return false;
-  const ch = await client.channels?.fetch?.(channelId).catch(() => null);
-  if (!ch || !ch.isTextBased() || ch.isDMBased()) return false;
+  const ch = await client.channels?.fetch?.(channelId).catch((err) => {
+    ctx.log('warn', 'Failed to fetch voting/notice channel', { channelId, error: String(err) });
+    return null;
+  });
+  if (!ch || !ch.isTextBased() || ch.isDMBased()) {
+    ctx.log('warn', 'Configured voting/notice channel is missing or not text-based', { channelId });
+    return false;
+  }
   return await ch
     .send({
       content: payload.content,
@@ -47,7 +53,10 @@ export async function postGovernanceChannelNotice(
       allowedMentions: { parse: [] },
     })
     .then(() => true)
-    .catch(() => false);
+    .catch((err) => {
+      ctx.log('warn', 'Failed to send voting/notice message', { channelId, error: String(err) });
+      return false;
+    });
 }
 
 export function persistProposalRecord(
@@ -173,30 +182,74 @@ function buildGateEvidence(
   };
 }
 
+function formatJstShort(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
+  return new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(ms)) + ' JST';
+}
+
+function tierBadgeLabel(tier: string): string {
+  if (tier === 'constitutional') return 'Tier 3 憲法（24h・Observer過半数承認が必要）';
+  if (tier === 'restricted') return 'Tier 2 制限法（24h事前拒否権・過半数拒否で否決）';
+  return 'Tier 1 通常法（即時発効・72h事後拒否権）';
+}
+
+function formatBallotSummaryLine(socialScoreJson: unknown): string {
+  try {
+    const s = JSON.parse(String(socialScoreJson || '{}')) as Record<string, unknown>;
+    if (typeof s.approvalRatePct === 'number') {
+      const total = Number(s.totalActiveCitizens ?? 0);
+      const sup = Number(s.supportCount ?? 0);
+      const opp = Number(s.opposeCount ?? 0);
+      const abs = Number(s.abstainCount ?? 0);
+      return `市民開票: 賛成率 **${s.approvalRatePct.toFixed(1)}%**（賛成 ${sup} / 反対 ${opp} / 棄権 ${abs}・アクティブ ${total} 名）`;
+    }
+  } catch {
+    // ignore malformed score JSON
+  }
+  return '';
+}
+
 async function sendSimpleRuleNotice(
   ctx: LawExecutionContext,
+  storage: PolityStorage,
   row: Record<string, unknown>,
   kind: 'voting' | 'enacted' | 'rolled_back',
   fallbackNote = '',
-): Promise<void> {
+): Promise<boolean> {
   const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  if (!client?.isReady?.()) return;
+  const channelId = noticeChannelIdFor();
+  if (!client?.isReady?.() || !channelId) return false;
 
   const proposalId = String(row.proposal_id);
+  const noticeKey = `voting_notice:${kind}:${proposalId}:${channelId}`;
+  if (storage.getLawKv<number>('governance', noticeKey)) return true;
+
   const guildId = String(row.guild_id);
+  const tier = String(row.tier ?? 'ordinary');
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   const url = portal?.proposalUrl(guildId, proposalId) ?? `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/parliament/${encodeURIComponent(proposalId)}`;
   const prefix =
     kind === 'voting'
-      ? '改正案・Observer 確認'
+      ? '改正案・Observer 投票受付'
       : kind === 'enacted'
-        ? 'ルール反映'
-        : 'ルール取消（ロールバック）';
-  const summaryLine = String(row.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 180) || fallbackNote;
+        ? '改正案発効（ルール反映）'
+        : '改正案取消（ロールバック）';
+  const summaryLine = String(row.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 220) || fallbackNote;
+  const ballotLine = formatBallotSummaryLine(row.social_score_json);
+  const deadlineMs = kind === 'voting' ? Number(row.window_ends_at_ms ?? 0) : Number(row.post_veto_ends_at_ms ?? 0);
+  const deadlineLine = deadlineMs > 0 ? `期限: ${formatJstShort(deadlineMs)}` : '';
   const lines = [
     `**[${prefix}] ${String(row.title)}**`,
+    `区分: ${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
     summaryLine,
-    `Web で詳細・差分・投票を確認: ${url}`,
+    ballotLine,
+    `Web で詳細・コード差分・Observer 投票: ${url}`,
   ].filter(Boolean);
   const components = [
     new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -207,7 +260,11 @@ async function sendSimpleRuleNotice(
     ),
   ];
 
-  await postGovernanceChannelNotice(ctx, { content: lines.join('\n'), components });
+  const sent = await postGovernanceChannelNotice(ctx, { content: lines.join('\n'), components });
+  if (sent) {
+    storage.setLawKv('governance', noticeKey, ctx.now(), ctx.now());
+  }
+  return sent;
 }
 
 async function syncProposalStatus(
@@ -337,7 +394,7 @@ export async function advanceSingleProposal(
 
     if (rb.rolledBack) {
       await syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
-      await sendSimpleRuleNotice(ctx, row, 'rolled_back', rb.verdict.reason);
+      await sendSimpleRuleNotice(ctx, storage, row, 'rolled_back', rb.verdict.reason);
       ctx.host.auditAppend?.({
         eventType: 'proposal_rolled_back',
         guildId: String(row.guild_id),
@@ -363,6 +420,7 @@ export async function advanceSingleProposal(
       return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
     }
     await syncProposalStatus(ctx, storage, proposalId, { status, tally: rb.verdict.tally });
+    await sendSimpleRuleNotice(ctx, storage, row, 'enacted', '事後拒否権受付中');
     return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
   }
 
@@ -373,7 +431,7 @@ export async function advanceSingleProposal(
       tier === 'constitutional' ? INITIAL_CONSTITUTION.constitutionalApprovalWindowMs : INITIAL_CONSTITUTION.restrictedPreVetoWindowMs;
     const targetEnd = Number(row.created_at_ms) + windowMs;
     await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: targetEnd });
-    await sendSimpleRuleNotice(ctx, row, 'voting', 'Observer 投票受付を開始しました。');
+    await sendSimpleRuleNotice(ctx, storage, { ...row, window_ends_at_ms: targetEnd }, 'voting', 'Observer 投票受付を開始しました。');
     if (now < targetEnd) {
       return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window opened' };
     }
@@ -381,6 +439,7 @@ export async function advanceSingleProposal(
 
   // Avoid spawning isolated `H_old` + D1 full PUT 1,440x/day during an open voting window!
   if (options.isWindowTick && status === 'voting_window' && windowEnds > 0 && now < windowEnds) {
+    await sendSimpleRuleNotice(ctx, storage, row, 'voting', 'Observer 投票受付中です。');
     return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window still open' };
   }
 
@@ -404,7 +463,13 @@ export async function advanceSingleProposal(
       resolvedAtMs: nextStatus === 'finalized' ? now : null,
       tally: activation.verdict.tally,
     });
-    await sendSimpleRuleNotice(ctx, row, 'enacted', activation.verdict.reason);
+    await sendSimpleRuleNotice(
+      ctx,
+      storage,
+      { ...row, post_veto_ends_at_ms: activation.verdict.requiresPostVetoWindowMs > 0 ? now + activation.verdict.requiresPostVetoWindowMs : null },
+      'enacted',
+      activation.verdict.reason,
+    );
     ctx.host.auditAppend?.({
       eventType: 'proposal_enacted',
       guildId: String(row.guild_id),
@@ -450,7 +515,7 @@ export async function advanceSingleProposal(
         ? 'ballot_rejected'
         : 'rejected';
   await syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
-  if (activation.rolledBack) await sendSimpleRuleNotice(ctx, row, 'rolled_back', activation.verdict.reason);
+  if (activation.rolledBack) await sendSimpleRuleNotice(ctx, storage, row, 'rolled_back', activation.verdict.reason);
   return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
 }
 

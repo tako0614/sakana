@@ -375,6 +375,9 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             .catch((err) => {
               ctx.log('warn', 'Post-boot rules channel guide sync failed', { error: String(err) });
             });
+          void api.advanceOpenProposals(guildId).catch((err) => {
+            ctx.log('warn', 'Post-boot open proposal notice sync failed', { error: String(err) });
+          });
         }
         if (guildId && api.listPendingAmendments(guildId).length > 0 && !isGovernanceLoopBusy()) {
           const t = setTimeout(() => {
