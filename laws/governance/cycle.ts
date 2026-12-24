@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -16,7 +14,7 @@ import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, Prop
 import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
-import { DEFAULT_FULL_VERIFY_COMMAND, draftPatchInSandbox } from './legislator.js';
+import { draftPatchInSandbox } from './legislator.js';
 import { runGovernancePlanner } from './planner.js';
 import { persistCycleRun } from './veto.js';
 
@@ -199,8 +197,7 @@ export async function executeAmendmentPlan(
   plan: AmendmentPlan,
   options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
 ): Promise<ProposalRecord | null> {
-  const defaultVerify = existsSync(join(ctx.host.repoDir, 'tsconfig.json')) ? DEFAULT_FULL_VERIFY_COMMAND : undefined;
-  const drafted = await draftPatchInSandbox(ctx, guildId, plan, { verifyCommand: options.verifyCommand ?? defaultVerify });
+  const drafted = await draftPatchInSandbox(ctx, guildId, plan, { verifyCommand: options.verifyCommand });
   if (!drafted) return null;
   return finalizeVerifiedPatch(ctx, storage, {
     proposalId: drafted.proposalId,

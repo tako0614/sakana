@@ -1,11 +1,12 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { ChannelType, PermissionFlagsBits, type Client, type Guild } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { AiMessage, AiResponse, AiToolDefinition } from '../../host/physics/types.js';
-import { listAllowedPublicLawFiles, resolveAllowedPublicLawPath } from '../../src/agent/boundary.js';
+import { listAllowedPublicLawFiles } from '../../src/agent/boundary.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
@@ -93,8 +94,24 @@ const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_code',
-      description: '稼働中の公開コード（constitution/**, laws/**, worker/src/polity/**）を読む。現行法・警察条件は必ずここで確認する。',
-      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      description: '改正可能なリポジトリコード（constitution/**, laws/**, worker/src/polity/**, src/**, tests/**）を読む（host/**・秘密設定は不可）。現行憲法・法・警察条件・Vex実装は必ずここで確認する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          startLine: { type: 'integer' },
+          endLine: { type: 'integer' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_repo_files',
+      description: '改正可能領域（constitution, laws, worker/src/polity, src, tests）のファイル一覧を取得する（host/** は不可）。',
+      parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
   {
@@ -149,7 +166,7 @@ const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'queue_amendment',
-      description: '今回の定期サイクルで実行すべき法・警察ルール（laws/police/rules.ts）・機能・Web UI の改正計画を登録する（複数件まとめて登録可能。Step 3 で順番に起草→違憲審査→最終開票→施行される）。',
+      description: '今回の定期サイクルで実行すべきコード改正計画を登録する。対象は constitution/**（Tier 3 憲法改正）・laws/**（通常/Tier 2 警察）・worker/src/polity/**（Tier 2 Web UI）・src/**（Bot実装）・tests/**（host/**・秘密設定は禁止）。複数件まとめて登録可能。',
       parameters: {
         type: 'object',
         properties: {
@@ -172,6 +189,71 @@ const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     },
   },
 ];
+
+const AMENDABLE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/', 'src/', 'tests/'] as const;
+const FORBIDDEN_PLANNER_PATHS = ['host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars', 'credentials/'] as const;
+
+function isAmendableRepoPath(rel: string): boolean {
+  const clean = String(rel ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
+  if (!clean || clean.includes('..') || clean.includes('\0') || isAbsolute(clean)) return false;
+  if (clean.endsWith('.key') || FORBIDDEN_PLANNER_PATHS.some((p) => clean === p || clean.startsWith(p))) return false;
+  return AMENDABLE_PREFIXES.some((p) => clean.startsWith(p));
+}
+
+function resolveEditableCodePath(
+  repoDir: string,
+  requestedPath: string,
+): { readonly ok: boolean; readonly relPath?: string; readonly absPath?: string; readonly error?: string } {
+  const raw = String(requestedPath ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
+  if (!raw || raw.includes('\0') || isAbsolute(raw)) {
+    return { ok: false, error: '無効なパスです。' };
+  }
+  const abs = resolve(repoDir, raw);
+  const rel = relative(repoDir, abs).replace(/\\/g, '/');
+  if (!rel || rel.startsWith('..') || isAbsolute(rel) || !isAmendableRepoPath(rel)) {
+    return { ok: false, error: `閲覧・改正対象外パスです（constitution/**, laws/**, worker/src/polity/**, src/**, tests/** のみ可）: ${rel}` };
+  }
+  if (!/\.(ts|js|mjs|md|json|sql)$/.test(rel)) {
+    return { ok: false, error: 'テキストコードファイルのみ閲覧できます。' };
+  }
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    return { ok: false, error: `ファイルが見つかりません: ${rel}` };
+  }
+  return { ok: true, relPath: rel, absPath: abs };
+}
+
+function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120): string[] {
+  const cleanDir = String(dirRel || 'laws').trim().replace(/^\/+/, '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const roots =
+    cleanDir === '.' || cleanDir === ''
+      ? ['constitution', 'laws', 'worker/src/polity', 'src', 'tests']
+      : [cleanDir];
+  const out: string[] = [];
+  for (const r of roots) {
+    if (FORBIDDEN_PLANNER_PATHS.some((p) => r === p.replace(/\/$/, '') || r.startsWith(p))) continue;
+    const start = resolve(repoDir, r);
+    const relStart = relative(repoDir, start).replace(/\\/g, '/');
+    if (relStart.startsWith('..') || !existsSync(start)) continue;
+    const walk = (dir: string) => {
+      if (out.length >= maxFiles) return;
+      for (const entry of readdirSync(dir)) {
+        if (entry === '.git' || entry === 'node_modules' || entry === 'dist') continue;
+        const full = join(dir, entry);
+        const rel = relative(repoDir, full).replace(/\\/g, '/');
+        if (FORBIDDEN_PLANNER_PATHS.some((p) => rel === p || rel.startsWith(p))) continue;
+        const st = statSync(full);
+        if (st.isDirectory()) walk(full);
+        else if (isAmendableRepoPath(rel) && /\.(ts|js|mjs|md|json)$/.test(rel)) {
+          out.push(rel);
+          if (out.length >= maxFiles) return;
+        }
+      }
+    };
+    if (statSync(start).isDirectory()) walk(start);
+    else if (isAmendableRepoPath(relStart)) out.push(relStart);
+  }
+  return [...new Set(out)].sort();
+}
 
 function sanitizeNoticeText(text: string): string {
   return String(text ?? '')
@@ -390,9 +472,21 @@ export async function runGovernancePlanner(
     }
 
     if (name === 'read_code') {
-      const resolved = resolveAllowedPublicLawPath(ctx.host.repoDir, String(args.path ?? ''));
+      const resolved = resolveEditableCodePath(ctx.host.repoDir, String(args.path ?? ''));
       if (!resolved.ok || !resolved.absPath) return JSON.stringify({ ok: false, error: resolved.error ?? 'denied' });
-      return readFileSync(resolved.absPath, 'utf8').slice(0, 5000);
+      const lines = readFileSync(resolved.absPath, 'utf8').split('\n');
+      const s = typeof args.startLine === 'number' && Number.isFinite(args.startLine) ? Math.max(1, Math.floor(args.startLine)) : 1;
+      const e = typeof args.endLine === 'number' && Number.isFinite(args.endLine)
+        ? Math.min(lines.length, Math.max(s, Math.floor(args.endLine)))
+        : Math.min(lines.length, s + 220);
+      return `(${resolved.relPath} lines ${s}-${e} of ${lines.length})\n${lines
+        .slice(s - 1, e)
+        .map((l, i) => `${s + i}: ${l}`)
+        .join('\n')}`.slice(0, 6200);
+    }
+
+    if (name === 'list_repo_files') {
+      return JSON.stringify({ files: listEditableRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') });
     }
 
     if (name === 'post_notice') {
@@ -495,9 +589,15 @@ export async function runGovernancePlanner(
 
     if (name === 'queue_amendment') {
       const kind = args.kind === 'protect' || args.kind === 'coordinate' || args.kind === 'repeal' ? args.kind : 'build';
-      const targetPaths = Array.isArray(args.targetPaths)
-        ? args.targetPaths.map(String).filter((p) => p.startsWith('laws/') || p.startsWith('worker/src/polity/'))
-        : [];
+      const rawPaths = Array.isArray(args.targetPaths) ? args.targetPaths.map((p) => String(p).trim().replace(/^\/+/, '')) : [];
+      const forbidden = rawPaths.filter((p) => !isAmendableRepoPath(p));
+      const targetPaths = rawPaths.filter((p) => isAmendableRepoPath(p));
+      if (rawPaths.length > 0 && targetPaths.length === 0) {
+        return JSON.stringify({
+          ok: false,
+          error: `改正禁止パスのみが指定されました（host/**・秘密設定は物理的に変更不可）: ${forbidden.join(', ')}`,
+        });
+      }
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
@@ -507,7 +607,7 @@ export async function runGovernancePlanner(
       };
       amendmentPlans.push(plan);
       actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}`, atMs: now });
-      return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length });
+      return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length, acceptedPaths: plan.targetPaths, ignoredPaths: forbidden });
     }
 
     return JSON.stringify({ error: `Unknown tool: ${name}` });
@@ -521,9 +621,9 @@ export async function runGovernancePlanner(
         'あなたは Sakana Polity OS の定期統治エージェント（laws/governance/planner）です。',
         '定期的に起動され、サーバー全体の現実と市民コンテキスト {C(u)} を俯瞰調査し、「今やるべきこと」をこの1サイクルで一気にすべて実行・計画します。',
         '原則:',
-        '1. 現行法とリアルタイム警察条件は必ず read_code で constitution/**・laws/**（特に laws/police/rules.ts）の実コードで確認する。',
+        '1. 現行憲法・法・警察条件・Web UI・Bot実装は必ず read_code / list_repo_files で実コード（constitution/**, laws/**, worker/src/polity/**, src/**）を確認する。',
         '2. まず inspect_state と browse_will_tree / search_will で民意・警察の誤検知実績・過去の却下/Observer拒否履歴を確認し、同じ失敗を避ける。',
-        '3. 警察ルールの追加・緩和・廃止、機能改善、Web UI 改善などコード改変が必要なら（複数件あっても）すべて queue_amendment で登録する。ルールを追加・変更する前は analyze_archive_pattern で過去ログへの誤爆有無を確かめる。',
+        '3. 改正区分を理解して queue_amendment を使う: Tier 1（一般 laws/**・src/**）、Tier 2（24h事前拒否窓: laws/police/**・worker/src/polity/**・*/api.ts・境界/権限ファイル）、Tier 3（憲法改正: constitution/** は閉包検査＋違憲審査＋市民開票 Score>0＋24h投票窓＋Observer明示的過半数が必要。本当に憲法パラメータや権限表を変えるべき明確な民意があるときのみ発議する）。ルールを追加・変更する前は analyze_archive_pattern で過去ログへの誤爆有無を確かめる。',
         '4. 必要なチャンネル整理・案内・一般ロール調整があればその場で実行する（過剰干渉や不要な告知は避ける。特に市民コンテキスト登録者 activeCitizensCount が 0 人の段階では、手動指示がない限り新規チャンネル作成や規制ルール追加を控えて調査・整備に留める）。',
         '5. すべて終えたら必ず finish_cycle(summary) を呼ぶ。',
       ].join('\n'),

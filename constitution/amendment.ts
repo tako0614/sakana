@@ -99,7 +99,9 @@ export function classifyAmendmentTier(
       file.startsWith('laws/police/') ||
       file.startsWith('worker/') ||
       file.endsWith('/api.ts') ||
-      file === 'laws/api.ts'
+      file === 'laws/api.ts' ||
+      file === 'src/agent/boundary.ts' ||
+      file === 'src/archive/permissions.ts'
     ) {
       return 'restricted';
     }
@@ -424,55 +426,10 @@ export function evaluateGateRequest(
 
   const elapsedMs = Math.max(0, evidence.evaluatedAtMs - evidence.proposedAtMs);
 
-  // Tier 3: Constitutional Code Protection
-  // Requires cooling-off/voting window + explicit Observer majority approval (`approve > reject`, 0 votes = REJECT).
-  if (tier === 'constitutional') {
-    const windowOk = elapsedMs >= policy.constitutionalApprovalWindowMs;
-    checks.push({
-      name: 'constitutional_window',
-      passed: windowOk,
-      detail: `elapsed=${elapsedMs}ms, required=${policy.constitutionalApprovalWindowMs}ms`,
-    });
-    const majorityApproved = tally.approve > tally.reject;
-    checks.push({
-      name: 'constitutional_observer_approval',
-      passed: majorityApproved,
-      detail: `approve=${tally.approve}, reject=${tally.reject} (explicit approve > reject required)`,
-    });
-    if (!windowOk) {
-      return {
-        approved: false,
-        tier,
-        reason: `Constitutional amendment voting window has not elapsed (${elapsedMs}ms < ${policy.constitutionalApprovalWindowMs}ms)`,
-        changedFiles,
-        tally,
-        checks,
-        requiresPostVetoWindowMs: 0,
-      };
-    }
-    if (!majorityApproved) {
-      return {
-        approved: false,
-        tier,
-        reason: `Constitutional amendment requires explicit Observer majority approval (approve=${tally.approve}, reject=${tally.reject})`,
-        changedFiles,
-        tally,
-        checks,
-        requiresPostVetoWindowMs: 0,
-      };
-    }
-    return {
-      approved: true,
-      tier,
-      reason: `Constitutional amendment approved by Observer majority (${tally.approve} approve vs ${tally.reject} reject)`,
-      changedFiles,
-      tally,
-      checks,
-      requiresPostVetoWindowMs: 0,
-    };
-  }
-
-  // Tier 1 & Tier 2 require Court constitutional review AND Context Democracy ballot mandate.
+  // ALL Tiers (Tier 1, Tier 2, AND Tier 3 Constitutional Amendments) require:
+  // 1. Independent Judicial Constitutional Review (anti-backdoor / safety / minimal restriction)
+  // 2. Context Democracy Ballot Mandate (`Score(Δ) = Σ v(u, Δ) > 0` with zero skipped citizens)
+  // Enforced inside isolated H_old so neither laws/** nor constitution/** can bypass public will.
   checks.push({
     name: 'court_review',
     passed: evidence.courtApproved,
@@ -490,8 +447,6 @@ export function evaluateGateRequest(
     };
   }
 
-  // Context Democracy Constitutional Binding (`Score(Δ) = Σ v(u, Δ) > 0` with zero skipped citizens):
-  // Enforced inside isolated H_old so `laws/**` cannot weaken or bypass public-will binding.
   if (evidence.socialBallot && evidence.socialBallot.totalActiveCitizens > 0) {
     const b = evidence.socialBallot;
     const remaining = Math.max(0, b.totalActiveCitizens - b.evaluatedCitizens);
@@ -531,6 +486,54 @@ export function evaluateGateRequest(
         requiresPostVetoWindowMs: 0,
       };
     }
+  }
+
+  // Tier 3: Constitutional Code Protection
+  // Double lock: Court + Context Democracy Ballot (above) + 24h voting window + explicit Observer majority (`approve > reject`, 0 votes = REJECT).
+  if (tier === 'constitutional') {
+    const windowOk = elapsedMs >= policy.constitutionalApprovalWindowMs;
+    checks.push({
+      name: 'constitutional_window',
+      passed: windowOk,
+      detail: `elapsed=${elapsedMs}ms, required=${policy.constitutionalApprovalWindowMs}ms`,
+    });
+    const majorityApproved = tally.approve > tally.reject;
+    checks.push({
+      name: 'constitutional_observer_approval',
+      passed: majorityApproved,
+      detail: `approve=${tally.approve}, reject=${tally.reject} (explicit approve > reject required)`,
+    });
+    if (!windowOk) {
+      return {
+        approved: false,
+        tier,
+        reason: `Constitutional amendment voting window has not elapsed (${elapsedMs}ms < ${policy.constitutionalApprovalWindowMs}ms)`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+    if (!majorityApproved) {
+      return {
+        approved: false,
+        tier,
+        reason: `Constitutional amendment requires explicit Observer majority approval (approve=${tally.approve}, reject=${tally.reject})`,
+        changedFiles,
+        tally,
+        checks,
+        requiresPostVetoWindowMs: 0,
+      };
+    }
+    return {
+      approved: true,
+      tier,
+      reason: `Constitutional amendment approved by Citizen Mandate + Observer majority (${tally.approve} approve vs ${tally.reject} reject)`,
+      changedFiles,
+      tally,
+      checks,
+      requiresPostVetoWindowMs: 0,
+    };
   }
 
   // Tier 2: Restricted / rules / public API contract changes

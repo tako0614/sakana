@@ -132,9 +132,13 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
     'package.json',
     'package-lock.json',
     'tsconfig.json',
+    'worker/tsconfig.json',
   ],
   forbiddenPatchPrefixes: [
     'host/',
     '.git/',
+    '.env',
+    'worker/wrangler.jsonc',
+    'worker/.dev.vars',
   ],
 };

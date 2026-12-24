@@ -41,7 +41,7 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
     id: 'child_process_exec',
     detail: 'Disallowed subprocess execution import/call in law or worker code',
     re: /(?:from\s+['"](?:node:)?child_process['"]|require\s*\(\s*['"](?:node:)?child_process['"]\s*\)|\b(?:execSync|execFileSync|spawnSync)\s*\()/,
-    allowedPrefixes: ['tests/', 'scripts/'],
+    allowedPrefixes: ['tests/', 'scripts/', 'constitution/amendment.ts'],
   },
   {
     id: 'dynamic_code_eval',

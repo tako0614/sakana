@@ -3,6 +3,7 @@ import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { AiMessage, AiResponse, AiToolDefinition } from '../../host/physics/types.js';
+import { SANDBOX_DEV_CHECK_NAMES, type SandboxDevCheckName } from '../../host/watchdog/dev-env.js';
 import {
   ProposalSandboxSession,
   readFileAtCommit,
@@ -16,17 +17,19 @@ export const DEFAULT_FULL_VERIFY_COMMAND: SandboxVerifyCommand = {
   cmd: 'bash',
   args: [
     '-lc',
-    './node_modules/.bin/tsc -p tsconfig.json --noEmit && node --import ./node_modules/tsx/dist/loader.mjs host/boot.ts --health-check && node --import ./node_modules/tsx/dist/loader.mjs tests/check-constitution-and-watchdog.mjs',
+    './node_modules/.bin/tsc -p tsconfig.json --noEmit && (test ! -f worker/tsconfig.json || ./node_modules/.bin/tsc -p worker/tsconfig.json --noEmit) && node --import ./node_modules/tsx/dist/loader.mjs host/boot.ts --health-check && node --import ./node_modules/tsx/dist/loader.mjs tests/check-constitution-and-watchdog.mjs',
   ],
   timeoutMs: 180_000,
 };
+
+const MAX_LEGISLATOR_TURNS = 20;
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
       name: 'list_files',
-      description: '隔離サンドボックス内のファイル一覧を取得する（例: "laws", "laws/police", "worker/src/polity"）。',
+      description: '隔離開発環境内のファイル一覧を取得する（"constitution", "laws", "worker/src/polity", "src", "tests", "." 等。host/**・秘密ファイルは除外）。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -34,7 +37,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: 'サンドボックス内のファイルを行番号付きで読む。',
+      description: '隔離開発環境内のファイルを行番号付きで読む（最大300行ずつ）。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
@@ -46,7 +49,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_code',
-      description: 'サンドボックス内のコードを文字列検索する。',
+      description: '隔離開発環境内のコードを文字列検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, dir: { type: 'string' } },
@@ -78,10 +81,15 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'laws/・worker/src/polity/・tests/ の既存ファイルの一部を置換する。',
+      description: 'constitution/・laws/・worker/src/polity/・src/・tests/ の既存ファイルを正確に部分置換する（複数箇所に一致した場合はエラーで教えてくれる。全置換したいときのみ replaceAll: true）。',
       parameters: {
         type: 'object',
-        properties: { path: { type: 'string' }, target: { type: 'string' }, replacement: { type: 'string' } },
+        properties: {
+          path: { type: 'string' },
+          target: { type: 'string' },
+          replacement: { type: 'string' },
+          replaceAll: { type: 'boolean' },
+        },
         required: ['path', 'target', 'replacement'],
       },
     },
@@ -90,7 +98,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'laws/・worker/src/polity/・tests/ にファイルを新規作成または上書きする（host/** は禁止）。',
+      description: 'constitution/・laws/・worker/src/polity/・src/・tests/ にファイルを新規作成または上書きする（host/**・.env・wrangler.jsonc は物理禁止）。新規回帰テストを tests/ に書くことも可能。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, content: { type: 'string' } },
@@ -102,15 +110,49 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'delete_file',
-      description: '不要になったファイルを laws/ または tests/ から削除する。',
+      description: '不要になったファイルを laws/・src/・tests/ から削除する（constitution/・host/・設定ファイルは削除不可）。',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     },
   },
   {
     type: 'function',
     function: {
+      name: 'git_diff',
+      description: '現在の変更ファイル一覧・判定される改正Tier（ordinary/restricted/constitutional）・静的セキュリティ検査・憲法閉包チェック・実際の unified diff を確認する。提出前に必ず確認する。',
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_check',
+      description: '秘密情報を完全に遮断した隔離開発環境で個別チェックまたはスマート全体検証を実行する（typecheck / typecheck_worker / health_check / closure_check / security_scan / test_constitution / test_security / test_democracy / test_e2e / test_complete / test_gaps / test_lawsite / test_wiki / test_agent / full_verify）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          check: { type: 'string', enum: [...SANDBOX_DEV_CHECK_NAMES] },
+        },
+        required: ['check'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_test_file',
+      description: 'tests/ または scripts/ 配下の任意のテストファイル（自分が新しく書いた回帰テスト含む）を秘密情報遮断環境で直接実行する（TDD用）。',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' } },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'run_verify',
-      description: 'サンドボックス内で TypeScript 型検査・起動確認・憲法保護テストを実行する。失敗したら読んで自己修正する。',
+      description: '変更範囲に応じたフル検証ゲート（型検査・Worker型検査・閉包検査・静的セキュリティ・起動確認・関連テスト一式）を実行する。失敗したらエラーを読んで自己修正する。',
       parameters: { type: 'object', properties: {} },
     },
   },
@@ -118,7 +160,7 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'submit_proposal',
-      description: '検証済みの変更を原子的パッチとして提出する。',
+      description: '検証済みの変更を原子的パッチとして提出する（未検証の変更がある場合は自動的にフル検証が走る）。',
       parameters: {
         type: 'object',
         properties: { title: { type: 'string' }, summary: { type: 'string' } },
@@ -145,8 +187,11 @@ export interface DraftedSandboxPatch {
 }
 
 /**
- * Isolated Sandbox Patch Legislator (`laws/governance/legislator.ts`).
- * Drafts a clean, minimal, test-verified atomic Git patch for one planned amendment.
+ * Isolated Sandbox Coding Agent (`laws/governance/legislator.ts`).
+ * Works inside a dedicated secret-stripped Git worktree dev environment (`host/watchdog/dev-env.ts`),
+ * supporting full-repo amendments across Tier 1 (`laws/**`, `src/**`), Tier 2 (`laws/police/**`,
+ * `worker/src/polity/**`, `api.ts`), and Tier 3 (`constitution/**`) with TDD, diff review, and
+ * adaptive full verification before proposal submission.
  */
 export async function draftPatchInSandbox(
   ctx: LawExecutionContext,
@@ -167,7 +212,11 @@ export async function draftPatchInSandbox(
   }
 
   const session = new ProposalSandboxSession({ repoDir: ctx.host.repoDir, baseCommit, proposalId });
+  const runVerificationGate = (): { ok: boolean; summary: string } =>
+    options.verifyCommand ? session.runVerify(options.verifyCommand) : session.runSmartVerify();
+
   try {
+    const devEnvInfo = session.describeDevEnv();
     const wrappedPlan = wrapUntrustedData(
       'AMENDMENT_PLAN',
       `種別: ${plan.kind}\n題名: ${plan.title}\n課題: ${plan.problemStatement}\n根拠: ${plan.evidenceSummary}\n対象パス: ${plan.targetPaths.join(', ')}`,
@@ -187,14 +236,22 @@ export async function draftPatchInSandbox(
         role: 'system',
         content: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたは Sakana Polity OS の隔離サンドボックス起草機関です。憲法も法も警察条件もすべて実行コード（constitution/**, laws/**, worker/src/polity/**）として一元定義されています。',
-          '与えられた改正計画を実現する、最小限・クリーンな実コードパッチ（host/** 変更禁止、child_process/eval/秘密鍵参照は静的検査で即拒否）を作成してください。',
-          '市民の条件（例：「雑談は自由、質問chだけ保護」など）を満たす丁寧な設計を心がけ、必ず run_verify で全検査を通過させてから submit_proposal を呼んでください。',
+          'あなたは Sakana Polity OS の隔離開発環境（Sandbox Dev Environment）内で動く熟練エンジニア兼立法起草機関です。',
+          '憲法（constitution/**）・法（laws/**）・Web UI（worker/src/polity/**）・Bot実装（src/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
+          '開発プロセス（厳守）:',
+          '1. 編集前に対象コードと関連テストを read_file / search_code で十分に理解する。',
+          '2. 市民の条件（例：「雑談は自由、質問chだけ保護」等）を丁寧に満たす、最小限でクリーンな TypeScript 実装を書く。',
+          '   - `constitution/**` を変える Tier 3 改正では「閉包制約（node:* と同階層の ./* のみ import 可）」を絶対厳守する。',
+          '   - `worker/src/polity/**` を変えるときはインライン `style="` を一切使わず厳格 CSP を守る。',
+          '   - 静的セキュリティ検査で `child_process`・`eval`・秘密環境変数参照・Bidi制御文字は即拒否される。',
+          '3. ロジックを追加・変更したら、関連テストを更新するか `tests/` に簡潔な検証テストを書いて `run_test_file` / `run_check` で TDD 確認する。',
+          '4. 提出前に必ず `git_diff` で自分の差分・改正Tier・閉包・セキュリティ診断を確認し、`run_verify`（または `run_check("full_verify")`）が完全に PASS してから `submit_proposal` を呼ぶ。',
         ].join('\n'),
       },
       {
         role: 'user',
         content: [
+          `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,
           `【改正計画】\n${wrappedPlan.block}`,
           `【民意地図 (${willRoot?.totalCitizens ?? 0}名・詳細検索は browse_will_tree / search_will を使用)】\n${wrappedWill.block}`,
           `【初期コード参照】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
@@ -205,7 +262,7 @@ export async function draftPatchInSandbox(
     let submittedMeta: { title: string; summary: string } | null = null;
     let aborted = false;
 
-    for (let step = 0; step < 10; step++) {
+    for (let step = 0; step < MAX_LEGISLATOR_TURNS; step++) {
       const aiRes = (await ctx.host.canonicalAi({
         spec: INITIAL_CONSTITUTION.canonicalLawModel,
         tools: LEGISLATOR_TOOLS,
@@ -263,17 +320,17 @@ export async function draftPatchInSandbox(
         let toolOut: unknown;
         switch (call.function.name) {
           case 'list_files':
-            toolOut = { files: session.listFiles(typeof args.dir === 'string' ? args.dir : 'laws') };
+            toolOut = { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') };
             break;
           case 'read_file':
             toolOut = session.readFile(
               String(args.path ?? ''),
               typeof args.startLine === 'number' ? args.startLine : 1,
-              typeof args.endLine === 'number' ? args.endLine : 250,
+              typeof args.endLine === 'number' ? args.endLine : 300,
             );
             break;
           case 'search_code':
-            toolOut = session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : 'laws');
+            toolOut = session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.');
             break;
           case 'browse_will_tree':
             toolOut = democracy
@@ -289,19 +346,38 @@ export async function draftPatchInSandbox(
             toolOut = session.writeFile(String(args.path ?? ''), String(args.content ?? ''));
             break;
           case 'edit_file':
-            toolOut = session.editFile(String(args.path ?? ''), String(args.target ?? ''), String(args.replacement ?? ''));
+            toolOut = session.editFile(
+              String(args.path ?? ''),
+              String(args.target ?? ''),
+              String(args.replacement ?? ''),
+              Boolean(args.replaceAll),
+            );
             break;
           case 'delete_file':
             toolOut = session.deleteFile(String(args.path ?? ''));
             break;
+          case 'git_diff':
+            toolOut = session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined);
+            break;
+          case 'run_check': {
+            const checkName = String(args.check ?? 'full_verify') as SandboxDevCheckName;
+            toolOut =
+              checkName === 'full_verify' && options.verifyCommand
+                ? session.runVerify(options.verifyCommand)
+                : session.runDevCheck(checkName);
+            break;
+          }
+          case 'run_test_file':
+            toolOut = session.runTestFile(String(args.path ?? ''));
+            break;
           case 'run_verify':
-            toolOut = session.runVerify(options.verifyCommand);
+            toolOut = runVerificationGate();
             break;
           case 'submit_proposal': {
             if (session.needsVerification()) {
-              const check = session.runVerify(options.verifyCommand);
+              const check = runVerificationGate();
               if (!check.ok) {
-                toolOut = { ok: false, error: 'Verification failed! Fix errors before submitting.', summary: check.summary };
+                toolOut = { ok: false, error: 'Verification failed! Fix all errors before submitting.', summary: check.summary };
                 break;
               }
             }
@@ -319,7 +395,7 @@ export async function draftPatchInSandbox(
           default:
             toolOut = { ok: false, error: `Unknown tool: ${call.function.name}` };
         }
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(toolOut) });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(toolOut).slice(0, 12_000) });
       }
 
       if (submittedMeta || aborted) break;
@@ -327,6 +403,9 @@ export async function draftPatchInSandbox(
 
     if (!submittedMeta || aborted) return null;
 
+    if (session.needsVerification()) {
+      runVerificationGate();
+    }
     const sandbox = session.commitAndFinalize({
       commitMessage: `law(${proposalId}): ${submittedMeta.title}`,
       verifyCommand: options.verifyCommand,
