@@ -164,7 +164,7 @@ async function compileRemainingHistoricalEpochs(
             guildId,
             domain: 'governance',
             role: 'compile_historical_epoch',
-            maxOutputTokens: 800,
+            maxOutputTokens: 2400,
             messages: [
               {
                 role: 'system',
@@ -284,7 +284,7 @@ export async function compileGovernanceChronicle(
       guildId,
       domain: 'governance',
       role: 'compile_chronicle',
-      maxOutputTokens: 4000,
+      maxOutputTokens: 6000,
       messages: [
         {
           role: 'system',

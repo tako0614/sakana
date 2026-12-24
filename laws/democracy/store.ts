@@ -526,7 +526,7 @@ export async function enableAutoContextAndRefresh(
             guildId,
             domain: 'democracy',
             role: 'optional_auto_draft',
-            maxOutputTokens: 520,
+            maxOutputTokens: 2000,
             messages: buildAutoContextMessages(snippets, baseText, hasHumanEdits),
           });
           const parsed = parseAutoContextOutput(String(res.text ?? ''));
@@ -723,7 +723,7 @@ export async function runOptionalAutoDraftBatch(
             guildId,
             domain: 'democracy',
             role: 'optional_auto_draft',
-            maxOutputTokens: 520,
+            maxOutputTokens: 2000,
             messages: buildAutoContextMessages(cand.snippets, cand.baseContext, cand.hasHumanEdits),
           });
           const parsed = parseAutoContextOutput(String(res.text ?? ''));

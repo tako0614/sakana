@@ -69,7 +69,7 @@ export async function runGovernancePlanner(
       guildId,
       domain: 'governance',
       role: 'periodic_governance_planner',
-      maxOutputTokens: 4500,
+      maxOutputTokens: 6000,
       messages,
     });
 

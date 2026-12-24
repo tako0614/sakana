@@ -2527,6 +2527,58 @@ async function main() {
       assert.equal(quietPatrol.ran, false);
       assert.equal(quietPatrol.skippedReason, 'insufficient_new_messages');
 
+      // Verify OpenAI Responses API reasoning padding + automatic incomplete-JSON 2x budget retry (prevents Unexpected end of JSON input!)
+      const { callOpenAIResponses } = await import('../host/physics/ai-providers.ts');
+      const prevOpenAiKey = process.env.OPENAI_API_KEY;
+      const prevFetch = globalThis.fetch;
+      const seenMaxTokens = [];
+      process.env.OPENAI_API_KEY = 'sk-test-padding-check';
+      globalThis.fetch = async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        seenMaxTokens.push(body.max_output_tokens);
+        if (seenMaxTokens.length === 1) {
+          return new Response(
+            JSON.stringify({
+              id: 'resp_1',
+              status: 'incomplete',
+              output: [{ type: 'reasoning', content: [] }],
+              usage: { input_tokens: 100, output_tokens: body.max_output_tokens },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'resp_2',
+            status: 'completed',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: '{"approved":true,"notes":"ok"}' }] }],
+            usage: { input_tokens: 100, output_tokens: 40 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+      try {
+        const recovered = await callOpenAIResponses(
+          {
+            spec: { provider: 'openai', model: 'gpt-6-luna', reasoningEffort: 'medium' },
+            messages: [{ role: 'user', content: 'Review JSON' }],
+            jsonOnly: true,
+            maxOutputTokens: 600,
+            domain: 'governance',
+            role: 'constitutional_patch_review',
+          },
+          { provider: 'openai', model: 'gpt-6-luna', reasoningEffort: 'medium' },
+          AbortSignal.timeout(5000),
+        );
+        assert.equal(seenMaxTokens[0], 3600, 'Reasoning effort medium must add +3000 headroom to maxOutputTokens');
+        assert.equal(seenMaxTokens[1], 7200, 'Incomplete empty JSON response must auto-retry with 2x max_output_tokens');
+        assert.deepEqual(JSON.parse(recovered.text), { approved: true, notes: 'ok' });
+      } finally {
+        globalThis.fetch = prevFetch;
+        if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+        else process.env.OPENAI_API_KEY = prevOpenAiKey;
+      }
+
       // 20g. Persistent `#ルール` channel guide: first sync sends once with Context CTA + buttons, second skips, drift edits in place!
       const prevRulesCh = process.env.POLITY_RULES_CHANNEL_ID;
       process.env.POLITY_RULES_CHANNEL_ID = 'ch-rules-guide-20';

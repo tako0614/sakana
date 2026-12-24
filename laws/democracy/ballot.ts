@@ -318,7 +318,7 @@ export async function runFinalProposalBallot(options: {
       guildId,
       domain: 'democracy',
       role: 'citizen_slot_eval',
-      maxOutputTokens: Math.min(2200, 180 + items.length * 120),
+      maxOutputTokens: Math.max(1200, Math.min(4096, 400 + items.length * 160)),
       messages: [
         {
           role: 'system',

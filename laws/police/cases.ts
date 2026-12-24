@@ -523,7 +523,7 @@ export async function adjudicatePrivateDefense(
         guildId: String(row.guild_id),
         domain: 'police',
         role: 'case_adjudication',
-        maxOutputTokens: 450,
+        maxOutputTokens: 2000,
         messages: [
           {
             role: 'system',

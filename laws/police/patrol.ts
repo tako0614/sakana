@@ -248,7 +248,7 @@ export async function runPolicePatrol(
         guildId,
         domain: 'police',
         role: 'periodic_patrol',
-        maxOutputTokens: 1200,
+        maxOutputTokens: 3000,
         messages,
       });
 

@@ -120,13 +120,21 @@ export async function reviewPatchConstitutionality(
             guildId: input.guildId,
             domain: 'governance',
             role: 'constitutional_patch_review',
-            maxOutputTokens: 600,
+            maxOutputTokens: 2400,
             messages: [
               { role: 'system', content: systemInstruction },
               { role: 'user', content: `改正区分: ${input.tier}${chunkLabel}\n${wrappedDiff.block}` },
             ],
           });
-          const parsed = JSON.parse(String(res.text ?? '{}')) as { approved?: unknown; notes?: unknown };
+          const rawJson = String(res.text ?? '')
+            .trim()
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/```\s*$/i, '')
+            .trim();
+          if (!rawJson) {
+            throw new Error(`Empty JSON output from constitutional review model (finishReason=${res.finishReason})`);
+          }
+          const parsed = JSON.parse(rawJson) as { approved?: unknown; notes?: unknown };
           const chunkApproved = typeof parsed.approved === 'boolean' ? parsed.approved : false;
           const chunkNote = typeof parsed.notes === 'string' && parsed.notes.trim() ? parsed.notes.trim().slice(0, 400) : '';
           if (chunkNote) collectedNotes.push(chunks.length > 1 ? `[${idx + 1}/${chunks.length}] ${chunkNote}` : chunkNote);

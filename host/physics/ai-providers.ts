@@ -198,64 +198,102 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
     parameters: t.function.parameters,
   }));
 
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      redirect: 'error',
-      signal,
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model: spec.model,
-        input,
-        store: false,
-        include: ['reasoning.encrypted_content'],
-        max_output_tokens: req.maxOutputTokens ?? 4096,
-        ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
-        ...(req.jsonOnly ? { text: { format: { type: 'json_object' } } } : {}),
-        ...(spec.reasoningEffort ? { reasoning: { effort: spec.reasoningEffort } } : {}),
-      }),
-    });
-  } catch (cause) {
-    const isAborted = signal.aborted || (cause instanceof Error && (cause.name === 'AbortError' || cause.name === 'TimeoutError'));
-    throw new PhysicsAiError('OpenAI transport failed', { provider: 'openai', model: spec.model, retryable: !isAborted, cause });
-  }
+  // OpenAI Responses API shares `max_output_tokens` across hidden reasoning tokens AND visible output.
+  // Pad automatically when `reasoningEffort` is set so JSON/tool calls never starve into empty output.
+  const requestedMax = req.maxOutputTokens ?? 4096;
+  const reasoningPad =
+    spec.reasoningEffort === 'high'
+      ? 6000
+      : spec.reasoningEffort === 'medium'
+        ? 3000
+        : spec.reasoningEffort === 'low'
+          ? 1500
+          : 0;
+  const initialMaxOutputTokens = Math.min(32_768, requestedMax + reasoningPad);
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    const quota = /insufficient_quota|billing_hard_limit/i.test(errText);
-    throw new PhysicsAiError(`OpenAI HTTP ${res.status}: ${errText.slice(0, 240)}`, {
-      status: res.status,
-      provider: 'openai',
-      model: spec.model,
-      retryable: !quota && (res.status === 408 || res.status === 429 || res.status >= 500),
-      retryAfterMs: retryAfterMsFrom(res),
-    });
-  }
-
-  let raw: unknown;
-  try {
-    raw = await res.json();
-  } catch (cause) {
-    throw new PhysicsAiError('OpenAI returned invalid JSON body', { provider: 'openai', model: spec.model, retryable: false, cause });
-  }
-  if (!isRecord(raw) || !Array.isArray(raw.output)) {
-    throw new PhysicsAiError('OpenAI response payload invalid', { provider: 'openai', model: spec.model, retryable: false });
-  }
-
-  const textParts: string[] = [];
-  const toolCalls: AiToolCall[] = [];
-  for (const item of raw.output) {
-    if (!isRecord(item)) continue;
-    if (item.type === 'message' && Array.isArray(item.content)) {
-      for (const part of item.content) {
-        if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string') textParts.push(part.text);
-      }
-    } else if (item.type === 'function_call' && typeof item.call_id === 'string' && typeof item.name === 'string' && typeof item.arguments === 'string') {
-      toolCalls.push({ id: item.call_id, type: 'function', function: { name: item.name, arguments: item.arguments } });
+  const executeOnce = async (maxOutputTokens: number): Promise<{ raw: Record<string, unknown>; text: string; toolCalls: AiToolCall[] }> => {
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        redirect: 'error',
+        signal,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model: spec.model,
+          input,
+          store: false,
+          include: ['reasoning.encrypted_content'],
+          max_output_tokens: maxOutputTokens,
+          ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
+          ...(req.jsonOnly ? { text: { format: { type: 'json_object' } } } : {}),
+          ...(spec.reasoningEffort ? { reasoning: { effort: spec.reasoningEffort } } : {}),
+        }),
+      });
+    } catch (cause) {
+      const isAborted = signal.aborted || (cause instanceof Error && (cause.name === 'AbortError' || cause.name === 'TimeoutError'));
+      throw new PhysicsAiError('OpenAI transport failed', { provider: 'openai', model: spec.model, retryable: !isAborted, cause });
     }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const quota = /insufficient_quota|billing_hard_limit/i.test(errText);
+      throw new PhysicsAiError(`OpenAI HTTP ${res.status}: ${errText.slice(0, 240)}`, {
+        status: res.status,
+        provider: 'openai',
+        model: spec.model,
+        retryable: !quota && (res.status === 408 || res.status === 429 || res.status >= 500),
+        retryAfterMs: retryAfterMsFrom(res),
+      });
+    }
+
+    let raw: unknown;
+    try {
+      raw = await res.json();
+    } catch (cause) {
+      throw new PhysicsAiError('OpenAI returned invalid JSON body', { provider: 'openai', model: spec.model, retryable: false, cause });
+    }
+    if (!isRecord(raw) || !Array.isArray(raw.output)) {
+      throw new PhysicsAiError('OpenAI response payload invalid', { provider: 'openai', model: spec.model, retryable: false });
+    }
+
+    const textParts: string[] = [];
+    const toolCalls: AiToolCall[] = [];
+    for (const item of raw.output) {
+      if (!isRecord(item)) continue;
+      if (item.type === 'message' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string') textParts.push(part.text);
+        }
+      } else if (item.type === 'function_call' && typeof item.call_id === 'string' && typeof item.name === 'string' && typeof item.arguments === 'string') {
+        toolCalls.push({ id: item.call_id, type: 'function', function: { name: item.name, arguments: item.arguments } });
+      }
+    }
+    return { raw, text: textParts.join(''), toolCalls };
+  };
+
+  let attempt = await executeOnce(initialMaxOutputTokens);
+  // If a reasoning model hit `status: "incomplete"` and starved JSON or emitted empty text, retry once with 2x budget.
+  const needsIncompleteRetry = (): boolean => {
+    if (attempt.raw.status !== 'incomplete') return false;
+    if (attempt.toolCalls.length > 0) return false;
+    const trimmed = attempt.text.trim();
+    if (!trimmed) return true;
+    if (req.jsonOnly) {
+      try {
+        JSON.parse(trimmed);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (needsIncompleteRetry() && initialMaxOutputTokens < 32_768 && !signal.aborted) {
+    attempt = await executeOnce(Math.min(32_768, initialMaxOutputTokens * 2));
   }
 
+  const { raw, text, toolCalls } = attempt;
   const rawUsage = isRecord(raw.usage) ? raw.usage : {};
   const promptTokens = typeof rawUsage.input_tokens === 'number' ? rawUsage.input_tokens : 0;
   const completionTokens = typeof rawUsage.output_tokens === 'number' ? rawUsage.output_tokens : 0;
@@ -265,7 +303,7 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
     id: typeof raw.id === 'string' ? raw.id : undefined,
     provider: 'openai',
     model: spec.model,
-    text: textParts.join(''),
+    text,
     toolCalls,
     finishReason: toolCalls.length > 0 ? 'tool_calls' : raw.status === 'incomplete' ? 'length' : 'stop',
     usage: { promptTokens, completionTokens, cachedTokens, estimatedUsd: estimateCostUsd('openai', spec.model, promptTokens, completionTokens, cachedTokens) },

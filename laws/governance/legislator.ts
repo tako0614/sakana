@@ -261,7 +261,7 @@ export async function draftPatchInSandbox(
         guildId,
         domain: 'governance',
         role: 'draft_code_patch',
-        maxOutputTokens: 6000,
+        maxOutputTokens: 8000,
         messages,
       });
 
