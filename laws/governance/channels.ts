@@ -409,9 +409,17 @@ export async function syncProposalPublicChannels(
           : isCaution
             ? `⚠️ 独立評価: ${cleanEval.slice(0, 90)}${cleanEval.length > 90 ? '…' : ''}`
             : '✅ 独立評価: 問題なし（憲法適合）';
+      let parsedScore: { approvalRatePct?: number; supportCount?: number; opposeCount?: number } = {};
+      if (typeof row.social_score_json === 'string' && row.social_score_json.trim()) {
+        try {
+          parsedScore = JSON.parse(row.social_score_json) as typeof parsedScore;
+        } catch {
+          parsedScore = {};
+        }
+      }
       const compactBallot =
-        typeof score.approvalRatePct === 'number'
-          ? `市民開票: 賛成 **${score.approvalRatePct.toFixed(0)}%**（賛成 ${score.supportCount ?? 0} / 反対 ${score.opposeCount ?? 0}）`
+        typeof parsedScore.approvalRatePct === 'number'
+          ? `市民開票: 賛成 **${parsedScore.approvalRatePct.toFixed(0)}%**（賛成 ${parsedScore.supportCount ?? 0} / 反対 ${parsedScore.opposeCount ?? 0}）`
           : '';
       const tierPrefix = tier === 'constitutional' ? '【憲法改正】' : '';
       const statusSuffix = isVotingOpen ? '' : ` — **${statusBadgeLabel(status, tier)}**`;
