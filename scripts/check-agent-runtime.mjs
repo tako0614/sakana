@@ -8,14 +8,14 @@ process.env.DATABASE_PATH = join(directory, 'main.sqlite');
 process.env.ARCHIVE_DB_PATH = join(directory, 'archive.sqlite');
 process.env.AGENT_RUNTIME_PATH = join(directory, 'runs.sqlite');
 process.env.OPENROUTER_API_KEY = 'check';
-const { db, saveMessage, markMessageDeleted } = await import('../laws/society/archive/lib/db.js');
-const { toRecord } = await import('../laws/society/archive/lib/indexer.js');
-const { RefTable, createConversationFormatter, fromDiscordMessage, fromArchiveRow } = await import('../laws/society/vex-bot/agent/format.js');
-const { chatRunId, fetchReplyChain } = await import('../laws/society/vex-bot/agent/index.js');
-const { archiveEnvelope } = await import('../laws/society/shared/conversation/message.js');
-const { attachMemoryDelivery, runAgent } = await import('../laws/society/shared/ai/runtime.js');
-const { db: mainDb } = await import('../laws/society/shared/db.js');
-const { finalizeCall, releaseCall, reserveCall } = await import('../laws/society/vex-bot/agent/ratelimit.js');
+const { db, saveMessage, markMessageDeleted } = await import('../engines/archive/db.js');
+const { toRecord } = await import('../engines/archive/indexer.js');
+const { RefTable, createConversationFormatter, fromDiscordMessage, fromArchiveRow } = await import('../engines/vex-bot/agent/format.js');
+const { chatRunId, fetchReplyChain } = await import('../engines/vex-bot/agent/index.js');
+const { archiveEnvelope } = await import('../engines/shared/conversation/message.js');
+const { attachMemoryDelivery, runAgent } = await import('../engines/shared/ai/runtime.js');
+const { db: mainDb } = await import('../engines/shared/db.js');
+const { finalizeCall, releaseCall, reserveCall } = await import('../engines/vex-bot/agent/ratelimit.js');
 const message = (id, text, extra = {}) => ({ id, guildId: 'g', channelId: 'c', content: text,
   author: { id: 'author', username: 'author' }, attachments: new Map(),
   createdTimestamp: 1700000000000, reactions: { cache: new Map() }, ...extra });

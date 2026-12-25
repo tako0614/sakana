@@ -8,9 +8,9 @@ const dir = mkdtempSync(join(tmpdir(), 'sakana-agent-ban-'));
 process.env.ARCHIVE_DB_PATH = join(dir, 'archive.sqlite');
 process.env.OPENROUTER_API_KEY = 'check';
 
-const { isAgentBanned, banAgentUser, unbanAgentUser, listAgentBans } = await import('../laws/society/vex-bot/agent/ratelimit.js');
-const { isAgentRequest } = await import('../laws/society/vex-bot/agent/index.js');
-const { agentCommands } = await import('../laws/society/vex-bot/agent/commands.js');
+const { isAgentBanned, banAgentUser, unbanAgentUser, listAgentBans } = await import('../engines/vex-bot/agent/ratelimit.js');
+const { isAgentRequest } = await import('../engines/vex-bot/agent/index.js');
+const { agentCommands } = await import('../engines/vex-bot/agent/commands.js');
 
 // ---- 保存 -------------------------------------------------------------------
 assert.equal(isAgentBanned('g1', 'u1'), false, 'nobody is banned at first');

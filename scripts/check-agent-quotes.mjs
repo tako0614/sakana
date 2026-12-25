@@ -1,6 +1,6 @@
 // 「」の引用が材料に無いとき、「」を外す仕組みの検証 (npm run check から tsx で呼ぶ)。
 import assert from 'node:assert/strict';
-import { quoteOverlap, softenUnverifiedQuotes as soften } from '../laws/society/vex-bot/agent/quotes.ts';
+import { quoteOverlap, softenUnverifiedQuotes as soften } from '../engines/vex-bot/agent/quotes.ts';
 
 const observed = [
   '{"body":{"text":"レビュー無しでマージするのはやめよう、事故のもとだし"}}',

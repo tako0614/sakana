@@ -6,7 +6,7 @@ import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
 import { createAllLawModules } from '../laws/index.js';
-import { setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.js';
+import { setExternalAiBudgetHook } from '../engines/shared/ai/provider.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';

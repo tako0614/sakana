@@ -1,6 +1,6 @@
 // 同じ答えを重ねて書いたときに最後の版だけを残す仕組みの検証 (npm run check から tsx で呼ぶ)。
 import assert from 'node:assert/strict';
-import { dropRestartedAnswer as drop, similarity } from '../laws/society/vex-bot/agent/repeat.ts';
+import { dropRestartedAnswer as drop, similarity } from '../engines/vex-bot/agent/repeat.ts';
 
 // 実際に出た答え (2026-10-17): 日付の書き方だけ変えて、頭からもう一度
 const first = [

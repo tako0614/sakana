@@ -88,11 +88,7 @@ export function classifyAmendmentTier(
       file.startsWith('laws/governance/') ||
       file.startsWith('worker/') ||
       file.endsWith('/api.ts') ||
-      file === 'laws/api.ts' ||
-      file === 'laws/society/vex-bot/agent/boundary.ts' ||
-      file === 'laws/society/vex-bot/agent/urlguard.ts' ||
-      file === 'laws/society/vex-bot/agent/netguard.ts' ||
-      file === 'laws/society/archive/lib/permissions.ts'
+      file === 'laws/api.ts'
     ) {
       return 'restricted';
     }

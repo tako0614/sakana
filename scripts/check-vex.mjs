@@ -55,14 +55,14 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const endpoint = `http://127.0.0.1:${server.address().port}/api/alpha/decisions`;
 process.env.VEX_API_URL = endpoint;
 
-const { loadVexConfig } = await import('../laws/society/vex-bot/vex/config.js');
-const { isBareNameCall, isVexCall, nameHandling, visibleText } = await import('../laws/society/vex-bot/vex/call.js');
-const { buildVexState, cleanLine, VEX_QUESTIONS } = await import('../laws/society/vex-bot/vex/questions.js');
-const { decide, resetDecideState } = await import('../laws/society/vex-bot/vex/decide.js');
-const { AmbientJudge } = await import('../laws/society/vex-bot/vex/ambient.js');
-const { isPassAnswer, AMBIENT_HINT } = await import('../laws/society/vex-bot/vex/pass.js');
-const { db } = await import('../laws/society/shared/db.js');
-const { isAgentRequest } = await import('../laws/society/vex-bot/agent/index.js');
+const { loadVexConfig } = await import('../engines/vex-bot/vex/config.js');
+const { isBareNameCall, isVexCall, nameHandling, visibleText } = await import('../engines/vex-bot/vex/call.js');
+const { buildVexState, cleanLine, VEX_QUESTIONS } = await import('../engines/vex-bot/vex/questions.js');
+const { decide, resetDecideState } = await import('../engines/vex-bot/vex/decide.js');
+const { AmbientJudge } = await import('../engines/vex-bot/vex/ambient.js');
+const { isPassAnswer, AMBIENT_HINT } = await import('../engines/vex-bot/vex/pass.js');
+const { db } = await import('../engines/shared/db.js');
+const { isAgentRequest } = await import('../engines/vex-bot/agent/index.js');
 
 // --- 設定 ---
 
@@ -578,9 +578,9 @@ const actions = (channelId) => ledger(channelId).map((row) => row.action + (row.
 
 {
   // 自発参加は誰の依頼でもない: 読めるのは @everyone に見えるチャンネルだけ (最後に発言した人の権限では読ませない)
-  const { getPublicChannelScope } = await import('../laws/society/archive/lib/permissions.js');
-  const { isChannelAllowed } = await import('../laws/society/archive/lib/search.js');
-  const { db: archiveDb } = await import('../laws/society/archive/lib/db.js');
+  const { getPublicChannelScope } = await import('../engines/archive/permissions.js');
+  const { isChannelAllowed } = await import('../engines/archive/search.js');
+  const { db: archiveDb } = await import('../engines/archive/db.js');
   const { ChannelType } = await import('discord.js');
   const everyone = { id: 'role-everyone' };
   const visibleToEveryone = new Set(['pub']);
@@ -668,7 +668,7 @@ const actions = (channelId) => ledger(channelId).map((row) => row.action + (row.
 
 // ---- 審判 (LLM): 判定モデルを通った場面と、名前の無い続きを、会話の履歴を読んで最終判断する -------------------------------
 {
-  const { parseVerdict } = await import('../laws/society/vex-bot/vex/arbiter.js');
+  const { parseVerdict } = await import('../engines/vex-bot/vex/arbiter.js');
   if (parseVerdict('{"ask": "LINEJSって何？", "join": true}').join !== true) fail('根拠の引用つきの join は通す');
   if (parseVerdict('{"ask": "", "join": true}').join !== false) fail('根拠の引用が無い join は通さない');
   if (parseVerdict('{"ask": "", "join": false}').join !== false || parseVerdict('いいえ').join !== false || parseVerdict(undefined).join !== false) fail('false・読めない答えは入らない');
@@ -745,10 +745,10 @@ const actions = (channelId) => ledger(channelId).map((row) => row.action + (row.
 
 // ---- /vex で切り替える設定 (再起動なし・DB に残る・reset で環境変数の値に戻る) ---------------------------------------
 {
-  const settings = await import('../laws/society/vex-bot/vex/settings.js');
-  const { vexConfig } = await import('../laws/society/vex-bot/vex/config.js');
-  const { vexCommands } = await import('../laws/society/vex-bot/vex/command.js');
-  const { AmbientJudge } = await import('../laws/society/vex-bot/vex/ambient.js');
+  const settings = await import('../engines/vex-bot/vex/settings.js');
+  const { vexConfig } = await import('../engines/vex-bot/vex/config.js');
+  const { vexCommands } = await import('../engines/vex-bot/vex/command.js');
+  const { AmbientJudge } = await import('../engines/vex-bot/vex/ambient.js');
 
   if (vexConfig.callMode !== 'mention' || !vexConfig.call || vexConfig.ambient || vexConfig.channels.size !== 0) fail('起動時は環境変数のまま');
   const judge = new AmbientJudge({ selfId: () => 'bot', canSpeak: () => true, join: async () => {} });

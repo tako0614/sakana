@@ -228,6 +228,7 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   forbiddenPatchPrefixes: [
     'config.ts',
     'host/',
+    'engines/',
     '.git/',
     '.env',
     'worker/wrangler.jsonc',

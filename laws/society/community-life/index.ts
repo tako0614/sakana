@@ -9,8 +9,8 @@ import {
 } from 'discord.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
-import { handleDesireRequest, isDesireRequest } from './lib/desire.js';
-import { handleEmotionRequest, isEmotionRequest } from './lib/emotion.js';
+import { handleDesireRequest, isDesireRequest } from '../../../engines/community-life/desire.js';
+import { handleEmotionRequest, isEmotionRequest } from '../../../engines/community-life/emotion.js';
 import type { CommunityLifeLawApi, CommunityLifePolicy, XpLeaderboardEntry } from './api.js';
 
 /**

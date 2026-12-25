@@ -24,6 +24,6 @@
     "noPropertyAccessFromIndexSignature": false,
     "useUnknownInCatchVariables": true
   },
-  "include": ["config.ts", "host/**/*", "constitution/**/*", "laws/**/*", "scripts/*.ts"],
-  "exclude": ["node_modules", "web", "worker", "scripts/llm", "subprojects", "evex*", "judge", "laws/**/*.py"]
+  "include": ["config.ts", "host/**/*", "constitution/**/*", "laws/**/*", "engines/**/*", "scripts/*.ts"],
+  "exclude": ["node_modules", "worker", "engines/**/*.py"]
 }

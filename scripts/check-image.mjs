@@ -14,13 +14,13 @@ import { existsSync } from 'node:fs';
 import { readdirSync } from 'node:fs';
 import http from 'node:http';
 
-const { RefTable } = await import('../laws/society/vex-bot/agent/format.js');
-const image = await import('../laws/society/vex-bot/agent/image.js');
+const { RefTable } = await import('../engines/vex-bot/agent/format.js');
+const image = await import('../engines/vex-bot/agent/image.js');
 const { imageToolDefinition, runImage, imageCandidates, isDiscordImageUrl, fetchDiscordImage, visionMessages, MAX_LOOKS } = image;
-const render = await import('../laws/society/shared/render.js');
-const { browserToolDefinition } = await import('../laws/society/vex-bot/agent/browser.js');
-const { toolLabel } = await import('../laws/society/vex-bot/agent/thinking.js');
-const { buildSystemPrompt } = await import('../laws/society/vex-bot/agent/prompt.js');
+const render = await import('../engines/shared/render.js');
+const { browserToolDefinition } = await import('../engines/vex-bot/agent/browser.js');
+const { toolLabel } = await import('../engines/vex-bot/agent/thinking.js');
+const { buildSystemPrompt } = await import('../engines/vex-bot/agent/prompt.js');
 
 const chrome = existsSync(render.chromePath);
 

@@ -15,8 +15,8 @@ import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { EVAL_BATCH_SIZE } from '../laws/democracy/index.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
-import { runAgent } from '../laws/society/vex-bot/agent/llm.ts';
-import { buildSystemPrompt } from '../laws/society/vex-bot/agent/prompt.ts';
+import { runAgent } from '../engines/vex-bot/agent/llm.ts';
+import { buildSystemPrompt } from '../engines/vex-bot/agent/prompt.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'gaps-filled-exclusive-watchdog-key-0123456789abcdef';
@@ -229,6 +229,7 @@ process.on('SIGTERM', () => process.exit(0));
     let evalBatchCalls = 0;
     let draftCount = 0;
     const unifiedAiProvidersSeen = [];
+    const unifiedAiEffortsSeen = [];
     setPhysicsDecisionRequesterForTests(async (req) => {
       evalBatchCalls += 1;
       const prop = req.state?.proposal ?? {};
@@ -254,6 +255,7 @@ process.on('SIGTERM', () => process.exit(0));
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.domain === 'society/vex-bot') {
         unifiedAiProvidersSeen.push(`${req.spec.provider}/${req.spec.model}`);
+        unifiedAiEffortsSeen.push(req.spec.reasoningEffort ?? null);
         return {
           provider: req.spec.provider,
           model: req.spec.model,
@@ -457,6 +459,16 @@ process.on('SIGTERM', () => process.exit(0));
       runId: 'r1',
       maxSteps: 1,
     });
+    const vexRes1Low = await runAgent({
+      model: 'gpt-6-luna',
+      effort: 'low',
+      system: 'test',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [],
+      guildId: GUILD_ID,
+      runId: 'r1-low',
+      maxSteps: 1,
+    });
     const vexRes2 = await runAgent({
       model: 'deepseek:deepseek-chat',
       system: 'test',
@@ -467,9 +479,11 @@ process.on('SIGTERM', () => process.exit(0));
       maxSteps: 1,
     });
     assert.match(vexRes1.text, /統一AIブリッジ/);
+    assert.match(vexRes1Low.text, /統一AIブリッジ/);
     assert.match(vexRes2.text, /統一AIブリッジ/);
-    assert.deepEqual(unifiedAiProvidersSeen, ['openai/gpt-6-luna', 'deepseek/deepseek-chat']);
-    console.log('[PASS] Gap 4: Vexちゃん unified AI bridge (OpenAI + DeepSeek) & deep law policy injection');
+    assert.deepEqual(unifiedAiProvidersSeen, ['openai/gpt-6-luna', 'openai/gpt-6-luna', 'deepseek/deepseek-chat']);
+    assert.deepEqual(unifiedAiEffortsSeen, ['high', 'low', null]);
+    console.log('[PASS] Gap 4: Vexちゃん unified AI bridge (OpenAI + DeepSeek), reasoningEffort propagation & deep law policy injection');
 
     // Gap 5: Persisted Periodic Governance Clock + Crash-Safe Multi-Amendment Resume across Slot Reboot!
     govApi.setLastCycleTimestamp(GUILD_ID, now);

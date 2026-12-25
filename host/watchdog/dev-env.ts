@@ -378,7 +378,7 @@ export function planSmartVerifyChecks(
   }
 
   if (
-    changedFiles.some((f) => f.startsWith('laws/society/vex-bot/') || f.startsWith('laws/society/shared/')) &&
+    changedFiles.some((f) => f.startsWith('laws/society/vex-bot/') || f.startsWith('engines/shared/')) &&
     existsSync(join(sandboxDir, 'scripts', 'check-agent-runtime.mjs'))
   ) {
     named.add('test_agent');

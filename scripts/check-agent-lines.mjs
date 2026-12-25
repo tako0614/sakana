@@ -1,8 +1,8 @@
 // Shared readable source blocks used by prompt sections and agent tools.
 import assert from 'node:assert/strict';
-import { RefTable, createConversationFormatter, formatMessageLines } from '../laws/society/vex-bot/agent/format.ts';
-import { buildUserContent } from '../laws/society/vex-bot/agent/prompt.ts';
-import { agentConfig } from '../laws/society/vex-bot/agent/config.ts';
+import { RefTable, createConversationFormatter, formatMessageLines } from '../engines/vex-bot/agent/format.ts';
+import { buildUserContent } from '../engines/vex-bot/agent/prompt.ts';
+import { agentConfig } from '../engines/vex-bot/agent/config.ts';
 
 const SELF = 'BOT';
 const base = { guildId: 'g1', channelId: 'c1', channelName: '雑談', createdAt: Date.UTC(2026, 7, 14, 5, 2), reactionCount: 0, attachmentCount: 0 };

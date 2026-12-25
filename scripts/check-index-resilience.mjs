@@ -11,8 +11,8 @@
 import { readFileSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import { Client, Poll } from 'discord.js';
-import { BUSY_TIMEOUT_MS, db, getChannelState, isBusy, listSpans, retryBusy, savePage } from '../laws/society/archive/lib/db.js';
-import { ensureModelBudget } from '../laws/society/shared/ai/cost.js';
+import { BUSY_TIMEOUT_MS, db, getChannelState, isBusy, listSpans, retryBusy, savePage } from '../engines/archive/db.js';
+import { ensureModelBudget } from '../engines/shared/ai/cost.js';
 import { patchPollSource, pollFile } from './patch-discord-poll.mjs';
 
 const fail = (message) => { throw new Error(message); };
@@ -107,8 +107,8 @@ await client.destroy();
 // #nsfw は /index build の途中でロックに当たり、最新の一部だけ取ったまま放置された。
 
 process.env.ARCHIVE_FETCH_DELAY_MS = '0';
-const { catchupAllGuilds, runIndexJob } = await import('../laws/society/archive/lib/indexer.js');
-const { setGuildState, upsertChannel, updateChannelState, getGuildState } = await import('../laws/society/archive/lib/db.js');
+const { catchupAllGuilds, runIndexJob } = await import('../engines/archive/indexer.js');
+const { setGuildState, upsertChannel, updateChannelState, getGuildState } = await import('../engines/archive/db.js');
 const GUILD = 'check-resume-guild';
 const STUCK = '1255767179022962749';
 const history = Array.from({ length: 250 }, (_, i) => ({

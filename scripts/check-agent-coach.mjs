@@ -9,9 +9,9 @@ process.env.DATABASE_PATH = join(directory, 'main.sqlite');
 process.env.ARCHIVE_DB_PATH = join(directory, 'archive.sqlite');
 process.env.AGENT_RUNTIME_PATH = join(directory, 'runs.sqlite');
 process.env.OPENROUTER_API_KEY = 'check';
-const { createCoach, isEmptyResult } = await import('../laws/society/vex-bot/agent/coach.ts');
-const { lookupAdvised, lookupGuard, countsAsLookup, LOOKUP_HINT } = await import('../laws/society/vex-bot/agent/lookup.ts');
-const { runAgent } = await import('../laws/society/shared/ai/runtime.ts');
+const { createCoach, isEmptyResult } = await import('../engines/vex-bot/agent/coach.ts');
+const { lookupAdvised, lookupGuard, countsAsLookup, LOOKUP_HINT } = await import('../engines/vex-bot/agent/lookup.ts');
+const { runAgent } = await import('../engines/shared/ai/runtime.ts');
 
 // ---- coach: 空振りの連続と同じ呼び出しの繰り返し ----------------------------------
 for (const empty of ['該当するメッセージはありませんでした (archive)。取り込みの穴かもしれない。', 'クエリが不正です: x', 'ツールの実行に失敗しました: y',

@@ -30,12 +30,12 @@ import { createPlannerToolExecutor } from '../laws/governance/planner-tools.ts';
 import { adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
 import { computeEscalatedTimeout, PoliceRuleEngine } from '../laws/police/rules.ts';
-import { canManageIndex } from '../laws/society/archive/lib/permissions.ts';
+import { canManageIndex } from '../engines/archive/permissions.ts';
 import { createCommunityLifeLaw } from '../laws/society/community-life/index.ts';
 import { createArchiveLaw } from '../laws/society/archive/index.ts';
 import { createDemocracyLaw } from '../laws/democracy/index.ts';
-import { setVisibilityClient } from '../laws/society/archive/lib/visibility.ts';
-import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../laws/society/shared/ai/provider.ts';
+import { setVisibilityClient } from '../engines/archive/visibility.ts';
+import { assertExternalAiBudget, recordExternalAiUsage, setExternalAiBudgetHook } from '../engines/shared/ai/provider.ts';
 import { compileGovernanceChronicle } from '../laws/governance/chronicle.ts';
 import { postGovernanceChannelNotice } from '../laws/governance/brake.ts';
 import { bindDeliberationThreadToProposal, buildProposalVoteComponents, syncProposalPublicChannels } from '../laws/governance/channels.ts';
@@ -3686,7 +3686,7 @@ async function main() {
       assert.ok(readPublicGitCommitDiff(repoDir, pubCommits24[0].sha, 4000).length > 0);
 
       // 24b. Vex governance tool `git_log` & `git_show` work on public law paths only
-      const { queryPolityGovernanceInfo, registerLivePolityInspector } = await import('../laws/society/vex-bot/agent/boundary.ts');
+      const { queryPolityGovernanceInfo, registerLivePolityInspector } = await import('../engines/vex-bot/agent/boundary.ts');
       registerLivePolityInspector({
         repoDir,
         activeCommit: watchdog.readState().activeCommit,
@@ -3703,7 +3703,7 @@ async function main() {
         registerLivePolityInspector(null);
       }
 
-      // 24b2. Real recursive directory tree (nested folders like laws/society/vex-bot/agent & worker/src/polity/views, zero flat slash filenames!)
+      // 24b2. Real recursive directory tree (nested folders like laws/society/vex-bot & worker/src/polity/views, zero engines/ leaks, zero flat slash filenames!)
       await pushApi('/api/polity/code-snapshot', {
         guildId: GUILD_ID,
         commitSha: '2222222abcdef',
@@ -3714,19 +3714,20 @@ async function main() {
           { path: 'laws/police/rules.ts', tier: 'restricted', sha256: 'd'.repeat(64), sizeBytes: 100, content: 'export const r = 1;' },
           { path: 'laws/society/archive/index.ts', tier: 'ordinary', sha256: 'e'.repeat(64), sizeBytes: 100, content: 'export const a = 1;' },
           { path: 'laws/society/vex-bot/index.ts', tier: 'ordinary', sha256: 'f'.repeat(64), sizeBytes: 100, content: 'export const vb = 1;' },
-          { path: 'laws/society/vex-bot/agent/llm.ts', tier: 'ordinary', sha256: 'b'.repeat(64), sizeBytes: 220, content: 'export const llm = 1;' },
+          { path: 'engines/vex-bot/agent/llm.ts', tier: 'ordinary', sha256: 'b'.repeat(64), sizeBytes: 220, content: 'export const llm = 1;' },
           { path: 'worker/src/polity/router.ts', tier: 'ordinary', sha256: '1'.repeat(64), sizeBytes: 200, content: 'export const rt = 1;' },
           { path: 'worker/src/polity/views/shared.ts', tier: 'ordinary', sha256: 'c'.repeat(64), sizeBytes: 320, content: 'export const v = 1;' },
         ],
       });
-      const nestedTreeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/laws/society/vex-bot/agent`), env);
+      const nestedTreeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/laws/society/vex-bot`), env);
       assert.equal(nestedTreeRes.status, 200);
       const nestedTreeHtml = await nestedTreeRes.text();
       assert.equal(nestedTreeHtml.includes('style="'), false);
       assert.match(nestedTreeHtml, /data-dir-path="laws\/society"/, 'Sidebar must nest society/ as a real folder');
-      assert.match(nestedTreeHtml, /data-dir-path="laws\/society\/vex-bot\/agent"/, 'Sidebar must nest agent/ recursively');
+      assert.match(nestedTreeHtml, /data-dir-path="laws\/society\/vex-bot"/, 'Sidebar must nest vex-bot/ recursively');
       assert.match(nestedTreeHtml, /data-dir-path="worker\/src\/polity\/views"/, 'Sidebar must nest worker/src/polity/views/ recursively');
-      assert.equal(nestedTreeHtml.includes('>agent/llm.ts<'), false, 'Sidebar must NEVER flatten nested paths as slash-strings');
+      assert.equal(nestedTreeHtml.includes('engines/'), false, 'Sidebar must NEVER expose engines/ non-law infrastructure');
+      assert.equal(nestedTreeHtml.includes('>vex-bot/index.ts<'), false, 'Sidebar must NEVER flatten nested paths as slash-strings');
       assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/worker`), env)).status, 200, 'Ancestor /tree/worker must be navigable via breadcrumbs');
       assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/worker/src`), env)).status, 200, 'Ancestor /tree/worker/src must be navigable via breadcrumbs');
 

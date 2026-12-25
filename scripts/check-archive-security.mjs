@@ -20,11 +20,11 @@ process.env.MEMORY_DB_PATH = join(directory, 'memory.sqlite');
 process.env.ARCHIVE_REGEX_TIMEOUT_MS = '1000';
 process.env.OPENROUTER_API_KEY ??= 'check';
 
-const { db, markMessageDeleted, saveMessage, setGuildState, upsertChannel } = await import('../laws/society/archive/lib/db.js');
-const { toRecord } = await import('../laws/society/archive/lib/indexer.js');
-const { QueryError } = await import('../laws/society/archive/lib/query.js');
-const { buildSearch, countSearchVisibility, search, searchSummary } = await import('../laws/society/archive/lib/search.js');
-const { archiveCommands, handleArchiveComponent } = await import('../laws/society/archive/lib/commands.js');
+const { db, markMessageDeleted, saveMessage, setGuildState, upsertChannel } = await import('../engines/archive/db.js');
+const { toRecord } = await import('../engines/archive/indexer.js');
+const { QueryError } = await import('../engines/archive/query.js');
+const { buildSearch, countSearchVisibility, search, searchSummary } = await import('../engines/archive/search.js');
+const { archiveCommands, handleArchiveComponent } = await import('../engines/archive/commands.js');
 
 const failures = [];
 async function check(name, run) {

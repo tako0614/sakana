@@ -19,7 +19,7 @@ import {
 import { PolityStorage } from '../host/physics/storage.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
-import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../laws/society/vex-bot/agent/boundary.ts';
+import { queryPolityGovernanceInfo, resolveAllowedPublicLawPath } from '../engines/vex-bot/agent/boundary.ts';
 import { signSession } from '../worker/src/polity/auth.ts';
 import workerEntry from '../worker/src/index.js';
 
@@ -301,7 +301,8 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(codeHostBlocked.error, /2Bポリシー/);
     assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'host/boot.ts').ok, false);
     assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, '.env').ok, false);
-    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'laws/society/vex-bot/agent/llm.ts').ok, true);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'engines/vex-bot/agent/llm.ts').ok, false);
+    assert.equal(resolveAllowedPublicLawPath(REPO_ROOT, 'laws/society/vex-bot/index.ts').ok, true);
 
     const casePrivacy = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'cases' }));
     assert.match(casePrivacy.privacyNotice, /非公開保護/);

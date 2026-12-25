@@ -23,10 +23,10 @@ process.env.OPENROUTER_API_KEY ??= 'check';
 // 本物の Chrome (9222) に触れないようにする
 process.env.AGENT_BROWSER = '0';
 
-const { INTERNAL_REASON, UNRESOLVED_REASON, inspectUrl, isBlockedAddress } = await import('../laws/society/vex-bot/agent/urlguard.js');
-const { ResponseGuard, TAINT_REASON, classifyAddressSpace } = await import('../laws/society/vex-bot/agent/netguard.js');
-const { watchPopups } = await import('../laws/society/vex-bot/agent/cdp.js');
-const { captureBrowserShot, runBrowserAction } = await import('../laws/society/vex-bot/agent/browser.js');
+const { INTERNAL_REASON, UNRESOLVED_REASON, inspectUrl, isBlockedAddress } = await import('../engines/vex-bot/agent/urlguard.js');
+const { ResponseGuard, TAINT_REASON, classifyAddressSpace } = await import('../engines/vex-bot/agent/netguard.js');
+const { watchPopups } = await import('../engines/vex-bot/agent/cdp.js');
+const { captureBrowserShot, runBrowserAction } = await import('../engines/vex-bot/agent/browser.js');
 
 const realLookup = dns.promises.lookup;
 const realWarn = console.warn;

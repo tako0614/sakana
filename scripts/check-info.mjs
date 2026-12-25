@@ -8,9 +8,9 @@
 // ARCHIVE_DB_PATH を一時ファイルに向けて呼ぶこと。
 
 import { Collection } from 'discord.js';
-import { db as archiveDb } from '../laws/society/archive/lib/db.js';
-import { RefTable } from '../laws/society/vex-bot/agent/format.js';
-import { infoDefinition, runInfo } from '../laws/society/vex-bot/agent/info.js';
+import { db as archiveDb } from '../engines/archive/db.js';
+import { RefTable } from '../engines/vex-bot/agent/format.js';
+import { infoDefinition, runInfo } from '../engines/vex-bot/agent/info.js';
 
 const fail = (message) => { throw new Error(message); };
 

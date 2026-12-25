@@ -11,9 +11,9 @@
 
 import assert from 'node:assert/strict';
 
-const { db } = await import('../laws/society/archive/lib/db.js');
+const { db } = await import('../engines/archive/db.js');
 const { configureModelBudget, ensureModelBudget, finishModelCall, modelBudgetStatus, reserveModelCall, saveModelRates, setModelBudgetPaused, settleUnknownCalls } =
-  await import('../laws/society/shared/ai/cost.js');
+  await import('../engines/shared/ai/cost.js');
 
 const now = Date.now();
 const HOUR = 3_600_000;

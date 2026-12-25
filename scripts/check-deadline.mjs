@@ -6,7 +6,7 @@
 //
 // DeepSeek は呼ばずに fetch を差し替える。
 
-import { runAgent } from '../laws/society/vex-bot/agent/llm.js';
+import { runAgent } from '../engines/vex-bot/agent/llm.js';
 
 const fail = (message) => { throw new Error(message); };
 

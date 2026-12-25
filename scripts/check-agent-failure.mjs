@@ -1,6 +1,6 @@
 // エージェントが落ちたときに聞いた人へ見せる理由の検証 (npm run check から tsx で呼ぶ)。
 import assert from 'node:assert/strict';
-import { failureNotice, failureReason } from '../laws/society/vex-bot/agent/failure.ts';
+import { failureNotice, failureReason } from '../engines/vex-bot/agent/failure.ts';
 
 const HEAD = 'エージェントの実行に失敗しました';
 const provider = (status, extra = {}) => Object.assign(new Error(`OpenRouter HTTP ${status}`), { status, ...extra });

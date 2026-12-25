@@ -56,12 +56,12 @@ async function main() {
     cpSync(join(REPO_ROOT, 'constitution'), join(repoDir, 'constitution'), { recursive: true });
     mkdirSync(join(repoDir, 'host'), { recursive: true });
     mkdirSync(join(repoDir, 'laws/society/demo'), { recursive: true });
-    mkdirSync(join(repoDir, 'laws/society/vex-bot/vex'), { recursive: true });
+    mkdirSync(join(repoDir, 'engines/vex-bot/vex'), { recursive: true });
     mkdirSync(join(repoDir, 'worker/src/polity'), { recursive: true });
     mkdirSync(join(repoDir, 'tests'), { recursive: true });
     writeFileSync(join(repoDir, 'host/boot.ts'), 'export const hostOnly = true;\n');
     writeFileSync(join(repoDir, 'laws/society/demo/index.ts'), 'export const alpha = 1;\nexport const beta = 1;\n');
-    writeFileSync(join(repoDir, 'laws/society/vex-bot/vex/helper.ts'), 'export const helperVersion = 1;\n');
+    writeFileSync(join(repoDir, 'engines/vex-bot/vex/helper.ts'), 'export const helperVersion = 1;\n');
     writeFileSync(join(repoDir, 'worker/src/polity/views.ts'), 'export const view = "ok";\n');
     writeFileSync(join(repoDir, 'worker/wrangler.jsonc'), '{"name":"secret"}\n');
     writeFileSync(join(repoDir, '.gitignore'), 'node_modules/\n');
@@ -159,8 +159,9 @@ async function main() {
 
     const policePlan = planSmartVerifyChecks(REPO_ROOT, ['laws/police/rules.ts']);
     assert.ok(policePlan.namedChecks.includes('test_democracy'));
-    assert.equal(classifyAmendmentTier(['laws/society/vex-bot/agent/boundary.ts'], INITIAL_CONSTITUTION), 'restricted');
-    assert.equal(classifyAmendmentTier(['laws/society/vex-bot/vex/helper.ts'], INITIAL_CONSTITUTION), 'ordinary');
+    assert.equal(classifyAmendmentTier(['engines/vex-bot/agent/boundary.ts'], INITIAL_CONSTITUTION), 'forbidden');
+    assert.equal(classifyAmendmentTier(['laws/society/vex-bot/api.ts'], INITIAL_CONSTITUTION), 'restricted');
+    assert.equal(classifyAmendmentTier(['laws/society/vex-bot/index.ts'], INITIAL_CONSTITUTION), 'ordinary');
     assert.equal(classifyAmendmentTier(['worker/wrangler.jsonc'], INITIAL_CONSTITUTION), 'forbidden');
     console.log('[PASS] 2. Smart adaptive verification matrix & full-repo Tier classification verified');
 

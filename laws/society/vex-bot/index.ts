@@ -1,16 +1,16 @@
 import type { Client, Message } from 'discord.js';
 import type { AiMessage, AiModelSpec, AiToolCall, AiToolDefinition, LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
-import { agentCommands } from './agent/commands.js';
-import { agentEnabled } from './agent/config.js';
-import { handleAgentRequest, isAgentRequest } from './agent/index.js';
-import { sweepStaleIndicators } from './agent/indicators.js';
-import { setUnifiedSocietyAiBridge } from './agent/llm.js';
-import { setVexLawPolicyProvider } from './agent/prompt.js';
-import { isAgentBanned, pruneCalls } from './agent/ratelimit.js';
-import { canBotSpeak } from '../archive/lib/permissions.js';
-import { mimicCommands } from './mimic/command.js';
-import { AmbientJudge, type VexMessage } from './vex/ambient.js';
-import { vexCommands } from './vex/command.js';
+import { agentCommands } from '../../../engines/vex-bot/agent/commands.js';
+import { agentEnabled } from '../../../engines/vex-bot/agent/config.js';
+import { handleAgentRequest, isAgentRequest } from '../../../engines/vex-bot/agent/index.js';
+import { sweepStaleIndicators } from '../../../engines/vex-bot/agent/indicators.js';
+import { setUnifiedSocietyAiBridge } from '../../../engines/vex-bot/agent/llm.js';
+import { setVexLawPolicyProvider } from '../../../engines/vex-bot/agent/prompt.js';
+import { isAgentBanned, pruneCalls } from '../../../engines/vex-bot/agent/ratelimit.js';
+import { canBotSpeak } from '../../../engines/archive/permissions.js';
+import { mimicCommands } from '../../../engines/vex-bot/mimic/command.js';
+import { AmbientJudge, type VexMessage } from '../../../engines/vex-bot/vex/ambient.js';
+import { vexCommands } from '../../../engines/vex-bot/vex/command.js';
 import type { VexBotLawApi, VexBotLawPolicy } from './api.js';
 
 /**
@@ -22,7 +22,7 @@ export const VEX_BOT_LAW_POLICY: VexBotLawPolicy = {
   allowAmbientParticipation: true,
   maxReplyChars: 300,
   allowedSocietyProviders: ['openai', 'deepseek', 'openrouter', 'local-mimic'],
-  personaAddendum: '市民の日常会話に寄り添い、根拠のない断定を避けて簡潔・自然に返す。',
+  personaAddendum: '根拠のない断定や浅いテンプレ応答を避け、聞かれた本質や文脈を踏まえて的確に返す。',
   reportMentionPrefixes: ['@通報', '通報:'],
 };
 
@@ -61,12 +61,23 @@ function normalizeTools(
   }));
 }
 
-function resolveSocietySpec(model: string): AiModelSpec {
+function normalizeReasoningEffort(effort?: string): AiModelSpec['reasoningEffort'] {
+  if (effort === 'low' || effort === 'medium' || effort === 'high') return effort;
+  const envEffort = process.env.AGENT_REASONING_EFFORT?.trim();
+  if (envEffort === 'low' || envEffort === 'medium' || envEffort === 'high') return envEffort;
+  return 'high';
+}
+
+function resolveSocietySpec(model: string, effort?: string): AiModelSpec {
   if (model.startsWith('deepseek:') || model === 'deepseek-chat' || model === 'deepseek-reasoner' || model === 'deepseek-v4-flash') {
     return { provider: 'deepseek', model: model.replace(/^deepseek:/, '') };
   }
   if (model.startsWith('gpt-') || process.env.SAKANA_AI_PROVIDER === 'openai') {
-    return { provider: 'openai', model: model.startsWith('gpt-') ? model : 'gpt-6-luna', reasoningEffort: 'low' };
+    return {
+      provider: 'openai',
+      model: model.startsWith('gpt-') ? model : 'gpt-6-luna',
+      reasoningEffort: normalizeReasoningEffort(effort),
+    };
   }
   return { provider: 'openrouter', model };
 }
@@ -132,7 +143,7 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
           // Only unify plain string/text message lists cleanly; multimodal image arrays fall through safely to legacy adapter.
           const hasMultipart = req.messages.some((m) => Array.isArray(m.content));
           if (hasMultipart) return null;
-          const spec = resolveSocietySpec(req.model);
+          const spec = resolveSocietySpec(req.model, req.effort);
           if (!(VEX_BOT_LAW_POLICY.allowedSocietyProviders as readonly string[]).includes(spec.provider)) return null;
           const res = await societyAi({
             spec,

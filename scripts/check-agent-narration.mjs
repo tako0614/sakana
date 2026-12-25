@@ -1,6 +1,6 @@
 // 「〇〇に話しかけられたので」を答えの頭から外す仕組みの検証 (npm run check から tsx で呼ぶ)。
 import assert from 'node:assert/strict';
-import { stripAddressNarration as strip } from '../laws/society/vex-bot/agent/narration.ts';
+import { stripAddressNarration as strip } from '../engines/vex-bot/agent/narration.ts';
 
 // 実際に出た答え (2026-10-17)
 assert.equal(

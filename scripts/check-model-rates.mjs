@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 
 process.env.OPENROUTER_API_KEY ||= 'check';
-const { refreshModelRates } = await import('../laws/society/shared/ai/provider.js');
+const { refreshModelRates } = await import('../engines/shared/ai/provider.js');
 
 let endpoints = [];
 globalThis.fetch = async () => ({ ok: true, json: async () => ({ data: { endpoints } }) });

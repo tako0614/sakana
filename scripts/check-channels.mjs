@@ -9,9 +9,9 @@
 // ARCHIVE_DB_PATH を一時ファイルに向けて呼ぶこと。
 
 import { ChannelType } from 'discord.js';
-import { db as archiveDb, msToSnowflake } from '../laws/society/archive/lib/db.js';
-import { RefTable } from '../laws/society/vex-bot/agent/format.js';
-import { describeChannels, resolveAnchor, resolveChannel, runRead, runSearch } from '../laws/society/vex-bot/agent/tools.js';
+import { db as archiveDb, msToSnowflake } from '../engines/archive/db.js';
+import { RefTable } from '../engines/vex-bot/agent/format.js';
+import { describeChannels, resolveAnchor, resolveChannel, runRead, runSearch } from '../engines/vex-bot/agent/tools.js';
 
 const fail = (message) => { throw new Error(message); };
 
