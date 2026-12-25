@@ -12,6 +12,7 @@ import {
   readUserCaseHistory,
   safeReadPublicRepoFile,
 } from '../shared/investigate-tools.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa, parseJsonFromLlm } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
@@ -31,7 +32,7 @@ const STALE_ADJUDICATING_RECOVERY_MS = 5 * 60 * 1000;
 const PRIOR_OFFENSE_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const NULLA_POENA_SINE_LEGE_RULE =
-  '【厳守：罪刑法定主義（憲法第1条・第3条）】上記の【現行サーバールール】および【明文の禁止語句】に明確に定められている禁止行為に該当する場合のみ有罪とすることができる。明文規定がない行為（例：明文の暴言・侮辱禁止ルールや禁止語句が未制定の状態での単なる悪口・暴言・口論・煽り合い・不快な言葉遣い・通報の応酬など）を、AIの一般道徳や「迷惑行為」「禁止表現」への拡大解釈で勝手に有罪にしてはならない。該当する明文ルールが無い場合は必ず不問（guilty: false）とし、有罪認定時は該当する明文ルール名を理由に明記すること。';
+  '【厳守：罪刑法定主義（憲法第1条・第3条）】上記の【現行サーバールール】および【明文の禁止語句】に明確に定められている禁止行為に該当する場合のみ有罪とすることができる。明文規定がない行為（例：明文の暴言・侮辱禁止ルールや禁止語句が未制定の状態での単なる悪口・暴言・口論・煽り合い・不快な言葉遣い・通報の応酬など）を、AIの一般道徳や「迷惑行為」「禁止表現」への拡大解釈で勝手に有罪にしてはならない。該当する明文ルールが無い場合は必ず不問（guilty: false）とし、有罪認定時は該当する明文ルール名を理由に明記すること。\n【厳守：日本国法令違反の条文確認義務】「日本国法令の遵守」違反の疑いを審査するときは、記憶や推測で法名・条番号を決めつけず、必ず `search_japan_laws` / `read_japan_law_article`（公式 e-Gov 法令API v2）で実在の現行条文と構成要件を確認した上で該当性を判断すること。実在の法令の構成要件に明確に該当する行為（現実の脅迫・詐欺・不正アクセス・個人情報や私的情報の悪質な晒し・違法薬物売買/譲渡・著作権侵害ファイル配布・犯罪実行の教唆/手配等）のみ有罪とし、理由に確認した法令名・条番号（例: 刑法第222条）を明記すること。単なる悪口・冗談・時事ニュース共有・法制度の議論・被害相談を日本国法令違反に拡大解釈してはならない。';
 
 export function formatLiveServerRulesForPrompt(): string {
   const guideLines = SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`);
@@ -240,6 +241,7 @@ const CASE_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
       },
     },
   },
+  ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
     function: {
@@ -432,6 +434,9 @@ export async function adjudicateInitialReport(
             return { output: { ok: true, recorded: true }, done: true, result: v };
           }
           default:
+            if (isJapanLawToolName(name)) {
+              return { output: await executeJapanLawTool(ctx, name, args) };
+            }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
       },
@@ -542,6 +547,7 @@ const CHANNEL_REPORT_TOOLS: readonly AiToolDefinition[] = [
       },
     },
   },
+  ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
     function: {
@@ -749,6 +755,9 @@ export async function investigateChannelReport(
             return { output: { ok: true }, done: true, result: summary };
           }
           default:
+            if (isJapanLawToolName(name)) {
+              return { output: await executeJapanLawTool(ctx, name, args) };
+            }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
       },
@@ -1369,6 +1378,9 @@ export async function adjudicatePrivateDefense(
               }
               return { output: { ok: true, recorded: true }, done: true, result: args };
             default:
+              if (isJapanLawToolName(name)) {
+                return { output: await executeJapanLawTool(ctx, name, args) };
+              }
               return { output: { ok: false, error: `Unknown tool: ${name}` } };
           }
         },

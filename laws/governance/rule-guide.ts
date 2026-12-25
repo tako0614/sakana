@@ -2,6 +2,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  EmbedBuilder,
   PermissionFlagsBits,
   type Message,
 } from 'discord.js';
@@ -39,6 +40,14 @@ export const RULE_GUIDE_HEADING = '## かんたんルール';
  * Human-readable community rules. Amendable through the normal governance cycle.
  */
 export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = [
+  {
+    id: 'japan-law-compliance',
+    title: '日本国法令の遵守',
+    lines: [
+      '日本の法令に違反する行為（犯罪の実行・教唆・手配、脅迫、詐欺、個人情報や私的情報の悪質な晒し、不正アクセス、違法コンテンツの配布等）は禁止です。',
+      '合法的なニュース共有・法制度や時事の議論・被害相談は違反になりません。該当性は公式の日本の法令API（e-Gov）で実在の条文を確認した上で判断します。',
+    ],
+  },
   {
     id: 'sharing-and-invites',
     title: '共有と招待',
@@ -95,6 +104,7 @@ export function rulesChannelIdFor(): string | null {
 
 export interface RenderedRuleGuidePayload {
   readonly content: string;
+  readonly embeds: readonly EmbedBuilder[];
   readonly contentHash: string;
   readonly components: readonly ActionRowBuilder<ButtonBuilder>[];
 }
@@ -142,11 +152,25 @@ export function buildRuleGuidePayload(
   ];
 
   let content = sections.join('\n\n');
+  const embeds: EmbedBuilder[] = [];
   if (content.length > 1980) {
-    const fixedTail = `\n\n${helpBlock}\n\n${contextCtaBlock}`;
-    const maxBody = Math.max(200, 1960 - RULE_GUIDE_HEADING.length - fixedTail.length);
-    const trimmedBody = itemBlocks.join('\n\n').slice(0, maxBody);
-    content = `${RULE_GUIDE_HEADING}\n\n${trimmedBody}${fixedTail}`;
+    // When parliament adds more foundational rules beyond Discord's 2000-char single message limit,
+    // keep the heading + CTA in `content` and render every rule cleanly inside Embed(s) with ZERO truncation.
+    const rulesEmbeds: EmbedBuilder[] = [];
+    let currentChunk = '';
+    for (const block of itemBlocks) {
+      if (currentChunk && currentChunk.length + block.length + 2 > 3800) {
+        rulesEmbeds.push(new EmbedBuilder().setColor('#111827').setDescription(currentChunk));
+        currentChunk = block;
+      } else {
+        currentChunk = currentChunk ? `${currentChunk}\n\n${block}` : block;
+      }
+    }
+    if (currentChunk) {
+      rulesEmbeds.push(new EmbedBuilder().setColor('#111827').setDescription(currentChunk));
+    }
+    embeds.push(...rulesEmbeds.slice(0, 4));
+    content = [RULE_GUIDE_HEADING, helpBlock, contextCtaBlock].join('\n\n').slice(0, 1980);
   }
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -156,9 +180,10 @@ export function buildRuleGuidePayload(
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード').setURL(codeUrl),
   );
 
-  const contentHash = sha256Hex(`${content}|${contextUrl}|${codeUrl}|${parliamentUrl}|${courtUrl}`);
+  const embedsDigest = embeds.map((e) => e.data.description ?? '').join('|');
+  const contentHash = sha256Hex(`${content}|${embedsDigest}|${contextUrl}|${codeUrl}|${parliamentUrl}|${courtUrl}`);
 
-  return { content, contentHash, components: [row] };
+  return { content, embeds, contentHash, components: [row] };
 }
 
 interface StoredRuleGuideState {
@@ -257,6 +282,7 @@ export async function syncRulesChannelGuide(
 
     const payload = {
       content: rendered.content,
+      embeds: [...rendered.embeds],
       components: [...rendered.components],
       allowedMentions: NO_MENTIONS,
     };

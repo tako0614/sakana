@@ -8,6 +8,7 @@ import {
   safeReadPublicRepoFile,
   safeSearchPublicRepoCode,
 } from '../shared/investigate-tools.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { parseJsonFromLlm } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 
@@ -129,6 +130,7 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
       },
     },
   },
+  ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
     function: {
@@ -218,6 +220,7 @@ export async function reviewPatchConstitutionality(
               `【憲法条文】\n${articlesBlock}`,
               '評価・差戻し原則:',
               '- `approved: false`（議会のサンドボックスへ差し戻して修正させる）にするのは次の明白な欠陥のみ: (1) 憲法条文の明確な破壊（1人1票・Observer拒否権・権限分離の破壊、Discord ネイティブ BAN/Kick/Prune/Timeout 解禁、特定個人IDの優遇・免責＝`constitutionalRisk: "severe"`）、(2) 確実に壊れる実害バグ・無限ループ・同期不能・プロンプトインジェクション・RCE・非公開DM/非公開チャンネル/秘密鍵の漏洩（`technicalRisk: "severe"`）、(3) 市民からの申立てや是正判決が無いにもかかわらず、サーバールールやコミュニティ機能に無関係な統治システム内部の配管（`chronicle.ts`/統計メタデータ/キャッシュ/同期細部）だけを自己目的的にいじるデバッグ改正（`technicalRisk: "severe"`）。',
+              '- サーバールール整備・安全保護（日本国法令参照を含む）・新しい社会機能（`laws/society/`）は議会の本来責務であり、実害バグや明白な憲法破壊が無い限り `approved: true` で採決へ通すこと。日本国法令の条文が引用されている場合は必要に応じて `search_japan_laws` / `read_japan_law_article` で正確性を裏取りすること。',
               '- それ以外の通常改正や議論の余地がある憲法上の緊張・軽微なトレードオフは、採決前に封殺せず `approved: true` で市民開票（Jev）へ通し、`constitutionalRisk: "caution"` / `technicalRisk: "caution"` と具体的な懸念点を `notes` に明記すること（市民開票と Observer 拒否権がそれを加味して採否を決め、施行後も `#裁判所` への事後違憲申立てが可能です）。',
               '- `notes` は一般メンバーが見る `#投票` や Jev 開票にそのまま載るため、専門用語を避け、憲法整合性と懸念点だけを平易な日本語1〜2文（最大180文字目安・最大500文字）で超簡潔に書くこと。',
             ].join('\n\n');
@@ -362,6 +365,9 @@ export async function reviewPatchConstitutionality(
                 };
               }
               default:
+                if (isJapanLawToolName(name)) {
+                  return { output: await executeJapanLawTool(ctx, name, args) };
+                }
                 return { output: { ok: false, error: `Unknown tool: ${name}` } };
             }
           },

@@ -12,6 +12,7 @@ import {
 } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { quarantineReadUntrustedItems } from '../shared/quarantine-reader.js';
 import type { AmendmentPlan, ProposalRecord } from './api.js';
 import {
@@ -140,6 +141,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
 
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
   ...SANDBOX_CODING_TOOLS,
+  ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
     function: {
@@ -270,7 +272,7 @@ export async function legislatePlanInSandbox(
         '制約:',
         '- 編集可: `constitution/**` / `laws/**` / `worker/src/polity/**` / `tests/**`（`host/**`・`config.ts`・秘密ファイルは不可）。',
         '- `constitution/**` は外部 import 禁止（閉包厳守）＋ `CONSTITUTION.md` 同期。`laws/<domain>/**` の仕様変更は同ドメインの `LAW.md` も同時更新。`worker/src/polity/**` はインライン `style="` 禁止。',
-        '- テストを追加/更新し、`git_diff` と `run_verify` を通してから `submit_proposal` を呼ぶ。差し戻されたら理由を見て修正再提出し、困難なら `abort_proposal` で中止する。',
+        '- テストを追加/更新し、`git_diff` と `run_verify` を通してから `submit_proposal` を呼ぶ。`title`（32字以内）と `summary`（140字以内・1〜2文）は一般メンバーが3秒で分かる平易な日本語だけで書く。日本国法令を参照する場合は `search_japan_laws` / `read_japan_law_article` で実在の条文を確認すること。差し戻されたら理由を見て修正再提出し、困難なら `abort_proposal` で中止する。',
       ].join('\n'),
       userPrompt: [
         `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,
@@ -387,6 +389,9 @@ export async function legislatePlanInSandbox(
             abortReason = String(args.reason ?? 'aborted by legislator').slice(0, 260);
             return { output: { ok: true, aborted: true, reason: abortReason }, done: true, result: { kind: 'aborted', reason: abortReason } };
           default:
+            if (isJapanLawToolName(name)) {
+              return { output: await executeJapanLawTool(ctx, name, args) };
+            }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
       },

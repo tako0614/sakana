@@ -202,6 +202,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         'db.archive.read',
         'ai.canonical',
         'audit.append',
+        'japan_law.read',
       ],
       schedules: [
         { id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 },

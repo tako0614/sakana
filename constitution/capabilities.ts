@@ -22,6 +22,7 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
     'db.archive.read',
     'ai.canonical',
     'audit.append',
+    'japan_law.read',
   ],
   governance: [
     'discord.read',
@@ -37,6 +38,7 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
     'watchdog.rollback',
     'web.sync',
     'audit.append',
+    'japan_law.read',
   ],
 
   // Society implementation laws
@@ -61,6 +63,7 @@ export const DEFAULT_NEW_LAW_CAPABILITIES: readonly CapabilityPermission[] = [
   'db.polity.read',
   'db.polity.write',
   'audit.append',
+  'japan_law.read',
 ];
 
 const RESERVED_CORE_DOMAINS = new Set(['democracy', 'police', 'governance']);

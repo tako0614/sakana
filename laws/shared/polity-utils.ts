@@ -66,6 +66,8 @@ const RULE_NAME_MAP: Readonly<Record<string, string>> = {
   'police/patrol-attack': '巡回検知（攻撃行為の手配・扇動）',
   'police/patrol-od': '巡回検知（OD・薬物乱用の助長）',
   'police/patrol-injection': '巡回検知（AI への不正指示）',
+  'police/patrol-illegal': '巡回検知（日本国法令違反）',
+  'police/japan-law-violation': '日本国法令違反',
   'police/member-report': 'メンバー通報による規約違反',
   'police/user-report': 'メンバー通報による規約違反',
 };

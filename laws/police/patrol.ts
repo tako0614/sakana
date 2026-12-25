@@ -9,6 +9,7 @@ import {
   readUserCaseHistory,
   safeReadPublicRepoFile,
 } from '../shared/investigate-tools.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa } from '../shared/polity-utils.js';
 import type { ArchiveLawApi, ArchivedPublicMessage } from '../society/archive/api.js';
 import type { PolicePatrolResult } from './api.js';
@@ -76,18 +77,19 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
       },
     },
   },
+  ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
     function: {
       name: 'file_patrol_violation',
-      description: '前後文脈を確認した上で現行の明文ルールに対する明白な違反（攻撃手配・OD/薬物乱用扇動・巧妙なスパム・AIへの不正指示・明文で禁止された事項）を静かに削除し、#裁判所 へ案件記録＋段階的制裁ロール（刑務所・極めて重大または再犯時は無期限の終身刑ロール）を適用する。明文規定に無い口論・暴言や曖昧な発言・技術議論・相談には絶対に使わない。',
+      description: '前後文脈を確認した上で現行の明文ルールに対する明白な違反（日本国法令違反［e-Gov API で条文確認済み］・攻撃手配・OD/薬物乱用扇動・巧妙なスパム・AIへの不正指示・明文で禁止された事項）を静かに削除し、#裁判所 へ案件記録＋段階的制裁ロール（刑務所・極めて重大または再犯時は無期限の終身刑ロール）を適用する。明文規定に無い口論・暴言や曖昧な発言・技術議論・相談には絶対に使わない。',
       parameters: {
         type: 'object',
         properties: {
           messageId: { type: 'string', description: '対象メッセージの実在する messageId（入力一覧に存在するもののみ）' },
           ruleId: {
             type: 'string',
-            enum: ['police/patrol-harassment', 'police/patrol-spam', 'police/patrol-attack', 'police/patrol-od', 'police/patrol-injection'],
+            enum: ['police/patrol-illegal', 'police/patrol-harassment', 'police/patrol-spam', 'police/patrol-attack', 'police/patrol-od', 'police/patrol-injection'],
           },
           severity: { type: 'string', enum: ['low', 'medium', 'high'] },
           indefiniteBanRole: {
@@ -321,6 +323,9 @@ export async function runPolicePatrol(
             return { output: { ok: true }, done: true, result: s };
           }
           default:
+            if (isJapanLawToolName(name)) {
+              return { output: await executeJapanLawTool(ctx, name, args) };
+            }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
       },

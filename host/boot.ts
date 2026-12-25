@@ -10,6 +10,7 @@ import { setExternalAiBudgetHook } from '../engines/shared/ai/provider.js';
 import { PhysicsAiClient } from './physics/ai.js';
 import { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import { DiscordPhysicsGateway } from './physics/discord.js';
+import { JapanLawPhysicsClient } from './physics/japan-law.js';
 import { registerLivePolityInspector } from './physics/public-code.js';
 import { PolityStorage } from './physics/storage.js';
 import {
@@ -51,6 +52,7 @@ export function createHostPolityStack(options: {
   const ipcClient = options.ipcClient ?? null;
   const storage = options.storage ?? new PolityStorage();
   const ai = new PhysicsAiClient({ storage });
+  const japanLaw = new JapanLawPhysicsClient();
   // Route legacy society adapters (arbiter, emotion/desire, multipart chat) into the unified Polity budget & spend ledger.
   setExternalAiBudgetHook({
     assertWithinBudget: (meta) => ai.assertExternalBudget(meta.role ?? 'society_ai', meta.provider, meta.model),
@@ -85,6 +87,7 @@ export function createHostPolityStack(options: {
     embedTexts: (texts, model) =>
       ai.embedTexts(texts, { model: model ?? INITIAL_CONSTITUTION.canonicalEmbeddingModel, domain: 'democracy' }),
     ballotDecide: (req) => ai.decide(req),
+    japanLaw,
     storage,
     discord: options.discord ?? null,
     cloudflare,

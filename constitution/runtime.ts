@@ -420,6 +420,7 @@ function createScopedHost(
     ...(caps.has('ai.society') && rawHost.societyAi ? { societyAi: rawHost.societyAi } : {}),
     ...(caps.has('ai.canonical') && rawHost.embedTexts ? { embedTexts: rawHost.embedTexts } : {}),
     ...(caps.has('ai.canonical') && rawHost.ballotDecide ? { ballotDecide: rawHost.ballotDecide } : {}),
+    ...(caps.has('japan_law.read') && rawHost.japanLaw ? { japanLaw: rawHost.japanLaw } : {}),
     storage: createScopedStorage(rawHost.storage, domain, caps),
     discord: hasDiscord ? createScopedDiscord(rawHost.discord, domain, caps) : null,
     cloudflare: caps.has('web.sync') ? rawHost.cloudflare : null,

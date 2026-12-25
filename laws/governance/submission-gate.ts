@@ -307,6 +307,10 @@ export async function evaluateAndFinalizeSandboxSubmission(
       deliberationId: input.deliberationId,
     };
     if (attemptsRemaining > 0) {
+      const anonymizedOpposeReasons = (socialScore?.entries ?? [])
+        .filter((e) => e.relevant && e.approvalPct !== null && e.approvalPct < 50 && e.reason && !/^賛成 \d+% \/ 反対 \d+%/.test(e.reason))
+        .slice(0, 5)
+        .map((e) => e.reason.replace(/<@!?\d{15,22}>/g, '[member]').slice(0, 140));
       return {
         ok: false,
         finalized: false,
@@ -320,11 +324,14 @@ export async function evaluateAndFinalizeSandboxSubmission(
           supportCount: socialScore?.supportCount ?? 0,
           neutralCount: socialScore?.neutralCount ?? 0,
           opposeCount: socialScore?.opposeCount ?? 0,
+          strongOpposeCount: socialScore?.strongOpposeCount ?? 0,
           abstainCount: socialScore?.abstainCount ?? 0,
+          courtNotes: courtVerdict.notes,
+          ...(anonymizedOpposeReasons.length > 0 ? { sampleOppositionReasons: anonymizedOpposeReasons } : {}),
           reason: ballotRejectionNote,
           attemptsRemaining,
           guidance:
-            '市民開票で過半数に届きませんでした。制約が広すぎないか・対象を絞れないかを市民コンテキスト（search_will）で確認して修正再提出するか、議論が必要なら公開議論に切り替え、不要なら中止してください。',
+            '市民開票で過半数に届きませんでした。規制や変更範囲が広すぎないか・通常の雑談や技術交流への免責が明文化されているか・独立評価の懸念点を解消できないかを `search_will` とあわせて確認し、対象を絞って修正再提出するか、`#議会` 公開議論に切り替えてください。',
         },
       };
     }

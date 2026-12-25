@@ -184,6 +184,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         'watchdog.rollback',
         'web.sync',
         'audit.append',
+        'japan_law.read',
       ],
       dependsOn: ['democracy', 'police', 'society/archive'],
       schedules: [
@@ -226,6 +227,19 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           const parlMention = parlCh ? `<#${parlCh}>` : '`#議会`';
 
           const guideLines = SERVER_RULE_GUIDE_ITEMS.map((item) => `- **${item.title}**: ${item.lines.join(' ')}`);
+          const guideFields: Array<{ name: string; value: string }> = [];
+          let chunk = '';
+          for (const line of guideLines) {
+            if (chunk && chunk.length + line.length + 1 > 1000) {
+              guideFields.push({ name: guideFields.length === 0 ? 'かんたんルール' : 'かんたんルール（続き）', value: chunk });
+              chunk = line;
+            } else {
+              chunk = chunk ? `${chunk}\n${line}` : line;
+            }
+          }
+          if (chunk) {
+            guideFields.push({ name: guideFields.length === 0 ? 'かんたんルール' : 'かんたんルール（続き）', value: chunk.slice(0, 1024) });
+          }
           const supportLines = [
             '- 違反を通報する: チャンネルで `@通報`（返信・メンション無しでも直近の会話全体を確認して審査します）',
             `- 処分への異議申し立て: 制限・隔離ロール適用中でも Bot への DM 返信や Web 裁判所からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら即時解除されます）。`,
@@ -246,7 +260,7 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
             .setTitle('サーバールール')
             .setDescription(`現在このサーバーで有効なルールです（稼働 Git: \`${headRef}\`）。改正されると自動で更新されます。`)
             .addFields(
-              ...(guideLines.length > 0 ? [{ name: 'かんたんルール', value: guideLines.join('\n').slice(0, 1024) }] : []),
+              ...guideFields,
               { name: '通報と異議申し立て', value: supportLines.join('\n') },
               { name: `進行中の改正案 (${openProps.length}件)`, value: proposalLines.join('\n') },
               { name: 'コンテキストの編集・公開議論', value: contextGuideLines.join('\n') },

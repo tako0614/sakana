@@ -26,6 +26,7 @@ import {
   safeReadPublicRepoFile,
   safeSearchPublicRepoCode,
 } from '../shared/investigate-tools.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatCaseStatusJa, formatRuleNameJa, parseJsonFromLlm, sha256Short } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
@@ -313,6 +314,7 @@ export async function adjudicateCitizenConstitutionalPetition(
           },
         },
       },
+      ...JAPAN_LAW_TOOLS,
       {
         type: 'function' as const,
         function: {
@@ -436,6 +438,9 @@ export async function adjudicateCitizenConstitutionalPetition(
           case 'deliver_petition_ruling':
             return { output: { ok: true, recorded: true }, done: true, result: normalizeRuling(args) };
           default:
+            if (isJapanLawToolName(name)) {
+              return { output: await executeJapanLawTool(ctx, name, args) };
+            }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
       },

@@ -8,7 +8,10 @@ import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
+import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_SANCTION_LADDER, POLICE_THRESHOLDS } from '../police/rules.js';
 import { isPrivilegedRole, isPublicTextChannel } from '../shared/discord.js';
+import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
+import { formatRuleNameJa, safeJsonParse } from '../shared/polity-utils.js';
 import { quarantineReadUntrustedItems } from '../shared/quarantine-reader.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
@@ -21,6 +24,7 @@ import {
 } from './channels.js';
 import { listChronicleDocs } from './chronicle.js';
 import { listCitizenCourtPetitions, markCourtPetitionRemediated } from './court-intake.js';
+import { SERVER_RULE_GUIDE_ITEMS } from './rule-guide.js';
 
 /**
  * Governance Planner Tool Definitions & Execution Handlers (`laws/governance/planner-tools.ts`).
@@ -32,10 +36,19 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'inspect_state',
-      description: 'サーバー全体の要約（公開チャンネル・市民数・進行中の議論/改正案・未是正の違憲判決・警察実績・白書/時代史一覧）を取得する。',
+      description: 'サーバー全体の要約（公開チャンネル・市民数・現行ルール見出し・進行中の議論/改正案・未是正の違憲判決・警察実績・白書/時代史一覧）を取得する。',
       parameters: { type: 'object', properties: {} },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_legal_landscape',
+      description: '基礎法整備・社会機能設計のための法体系スナップショットを取得する（現行SERVER_RULE_GUIDE_ITEMS全文、警察設定、直近の匿名化済み通報/パトロール/不問案件の傾向、稼働中の社会機能モジュール一覧、直近議案の採決結果）。毎サイクル必ず最初に確認すること。',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  ...JAPAN_LAW_TOOLS,
   {
     type: 'function',
     function: {
@@ -490,6 +503,8 @@ export function createPlannerToolExecutor(input: {
               }
             : null,
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
+          activeRuleCount: SERVER_RULE_GUIDE_ITEMS.length,
+          activeRuleTitles: SERVER_RULE_GUIDE_ITEMS.map((r) => r.title),
           recentProposals: recentProposals.slice(0, 8),
           chronicleIndex,
           publicCodeFiles: listAllowedPublicLawFiles(ctx.host.repoDir),
@@ -497,6 +512,171 @@ export function createPlannerToolExecutor(input: {
         8000,
       );
       return wrapUntrustedData('GUILD_GOVERNANCE_STATE', boundedJson, 9000).block;
+    }
+
+    if (name === 'inspect_legal_landscape') {
+      const scrubMemberIds = (raw: string): string =>
+        String(raw ?? '')
+          .replace(/<@!?\d{15,22}>/g, '[member]')
+          .replace(/<@&\d{15,22}>/g, '[role]')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const since30d = now - 30 * 24 * 60 * 60 * 1000;
+      const caseCounts30d = storage.polityDb
+        .prepare(
+          `SELECT status, COUNT(*) AS cnt FROM law_cases
+           WHERE guild_id = ? AND created_at_ms >= ? GROUP BY status`,
+        )
+        .all(guildId, since30d) as Array<{ status: string; cnt: number }>;
+
+      const recentCaseRows = storage.polityDb
+        .prepare(
+          `SELECT rule_id, status, severity, evidence_summary, verdict_json, created_at_ms
+           FROM law_cases
+           WHERE guild_id = ?
+           ORDER BY created_at_ms DESC LIMIT 18`,
+        )
+        .all(guildId) as Array<Record<string, unknown>>;
+
+      const recentCasesAnonymized = recentCaseRows.map((r) => {
+        const verdictObj = safeJsonParse<{ reason?: unknown }>(String(r.verdict_json ?? ''), {});
+        const verdictReason = typeof verdictObj.reason === 'string' ? scrubMemberIds(verdictObj.reason).slice(0, 140) : '';
+        return {
+          ruleId: String(r.rule_id),
+          ruleName: formatRuleNameJa(String(r.rule_id)),
+          status: String(r.status),
+          severity: String(r.severity),
+          date: new Date(Number(r.created_at_ms ?? 0)).toISOString().slice(0, 10),
+          evidenceExcerpt: scrubMemberIds(String(r.evidence_summary ?? '')).slice(0, 110),
+          ...(verdictReason ? { verdictReason } : {}),
+        };
+      });
+
+      // Inventory of live `laws/society/*` modules + LAW.md first lines so Parliament knows existing community features
+      const societyFiles = listEditableRepoFiles(ctx.host.repoDir, 'laws/society', 80);
+      const societyDomainMap = new Map<string, string[]>();
+      for (const rel of societyFiles) {
+        const parts = rel.split('/');
+        const dom = parts.length >= 3 ? `laws/society/${parts[2]}` : 'laws/society';
+        const list = societyDomainMap.get(dom) ?? [];
+        list.push(rel);
+        societyDomainMap.set(dom, list);
+      }
+      const societyModules = [...societyDomainMap.entries()].map(([domainDir, files]) => {
+        const lawMdPath = resolve(ctx.host.repoDir, domainDir, 'LAW.md');
+        let lawMdSummary = '';
+        if (existsSync(lawMdPath)) {
+          try {
+            lawMdSummary = readFileSync(lawMdPath, 'utf8')
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l && !l.startsWith('#'))
+              .slice(0, 2)
+              .join(' ')
+              .slice(0, 180);
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          domain: domainDir,
+          fileCount: files.length,
+          files: files.slice(0, 10),
+          ...(lawMdSummary ? { summary: lawMdSummary } : {}),
+        };
+      });
+
+      const recentProposalRows = storage.polityDb
+        .prepare(
+          `SELECT proposal_id, tier, status, title, court_approved, court_notes, social_score_json, created_at_ms
+           FROM proposals WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 12`,
+        )
+        .all(guildId) as Array<Record<string, unknown>>;
+      const recentProposalsDetailed = recentProposalRows.map((p) => {
+        const score = safeJsonParse<{ approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
+          String(p.social_score_json ?? ''),
+          {},
+        );
+        return {
+          proposalId: String(p.proposal_id),
+          tier: String(p.tier),
+          status: String(p.status),
+          title: String(p.title),
+          courtApproved: Boolean(p.court_approved),
+          approvalRatePct: typeof score.approvalRatePct === 'number' ? score.approvalRatePct : null,
+          supportCount: typeof score.supportCount === 'number' ? score.supportCount : null,
+          opposeCount: typeof score.opposeCount === 'number' ? score.opposeCount : null,
+          courtNotes: String(p.court_notes ?? '').slice(0, 140),
+        };
+      });
+
+      const payload = {
+        currentServerRules: SERVER_RULE_GUIDE_ITEMS.map((item) => ({
+          id: item.id,
+          title: item.title,
+          lines: item.lines,
+        })),
+        policeCodeConfig: {
+          bannedWordsCount: BANNED_WORDS.length,
+          bannedWords: BANNED_WORDS.slice(0, 40),
+          thresholds: POLICE_THRESHOLDS,
+          sanctionLadder: {
+            firstMediumMinutes: Math.round(POLICE_SANCTION_LADDER.firstMediumMs / 60_000),
+            firstHighMinutes: Math.round(POLICE_SANCTION_LADDER.firstHighMs / 60_000),
+            secondOffenseHours: Math.round(POLICE_SANCTION_LADDER.secondOffenseMs / 3_600_000),
+            thirdOffenseDays: Math.round(POLICE_SANCTION_LADDER.thirdOffenseMs / 86_400_000),
+            fourthPlusStrike: '終身刑（無期限隔離ロール）',
+          },
+          floodExemptChannelCount: FLOOD_EXEMPT_CHANNEL_IDS.length,
+        },
+        policeCaseCountsLast30d: Object.fromEntries(caseCounts30d.map((r) => [r.status, Number(r.cnt)])),
+        recentPoliceCasesAnonymized: recentCasesAnonymized,
+        societyModules,
+        recentProposalsDetailed,
+        openDeliberations: listPublicDeliberations(storage, guildId)
+          .filter((d) => d.status === 'open')
+          .map((d) => ({
+            deliberationId: d.deliberationId,
+            threadId: d.threadId,
+            title: d.title,
+            readyToConclude: now >= d.closesAtMs,
+          })),
+        unremediatedCourtPetitions: listCitizenCourtPetitions(storage, guildId)
+          .filter((p) => p.verdict === 'unconstitutional' && p.remediationPending)
+          .map((p) => ({
+            petitionId: p.petitionId,
+            subject: p.subject,
+            rulingSummary: p.rulingSummary,
+            recommendedRemediationPaths: p.recommendedRemediationPaths,
+          })),
+      };
+
+      const fitLandscapeJson = (maxChars = 10_400): string => {
+        const s0 = JSON.stringify(payload);
+        if (s0.length <= maxChars) return s0;
+        const p1 = {
+          ...payload,
+          recentPoliceCasesAnonymized: recentCasesAnonymized.slice(0, 10),
+          recentProposalsDetailed: recentProposalsDetailed.slice(0, 8),
+          societyModules: societyModules.map((m) => ({ ...m, files: m.files.slice(0, 5) })),
+        };
+        const s1 = JSON.stringify(p1);
+        if (s1.length <= maxChars) return s1;
+        const p2 = {
+          ...p1,
+          recentPoliceCasesAnonymized: recentCasesAnonymized.slice(0, 5),
+          recentProposalsDetailed: recentProposalsDetailed.slice(0, 5),
+          societyModules: societyModules.map((m) => ({ domain: m.domain, fileCount: m.fileCount, summary: m.summary })),
+        };
+        return JSON.stringify(p2);
+      };
+
+      return wrapUntrustedData('LEGAL_LANDSCAPE', fitLandscapeJson(10_400), 10_800).block;
+    }
+
+    if (isJapanLawToolName(name)) {
+      return JSON.stringify(await executeJapanLawTool(ctx, name, args));
     }
 
     if (name === 'read_chronicle') {

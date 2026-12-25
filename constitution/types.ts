@@ -139,7 +139,8 @@ export type CapabilityPermission =
   | 'watchdog.propose'
   | 'watchdog.rollback'
   | 'web.sync'
-  | 'audit.append';
+  | 'audit.append'
+  | 'japan_law.read';
 
 export type AmendmentTier = 'forbidden' | 'constitutional' | 'restricted' | 'ordinary';
 
@@ -314,6 +315,60 @@ export interface LawExecutionContext {
   readonly log: (level: 'info' | 'warn' | 'error', message: string, meta?: Record<string, unknown>) => void;
 }
 
+export interface JapanLawSearchRequest {
+  readonly title?: string;
+  readonly keyword?: string;
+  readonly lawType?: 'Act' | 'CabinetOrder' | 'MinisterialOrdinance' | 'All';
+  readonly limit?: number;
+}
+
+export interface JapanLawSearchHit {
+  readonly lawId: string;
+  readonly lawNum: string;
+  readonly lawTitle: string;
+  readonly lawType: string;
+  readonly category: string;
+  readonly promulgationDate: string;
+  readonly snippet?: string;
+}
+
+export interface JapanLawSearchResponse {
+  readonly source: 'e-gov-v2';
+  readonly totalCount: number;
+  readonly hits: readonly JapanLawSearchHit[];
+}
+
+export interface JapanLawArticleRequest {
+  readonly lawIdOrTitle: string;
+  readonly article?: string;
+  readonly keyword?: string;
+  readonly maxChars?: number;
+}
+
+export interface JapanLawArticleEntry {
+  readonly articleNum: string;
+  readonly articleTitle: string;
+  readonly caption: string;
+  readonly text: string;
+}
+
+export interface JapanLawArticleResponse {
+  readonly source: 'e-gov-v2';
+  readonly lawId: string;
+  readonly lawTitle: string;
+  readonly lawNum: string;
+  readonly promulgationDate: string;
+  readonly matchedBy: 'article' | 'keyword' | 'toc';
+  readonly totalArticles: number;
+  readonly tocPreview?: readonly string[];
+  readonly articles: readonly JapanLawArticleEntry[];
+}
+
+export interface JapanLawHostService {
+  searchLaws(req: JapanLawSearchRequest): Promise<JapanLawSearchResponse>;
+  readLawArticle(req: JapanLawArticleRequest): Promise<JapanLawArticleResponse>;
+}
+
 export interface HostRuntimeBridge {
   readonly repoDir: string;
   readonly activeCommit: string;
@@ -323,6 +378,8 @@ export interface HostRuntimeBridge {
   readonly embedTexts?: (texts: readonly string[], model?: string) => Promise<number[][]>;
   /** Single canonical Decision Oracle (Jev OpenRouter Decisions API or structured LLM) for final ballots & >20 slicing. */
   readonly ballotDecide?: (req: DecisionRequest) => Promise<DecisionResponse>;
+  /** Read-only Japanese Statute Lookup Bridge (official Digital Agency e-Gov Law API v2, host-pinned). */
+  readonly japanLaw?: JapanLawHostService;
   readonly storage: unknown;
   readonly discord: unknown;
   readonly cloudflare?: unknown;

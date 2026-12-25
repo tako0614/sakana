@@ -13,6 +13,12 @@ import { ConstitutionalRuntime } from '../constitution/runtime.ts';
 import { appendAuditToStorage, createHostPolityStack, syncSlashCommandsIfChanged } from '../host/boot.ts';
 import { PhysicsAiClient, setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
 import { CloudflarePhysicsBridge } from '../host/physics/cloudflare.ts';
+import {
+  JapanLawPhysicsClient,
+  normalizeArticleNumber,
+  parseJapaneseKanjiNumber,
+  setJapanLawFetcherForTests,
+} from '../host/physics/japan-law.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
@@ -27,7 +33,7 @@ import { deleteHumanContext, enableAutoContextAndRefresh, getCitizenContext, par
 import { browseLayer2WillTree, cosineSimilarity, searchLayer2Will, syncLayer2TopicIndex } from '../laws/democracy/topic-index.ts';
 import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governance/court.ts';
 import { createPlannerToolExecutor } from '../laws/governance/planner-tools.ts';
-import { adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
+import { adjudicateInitialReport, adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
 import { computeEscalatedTimeout, PoliceRuleEngine } from '../laws/police/rules.ts';
 import { canManageIndex } from '../engines/archive/permissions.ts';
@@ -3806,8 +3812,16 @@ async function main() {
       const { PATROL_TOOLS } = await import('../laws/police/patrol.ts');
       assert.deepEqual(
         PATROL_TOOLS.map((t) => t.function.name).sort(),
-        ['file_patrol_violation', 'finish_patrol', 'get_user_case_history', 'read_message_context', 'read_police_rules'],
-        'Patrol tools must stay strictly scoped to read-only investigation and violation enforcement',
+        [
+          'file_patrol_violation',
+          'finish_patrol',
+          'get_user_case_history',
+          'read_japan_law_article',
+          'read_message_context',
+          'read_police_rules',
+          'search_japan_laws',
+        ],
+        'Patrol tools must stay strictly scoped to read-only investigation (incl. e-Gov Japan law lookup) and violation enforcement',
       );
 
       // 23g. /parliament/:id renders `事後ロールバックを要請` ONLY on `enacted_post_veto` (never `voting_window`)
@@ -4860,6 +4874,360 @@ async function main() {
       assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-life-role', lifeNow), false);
 
       console.log('[PASS] 25. Pure Agent Loops + Zero-Loss Hygiene + Universal <UNTRUSTED_*> + 3-Layer Ban/Kick/Timeout Prohibition & Role-Only Sanctions verified');
+
+      // =========================================================================
+      // 26. Official e-Gov Japanese Law API v2 + `japan_law.read` Capability +
+      //     `inspect_legal_landscape` + Police Statute Verification + Rule Guide
+      // =========================================================================
+      assert.equal(parseJapaneseKanjiNumber('二百二十二'), 222);
+      assert.equal(parseJapaneseKanjiNumber('百六十八'), 168);
+      assert.equal(normalizeArticleNumber('第222条'), '222');
+      assert.equal(normalizeArticleNumber('第二百二十二条'), '222');
+      assert.equal(normalizeArticleNumber('第百六十八条の二'), '168_2');
+      assert.equal(normalizeArticleNumber('168-2'), '168_2');
+
+      const mockEgovUrls = [];
+      setJapanLawFetcherForTests(async (url) => {
+        mockEgovUrls.push(url);
+        assert.ok(url.startsWith('https://laws.e-gov.go.jp/api/2/'), 'Must strictly pin official e-Gov API v2 origin');
+        if (url.includes('/laws?')) {
+          const decoded = decodeURIComponent(url);
+          if (decoded.includes('不正アクセス行為の禁止等に関する法律')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                total_count: 1,
+                laws: [
+                  {
+                    law_info: { law_id: '411AC0000000128', law_num: '平成十一年法律第百二十八号', law_type: 'Act', promulgation_date: '1999-08-13' },
+                    revision_info: { law_title: '不正アクセス行為の禁止等に関する法律', category: '電気通信' },
+                  },
+                ],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              total_count: 1,
+              laws: [
+                {
+                  law_info: { law_id: '140AC0000000045', law_num: '明治四十年法律第四十五号', law_type: 'Act', promulgation_date: '1907-04-24' },
+                  revision_info: { law_title: '刑法', category: '刑事' },
+                },
+              ],
+            }),
+          };
+        }
+        if (url.includes('/keyword?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              total_count: 1,
+              items: [
+                {
+                  law_info: { law_id: '140AC0000000045', law_num: '明治四十年法律第四十五号', law_type: 'Act', promulgation_date: '1907-04-24' },
+                  revision_info: { law_title: '刑法', category: '刑事' },
+                  sentences: [{ position: 'mainprovision', text: '生命、身体に対し<span>脅迫</span>した者は二年以下の拘禁刑に処する。' }],
+                },
+              ],
+            }),
+          };
+        }
+        if (url.includes('/law_data/140AC0000000045')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              law_info: { law_id: '140AC0000000045', law_num: '明治四十年法律第四十五号', promulgation_date: '1907-04-24' },
+              revision_info: { law_title: '刑法' },
+              law_full_text: {
+                tag: 'Law',
+                children: [
+                  {
+                    tag: 'LawBody',
+                    children: [
+                      {
+                        tag: 'TOC',
+                        children: [
+                          {
+                            tag: 'TOCChapter',
+                            children: [
+                              { tag: 'ChapterTitle', children: ['第三十二章　脅迫の罪'] },
+                              { tag: 'ArticleRange', children: ['（第二百二十二条・第二百二十三条）'] },
+                            ],
+                          },
+                        ],
+                      },
+                      {
+                        tag: 'Article',
+                        attr: { Num: '168_2' },
+                        children: [
+                          { tag: 'ArticleCaption', children: ['（不正指令電磁的記録作成等）'] },
+                          { tag: 'ArticleTitle', children: ['第百六十八条の二'] },
+                          {
+                            tag: 'Paragraph',
+                            attr: { Num: '1' },
+                            children: [
+                              {
+                                tag: 'ParagraphSentence',
+                                children: ['正当な理由がないのに不正指令電磁的記録を作成・提供した者は三年以下の拘禁刑。'],
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                      {
+                        tag: 'Article',
+                        attr: { Num: '222' },
+                        children: [
+                          { tag: 'ArticleCaption', children: ['（脅迫）'] },
+                          { tag: 'ArticleTitle', children: ['第二百二十二条'] },
+                          {
+                            tag: 'Paragraph',
+                            attr: { Num: '1' },
+                            children: [
+                              {
+                                tag: 'ParagraphSentence',
+                                children: [
+                                  { tag: 'Ruby', children: ['生命', { tag: 'Rt', children: ['せいめい'] }] },
+                                  '、身体、自由、名誉又は財産に対し害を加える旨を告知して人を脅迫した者は、二年以下の拘禁刑又は三十万円以下の罰金に処する。',
+                                ],
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                      {
+                        tag: 'SupplProvision',
+                        children: [
+                          {
+                            tag: 'Article',
+                            attr: { Num: '1' },
+                            children: [{ tag: 'ArticleTitle', children: ['第一条（附則）'] }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      });
+
+      try {
+        const jlClient = new JapanLawPhysicsClient();
+        // Alias resolution (`不正アクセス禁止法` -> full official title) + TTL caching
+        const aliasRes = await jlClient.searchLaws({ title: '不正アクセス禁止法' });
+        assert.equal(aliasRes.hits[0].lawId, '411AC0000000128');
+        const urlCountBeforeCache = mockEgovUrls.length;
+        const aliasCached = await jlClient.searchLaws({ title: '不正アクセス禁止法' });
+        assert.equal(aliasCached.hits[0].lawId, '411AC0000000128');
+        assert.equal(mockEgovUrls.length, urlCountBeforeCache, 'Repeated identical searchLaws must hit in-memory cache');
+
+        // Keyword search strips HTML <span> tags
+        const kwRes = await jlClient.searchLaws({ keyword: '脅迫' });
+        assert.equal(kwRes.hits.length, 1);
+        assert.equal(kwRes.hits[0].snippet.includes('<span>'), false);
+        assert.ok(kwRes.hits[0].snippet.includes('脅迫'));
+
+        // Article lookup by Japanese law title + article number (strips <Rt> furigana & excludes <SupplProvision>)
+        const art222 = await jlClient.readLawArticle({ lawIdOrTitle: '刑法', article: '第222条' });
+        assert.equal(art222.lawId, '140AC0000000045');
+        assert.equal(art222.articles.length, 1);
+        assert.equal(art222.articles[0].caption, '（脅迫）');
+        assert.ok(art222.articles[0].text.includes('生命、身体'));
+        assert.equal(art222.articles[0].text.includes('せいめい'), false, 'Ruby <Rt> furigana must be stripped cleanly');
+
+        // Sub-article `168の2` lookup hits cached parsed document (0 extra fetches)
+        const fetchesBeforeArt = mockEgovUrls.length;
+        const art168 = await jlClient.readLawArticle({ lawIdOrTitle: '刑法', article: '168の2' });
+        assert.equal(art168.articles.length, 1);
+        assert.equal(art168.articles[0].articleNum, '168_2');
+        assert.equal(mockEgovUrls.length, fetchesBeforeArt, 'Second article read on same lawId must reuse parsed AST cache');
+
+        // Constitutional Runtime strictly gates `japan_law.read` capability
+        let noCapHasJapanLaw = true;
+        let withCapHasJapanLaw = false;
+        const capCheckRuntime = new ConstitutionalRuntime({
+          modules: [
+            {
+              manifest: {
+                domain: 'society/no-jlaw-test',
+                title: 'No Japan Law Cap',
+                version: '1.0.0',
+                summary: 'test',
+                capabilities: ['discord.read'],
+              },
+              onReconcile(ctx) {
+                noCapHasJapanLaw = Boolean(ctx.host.japanLaw);
+              },
+            },
+            {
+              manifest: {
+                domain: 'society/with-jlaw-test',
+                title: 'With Japan Law Cap',
+                version: '1.0.0',
+                summary: 'test',
+                capabilities: ['japan_law.read'],
+              },
+              onReconcile(ctx) {
+                withCapHasJapanLaw = Boolean(ctx.host.japanLaw);
+              },
+            },
+          ],
+          host: {
+            repoDir,
+            activeCommit: genesisCommit,
+            canonicalAi: async () => { throw new Error('unused'); },
+            japanLaw: jlClient,
+            storage,
+            discord: null,
+            cloudflare: null,
+            watchdog: null,
+          },
+        });
+        await capCheckRuntime.reconcileAll();
+        assert.equal(noCapHasJapanLaw, false, 'Law module without japan_law.read MUST NOT see ctx.host.japanLaw');
+        assert.equal(withCapHasJapanLaw, true, 'Law module with japan_law.read MUST receive ctx.host.japanLaw');
+
+        // Rule Guide includes `日本国法令の遵守` and respects Discord 1980-char limit cleanly
+        const renderedGuide = buildRuleGuidePayload(GUILD_ID);
+        assert.ok(renderedGuide.content.length <= 1980, 'Rule guide content must stay within Discord 1980-char limit');
+        const combinedGuideText = [renderedGuide.content, ...renderedGuide.embeds.map((e) => e.data.description ?? '')].join('\n');
+        assert.ok(combinedGuideText.includes('日本国法令の遵守'), 'Rule guide must include 日本国法令の遵守');
+
+        // Planner `inspect_legal_landscape` + `read_japan_law_article` return live rules, scrubbed anonymized cases & society inventory
+        storage.polityDb
+          .prepare(
+            `INSERT INTO law_cases (case_id, guild_id, rule_id, target_user_id, channel_id, message_id, status, severity, evidence_summary, verdict_json, created_at_ms, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            'case-landscape-anon-1',
+            GUILD_ID,
+            'police/member-report',
+            '999888777666555444',
+            'ch-1',
+            'm-1',
+            'acquitted',
+            'medium',
+            '対象発言: <@999888777666555444> による通報濫用の疑い',
+            JSON.stringify({ reason: '明文ルール未整備のため不問' }),
+            Date.now(),
+            Date.now(),
+          );
+        const landscapeCtx = {
+          domain: 'governance',
+          capabilities: new Set(['db.polity.read', 'db.archive.read', 'japan_law.read']),
+          services: { get: () => undefined, listDomains: () => [] },
+          host: {
+            repoDir,
+            activeCommit: genesisCommit,
+            canonicalAi: async () => { throw new Error('unused'); },
+            japanLaw: jlClient,
+            storage,
+            discord: null,
+            cloudflare: null,
+            watchdog: null,
+          },
+          now: () => Date.now(),
+          log: () => {},
+        };
+        const landscapeExec = createPlannerToolExecutor({
+          ctx: landscapeCtx,
+          storage,
+          guildId: GUILD_ID,
+          guild: null,
+          reason: 'audit-test',
+          actions: [],
+          amendmentPlans: [],
+        });
+        const landscapeRaw = await landscapeExec('inspect_legal_landscape', {});
+        const landscapeJson = JSON.parse(landscapeRaw.match(/\{[\s\S]*\}/)[0]);
+        assert.ok(
+          landscapeJson.currentServerRules.some((r) => r.id === 'japan-law-compliance'),
+          'inspect_legal_landscape must expose live SERVER_RULE_GUIDE_ITEMS including japan-law-compliance',
+        );
+        assert.equal(landscapeRaw.includes('999888777666555444'), false, 'inspect_legal_landscape MUST scrub member IDs from anonymized cases');
+        assert.ok(
+          landscapeJson.recentPoliceCasesAnonymized.some((c) => c.evidenceExcerpt.includes('[member]')),
+          'inspect_legal_landscape must surface recent anonymized police/acquitted cases to Parliament',
+        );
+        const plannerLawRes = JSON.parse(await landscapeExec('read_japan_law_article', { lawIdOrTitle: '刑法', article: '222' }));
+        assert.equal(plannerLawRes.ok, true);
+        assert.equal(plannerLawRes.articles[0].caption, '（脅迫）');
+
+        // Police `adjudicateInitialReport` can invoke `read_japan_law_article` live before issuing verdict!
+        let policeTurn = 0;
+        const policeLawCtx = {
+          ...landscapeCtx,
+          domain: 'police',
+          capabilities: new Set(['ai.canonical', 'db.polity.read', 'japan_law.read']),
+          host: {
+            ...landscapeCtx.host,
+            canonicalAi: async (req) => {
+              policeTurn += 1;
+              if (policeTurn === 1) {
+                return {
+                  provider: 'openai',
+                  model: 'mock',
+                  text: '',
+                  toolCalls: [
+                    {
+                      id: 'jl-1',
+                      type: 'function',
+                      function: { name: 'read_japan_law_article', arguments: JSON.stringify({ lawIdOrTitle: '刑法', article: '222' }) },
+                    },
+                  ],
+                  finishReason: 'tool_calls',
+                  usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+                };
+              }
+              const toolResultMsg = req.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'jl-1');
+              assert.ok(toolResultMsg && String(toolResultMsg.content).includes('第二百二十二条'), 'Police agent must receive live e-Gov article text');
+              return {
+                provider: 'openai',
+                model: 'mock',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'v-1',
+                    type: 'function',
+                    function: {
+                      name: 'issue_case_verdict',
+                      arguments: JSON.stringify({
+                        guilty: true,
+                        durationMinutes: 1440,
+                        indefiniteBanRole: false,
+                        reason: '日本国法令の遵守（刑法第222条・脅迫）に明確に該当するため。',
+                      }),
+                    },
+                  },
+                ],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0 },
+              };
+            },
+          },
+        };
+        const policeVerdict = await adjudicateInitialReport(policeLawCtx, storage, {
+          guildId: GUILD_ID,
+          targetUserId: 'u-threat-test',
+          evidenceSummary: '対象発言: 家まで行って殴るぞ',
+        });
+        assert.equal(policeVerdict.guilty, true);
+        assert.ok(policeVerdict.reason.includes('刑法第222条'));
+        console.log('[PASS] 26. e-Gov Japanese Law API v2 + japan_law.read capability gate + inspect_legal_landscape + Police statutory verification');
+      } finally {
+        setJapanLawFetcherForTests(null);
+      }
     }
 
     d1.db.close();
