@@ -33,7 +33,7 @@ import { deleteHumanContext, enableAutoContextAndRefresh, getCitizenContext, par
 import { browseLayer2WillTree, cosineSimilarity, searchLayer2Will, syncLayer2TopicIndex } from '../laws/democracy/topic-index.ts';
 import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governance/court.ts';
 import { createPlannerToolExecutor } from '../laws/governance/planner-tools.ts';
-import { adjudicateInitialReport, adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
+import { adjudicateInitialReport, adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase, revokePoliceSanction } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
 import { computeEscalatedTimeout, PoliceRuleEngine } from '../laws/police/rules.ts';
 import { canManageIndex } from '../engines/archive/permissions.ts';
@@ -5659,7 +5659,120 @@ async function main() {
           assert.equal(singleRes.updated, 2);
           assert.equal(overwriteEdits.every((e) => e.permsObj.ViewChannel === false), true);
 
-          console.log('[PASS] 27. Watchdog dual-Observer native BAN + instant 刑務所/strip-roles + full ViewChannel:false isolation + channelCreate sync verified');
+          // 27l. Timed `刑務所` expiry automatically restores stripped roles, AND leaving during `刑務所` -> rejoining after expiry ALSO restores saved roles, AND upgrading `刑務所` -> `終身刑` keeps ONLY `終身刑`!
+          const expMember = makeLiveMember('u-expire-restore', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-exp', managed: false, position: 10 },
+            { id: 'role-dev-exp', managed: false, position: 20 },
+          ]);
+          fakeMembers.set('u-expire-restore', expMember);
+          const expCase = await filePoliceCase(banCtx, storage, {
+            guildId: GUILD_ID,
+            ruleId: 'police/short-burst-flood',
+            targetUserId: 'u-expire-restore',
+            severity: 'medium',
+            evidenceSummary: '連投テスト',
+            plannedDurationMs: 30 * 60_000,
+            suppressDm: true,
+          });
+          await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: expCase.caseId,
+            targetUserId: 'u-expire-restore',
+            kind: 'role',
+            sanctionTier: 'mute',
+            durationMs: 30 * 60_000,
+            reason: '30分刑務所テスト',
+          });
+          assert.equal(expMember.roles.cache.has('1582005020121899129'), true, '刑務所 role applied');
+          assert.equal(expMember.roles.cache.has('role-member-exp'), false, 'Other roles stripped');
+          assert.equal(expMember.roles.cache.has('role-dev-exp'), false, 'Other roles stripped');
+
+          // Advance past 30-min sentence -> expireDuePoliceSanctions removes 刑務所 AND restores original roles!
+          banNow += 31 * 60_000;
+          await expireDuePoliceSanctions(banCtx, storage);
+          assert.equal(expMember.roles.cache.has('1582005020121899129'), false, 'Expired 刑務所 removed');
+          assert.equal(expMember.roles.cache.has('role-member-exp'), true, 'Original role-member-exp restored on expiry');
+          assert.equal(expMember.roles.cache.has('role-dev-exp'), true, 'Original role-dev-exp restored on expiry');
+
+          // Leaving during sentence & rejoining AFTER expiry still restores original roles on rejoin!
+          const leaveMember = makeLiveMember('u-leave-rejoin', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-leave', managed: false, position: 10 },
+          ]);
+          fakeMembers.set('u-leave-rejoin', leaveMember);
+          await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: 'case-leave-rejoin',
+            targetUserId: 'u-leave-rejoin',
+            kind: 'role',
+            sanctionTier: 'mute',
+            durationMs: 30 * 60_000,
+            reason: '脱退後満了テスト',
+          });
+          assert.equal(leaveMember.roles.cache.has('role-member-leave'), false);
+          // Simulate member leaving server before expiry
+          fakeMembers.delete('u-leave-rejoin');
+          banNow += 31 * 60_000;
+          await expireDuePoliceSanctions(banCtx, storage);
+          // Member rejoins server fresh (only @everyone)
+          const rejoinedMember = makeLiveMember('u-leave-rejoin', [{ id: GUILD_ID, managed: false, position: 0 }]);
+          fakeMembers.set('u-leave-rejoin', rejoinedMember);
+          await restorePoliceSanctionsOnJoin(banCtx, storage, GUILD_ID, 'u-leave-rejoin');
+          assert.equal(rejoinedMember.roles.cache.has('role-member-leave'), true, 'Rejoining after sentence expiry MUST restore saved original roles');
+
+          // Applying 終身刑 while holding 刑務所 strips 刑務所 so ONLY 終身刑 remains (and never saves 刑務所 as a restorable role!)
+          const upgMember = makeLiveMember('u-upgrade-only', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-upg', managed: false, position: 10 },
+          ]);
+          fakeMembers.set('u-upgrade-only', upgMember);
+          await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: 'case-upg-1',
+            targetUserId: 'u-upgrade-only',
+            kind: 'role',
+            sanctionTier: 'mute',
+            durationMs: 30 * 60_000,
+            reason: '刑務所',
+          });
+          const upgBanCase = await filePoliceCase(banCtx, storage, {
+            guildId: GUILD_ID,
+            ruleId: 'police/patrol-attack',
+            targetUserId: 'u-upgrade-only',
+            severity: 'high',
+            evidenceSummary: '重大違反',
+            plannedIndefinite: true,
+            suppressDm: true,
+          });
+          const upgBanSanction = await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: upgBanCase.caseId,
+            targetUserId: 'u-upgrade-only',
+            kind: 'role',
+            sanctionTier: 'ban',
+            indefinite: true,
+            durationMs: 0,
+            reason: '終身刑へ移行',
+          });
+          assert.equal(upgMember.roles.cache.has('1582005026132463786'), true, '終身刑 role present');
+          assert.equal(upgMember.roles.cache.has('1582005020121899129'), false, 'Old 刑務所 role stripped so ONLY 終身刑 remains');
+          assert.equal(upgMember.roles.cache.has('role-member-upg'), false);
+
+          // Revoking 終身刑 while timed 刑務所 is still active re-attaches 刑務所 (does NOT restore original roles early)
+          await revokePoliceSanction(banCtx, storage, upgBanSanction.sanctionId, '終身刑のみ再審取消');
+          assert.equal(upgMember.roles.cache.has('1582005026132463786'), false, '終身刑 removed');
+          assert.equal(upgMember.roles.cache.has('1582005020121899129'), true, 'Still-active 刑務所 re-attached');
+          assert.equal(upgMember.roles.cache.has('role-member-upg'), false, 'Original roles wait until 刑務所 expires');
+
+          // Once remaining 刑務所 expires, original role is restored and NO sanction roles remain (刑務所 was NEVER saved as a restorable role)
+          banNow += 31 * 60_000;
+          await expireDuePoliceSanctions(banCtx, storage);
+          assert.equal(upgMember.roles.cache.has('1582005020121899129'), false, 'Expired 刑務所 removed');
+          assert.equal(upgMember.roles.cache.has('1582005026132463786'), false, '終身刑 stays removed');
+          assert.equal(upgMember.roles.cache.has('role-member-upg'), true, 'Original role restored after all sanctions clear');
+
+          console.log('[PASS] 27. Watchdog dual-Observer native BAN + single-sanction-role-only + expiry/rejoin role restore + full ViewChannel:false isolation verified');
         } finally {
           if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
           else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;
