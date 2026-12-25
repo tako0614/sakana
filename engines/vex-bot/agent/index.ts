@@ -18,7 +18,7 @@ import {
   type MessageMentionOptions,
   type MessageReplyOptions
 } from 'discord.js';
-import { canBotAttach, canBotSpeak, canManageIndex, getChannelScope, getPublicChannelScope } from '../../archive/permissions.js';
+import { canBotAttach, canBotCreateThread, canBotSpeak, canManageIndex, getChannelScope, getPublicChannelScope } from '../../archive/permissions.js';
 import { db as archiveDb } from '../../archive/db.js';
 import { isChannelAllowed } from '../../archive/search.js';
 import { isSelfHosted } from '../mimic/client.js';
@@ -276,7 +276,18 @@ async function replyOrSend(message: Message<true>, payload: MessageReplyOptions,
   }
 }
 
-/** 長い返事は現在のスレッドか、依頼にすでに付いているスレッドに直接送る。 */
+function buildAnswerThreadName(content: unknown): string {
+  const cleaned = String(content ?? '')
+    .replace(/<@!?\d+>/g, '')
+    .replace(/<@&\d+>/g, '')
+    .replace(/<#\d+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Vexの返信';
+  return cleaned.length > 48 ? `${cleaned.slice(0, 47)}…` : cleaned;
+}
+
+/** 長い返事は現在のスレッド／既存スレッドへ送り、通常チャンネルなら自動でスレッドを作成して全文を送る。 */
 export async function sendLongReply(
   message: Message<true>,
   me: GuildMember,
@@ -288,6 +299,15 @@ export async function sendLongReply(
   let thread: AnyThreadChannel | null = channel.isThread() ? channel : message.thread;
   if (!thread && message.hasThread && (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildAnnouncement)) {
     thread = await channel.threads.fetch(message.id).catch(() => null);
+  }
+  if (!thread && !message.hasThread && canBotCreateThread(channel, me) && typeof message.startThread === 'function') {
+    beforeSend?.();
+    thread = await message
+      .startThread({ name: buildAnswerThreadName(message.content), autoArchiveDuration: 1440 })
+      .catch((error: unknown) => {
+        console.warn('Could not create an answer thread:', errorMessage(error));
+        return null;
+      });
   }
   if (!thread || thread.locked || !canBotSpeak(thread, me)) return false;
   const inThread = thread.id === channel.id;

@@ -71,6 +71,18 @@ export function canBotAttach(channel: TextBasedChannel | GuildBasedChannel | nul
   return hasPermissionsFor(channel) && Boolean(channel.permissionsFor(me)?.has(Flags.AttachFiles));
 }
 
+/** 通常テキスト／アナウンスチャンネルで公開スレッドを自動作成して返信できるか。 */
+export function canBotCreateThread(channel: TextBasedChannel | GuildBasedChannel | null | undefined, me: GuildMember): boolean {
+  if (!hasPermissionsFor(channel)) return false;
+  if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) return false;
+  const permissions = channel.permissionsFor(me);
+  return Boolean(
+    permissions?.has(Flags.ViewChannel)
+    && permissions.has(Flags.CreatePublicThreads)
+    && permissions.has(Flags.SendMessagesInThreads)
+  );
+}
+
 export function canRead(channel: GuildBasedChannel, member: GuildMember | Role): boolean {
   const permissions = channel.permissionsFor(member);
   if (!permissions?.has(Flags.ViewChannel) || !permissions.has(Flags.ReadMessageHistory)) {

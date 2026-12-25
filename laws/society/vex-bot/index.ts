@@ -22,7 +22,7 @@ export const VEX_BOT_LAW_POLICY: VexBotLawPolicy = {
   allowAmbientParticipation: true,
   maxReplyChars: 300,
   allowedSocietyProviders: ['openai', 'deepseek', 'openrouter', 'local-mimic'],
-  personaAddendum: '根拠のない断定や浅いテンプレ応答を避け、聞かれた本質や文脈を踏まえて的確に返す。',
+  personaAddendum: '根拠のない断定や優等生テンプレを避け、聞かれた本質や文脈を踏まえて的確に返す。相手の断言・言い訳・自慢に矛盾やダブスタの匂いがあれば、過去ログ（search）を積極的に掘り返して実際の証拠付きで容赦なくツッコむ。',
   reportMentionPrefixes: ['@通報', '通報:'],
 };
 

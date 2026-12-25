@@ -64,6 +64,7 @@ export const POLITY_CONFIG = {
     databaseDbPath: '/root/sakana/data/database.sqlite',
     archiveDbPath: '/root/sakana/data/archive.sqlite',
     pythonBin: '/root/sakana/.venv/bin/python',
+    hfCacheDir: '/root/sakana-polity/hf-cache',
     chromePath: '/usr/bin/google-chrome',
     watchdogPollMs: 2000,
     watchdogCrashGraceMs: 15_000,
@@ -199,6 +200,17 @@ export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): R
     SEMANTIC_PYTHON_BIN: resolveConfigPath(baseEnv.SEMANTIC_PYTHON_BIN, POLITY_CONFIG.runtime.pythonBin, 'python3'),
     EMOTION_PYTHON_BIN: resolveConfigPath(baseEnv.EMOTION_PYTHON_BIN, POLITY_CONFIG.runtime.pythonBin, 'python3'),
     EMOTION_CHROME_PATH: POLITY_CONFIG.runtime.chromePath,
+    ...(existsSync(POLITY_CONFIG.runtime.hfCacheDir) || baseEnv.HF_HOME
+      ? {
+          HF_HOME: resolveConfigPath(baseEnv.HF_HOME, POLITY_CONFIG.runtime.hfCacheDir, ''),
+          HUGGINGFACE_HUB_CACHE: resolveConfigPath(
+            baseEnv.HUGGINGFACE_HUB_CACHE,
+            `${POLITY_CONFIG.runtime.hfCacheDir}/hub`,
+            '',
+          ),
+          XDG_CACHE_HOME: resolveConfigPath(baseEnv.XDG_CACHE_HOME, POLITY_CONFIG.runtime.hfCacheDir, ''),
+        }
+      : {}),
     VEX_CALL: POLITY_CONFIG.vex.callMode,
     VEX_AMBIENT: POLITY_CONFIG.vex.ambientEnabled ? '1' : '0',
     VEX_CHANNELS: POLITY_CONFIG.vex.ambientChannels.join(','),

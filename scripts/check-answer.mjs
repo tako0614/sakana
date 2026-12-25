@@ -699,20 +699,25 @@ console.log('chunking ok (コードブロックを跨いで壊さない)');
 const { isAgentNotice, sendLongReply } = await import('../engines/vex-bot/agent/index.js');
 
 {
-  const { ChannelType } = await import('discord.js');
+  const { ChannelType, PermissionsBitField } = await import('discord.js');
   const permissionsFor = () => ({ has: () => true });
+  const noThreadCreatePerms = () => ({ has: (flag) => flag !== PermissionsBitField.Flags.CreatePublicThreads });
   const calls = [];
   const sent = [];
   const thread = { id: 'thread', parentId: 'parent', type: ChannelType.PublicThread, isThread: () => true, permissionsFor,
     send: async (payload) => { calls.push(['thread', payload]); return { id: `t${calls.length}` }; } };
   const parent = { id: 'parent', type: ChannelType.GuildText, isThread: () => false, permissionsFor,
     threads: { fetch: async (id) => { calls.push(['fetch', id]); return thread; } } };
-  const message = { id: 'request', channel: parent, hasThread: false, thread: null,
-    startThread: async () => { calls.push(['create']); return thread; },
+  const parentNoCreate = { ...parent, permissionsFor: noThreadCreatePerms };
+  const message = { id: 'request', content: '<@111> 詳しく調べて教えて', channel: parent, hasThread: false, thread: null,
+    startThread: async (opts) => { calls.push(['create', opts]); return thread; },
     reply: async (payload) => { calls.push(['reply', payload]); return { id: `p${calls.length}` }; } };
   const body = { content: 'あ'.repeat(2050), components: [{ example: true }] };
   const remember = (outgoing) => sent.push(outgoing.id);
-  if (await sendLongReply(message, {}, body, remember) || calls.length) fail('通常チャンネルでは新しいスレッドを作らず、短い返信に戻す');
+  if (!await sendLongReply(message, {}, body, remember) || calls.map(([action]) => action).join() !== 'create,thread,thread') fail('通常チャンネルで300文字超の長文は自動でスレッドを作成して全文を送信する');
+  if (calls[0][1]?.name !== '詳しく調べて教えて') fail(`自動作成スレッド名が不正: ${JSON.stringify(calls[0][1])}`);
+  calls.length = 0; sent.length = 0;
+  if (await sendLongReply({ ...message, channel: parentNoCreate }, {}, body, remember) || calls.length) fail('スレッド作成権限が無い通常チャンネルでは短い返信に戻す');
   if (!await sendLongReply({ ...message, thread, hasThread: true }, {}, body, remember)) fail('依頼にある既存のスレッドで長文を送信する');
   if (calls.map(([action]) => action).join() !== 'thread,thread') fail('親チャンネルへ案内しない');
   if (calls[0][1].components || calls[1][1].components !== body.components) fail('根拠は本文の最後に一度だけ付ける');
