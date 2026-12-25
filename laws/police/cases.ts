@@ -23,15 +23,22 @@ import {
   resolveConfiguredSanctionRoleId,
   resolveSanctionRoleIdForGuild,
 } from './roles-sync.js';
-import { computeEscalatedSanction, POLICE_SANCTION_LADDER } from './rules.js';
+import { BANNED_WORDS, computeEscalatedSanction, POLICE_SANCTION_LADDER } from './rules.js';
 
 const MAX_FINITE_SANCTION_MS = 365 * 24 * 60 * 60 * 1000;
 export const APPEAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_ADJUDICATING_RECOVERY_MS = 5 * 60 * 1000;
 const PRIOR_OFFENSE_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 
-function formatLiveServerRulesForPrompt(): string {
-  return SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`).join('\n');
+export const NULLA_POENA_SINE_LEGE_RULE =
+  '【厳守：罪刑法定主義（憲法第1条・第3条）】上記の【現行サーバールール】および【明文の禁止語句】に明確に定められている禁止行為に該当する場合のみ有罪とすることができる。明文規定がない行為（例：明文の暴言・侮辱禁止ルールや禁止語句が未制定の状態での単なる悪口・暴言・口論・煽り合い・不快な言葉遣い・通報の応酬など）を、AIの一般道徳や「迷惑行為」「禁止表現」への拡大解釈で勝手に有罪にしてはならない。該当する明文ルールが無い場合は必ず不問（guilty: false）とし、有罪認定時は該当する明文ルール名を理由に明記すること。';
+
+export function formatLiveServerRulesForPrompt(): string {
+  const guideLines = SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`);
+  const bannedLine = `- 明文の禁止語句（laws/police/rules.ts の BANNED_WORDS）: ${
+    BANNED_WORDS.length > 0 ? BANNED_WORDS.join('、') : '現在は未設定（0語・禁止語句リストは空）'
+  }`;
+  return [...guideLines, bannedLine].join('\n');
 }
 
 export function hasActivePoliceSanction(
@@ -369,7 +376,8 @@ export async function adjudicateInitialReport(
         UNTRUSTED_DATA_SYSTEM_RULE,
         'あなたは独立司法の一次審査エージェントです。市民通報（`@通報`）の対象発言・通報メモ・直近30日の違反前歴を現行サーバールールに照らして審査し、`issue_case_verdict` で判決を確定してください。',
         `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
-        '捜査・判断原則：前後文脈が不明な場合は `read_message_context` や `get_user_case_history` で実際に周囲の会話や履歴を確認すること。誤通報・通常の雑談・技術解説や被害相談・救助相談・証拠不十分な場合は「疑わしきは罰せず」で guilty: false（不問）とします。明確な違反は guilty: true とし、可逆的な制裁ロールで量刑を科してください（軽微初犯: 刑務所ロール 30〜180分 / 明確な違反: 刑務所ロール 360〜1440分 / 悪質・再犯: 刑務所ロール 4320〜20160分 / 極めて重大・荒らし・攻撃手配・OD扇動: indefiniteBanRole: true で無期限の終身刑隔離ロール）。本物の Discord BAN やタイムアウトは使用しません。',
+        NULLA_POENA_SINE_LEGE_RULE,
+        '捜査・判断原則：前後文脈が不明な場合は `read_message_context` や `get_user_case_history` で実際に周囲の会話や履歴を確認すること。明文ルールに該当しない発言・誤通報・通常の雑談や口論・技術解説・被害相談・救助相談・証拠不十分な場合は「疑わしきは罰せず」で guilty: false（不問）とします。明文ルールへの明確な違反のみ guilty: true とし、可逆的な制裁ロールで量刑を科してください（軽微初犯: 刑務所ロール 30〜180分 / 明確な違反: 刑務所ロール 360〜1440分 / 悪質・再犯: 刑務所ロール 4320〜20160分 / 極めて重大・荒らし・攻撃手配・OD扇動: indefiniteBanRole: true で無期限の終身刑隔離ロール）。本物の Discord BAN やタイムアウトは使用しません。',
         '違反認定しても、当事者には制限・隔離ロール適用中でも利用できる Bot への DM 返信や Web 裁判所から異議申し立てする機会が保障されます。reason は公開されるため簡潔で事実ベースな日本語にしてください。',
       ].join('\n\n'),
       userPrompt: `直近30日の違反認定歴: ${priorSanctionedCount}件${input.channelId ? `\nチャンネルID: ${input.channelId}` : ''}${input.messageId ? `\n対象メッセージID: ${input.messageId}` : ''}\n通報内容:\n${wrappedEvidence.block}`,
@@ -633,7 +641,8 @@ export async function investigateChannelReport(
         UNTRUSTED_DATA_SYSTEM_RULE,
         'あなたは独立司法の一次審査エージェントです。対象メンションや返信を伴わない市民通報（`@通報`）を受け、チャンネルの直近会話全体を確認した上で、現行サーバールールに明白に違反している発言があるか審査してください。',
         `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
-        '捜査・判断原則：会話全体の流れを確認し、必要なら `get_user_case_history` や `read_message_context` で前歴・周辺文脈を裏取りすること。明白な違反（悪質な嫌がらせ・暴言・スパム・攻撃手配・OD扇動・AIへの不正指示など）がある発言のみ `report_violation` を呼び、最後に `finish_investigation` で終了する。通常の雑談・冗談・技術解説・被害相談・証拠不十分な場合は「疑わしきは罰せず」で `report_violation` を呼ばず `finish_investigation` で不問とする。',
+        NULLA_POENA_SINE_LEGE_RULE,
+        '捜査・判断原則：会話全体の流れを確認し、必要なら `get_user_case_history` や `read_message_context` で前歴・周辺文脈を裏取りすること。上記の明文ルール（宣伝場所違反・攻撃行為の手配・OD/薬物乱用・AIへの不正指示・連投/全体メンション荒らし・明文の禁止語句等）に明白に違反する発言のみ `report_violation` を呼び、最後に `finish_investigation` で終了する。明文規定に当たらない口論・悪口・雑談・冗談・技術解説・被害相談・証拠不十分な場合は `report_violation` を呼ばず `finish_investigation` で不問とする。',
         '可逆的な制裁ロールのみで量刑する（軽微初犯: 刑務所ロール 30〜180分 / 明確な違反: 刑務所ロール 360〜1440分 / 悪質・再犯: 刑務所ロール 4320〜20160分 / 極めて重大・荒らし・攻撃手配・OD扇動: indefiniteBanRole: true で無期限の終身刑隔離ロール）。本物の Discord BAN やタイムアウトは使用しない。',
       ].join('\n\n'),
       userPrompt: `チャンネルID: ${input.channelId}\n通報者メッセージ:\n${wrappedMemo.block}\n\n直近のチャンネル会話（古い順・${input.candidates.length}件）:\n${wrappedLog.block}`,
@@ -1303,7 +1312,8 @@ export async function adjudicatePrivateDefense(
           UNTRUSTED_DATA_SYSTEM_RULE,
           'あなたは独立司法の再審エージェントです。ルール違反の事案・直近30日の違反前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、`issue_case_verdict` で判決を確定してください。',
           `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
-          '捜査・判断原則：当事者の弁明に文脈・誤検知の主張がある場合は、必要に応じて `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false として制裁ロールを即時解除します。明確な違反・荒らし・再犯には抑止力のあるロール制裁を科してください（この案件の有罪時下限目安: ' +
+          NULLA_POENA_SINE_LEGE_RULE,
+          '捜査・判断原則：当事者の弁明に文脈・誤検知の主張がある場合は、必要に応じて `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。明文ルールに該当しない拡大解釈の処分・誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false として制裁ロールを即時解除します。明文ルールへの明確な違反・再犯には抑止力のあるロール制裁を科してください（この案件の有罪時下限目安: ' +
             `${floorPlan.indefinite ? '終身刑（無期限隔離ロール）' : `${floorMinutes}分`} / 軽微初犯: 刑務所 30〜180分 / 明確な違反: 刑務所 360〜1440分 / 悪質・再犯: 刑務所 4320〜20160分 / 極めて重大: indefiniteBanRole: true で無期限の終身刑隔離ロール）。本物の Discord BAN やタイムアウトは使用しません。`,
           'reason は #裁判所 にそのまま公開されるため、簡潔で事実ベースな日本語にしてください。',
         ].join('\n\n'),
