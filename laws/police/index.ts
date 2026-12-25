@@ -62,8 +62,7 @@ const appealCommand = new SlashCommandBuilder()
  * - Runs quiet periodic patrol (`patrol.ts`) strictly focused on violation enforcement (zero chat spam).
  * - Adjudicates `@通報` reports immediately and handles appeals via Bot DM, `#裁判所`, `/appeal`, and Web `/court`.
  */
-const REPORT_COOLDOWN_MS = 60_000;
-const REPORT_DEDUP_WINDOW_MS = 10 * 60_000;
+const REPORT_COOLDOWN_MS = 5_000;
 const MAX_REPORT_COOLDOWN_ENTRIES = 2_000;
 const DM_EMPTY_HELP_COOLDOWN_MS = 60_000;
 
@@ -665,18 +664,11 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               .prepare(
                 `SELECT case_id FROM law_cases
                  WHERE guild_id = ? AND rule_id = 'police/member-report' AND message_id = ?
+                   AND status IN ('sanctioned', 'awaiting_defense', 'adjudicating')
                  LIMIT 1`,
               )
               .get(snap.guildId, finding.messageId) as { case_id?: string } | undefined;
-            const dupRecent = storage.polityDb
-              .prepare(
-                `SELECT case_id FROM law_cases
-                 WHERE guild_id = ? AND target_user_id = ? AND status IN ('sanctioned', 'acquitted', 'awaiting_defense', 'adjudicating')
-                   AND created_at_ms >= ?
-                 LIMIT 1`,
-              )
-              .get(snap.guildId, finding.targetUserId, nowMs - REPORT_DEDUP_WINDOW_MS) as { case_id?: string } | undefined;
-            if (dupMsg?.case_id || dupRecent?.case_id) {
+            if (dupMsg?.case_id) {
               skippedDupCount += 1;
               continue;
             }
@@ -762,21 +754,14 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               .prepare(
                 `SELECT case_id FROM law_cases
                  WHERE guild_id = ? AND rule_id = 'police/member-report' AND message_id = ?
+                   AND status IN ('sanctioned', 'awaiting_defense', 'adjudicating')
                  LIMIT 1`,
               )
               .get(snap.guildId, targetMsgId) as { case_id?: string } | undefined)
           : undefined;
-        const dupRecent = storage.polityDb
-          .prepare(
-            `SELECT case_id FROM law_cases
-             WHERE guild_id = ? AND target_user_id = ? AND status IN ('sanctioned', 'acquitted', 'awaiting_defense', 'adjudicating')
-               AND created_at_ms >= ?
-             LIMIT 1`,
-          )
-          .get(snap.guildId, targetUserId, nowMs - REPORT_DEDUP_WINDOW_MS) as { case_id?: string } | undefined;
-        if (dupMsg?.case_id || dupRecent?.case_id) {
+        if (dupMsg?.case_id) {
           if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
-          await replyReport('⏳ 対象の発言・ユーザーはすでに直近で審査済み（または対応中）のため、重複受付をスキップしました。');
+          await replyReport(`⏳ 同一メッセージはすでに処分済み（案件 \`${dupMsg.case_id}\`）のため、二重処罰を防ぎスキップしました。`);
           return;
         }
         lastReportByReporter.set(reporterKey, nowMs);

@@ -917,14 +917,26 @@ async function main() {
     assert.equal(courtCalls, chunks.length);
     console.log('[PASS] 10. Expanded static security scan & zero-truncation chunked Court review verified');
 
-    // 11. Police `@通報` Anti-Spam & Dedup + Cursor-Preserving Web Action TTL + Cloudflare flush()
+    // 11. Police `@通報` Lightweight Anti-Double-Send (5s) + Exact Sanctioned Message Dedup (virtually unlimited) + Cursor-Preserving Web Action TTL + Cloudflare flush()
     let nowClock = 1_700_000_000_000;
     const policeRuntime = new ConstitutionalRuntime({
       modules: [createPoliceLaw()],
       host: {
         repoDir,
         activeCommit: genesisCommit,
-        canonicalAi: async () => ({ provider: 'openai', model: 'gpt-6-luna', text: '{}', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }),
+        canonicalAi: async (req) => {
+          if (req.role === 'report_initial_adjudication') {
+            return {
+              provider: 'openai',
+              model: 'gpt-6-luna',
+              text: '',
+              toolCalls: [{ id: 'v-1', type: 'function', function: { name: 'issue_case_verdict', arguments: JSON.stringify({ guilty: true, durationMinutes: 60, reason: 'スパム認定' }) } }],
+              finishReason: 'tool_calls',
+              usage: { promptTokens: 20, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0 },
+            };
+          }
+          return { provider: 'openai', model: 'gpt-6-luna', text: '{}', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } };
+        },
         storage,
         discord: null,
         cloudflare: null,
@@ -934,7 +946,7 @@ async function main() {
     });
     await policeRuntime.reconcileAll();
     const reactions = [];
-    const sendReport = async (authorId, msgId, targetId) => {
+    const sendReport = async (authorId, msgId, targetId, refMsgId = null) => {
       await policeRuntime.dispatchEvent({
         type: 'messageCreate',
         message: {
@@ -944,18 +956,19 @@ async function main() {
           authorId,
           authorIsBot: false,
           content: `@通報 <@${targetId}> スパムです`,
-          referenceMessageId: null,
+          referenceMessageId: refMsgId,
           raw: { react: async (emoji) => reactions.push(emoji) },
         },
       });
     };
-    await sendReport('333333333333333333', 'rm-1', '111111111111111111');
-    await sendReport('333333333333333333', 'rm-2', '222222222222222222'); // same reporter within 60s -> blocked by cooldown!
-    nowClock += 70_000;
-    await sendReport('444444444444444444', 'rm-3', '111111111111111111'); // different reporter, same open target within 10m -> deduped!
+    await sendReport('333333333333333333', 'rm-1', '111111111111111111', 'offending-msg-1');
+    await sendReport('333333333333333333', 'rm-2', '222222222222222222', 'offending-msg-2'); // same reporter within 5s -> blocked by double-send guard
+    nowClock += 6_000;
+    await sendReport('444444444444444444', 'rm-3', '111111111111111111', 'offending-msg-1'); // exact same already-sanctioned message -> blocked to avoid double punishment
+    await sendReport('333333333333333333', 'rm-4', '111111111111111111', 'offending-msg-3'); // SAME target on a NEW message 6s later -> ALLOWED (virtually unlimited!)
     const filedCases = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE rule_id = 'police/member-report'`).get();
-    assert.equal(filedCases.c, 1, 'Police @通報 must enforce per-reporter cooldown and duplicate open-case dedup');
-    assert.deepEqual(reactions, ['⚖️', '⏳', '⏳']);
+    assert.equal(filedCases.c, 2, 'Police @通報 must allow new messages for same user after 5s while blocking exact already-sanctioned message double-punishment');
+    assert.deepEqual(reactions, ['⚖️', '⏳', '⏳', '⚖️']);
 
     // 11b. Mention-free / reply-free `@通報`: channel-wide context adjudication + anti-self-framing & fake messageId guards
     let chanReportTurn = 0;
