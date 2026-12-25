@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { POLITY_CONFIG, resolveVoteChannelId } from '../config.js';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
@@ -21,7 +21,12 @@ import type { SignedHumanAction } from './physics/types.js';
 export function detectActiveCommit(repoDir: string): string {
   if (process.env.POLITY_ACTIVE_COMMIT?.trim()) return process.env.POLITY_ACTIVE_COMMIT.trim();
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const resolvedDir = resolve(repoDir);
+    return execFileSync('git', ['-c', `safe.directory=${resolvedDir}`, 'rev-parse', 'HEAD'], {
+      cwd: resolvedDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
   } catch {
     return 'uncommitted-local';
   }
@@ -30,8 +35,9 @@ export function detectActiveCommit(repoDir: string): string {
 export function detectActiveVersion(repoDir: string): string {
   if (process.env.POLITY_ACTIVE_VERSION?.trim()) return process.env.POLITY_ACTIVE_VERSION.trim();
   try {
-    const exact = execFileSync('git', ['describe', '--tags', '--exact-match', '--match', 'v*.*.*'], {
-      cwd: repoDir,
+    const resolvedDir = resolve(repoDir);
+    const exact = execFileSync('git', ['-c', `safe.directory=${resolvedDir}`, 'describe', '--tags', '--exact-match', '--match', 'v*.*.*'], {
+      cwd: resolvedDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();

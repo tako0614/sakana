@@ -130,8 +130,9 @@ export function computeUnifiedDiffStat(diffText: string): { readonly additions: 
 }
 
 function runPublicGit(repoDir: string, args: readonly string[]): string {
-  return execFileSync('git', [...args], {
-    cwd: repoDir,
+  const resolvedDir = resolve(repoDir);
+  return execFileSync('git', ['-c', `safe.directory=${resolvedDir}`, ...args], {
+    cwd: resolvedDir,
     encoding: 'utf8',
     maxBuffer: 4 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
