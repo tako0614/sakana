@@ -105,6 +105,52 @@ function runGit(repoDir: string, args: readonly string[]): string {
   }).trim();
 }
 
+/**
+ * Pure closure check over an explicit list of `{ path, source }` constitutional files.
+ * Shared by both committed-commit verification (`verifyConstitutionalClosure`) and
+ * working-tree sandbox checks (`host/watchdog/dev-env.ts`).
+ */
+export function checkConstitutionalClosureSources(
+  entries: readonly { readonly path: string; readonly source: string }[],
+): { readonly ok: boolean; readonly detail: string } {
+  const files = entries.map((e) => e.path);
+  if (files.length === 0) {
+    return { ok: false, detail: 'constitution/ contains no executable files' };
+  }
+  if (!files.includes('constitution/amendment.ts')) {
+    return { ok: false, detail: 'constitution/amendment.ts cannot be deleted' };
+  }
+
+  const violations: string[] = [];
+  for (const entry of entries) {
+    const stripped = stripCommentsPreservingStrings(entry.source);
+    IMPORT_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = IMPORT_PATTERN.exec(stripped)) !== null) {
+      const spec = match[1] ?? match[2] ?? '';
+      if (!spec) continue;
+      if (spec.startsWith('node:')) continue;
+      if (spec.startsWith('./') && !spec.includes('..')) continue;
+      violations.push(`${entry.path} imports forbidden module "${spec}"`);
+    }
+    DYNAMIC_NON_LITERAL_IMPORT_PATTERN.lastIndex = 0;
+    if (DYNAMIC_NON_LITERAL_IMPORT_PATTERN.test(stripped)) {
+      violations.push(`${entry.path} uses non-literal dynamic import/require`);
+    }
+  }
+
+  if (violations.length > 0) {
+    return {
+      ok: false,
+      detail: `Closure violation: ${violations.slice(0, 5).join('; ')}`,
+    };
+  }
+  return {
+    ok: true,
+    detail: `Verified ${files.length} constitutional files (zero outward or external imports)`,
+  };
+}
+
 export function verifyConstitutionalClosure(repoDir: string, commit: string): ConstitutionalGateCheck {
   let filesRaw = '';
   try {
@@ -118,42 +164,11 @@ export function verifyConstitutionalClosure(repoDir: string, commit: string): Co
   }
 
   const files = filesRaw.split('\n').map((s) => s.trim()).filter((f) => /\.(ts|js|mjs)$/.test(f));
-  if (files.length === 0) {
-    return { name: 'constitutional_closure', passed: false, detail: `Commit ${commit} has no constitution/ files` };
-  }
-  if (!files.includes('constitution/amendment.ts')) {
-    return { name: 'constitutional_closure', passed: false, detail: `Commit ${commit} deleted constitution/amendment.ts` };
-  }
-
-  const violations: string[] = [];
-  for (const file of files) {
-    const src = runGit(repoDir, ['show', `${commit}:${file}`]);
-    const stripped = stripCommentsPreservingStrings(src);
-    IMPORT_PATTERN.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = IMPORT_PATTERN.exec(stripped)) !== null) {
-      const spec = match[1] ?? match[2] ?? '';
-      if (!spec) continue;
-      if (spec.startsWith('node:')) continue;
-      if (spec.startsWith('./') && !spec.includes('..')) continue;
-      violations.push(`${file} imports forbidden module "${spec}"`);
-    }
-    DYNAMIC_NON_LITERAL_IMPORT_PATTERN.lastIndex = 0;
-    if (DYNAMIC_NON_LITERAL_IMPORT_PATTERN.test(stripped)) {
-      violations.push(`${file} uses non-literal dynamic import/require`);
-    }
-  }
-
-  if (violations.length > 0) {
-    return {
-      name: 'constitutional_closure',
-      passed: false,
-      detail: `Closure violation: ${violations.slice(0, 5).join('; ')}`,
-    };
-  }
+  const entries = files.map((file) => ({ path: file, source: runGit(repoDir, ['show', `${commit}:${file}`]) }));
+  const checked = checkConstitutionalClosureSources(entries);
   return {
     name: 'constitutional_closure',
-    passed: true,
-    detail: `Verified ${files.length} constitutional files (zero outward or external imports)`,
+    passed: checked.ok,
+    detail: checked.detail,
   };
 }

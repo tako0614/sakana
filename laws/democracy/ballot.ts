@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import {
@@ -7,6 +6,7 @@ import {
   wrapUntrustedData,
 } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { parseJsonFromLlm, sha256Short as sha256HexShort } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type {
@@ -21,12 +21,11 @@ import {
   aggregateSocialScores,
   approvalFromJevChoice,
   clampApprovalPct,
-  rankEvaluatedCandidates,
   weightForSlotSource,
 } from './ballot-math.js';
 import { listActiveContexts } from './store.js';
 
-export { aggregateSocialScores, approvalFromJevChoice, clampApprovalPct, rankEvaluatedCandidates, weightForSlotSource };
+export { aggregateSocialScores, approvalFromJevChoice, clampApprovalPct, weightForSlotSource };
 
 /**
  * Layer 3: Decision Oracle & Final Ballot Tally (`laws/democracy/ballot.ts`)
@@ -41,7 +40,7 @@ const EVAL_MAX_CONCURRENCY = 3;
 const CACHE_SCHEMA_VERSION = 'v3-eq';
 
 function sha256Short(text: string): string {
-  return createHash('sha256').update(text).digest('hex').slice(0, 24);
+  return sha256HexShort(text, 24);
 }
 
 /**
@@ -210,7 +209,7 @@ export async function runFinalProposalBallot(options: {
         relevant,
         approvalPct: relevant ? clampApprovalPct(cached.score) : null,
         weight: weightForSlotSource(slot.source),
-        reason: String(cached.reason ?? (relevant ? 'キャッシュ評価' : '無関係（棄権）')),
+        reason: String(cached.reason ?? (relevant ? '開票済み' : '無関係（棄権）')),
       });
       continue;
     }
@@ -341,12 +340,15 @@ export async function runFinalProposalBallot(options: {
       ],
     });
 
-    const parsed = JSON.parse(String(res.text ?? '{}')) as {
+    const parsed = parseJsonFromLlm<{
       votes?: Array<{ userId?: unknown; relevant?: unknown; approvalPct?: unknown; reason?: unknown }>;
       relevant?: unknown;
       approvalPct?: unknown;
       reason?: unknown;
-    };
+    }>(String(res.text ?? ''));
+    if (!parsed) {
+      throw new Error('Malformed citizen ballot response (invalid JSON)');
+    }
     if (Array.isArray(parsed.votes)) {
       for (const row of parsed.votes) {
         if (!row || typeof row.userId !== 'string' || !allowedIds.has(row.userId)) continue;

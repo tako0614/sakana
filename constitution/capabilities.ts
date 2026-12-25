@@ -27,7 +27,6 @@ export const CONSTITUTIONAL_CAPABILITY_GRANTS: Readonly<Record<string, readonly 
     'discord.read',
     'discord.send',
     'discord.channels',
-    'discord.roles',
     'discord.commands',
     'ai.canonical',
     'db.polity.read',

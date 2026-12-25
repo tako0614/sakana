@@ -248,22 +248,4 @@ export class WatchdogProcessSupervisor {
     }
     await this.gracefullyStopChild(gracefulStopMs);
   }
-
-  stopActiveProcess(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-    if (this.activeChild) {
-      const child = this.activeChild;
-      this.stoppedChildren.add(child);
-      this.activeChild = null;
-      this.runningSlot = null;
-      child.kill('SIGTERM');
-    }
-  }
 }

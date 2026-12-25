@@ -734,6 +734,7 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
       querySingleAuthorPublicMessages(storageRef, guildId, authorId, limit, sinceMs),
     sampleAuthorDeepHistory: (guildId, authorId, options) =>
       queryAuthorDeepHistory(storageRef, guildId, authorId, options),
+    listPublicChannelIds: (guildId) => (hasVisibilityClient() ? publicChannels(guildId) : []),
   };
 
   return {

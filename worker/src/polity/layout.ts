@@ -28,7 +28,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
     { id: 'code', label: 'コード', href: `${base}` },
-    { id: 'parliament', label: '国会', href: `${base}/parliament`, count: activeCount },
+    { id: 'parliament', label: '議会', href: `${base}/parliament`, count: activeCount },
     { id: 'court', label: '裁判所', href: `${base}/court` },
     { id: 'context', label: 'コンテキスト', href: `${base}/context` },
   ];
@@ -72,7 +72,8 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/assets/polity.css?v=12">
+  <script src="/assets/theme-init.js?v=1"></script>
+  <link rel="stylesheet" href="/assets/polity.css?v=13">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
@@ -93,6 +94,8 @@ export function renderPageShell(opts: PageShellOptions): string {
     <div class="footer-inner">
       <div class="footer-links">
         <span class="mono">${esc(versionLabel)} · ${esc(opts.kernel.canonicalModel)}</span>
+        <a href="${base}/chronicle">白書</a>
+        <a href="${base}/audit">監査ログ</a>
         ${repoFootHtml}
       </div>
       <div class="footer-right">
@@ -101,7 +104,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     </div>
   </footer>
 
-  <script src="/assets/polity.js?v=11" defer></script>
+  <script src="/assets/polity.js?v=13" defer></script>
 </body>
 </html>`;
 }

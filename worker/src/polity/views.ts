@@ -13,7 +13,6 @@ export {
   type CodeFileRow,
   type CodeFileSummary,
   type ExecutiveRunRow,
-  type LawModuleMeta,
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,

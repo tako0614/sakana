@@ -546,7 +546,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       createdAtMs: mockNow + 1000,
       raw: { reply: async (txt) => { dmReply = txt; } },
     });
-    assert.match(dmReply, /無罪・処罰取消/);
+    assert.match(dmReply, /処分取消/);
     const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
     assert.equal(sancRow.status, 'revoked');
 
@@ -740,25 +740,11 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     // Now run periodic governance batch explicitly
     const cycleRun = await govApi.runGovernanceCycle(GUILD_ID, {
       reason: '定期統治テスト実行',
-      skipAutoDraft: true,
       skipChronicle: true,
     });
     assert.equal(cycleRun.status, 'completed');
     assert.ok(plannerAiCalls >= 2);
-
-    // Observer Veto reverts governance cycle on majority reject > approve!
-    const vetoRes = await govApi.recordCycleObserverVeto({
-      guildId: GUILD_ID,
-      runId: cycleRun.runId,
-      actorUserId: 'obs-1',
-      actorRoleIds: [OBSERVER_ROLE],
-      choice: 'veto',
-      source: 'web_oauth',
-    });
-    assert.equal(vetoRes.ok, true);
-    assert.equal(vetoRes.reverted, true);
-    assert.equal(govApi.listCycleRuns(GUILD_ID, 5)[0].status, 'vetoed_reverted');
-    console.log('[PASS] 7. Two-World Separation: real-time $0 police (0 governance AI calls) + periodic governance batch & Observer Veto verified');
+    console.log('[PASS] 7. Two-World Separation: real-time $0 police (0 governance AI calls) + periodic governance batch verified');
 
     // 8. Uniform Simple 1-Loop Multi-Amendment Execution + Same-Cycle Slot B Continuation
     const activeHeadBefore8 = watchdog.readState().activeCommit;
@@ -906,7 +892,6 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const govApi8 = runtime8.getService('governance');
     const uniformRun = await govApi8.runGovernanceCycle(GUILD_ID, {
       reason: '統一1ループテスト',
-      skipAutoDraft: true,
       skipChronicle: true,
       verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
     });

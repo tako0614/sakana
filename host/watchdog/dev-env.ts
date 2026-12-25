@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { checkConstitutionalClosureSources } from '../../constitution/closure.js';
 import { scanUnifiedDiffForSecurity, type PatchSecurityScanResult } from './security-scan.js';
 
 /**
@@ -75,15 +76,6 @@ export interface SandboxDevEnvInfo {
 
 const SAFE_ENV_ALLOWLIST = ['LANG', 'LC_ALL', 'TERM', 'TZ', 'CI', 'COLOR', 'NO_COLOR'] as const;
 
-const IMPORT_PATTERN =
-  /(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/gm;
-
-function stripComments(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/[^\n]*/g, '');
-}
-
 /**
  * Builds a strictly sanitized environment for executing candidate code/tests in the sandbox.
  * Physically guarantees ZERO production API keys, Discord tokens, signing keys, or Cloudflare tokens leak!
@@ -143,32 +135,8 @@ export function checkWorkingTreeConstitutionalClosure(sandboxDir: string): { rea
   walk(constDir);
   files.sort();
 
-  if (files.length === 0) {
-    return { ok: false, detail: 'constitution/ contains no executable files' };
-  }
-  if (!files.includes('constitution/amendment.ts')) {
-    return { ok: false, detail: 'constitution/amendment.ts cannot be deleted' };
-  }
-
-  const violations: string[] = [];
-  for (const rel of files) {
-    const src = readFileSync(join(sandboxDir, rel), 'utf8');
-    const stripped = stripComments(src);
-    IMPORT_PATTERN.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = IMPORT_PATTERN.exec(stripped)) !== null) {
-      const spec = match[1] ?? match[2] ?? '';
-      if (!spec) continue;
-      if (spec.startsWith('node:')) continue;
-      if (spec.startsWith('./') && !spec.includes('..')) continue;
-      violations.push(`${rel} imports forbidden module "${spec}"`);
-    }
-  }
-
-  if (violations.length > 0) {
-    return { ok: false, detail: `Closure violation: ${violations.slice(0, 5).join('; ')}` };
-  }
-  return { ok: true, detail: `Verified ${files.length} constitutional files (zero outward/external imports)` };
+  const entries = files.map((rel) => ({ path: rel, source: readFileSync(join(sandboxDir, rel), 'utf8') }));
+  return checkConstitutionalClosureSources(entries);
 }
 
 function resolveTsxLoaderPath(sandboxDir: string): string {
@@ -239,7 +207,7 @@ export function getSandboxDevEnvInfo(sandboxDir: string): SandboxDevEnvInfo {
     secretIsolation: true,
     availableChecks: SANDBOX_DEV_CHECK_NAMES,
     editableRoots: ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'],
-    forbiddenRoots: ['host/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars'],
+    forbiddenRoots: ['host/', 'config.ts', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars'],
   };
 }
 

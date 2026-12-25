@@ -52,7 +52,6 @@ const READONLY_EXTRA_BLOCKED_DB_PROPS = new Set(['function', 'aggregate', 'table
 const HOST_ONLY_STORAGE_PROPS = new Set([
   'close',
   'recordAiSpend',
-  'backupPolityDb',
   'pruneOldProcessedWebActions',
   'hasProcessedWebAction',
   'getLastProcessedWebActionTs',
@@ -66,7 +65,6 @@ const HOST_ONLY_WATCHDOG_PROPS = new Set([
   'startActiveProcess',
   'watchAndRunActiveProcess',
   'stopAll',
-  'stopActiveProcess',
 ]);
 
 const DISCORD_CAPABILITIES: readonly CapabilityPermission[] = [
@@ -172,6 +170,7 @@ function createScopedDiscordObject(
   domain: string,
   caps: ReadonlySet<CapabilityPermission>,
   depth = 0,
+  scope: 'root' | 'channels' | 'messages' = 'root',
 ): unknown {
   if (depth > 6) return rawObj;
   return new Proxy(rawObj as Record<string, unknown>, {
@@ -196,10 +195,26 @@ function createScopedDiscordObject(
           };
         }
       }
-      if (prop === 'create' || prop === 'delete' || prop === 'edit') {
-        if (!caps.has('discord.channels') && !caps.has('discord.moderate') && !caps.has('discord.send')) {
+      if (prop === 'create') {
+        if (!caps.has('discord.channels')) {
           return () => {
-            throw new Error(`Capability denied for "${domain}": missing "discord.channels" for ${String(prop)}()`);
+            throw new Error(`Capability denied for "${domain}": missing "discord.channels" for create()`);
+          };
+        }
+      }
+      if (prop === 'delete' || prop === 'edit') {
+        const isChannelLike =
+          scope === 'channels' ||
+          (('type' in target || 'guildId' in target || 'channels' in target) && !('author' in target));
+        if (isChannelLike) {
+          if (!caps.has('discord.channels')) {
+            return () => {
+              throw new Error(`Capability denied for "${domain}": missing "discord.channels" for ${String(prop)}()`);
+            };
+          }
+        } else if (!caps.has('discord.channels') && !caps.has('discord.moderate') && !caps.has('discord.send')) {
+          return () => {
+            throw new Error(`Capability denied for "${domain}": missing "discord.send" for ${String(prop)}()`);
           };
         }
       }
@@ -210,10 +225,10 @@ function createScopedDiscordObject(
             const res = value.apply(target, args);
             if (res && typeof (res as Promise<unknown>).then === 'function') {
               return (res as Promise<unknown>).then((resolved) =>
-                resolved && typeof resolved === 'object' ? createScopedDiscordObject(resolved as object, domain, caps, depth + 1) : resolved,
+                resolved && typeof resolved === 'object' ? createScopedDiscordObject(resolved as object, domain, caps, depth + 1, scope) : resolved,
               );
             }
-            return res && typeof res === 'object' ? createScopedDiscordObject(res as object, domain, caps, depth + 1) : res;
+            return res && typeof res === 'object' ? createScopedDiscordObject(res as object, domain, caps, depth + 1, scope) : res;
           };
         }
         return value.bind(target);
@@ -221,7 +236,7 @@ function createScopedDiscordObject(
       if (
         value &&
         typeof value === 'object' &&
-        (prop === 'guilds' || prop === 'channels' || prop === 'members' || prop === 'roles' || prop === 'users' || prop === 'cache')
+        (prop === 'guilds' || prop === 'channels' || prop === 'threads' || prop === 'messages' || prop === 'members' || prop === 'roles' || prop === 'users' || prop === 'cache')
       ) {
         if (prop === 'roles' && !caps.has('discord.roles')) {
           return new Proxy(value as Record<string, unknown>, {
@@ -236,7 +251,13 @@ function createScopedDiscordObject(
             },
           });
         }
-        return createScopedDiscordObject(value as object, domain, caps, depth + 1);
+        const nextScope =
+          prop === 'channels' || prop === 'threads'
+            ? 'channels'
+            : prop === 'messages'
+              ? 'messages'
+              : scope;
+        return createScopedDiscordObject(value as object, domain, caps, depth + 1, nextScope);
       }
       return value;
     },
@@ -289,7 +310,11 @@ function createScopedWatchdog(rawWatchdog: unknown, domain: string, caps: Readon
             assertCapability(caps, domain, 'watchdog.propose');
           } else if (op === 'evaluate_post_veto') {
             assertCapability(caps, domain, 'watchdog.rollback');
-          } else if (op === 'seal_discord_action' || op === 'verify_web_action') {
+          } else if (
+            op === 'seal_discord_action' ||
+            op === 'verify_web_action' ||
+            op === 'verify_discord_observer_vote'
+          ) {
             throw new Error(`Capability denied for "${domain}": IPC op "${op}" is host-only`);
           }
           return fn.call(target, op, ...rest);

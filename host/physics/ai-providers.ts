@@ -485,7 +485,7 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
         answers[qId] = { type: 'noul', noul: 0.5 };
       } else {
         const keys = Object.keys(qSpec.criteria);
-        const neutralFallback = ['s_0', 'neutral', 'other', '0'].find((k) => Object.hasOwn(qSpec.criteria, k));
+        const neutralFallback = ['s_0', 'neutral', 'irrelevant', 'other', '0'].find((k) => Object.hasOwn(qSpec.criteria, k));
         if (neutralFallback) {
           const probs: Record<string, number> = {};
           for (const k of keys) probs[k] = k === neutralFallback ? 1 : 0;

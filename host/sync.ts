@@ -342,6 +342,15 @@ export async function syncWebPortalMetadata(options: {
         })
         .catch(() => {});
 
+      const safeParse = <T>(raw: unknown, fallback: T): T => {
+        if (typeof raw !== 'string' || !raw.trim()) return fallback;
+        try {
+          return JSON.parse(raw) as T;
+        } catch {
+          return fallback;
+        }
+      };
+
       const execRuns = storage.polityDb
         .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT 20`)
         .all(options.guildId) as Array<Record<string, unknown>>;
@@ -359,9 +368,9 @@ export async function syncWebPortalMetadata(options: {
               triggerReason: String(r.trigger_reason),
               status: String(r.status),
               summary: String(r.summary ?? ''),
-              actions: JSON.parse(String(r.actions_json || '[]')),
+              actions: safeParse(r.actions_json, []),
               initiatedProposalId: r.initiated_proposal_id ? String(r.initiated_proposal_id) : null,
-              vetoTally: JSON.parse(String(r.veto_tally_json || '{"approve":0,"reject":0}')),
+              vetoTally: safeParse(r.veto_tally_json, { approve: 0, reject: 0 }),
               startedAtMs: Number(r.started_at_ms),
               finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
             })
@@ -386,7 +395,7 @@ export async function syncWebPortalMetadata(options: {
           guildId: b.guild_id ? String(b.guild_id) : null,
           oldCommit: b.old_commit ? String(b.old_commit) : null,
           newCommit: b.new_commit ? String(b.new_commit) : null,
-          payload: JSON.parse(String(b.payload_json || '{}')),
+          payload: safeParse(b.payload_json, {}),
           prevHash: String(b.prev_hash),
           entryHash: String(b.entry_hash),
         }));

@@ -104,16 +104,6 @@ export class PolityStorage {
         PRIMARY KEY (guild_id, user_id)
       );
 
-      CREATE TABLE IF NOT EXISTS citizen_overrides (
-        guild_id TEXT NOT NULL,
-        proposal_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        score INTEGER NOT NULL,
-        reason TEXT NOT NULL DEFAULT '',
-        updated_at_ms INTEGER NOT NULL,
-        PRIMARY KEY (guild_id, proposal_id, user_id)
-      );
-
       CREATE TABLE IF NOT EXISTS citizen_eval_cache (
         guild_id TEXT NOT NULL,
         proposal_key TEXT NOT NULL,
@@ -305,16 +295,23 @@ export class PolityStorage {
       ORDER BY timestamp_ms ASC
     `).all(guildId, targetId) as Array<Record<string, unknown>>;
 
+    const parseJson = <T>(raw: unknown, fallback: T): T => {
+      try {
+        return JSON.parse(String(raw ?? '')) as T;
+      } catch {
+        return fallback;
+      }
+    };
     return rows.map((row) => ({
       actionId: String(row.action_id),
       kind: String(row.kind) as SignedHumanAction['kind'],
       guildId: String(row.guild_id),
       actorUserId: String(row.actor_user_id),
-      actorRoleIds: JSON.parse(String(row.actor_role_ids_json)) as string[],
+      actorRoleIds: parseJson<string[]>(row.actor_role_ids_json, []),
       targetId: String(row.target_id),
       source: String(row.source) as SignedHumanAction['source'],
       timestampMs: Number(row.timestamp_ms),
-      data: JSON.parse(String(row.data_json)) as Record<string, unknown>,
+      data: parseJson<Record<string, unknown>>(row.data_json, {}),
       signature: String(row.signature),
     }));
   }
@@ -443,11 +440,6 @@ export class PolityStorage {
       this.archiveDbRwCache = openSqlite(this.paths.archiveDbPath, false);
     }
     return this.archiveDbRwCache;
-  }
-
-  async backupPolityDb(destPath: string): Promise<void> {
-    mkdirSync(dirname(destPath), { recursive: true });
-    await this.polityDb.backup(destPath);
   }
 
   close(): void {

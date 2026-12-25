@@ -67,8 +67,6 @@ const OBSERVER_ACTION_KINDS = new Set([
   'observer_vote_approve',
   'observer_vote_reject',
   'observer_rollback',
-  'observer_executive_approve',
-  'observer_executive_veto',
 ]);
 
 const DISCORD_VOTE_ACTION_KINDS = new Set(['observer_vote_approve', 'observer_vote_reject', 'observer_rollback']);
@@ -348,14 +346,14 @@ export class WatchdogIpcDispatcher {
           this.appendPrivilegedAction(sealed);
           const label =
             kind === 'observer_vote_approve'
-              ? '✅ 【賛成】'
+              ? '賛成'
               : kind === 'observer_rollback'
-                ? '↩️ 【拒否・ロールバック】'
-                : '❌ 【反対（拒否）】';
+                ? 'ロールバック要請'
+                : '反対';
           await this.interactionResponder(
             this.applicationId,
             interactionToken,
-            `${label}としてあなたの Observer 票を署名記録しました（改正案: \`${proposalId}\`）。集計と議案状態へ即時反映されます。`,
+            `「${label}」で投票を記録しました。集計へ反映されます。`,
           );
           return { id, ok: true, result: sealed };
         }

@@ -362,7 +362,6 @@ async function main() {
 
     const gov = runtime.getService('governance');
     const cycle = await gov.runGovernanceCycle(GUILD_ID, {
-      skipAutoDraft: true,
       skipChronicle: true,
       verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
     });

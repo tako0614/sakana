@@ -66,6 +66,7 @@ export interface PoliceLawApi {
     readonly evidenceSummary: string;
     readonly initialStatus?: 'sanctioned' | 'acquitted';
     readonly initialVerdictReason?: string;
+    readonly plannedTimeoutMs?: number;
   }): Promise<PoliceCase>;
   submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<PoliceCase | null>;
   applySanction(input: {

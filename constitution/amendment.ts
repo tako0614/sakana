@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { canonicalJson } from './audit.js';
 import { INITIAL_CONSTITUTION, type ConstitutionalPolicy } from './charter.js';
 import { verifyConstitutionalClosure } from './closure.js';
 import { scanUnifiedDiffForSecurity } from './security-scan.js';
@@ -25,14 +26,6 @@ export { scanUnifiedDiffForSecurity, type PatchSecurityFinding, type PatchSecuri
  * - Runs inside an isolated temp directory containing ONLY H_old's `constitution/`.
  * - Neither H_new nor any file in `laws/` is ever executed by this gatekeeper.
  */
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
-  const rec = value as Record<string, unknown>;
-  const keys = Object.keys(rec).sort();
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(rec[key])}`).join(',')}}`;
-}
 
 export function verifyPhysicalSignature(action: ConstitutionalHumanAction, signingKey: string): boolean {
   if (!signingKey || !action || typeof action.signature !== 'string' || !/^[0-9a-f]{64}$/.test(action.signature)) {

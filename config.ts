@@ -37,7 +37,6 @@ export const POLITY_CONFIG = {
   ai: {
     provider: 'openai' as 'openai' | 'openrouter',
     canonicalModel: 'gpt-6-luna',
-    fallbackModel: 'z-ai/glm-5.3-flash',
     dailyBudgetUsd: 1.5,
     agentReasoningEffort: 'high' as 'low' | 'medium' | 'high',
   },
@@ -109,18 +108,48 @@ export function resolveConfigPath(envValue: string | undefined, prodPath: string
   return localFallback;
 }
 
-/**
- * Resolves a comma/whitespace-separated env list or falls back to `POLITY_CONFIG` defaults.
- */
-export function envListOrConfig(name: string, fallback: readonly string[]): string[] {
-  const raw = process.env[name];
-  if (raw !== undefined) {
-    return raw
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+export function resolveObserverRoleId(): string | null {
+  if (process.env.POLITY_OBSERVER_ROLE_ID !== undefined) {
+    return process.env.POLITY_OBSERVER_ROLE_ID.trim() || null;
   }
-  return [...fallback];
+  if (process.env.GOVERNANCE_OBSERVER_ROLE_ID !== undefined) {
+    return process.env.GOVERNANCE_OBSERVER_ROLE_ID.trim() || null;
+  }
+  return POLITY_CONFIG.discord.observerRoleId || null;
+}
+
+export function resolvePrimaryGuildId(): string {
+  return (
+    process.env.POLITY_PRIMARY_GUILD_ID?.trim() ||
+    process.env.DISCORD_GUILD_ID?.trim() ||
+    POLITY_CONFIG.discord.primaryGuildId
+  );
+}
+
+export function resolveVoteChannelId(): string | null {
+  if (process.env.POLITY_VOTE_CHANNEL_ID !== undefined) {
+    return process.env.POLITY_VOTE_CHANNEL_ID.trim() || null;
+  }
+  if (process.env.POLITY_NOTICE_CHANNEL_ID !== undefined) {
+    return process.env.POLITY_NOTICE_CHANNEL_ID.trim() || null;
+  }
+  return POLITY_CONFIG.discord.voteChannelId || null;
+}
+
+export function resolveParliamentChannelId(): string | null {
+  return envOrConfig('POLITY_PARLIAMENT_CHANNEL_ID', POLITY_CONFIG.discord.parliamentChannelId) || null;
+}
+
+export function resolveCourtChannelId(): string | null {
+  return envOrConfig('POLITY_COURT_CHANNEL_ID', POLITY_CONFIG.discord.courtChannelId) || null;
+}
+
+export function resolveRecordChannelId(): string | null {
+  return envOrConfig('POLITY_RECORD_CHANNEL_ID', POLITY_CONFIG.discord.recordChannelId) || null;
+}
+
+export function resolveRulesChannelId(): string | null {
+  return envOrConfig('POLITY_RULES_CHANNEL_ID', POLITY_CONFIG.discord.rulesChannelId) || null;
 }
 
 /**
@@ -172,7 +201,7 @@ export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): R
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(defaults)) {
     const existing = baseEnv[k];
-    out[k] = existing !== undefined && existing.trim() !== '' ? existing.trim() : v;
+    out[k] = existing !== undefined ? existing.trim() : v;
   }
   return out;
 }

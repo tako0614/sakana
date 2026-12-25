@@ -21,11 +21,12 @@ import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { scanUnifiedDiffForSecurity } from '../host/watchdog/security-scan.ts';
+import { checkWorkingTreeConstitutionalClosure } from '../host/watchdog/dev-env.ts';
 import { runFinalProposalBallot, summarizeDiffForBallot } from '../laws/democracy/ballot.ts';
-import { deleteHumanContext, enableAutoContextAndRefresh, getCitizenContext, runOptionalAutoDraftBatch, setHumanContext, updateAutoDraftHelper } from '../laws/democracy/store.ts';
+import { deleteHumanContext, enableAutoContextAndRefresh, getCitizenContext, parseAutoContextOutput, runOptionalAutoDraftBatch, setHumanContext, updateAutoDraftHelper } from '../laws/democracy/store.ts';
 import { browseLayer2WillTree, cosineSimilarity, searchLayer2Will, syncLayer2TopicIndex } from '../laws/democracy/topic-index.ts';
 import { chunkDiffForCourt, reviewPatchConstitutionality } from '../laws/governance/court.ts';
-import { createPlannerToolExecutor, MAX_CHANNEL_MUTATIONS_PER_CYCLE, MAX_DIRECT_NOTICES_PER_CYCLE, MAX_ROLE_MUTATIONS_PER_CYCLE } from '../laws/governance/planner-tools.ts';
+import { createPlannerToolExecutor } from '../laws/governance/planner-tools.ts';
 import { adjudicatePrivateDefense, applyPoliceSanction, expireDuePoliceSanctions, filePoliceCase } from '../laws/police/cases.ts';
 import { createPoliceLaw } from '../laws/police/index.ts';
 import { computeEscalatedTimeout, PoliceRuleEngine } from '../laws/police/rules.ts';
@@ -42,7 +43,7 @@ import { handleCourtButtonInteraction, handleCourtModalInteraction, handleDirect
 import { findCourtThreadCase, syncPoliceCaseCourtThread } from '../laws/police/court-channel.ts';
 import { buildRuleGuidePayload, syncRulesChannelGuide } from '../laws/governance/rule-guide.ts';
 import { POLITY_CLIENT_JS } from '../worker/src/polity/client.ts';
-import { renderSafeMarkdown } from '../worker/src/polity/security.ts';
+import { renderSafeMarkdown, renderSafeMarkdownWithToc } from '../worker/src/polity/security.ts';
 import { isProposalActive } from '../worker/src/polity/views.ts';
 import { allowedGuildIds, signSession, siteOrigin } from '../worker/src/polity/auth.ts';
 import workerEntry from '../worker/src/index.js';
@@ -306,28 +307,28 @@ async function main() {
     });
     const ipcClient = new WatchdogIpcClient(sockPath);
     try {
-      // Spoofed/revoked Observer submits executive veto claiming OBSERVER_ROLE -> IPC strips spoofed role!
-      const revokedExecVeto = signHumanAction(
+      // Spoofed/revoked Observer submits Web vote claiming OBSERVER_ROLE -> IPC strips spoofed role!
+      const revokedVote = signHumanAction(
         {
-          actionId: 'exec-veto-revoked',
-          kind: 'observer_executive_veto',
+          actionId: 'obs-vote-revoked',
+          kind: 'observer_vote_reject',
           guildId: GUILD_ID,
           actorUserId: 'ex-observer',
           actorRoleIds: [OBSERVER_ROLE],
-          targetId: 'run-1',
+          targetId: 'prop-1',
           source: 'web_oauth',
           timestampMs: 5000,
-          data: { choice: 'veto' },
+          data: { choice: 'reject' },
         },
         SIGNING_KEY,
       );
-      const verified = await ipcClient.call('verify_web_action', { action: revokedExecVeto });
-      assert.deepEqual(verified.actorRoleIds, [], 'IPC MUST override stale/spoofed Web role claims with live Discord REST roles for observer_executive_veto');
+      const verified = await ipcClient.call('verify_web_action', { action: revokedVote });
+      assert.deepEqual(verified.actorRoleIds, [], 'IPC MUST override stale/spoofed Web role claims with live Discord REST roles for observer_vote_reject');
 
       // Discord REST outage -> fail-closed (reject instead of trusting stale claims!)
       mockRestRoles = null;
       await assert.rejects(
-        () => ipcClient.call('verify_web_action', { action: revokedExecVeto }),
+        () => ipcClient.call('verify_web_action', { action: revokedVote }),
         /Failed to independently verify Observer roles/,
       );
 
@@ -343,7 +344,7 @@ async function main() {
       const noTokenClient = new WatchdogIpcClient(noTokenSock);
       try {
         await assert.rejects(
-          () => noTokenClient.call('verify_web_action', { action: revokedExecVeto }),
+          () => noTokenClient.call('verify_web_action', { action: revokedVote }),
           /Failed to independently verify Observer roles/,
         );
       } finally {
@@ -927,7 +928,7 @@ async function main() {
     assert.equal(storage.getLastProcessedWebActionTs(GUILD_ID), 2_000, 'Cursor timestamp MUST NEVER rewind after pruning');
 
     // CloudflarePhysicsBridge.flush() waits for in-flight pushes before SIGTERM shutdown
-    const cfBridge = new CloudflarePhysicsBridge({ baseUrl: '', apiToken: '', storage });
+    const cfBridge = new CloudflarePhysicsBridge({ baseUrl: '', apiToken: '' });
     await cfBridge.flush(200);
     console.log('[PASS] 11. Police @通報 anti-spam/dedup, cursor-safe processed_web_actions TTL & Cloudflare flush() verified');
 
@@ -2204,7 +2205,7 @@ async function main() {
         finishedAtMs: Date.now(),
       });
       const parliamentHtml19 = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env)).text();
-      assert.match(parliamentHtml19, /定期審議サイクルの実行ログを見る/, '/parliament must tuck periodic cycle logs into quiet foldable <details>');
+      assert.match(parliamentHtml19, /定期審議の実行ログを見る/, '/parliament must tuck periodic cycle logs into quiet foldable <details>');
       assert.match(parliamentHtml19, /9件の操作を実施/, 'Cycle summary must remain accessible in foldable log');
       console.log('[PASS] 19. Police ref.content evidence + /appeal, Parliament separation + ENOTDIR sandbox guard, SQLite voice persistence, unified Observer auth & /parliament verified');
     }
@@ -2470,15 +2471,15 @@ async function main() {
       assert.equal(rulesEmbedStr.includes('10秒に 8'), false, '/rules must NOT expose exact detection thresholds');
       assert.equal(rulesEmbedStr.includes('30秒に 4'), false, '/rules must NOT expose exact duplicate thresholds');
       const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
-      assert.ok(lastField && /コンテキスト編集/.test(lastField.name), '/rules embed must end with context editing guidance');
+      assert.ok(lastField && /コンテキストの編集/.test(lastField.name), '/rules embed must end with context editing guidance');
 
-      // 20f. Clean 4-tab Web UI (`コード` / `国会` / `裁判所` / `コンテキスト`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
+      // 20f. Clean 4-tab Web UI (`コード` / `議会` / `裁判所` / `コンテキスト`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
       const rootWebRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
       assert.equal(rootWebRes.status, 200);
       const rootWebHtml = await rootWebRes.text();
       assert.equal(rootWebHtml.includes('自分の枠'), false, 'Web UI must not use "自分の枠"');
       assert.equal(rootWebHtml.includes(`href="/${GUILD_ID}/changes">改正`), false, 'Old "改正" nav tab must be removed');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/parliament">国会`), '4-tab nav must include "国会"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/parliament">議会`), '4-tab nav must include "議会"');
       assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/court">裁判所</a>`), '4-tab nav must include "裁判所"');
       assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">コンテキスト</a>`), '4-tab nav must include "コンテキスト"');
       const ctxPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/context`), env);
@@ -3006,7 +3007,7 @@ async function main() {
         assert.equal(sealedVote.kind, 'observer_vote_approve');
         assert.equal(sealedVote.source, 'discord');
         assert.deepEqual(sealedVote.actorRoleIds, [OBSERVER_ROLE]);
-        assert.match(p22Replies.at(-1) ?? '', /賛成.*Observer 票を署名記録/);
+        assert.match(p22Replies.at(-1) ?? '', /「賛成」で投票を記録/);
       } finally {
         await p22Server.close();
       }
@@ -3375,6 +3376,225 @@ async function main() {
         if (prevEnv22.obs === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID; else process.env.POLITY_OBSERVER_ROLE_ID = prevEnv22.obs;
       }
       console.log('[PASS] 22. Watchdog-verified Discord Observer vote buttons & public #議会 / #裁判所 / #投票 / #記録 channel sync verified');
+    }
+
+    // 23. De-Slop & Craft Hardening Regressions (Modal <= 45 chars, Scoped IPC/Discord, Sandbox config.ts + dynamic import closure,
+    //     Fenced Auto-Context JSON, Extended Safe Markdown, Focused Patrol Tools, Rollback Button Gating)
+    {
+      // 23a. Court Appeal Modal TextInput labels MUST stay <= 45 chars even for long rule_ids!
+      storage.polityDb
+        .prepare(
+          `INSERT OR REPLACE INTO law_cases (case_id, guild_id, rule_id, target_user_id, status, severity, evidence_summary, defense_text, verdict_json, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, 'sanctioned', 'high', 'テスト証拠', NULL, '{}', ?, ?)`,
+        )
+        .run('case-modal-23', GUILD_ID, 'police/patrol-harassment', 'u-modal-23', 1_760_000_000_000, 1_760_000_000_000);
+      let shownAppealModal = null;
+      const appealHandled = await handleCourtButtonInteraction(
+        {
+          domain: 'governance',
+          capabilities: new Set(['db.polity.read', 'db.polity.write']),
+          services: { get: () => undefined, listDomains: () => [] },
+          host: { repoDir, activeCommit: genesisCommit, canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }), storage, discord: null, cloudflare: null, watchdog: null },
+          now: () => 1_760_000_010_000,
+          log: () => {},
+        },
+        storage,
+        {
+          customId: `polity:court:appeal:${GUILD_ID}`,
+          guildId: GUILD_ID,
+          user: { id: 'u-modal-23' },
+          isButton: () => true,
+          showModal: async (m) => {
+            shownAppealModal = m.toJSON();
+          },
+          reply: async () => {},
+        },
+      );
+      assert.equal(appealHandled, true);
+      assert.ok(shownAppealModal, 'Appeal button must show modal for open case');
+      const modalLabels = shownAppealModal.components.flatMap((row) => row.components.map((c) => String(c.label ?? '')));
+      assert.ok(modalLabels.length >= 1 && modalLabels.every((l) => l.length > 0 && l.length <= 45), `Every Discord TextInput label must be <= 45 chars: ${JSON.stringify(modalLabels)}`);
+
+      // 23b. Scoped Watchdog IPC denies `verify_discord_observer_vote` even for `governance` (which has watchdog.propose);
+      //      Scoped Discord proxy denies channels.create() / channel.delete() for discord.send-only module while allowing message.edit()!
+      let scopedCheckDone = false;
+      let scopedGovCheckDone = false;
+      let scopedCheckErr = null;
+      const probeMod = {
+        manifest: {
+          domain: 'society/probe-23',
+          title: 'capability probe',
+          version: '1.0.0',
+          summary: 'capability probe',
+          capabilities: ['discord.read', 'discord.send'],
+        },
+        async onReconcile(ctx) {
+          try {
+            assert.equal(ctx.host.watchdog, null, 'Society module without watchdog capability must get null watchdog');
+            const dc = ctx.host.discord.client;
+            assert.throws(() => dc.channels.create({ name: 'hacked' }), /missing "discord\.channels" for create/);
+            const ch = await dc.channels.fetch('c-1');
+            assert.throws(() => ch.delete(), /missing "discord\.channels" for delete/);
+            assert.throws(() => ch.edit({ name: 'hacked' }), /missing "discord\.channels" for edit/);
+            const fetchedMsg = await ch.messages.fetch('m-1');
+            assert.equal(await fetchedMsg.edit('edited'), 'edited-ok');
+            scopedCheckDone = true;
+          } catch (err) {
+            scopedCheckErr = err;
+            throw err;
+          }
+        },
+      };
+      const govProbeMod = {
+        manifest: {
+          domain: 'governance',
+          title: 'watchdog ipc probe',
+          version: '1.0.0',
+          summary: 'watchdog ipc probe',
+          capabilities: ['watchdog.propose'],
+        },
+        async onReconcile(ctx) {
+          try {
+            assert.throws(
+              () => ctx.host.watchdog.call('verify_discord_observer_vote', {}),
+              /IPC op "verify_discord_observer_vote" is host-only/,
+            );
+            scopedGovCheckDone = true;
+          } catch (err) {
+            scopedCheckErr = err;
+            throw err;
+          }
+        },
+      };
+      const fakeChannel23 = {
+        id: 'c-1',
+        type: 0,
+        isTextBased: () => true,
+        delete: async () => 'deleted',
+        edit: async () => 'ch-edited',
+        messages: {
+          fetch: async () => ({
+            id: 'm-1',
+            channelId: 'c-1',
+            author: { id: 'bot-23' },
+            edit: async () => 'edited-ok',
+            delete: async () => 'msg-deleted',
+          }),
+        },
+        send: async () => ({
+          id: 'm-1',
+          channelId: 'c-1',
+          author: { id: 'bot-23' },
+          edit: async () => 'edited-ok',
+          delete: async () => 'msg-deleted',
+        }),
+      };
+      const rt23 = new ConstitutionalRuntime({
+        modules: [probeMod, govProbeMod],
+        host: {
+          repoDir,
+          activeCommit: genesisCommit,
+          canonicalAi: async () => ({ provider: 'openai', model: 'm', text: '', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } }),
+          storage,
+          discord: {
+            client: {
+              channels: {
+                create: async () => ({ id: 'created' }),
+                fetch: async () => fakeChannel23,
+              },
+            },
+          },
+          cloudflare: null,
+          watchdog: { call: async () => 'should-never-run' },
+        },
+      });
+      await rt23.reconcileAll();
+      if (scopedCheckErr) throw scopedCheckErr;
+      assert.equal(scopedCheckDone, true);
+      assert.equal(scopedGovCheckDone, true);
+
+      // 23c. ProposalSandboxSession blocks read/write of `config.ts`, and closure check catches dynamic `import(expr)`!
+      const { ProposalSandboxSession } = await import('../host/watchdog/sandbox.ts');
+      const sb23 = new ProposalSandboxSession({ repoDir, baseCommit: genesisCommit, proposalId: 'p-sec-23' });
+      try {
+        const readCfg = sb23.readFile('config.ts');
+        assert.equal(readCfg.ok, false);
+        assert.match(readCfg.error ?? '', /Access denied/);
+        const writeCfg = sb23.writeFile('config.ts', 'export const x = 1;');
+        assert.equal(writeCfg.ok, false);
+        assert.match(writeCfg.error ?? '', /Constitutional ban/);
+        writeFileSync(join(sb23.sandboxDir, 'constitution/dyn-test.ts'), "const p = '../laws/police/index.ts';\nexport const load = () => import(p);\n");
+        const dynClosure = checkWorkingTreeConstitutionalClosure(sb23.sandboxDir);
+        assert.equal(dynClosure.ok, false, 'Closure check MUST block dynamic import(expr) inside constitution/');
+        assert.match(dynClosure.detail, /non-literal dynamic import/);
+      } finally {
+        sb23.close();
+      }
+
+      // 23d. parseAutoContextOutput cleanly unwraps fenced ```json``` LLM responses
+      const fencedOut = parseAutoContextOutput('```json\n{"hasClearContext": true, "context": "技術議論と穏やかな雑談を好む。"}\n```');
+      assert.equal(fencedOut.hasClearContext, true);
+      assert.equal(fencedOut.context, '技術議論と穏やかな雑談を好む。');
+
+      // 23e. renderSafeMarkdownWithToc supports <ol>, <hr>, ####, italic, and safe relative links while blocking host/
+      const mdOut = renderSafeMarkdownWithToc(
+        '#### 小見出し\n\n1. 第一項目\n2. 第二項目\n\n---\n\n*強調* と [憲法](./charter.ts) と [NG](../host/boot.ts)',
+        { guildId: GUILD_ID, baseDir: 'constitution' },
+      );
+      assert.match(mdOut.html, /<h5[^>]*>小見出し<\/h5>/);
+      assert.match(mdOut.html, /<ol>\s*<li>第一項目<\/li>\s*<li>第二項目<\/li>\s*<\/ol>/);
+      assert.match(mdOut.html, /<hr>/);
+      assert.match(mdOut.html, /<em>強調<\/em>/);
+      assert.match(mdOut.html, new RegExp(`href="/${GUILD_ID}/blob/constitution/charter\\.ts"`));
+      assert.equal(/href="[^"]*host\/boot\.ts/.test(mdOut.html), false, 'Relative markdown link escaping to host/ must NOT become an anchor');
+
+      // 23f. Focused Patrol tools: ONLY `file_patrol_violation` & `finish_patrol` (zero channel/role mutation tools)
+      const { PATROL_TOOLS } = await import('../laws/police/patrol.ts');
+      assert.deepEqual(
+        PATROL_TOOLS.map((t) => t.function.name).sort(),
+        ['file_patrol_violation', 'finish_patrol'],
+        'Patrol tools must focus strictly on violation enforcement',
+      );
+
+      // 23g. /parliament/:id renders `事後ロールバックを要請` ONLY on `enacted_post_veto` (never `voting_window`)
+      await pushApi('/api/polity/meta', {
+        guildId: GUILD_ID,
+        key: 'observers',
+        value: { roleId: OBSERVER_ROLE, userIds: ['u-obs-web-23'] },
+        updatedAtMs: Date.now(),
+      });
+      await pushApi('/api/polity/proposal', {
+        guildId: GUILD_ID,
+        proposalId: 'p-23-post-veto',
+        tier: 'ordinary',
+        status: 'enacted_post_veto',
+        title: 'Tier1施行済みロールバック確認案',
+        summary: '72時間ロールバック受付中',
+        baseCommit: 'aaaaaaa',
+        candidateCommit: 'bbbbbbb',
+        diffText: '+export const ok = 1;',
+        changedFiles: ['laws/society/a/index.ts'],
+        testPassed: true,
+        testSummary: 'ok',
+        courtApproved: true,
+        courtNotes: '合憲',
+        socialScore: { approvalRatePct: 80, supportCount: 2, opposeCount: 0, abstainCount: 0 },
+        createdAtMs: Date.now(),
+      });
+      const obsTok23 = await signSession(
+        { g: GUILD_ID, uid: 'u-obs-web-23', name: 'Obs23', avatar: null, exp: Math.floor(Date.now() / 1000) + 3600 },
+        SESSION_SECRET,
+      );
+      const postVetoHtml = await (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/p-23-post-veto`, {
+            headers: { cookie: `sk_session_${GUILD_ID}=${obsTok23}` },
+          }),
+          env,
+        )
+      ).text();
+      assert.match(postVetoHtml, /事後ロールバックを要請/, 'enacted_post_veto proposal MUST show rollback button for Observers');
+      console.log('[PASS] 23. De-slop & craft hardening regressions (modal <=45, scoped IPC/Discord, config.ts + dynamic import closure, fenced JSON, extended markdown, focused patrol & rollback gating) verified');
     }
 
     d1.db.close();

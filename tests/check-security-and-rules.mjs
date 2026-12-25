@@ -330,7 +330,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(homeHtml, /worker\/src\/polity\//);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
 
-    // Tab 2: 国会 (`/<guildId>/parliament`) — unified legislative proposals + periodic governance sessions
+    // Tab 2: 議会 (`/<guildId>/parliament`) — unified legislative proposals + periodic governance sessions
     const parliamentRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env);
     assert.equal(parliamentRes.status, 200);
     const parliamentHtml = await parliamentRes.text();
@@ -342,13 +342,14 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env)).status, 302);
     assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/records`), env)).status, 302);
 
-    // Tab 3: 裁判所 (`/<guildId>/court`) — public constitutional rulings & anonymized stats (zero PII when logged out)
+    // Tab 3: 裁判所 (`/<guildId>/court`) — public constitutional rulings, public #裁判所 trial notice & anonymized stats (zero PII when logged out)
     const courtPublicRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env);
     assert.equal(courtPublicRes.status, 200);
     const courtPublicHtml = await courtPublicRes.text();
     assert.equal(courtPublicHtml.includes('style="'), false);
     assert.match(courtPublicHtml, /違憲審査・憲法判断/);
-    assert.match(courtPublicHtml, /公開晒し禁止/);
+    assert.match(courtPublicHtml, /#裁判所/);
+    assert.equal(courtPublicHtml.includes('公開晒し禁止'), false, 'Court page must not carry stale private-trial copy');
 
     // Tab 1 (Chronicle): 白書 (`/<guildId>/chronicle`) inside unified workspace
     const chronicleRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/chronicle`), env);
@@ -484,8 +485,10 @@ async function runSecurityAndMinimalConsoleTests() {
     ).text();
     assert.match(propDetailHtml, /76\.5%/, 'Proposal detail must display 0-100% approval rate');
     assert.equal(propDetailHtml.includes('評価を上書き'), false, 'Direct evaluation override form must be removed');
+    assert.equal(propDetailHtml.includes('事後ロールバックを要請'), false, 'Rollback button must NEVER show on voting_window proposals');
 
-    // Sync a live executive run & verify Observer Veto endpoint (non-observer gets 403, observer gets 303)
+    // Sync a live executive run & verify removed zombie `/executive/*/veto` route returns 404,
+    // while Observer proposal voting works cleanly and gates `rollback` strictly to `enacted_post_veto`!
     await localBridge.pushJson('/api/polity/meta', {
       guildId: GUILD_ID,
       key: 'observers',
@@ -498,9 +501,8 @@ async function runSecurityAndMinimalConsoleTests() {
       triggerId: 'activity_surge',
       triggerReason: '新着発言40件到達',
       status: 'completed',
-      summary: '議論状況を調査しチャンネルトピックを更新しました。',
+      summary: '議論状況を調査し改正案を起草しました。',
       actions: [
-        { tool: 'manage_channel', ok: true, detail: 'トピック更新', undo: { kind: 'restore_topic', channelId: 'c1', previousTopic: '' } },
         { tool: 'legislate_amendment', target: 'prop-enacted-1', ok: true, detail: '改正1 (finalized)' },
         { tool: 'legislate_amendment', target: 'prop-rejected-1', ok: false, detail: '改正2 (ballot_rejected)' },
       ],
@@ -545,21 +547,73 @@ async function runSecurityAndMinimalConsoleTests() {
       socialScore: { approvalRatePct: 20, supportCount: 0, opposeCount: 1, abstainCount: 0 },
       createdAtMs: Date.now(),
     });
+    await localBridge.pushJson('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-sandbox-failed-1',
+      tier: 'ordinary',
+      status: 'sandbox_failed',
+      title: 'テスト失敗で未審査の下書き案',
+      summary: '自動テストで失敗',
+      baseCommit: 'aaaaaaa',
+      candidateCommit: null,
+      diffText: '',
+      changedFiles: ['laws/society/demo/index.ts'],
+      testPassed: false,
+      testSummary: 'failed',
+      courtApproved: false,
+      courtNotes: '',
+      socialScore: {},
+      createdAtMs: Date.now(),
+    });
 
-    const vetoForm = new FormData();
-    vetoForm.set('choice', 'veto');
-    const vetoRes = await workerEntry.fetch(
-      new Request(`https://sakana.takos.jp/${GUILD_ID}/executive/exec-web-1/veto`, {
+    const zombieVetoForm = new FormData();
+    zombieVetoForm.set('choice', 'veto');
+    assert.equal(
+      (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/executive/exec-web-1/veto`, {
+            method: 'POST',
+            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+            body: zombieVetoForm,
+          }),
+          env,
+        )
+      ).status,
+      405,
+      'Removed zombie executive veto endpoint must return 405',
+    );
+
+    const invalidRollbackForm = new FormData();
+    invalidRollbackForm.set('choice', 'rollback');
+    assert.equal(
+      (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/prop-demo/vote`, {
+            method: 'POST',
+            headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+            body: invalidRollbackForm,
+          }),
+          env,
+        )
+      ).status,
+      400,
+      'Rollback choice MUST be rejected on voting_window proposals',
+    );
+
+    const voteApproveForm = new FormData();
+    voteApproveForm.set('choice', 'approve');
+    const voteRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/prop-demo/vote`, {
         method: 'POST',
         headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
-        body: vetoForm,
+        body: voteApproveForm,
       }),
       env,
     );
-    assert.equal(vetoRes.status, 303);
-    assert.equal(vetoRes.headers.get('location'), `/${GUILD_ID}/parliament?vetoed=1#sessions`);
+    assert.equal(voteRes.status, 303);
+    assert.equal(voteRes.headers.get('location'), `/${GUILD_ID}/parliament/prop-demo?voted=1`);
 
-    // Tab 2: 国会 (`/<guildId>/parliament`) unifies proposals, voting, periodic governance sessions & Observer veto controls
+    // Tab 2: 議会 (`/<guildId>/parliament`) unifies proposals, voting & periodic governance sessions
     const parliamentFullRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`, {
       headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
     }), env);
@@ -568,18 +622,17 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(parliamentFullHtml.includes('style="'), false);
     assert.equal(parliamentFullHtml.includes('住民投票'), false, 'Community polls must be removed');
     assert.match(parliamentFullHtml, /成立済みの改正テスト/);
-    assert.match(parliamentFullHtml, /投票前に内部審査（テスト・違憲審査・市民開票）で却下された議案を見る（1件）/);
-    assert.match(parliamentFullHtml, /定期審議サイクルの実行ログを見る/);
-    assert.match(parliamentFullHtml, /拒否・取消/);
+    assert.match(parliamentFullHtml, /投票前の審査（自動テスト・違憲審査・市民開票）で不成立となった議案を見る（2件）/);
+    assert.match(parliamentFullHtml, /定期審議の実行ログを見る/);
     assert.match(parliamentFullHtml, /activity_surge/);
     assert.match(parliamentFullHtml, /\/parliament\/prop-enacted-1/);
     assert.match(parliamentFullHtml, /\/parliament\/prop-rejected-1/);
 
-    // Tab 3: 裁判所 (`/<guildId>/court`) privacy isolation, IDOR block & appeal-for-acquittal submission
+    // Tab 3: 裁判所 (`/<guildId>/court`) login-scoped personal appeals, IDOR block & constitutional rulings filtering
     await localBridge.pushJson('/api/polity/police-case', {
       guildId: GUILD_ID,
       caseId: 'case-web-secret-1',
-      ruleId: 'police/flood',
+      ruleId: 'police/short-burst-flood',
       targetUserId: 'u-web-1',
       status: 'sanctioned',
       severity: 'medium',
@@ -591,10 +644,11 @@ async function runSecurityAndMinimalConsoleTests() {
       createdAtMs: Date.now(),
       updatedAtMs: Date.now(),
     });
-    // Public (logged-out) Court page MUST NOT leak private evidence, but DOES show anonymized stats & constitutional rulings
+    // Public (logged-out) Court page MUST NOT leak personal appeal details, skips unreviewed sandbox_failed bills, and shows human rule labels
     const courtAnonHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env)).text();
-    assert.equal(courtAnonHtml.includes('PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED'), false, 'Logged-out /court must NEVER leak private case evidence');
-    assert.match(courtAnonHtml, /police\/flood/);
+    assert.equal(courtAnonHtml.includes('PRIVATE_EVIDENCE_ONLY_FOR_ACCUSED'), false, 'Logged-out /court must NEVER leak personal case evidence');
+    assert.equal(courtAnonHtml.includes('テスト失敗で未審査の下書き案'), false, '/court MUST omit unreviewed sandbox_failed proposals instead of labeling them 違憲・却下');
+    assert.match(courtAnonHtml, /短時間連投（スパム）/);
     assert.match(courtAnonHtml, /成立済みの改正テスト/);
 
     // Another logged-in citizen (`u-other-99`) MUST NOT see `u-web-1`'s case and gets 404 on defense POST (anti-IDOR)
@@ -652,7 +706,7 @@ async function runSecurityAndMinimalConsoleTests() {
     ).json();
     assert.equal(actionsJson.actions.length, 3);
     assert.equal(actionsJson.actions[2].kind, 'citizen_case_defense');
-    console.log('[PASS] 5. 4-tab Worker Console (コード / 国会 / 裁判所 / コンテキスト, strict CSP, privacy & anti-IDOR, CSRF & OAuth)');
+    console.log('[PASS] 5. 4-tab Worker Console (コード / 議会 / 裁判所 / コンテキスト, strict CSP, login-scoped appeals & anti-IDOR, CSRF & OAuth)');
 
     await runtime.shutdown();
     storage.close();

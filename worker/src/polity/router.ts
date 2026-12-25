@@ -1,16 +1,18 @@
 import { CLOSED_PROPOSAL_STATUSES_LIST } from '../../../constitution/proposal-state.ts';
 import { handleHumanPostAction, handleLogoutPost, safeDecodeUriComponent } from './actions.ts';
 import { allowedGuildIds, authConfigured, finishLogin, loginRedirect, siteOrigin } from './auth.ts';
-import { POLITY_CLIENT_JS } from './client.ts';
+import { POLITY_CLIENT_JS, POLITY_THEME_INIT_JS } from './client.ts';
 import { renderPageShell, type ActiveTab, type KernelMeta } from './layout.ts';
 import {
   esc,
   getAuthenticatedSession,
   htmlResponse,
   jsonResponse,
+  loadPolityMeta,
   normalizeAllowedCodePath,
   redirectResponse,
   resolveDefaultGuildId,
+  safeJsonParse,
   safePolityNext,
   type PolityEnv,
 } from './security.ts';
@@ -32,7 +34,6 @@ import {
   type CodeFileRow,
   type CodeFileSummary,
   type ExecutiveRunRow,
-  type LawModuleMeta,
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,
@@ -41,30 +42,16 @@ import {
 
 const CLOSED_STATUS_SQL = CLOSED_PROPOSAL_STATUSES_LIST.map((s) => `'${s}'`).join(',');
 
-async function loadMeta<T>(env: PolityEnv, guildId: string, key: string): Promise<T | null> {
-  const row = await env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id = ?1 AND meta_key = ?2`)
-    .bind(guildId, key)
-    .first<{ value_json: string }>();
-  if (!row?.value_json) return null;
-  try {
-    return JSON.parse(row.value_json) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function loadKernelAndLaws(
+async function loadKernel(
   env: PolityEnv,
   guildId: string,
 ): Promise<{
   readonly kernel: KernelMeta;
   readonly charter: CharterMeta | null;
-  readonly modules: LawModuleMeta[];
   readonly activeProposalCount: number;
 }> {
-  const [charter, lawsMeta, activePropRow] = await Promise.all([
-    loadMeta<CharterMeta>(env, guildId, 'charter'),
-    loadMeta<{ activeCommit?: string; modules?: LawModuleMeta[] }>(env, guildId, 'laws'),
+  const [charter, activePropRow] = await Promise.all([
+    loadPolityMeta<CharterMeta>(env, guildId, 'charter'),
     env.LAWS.prepare(
       `SELECT COUNT(*) AS cnt FROM polity_proposals WHERE guild_id = ?1 AND LOWER(status) NOT IN (${CLOSED_STATUS_SQL})`,
     )
@@ -72,7 +59,7 @@ async function loadKernelAndLaws(
       .first<{ cnt: number }>(),
   ]);
   const kernel: KernelMeta = {
-    activeCommit: charter?.activeCommit ?? lawsMeta?.activeCommit ?? 'genesis',
+    activeCommit: charter?.activeCommit ?? 'genesis',
     ...(charter?.activeVersion ? { activeVersion: charter.activeVersion } : {}),
     ...(charter?.publicRepoUrl ? { publicRepoUrl: charter.publicRepoUrl } : {}),
     constitutionVersion: charter?.version ?? '2.0.0-unified-code',
@@ -80,7 +67,7 @@ async function loadKernelAndLaws(
       ? `${charter.canonicalLawModel.provider}/${charter.canonicalLawModel.model}`
       : 'openai/gpt-6-luna',
   };
-  return { kernel, charter, modules: lawsMeta?.modules ?? [], activeProposalCount: Number(activePropRow?.cnt ?? 0) };
+  return { kernel, charter, activeProposalCount: Number(activePropRow?.cnt ?? 0) };
 }
 
 async function loadWorkspaceTree(env: PolityEnv, guildId: string): Promise<WorkspaceTreeData> {
@@ -98,7 +85,12 @@ async function loadWorkspaceTree(env: PolityEnv, guildId: string): Promise<Works
   return { files: filesRes.results ?? [], docs: docsRes.results ?? [] };
 }
 
-export async function handlePolityNativeRequest(request: Request, env: PolityEnv, url: URL): Promise<Response> {
+export async function handlePolityNativeRequest(
+  request: Request,
+  env: PolityEnv,
+  url: URL,
+  ctx?: { waitUntil?(promise: Promise<unknown>): void },
+): Promise<Response> {
   const isRead = request.method === 'GET' || request.method === 'HEAD';
 
   // 1. Static CSP-strict assets & minimal favicon
@@ -111,6 +103,11 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (isRead && url.pathname === '/assets/polity.css') {
     return new Response(POLITY_CSS, {
       headers: { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' },
+    });
+  }
+  if (isRead && url.pathname === '/assets/theme-init.js') {
+    return new Response(POLITY_THEME_INIT_JS, {
+      headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' },
     });
   }
   if (isRead && url.pathname === '/assets/polity.js') {
@@ -133,7 +130,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     return redirectResponse(`/${g}/login?next=${encodeURIComponent(safeNext)}`, 302);
   }
   if (isRead && url.pathname === '/auth/callback') {
-    const result = await finishLogin(request, env);
+    const result = await finishLogin(request, env, undefined, ctx);
     if (result.ok) return result.response;
     return htmlResponse(
       `<!doctype html><html lang="ja"><meta charset="utf-8"><title>ログイン失敗 — Sakana</title><body><h1>ログインできませんでした</h1><p>${esc(result.reason)}</p></body></html>`,
@@ -227,14 +224,14 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         eventType: b.event_type,
         oldCommit: b.old_commit,
         newCommit: b.new_commit,
-        payload: JSON.parse(b.payload_json || '{}'),
+        payload: safeJsonParse<Record<string, unknown>>(b.payload_json, {}),
         prevHash: b.prev_hash,
         entryHash: b.entry_hash,
       })),
     });
   }
 
-  // 6b. Authenticated Citizen Context Status JSON API (used by `/context?auto=1` auto-polling)
+  // 6b. Authenticated Citizen Context Status JSON API (used by `/context?auto=1` polling)
   const session = await getAuthenticatedSession(request, env, guildId);
   if (isRead && subPath === '/api/my-context') {
     if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
@@ -260,7 +257,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     });
   }
 
-  // 6c. Authenticated Private Court Cases Status API (strictly `target_user_id = session.uid`)
+  // 6c. Authenticated Personal Court Cases Status API (strictly `target_user_id = session.uid`)
   if (isRead && subPath === '/api/my-cases') {
     if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
     const res = await env.LAWS.prepare(
@@ -284,7 +281,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
   if (!isRead) return jsonResponse({ error: 'method not allowed' }, 405);
 
   // 8. Public / Session-Aware HTML Console Pages
-  const { kernel, charter, activeProposalCount } = await loadKernelAndLaws(env, guildId);
+  const { kernel, charter, activeProposalCount } = await loadKernel(env, guildId);
   const page = (title: string, activeTab: ActiveTab, bodyHtml: string, status = 200) =>
     htmlResponse(
       renderPageShell({
@@ -343,12 +340,14 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     }
 
     let pairedLawMd: string | null = null;
+    let pairedLawDir = '';
     if (selectedFile && !selectedFile.path.endsWith('.md')) {
       if (selectedFile.path.startsWith('constitution/')) {
         const mdRow = await env.LAWS.prepare(`SELECT content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
           .bind(guildId, 'constitution/CONSTITUTION.md')
           .first<{ content: string }>();
         pairedLawMd = mdRow?.content ?? null;
+        pairedLawDir = 'constitution';
       } else if (selectedFile.path.startsWith('laws/')) {
         let dir = selectedFile.path.slice(0, selectedFile.path.lastIndexOf('/'));
         while (dir && dir !== 'laws') {
@@ -357,6 +356,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
             .first<{ content: string }>();
           if (mdRow?.content) {
             pairedLawMd = mdRow.content;
+            pairedLawDir = dir;
             break;
           }
           const slash = dir.lastIndexOf('/');
@@ -365,7 +365,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       }
     }
 
-    return page(selectedFile ? selectedFile.path : 'コード', 'code', renderCodeBlobView({ guildId, tree, selectedFile, pairedLawMd }));
+    return page(selectedFile ? selectedFile.path : 'コード', 'code', renderCodeBlobView({ guildId, tree, selectedFile, pairedLawMd, pairedLawDir }));
   }
 
   // Tab 1 (Chronicle): 白書・歴史
@@ -408,9 +408,9 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
     return page('監査ログ', 'code', renderAuditWorkspaceView({ guildId, tree, auditBlocks: auditRes.results ?? [] }));
   }
 
-  // Tab 2: 国会 (`/<guildId>/parliament`) — unified legislative proposals + periodic governance records
+  // Tab 2: 議会 (`/<guildId>/parliament`)
   if (subPath === '/parliament') {
-    const [propRes, execRes, obsMeta] = await Promise.all([
+    const [propRes, execRes] = await Promise.all([
       env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
         .bind(guildId)
         .all<ProposalRow>(),
@@ -418,18 +418,14 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         .bind(guildId)
         .all<ExecutiveRunRow>()
         .catch(() => ({ results: [] as ExecutiveRunRow[] })),
-      loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
     ]);
-    const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
     return page(
-      '国会',
+      '議会',
       'parliament',
       renderParliamentView({
         guildId,
         proposals: propRes.results ?? [],
         executiveRuns: execRes.results ?? [],
-        isObserver,
-        vetoed: url.searchParams.get('vetoed') === '1',
       }),
     );
   }
@@ -446,12 +442,12 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
       return page(
         '404',
         'parliament',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/parliament">国会に戻る</a></div></div></div>`,
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/parliament">議会に戻る</a></div></div></div>`,
         404,
       );
     }
     const [obsMeta, myEval] = await Promise.all([
-      loadMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
+      loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
       session
         ? env.LAWS.prepare(
             `SELECT proposal_id, score, reason, updated_at_ms
@@ -472,15 +468,22 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         isObserver,
         myEval,
         voted: url.searchParams.get('voted') === '1',
+        errorCode: url.searchParams.get('err') ?? undefined,
         returnTo: url.pathname,
       }),
     );
   }
 
-  // Tab 3: 裁判所 (`/<guildId>/court`) — constitutional review rulings, anonymized enforcement stats & private personal appeals
+  // Tab 3: 裁判所 (`/<guildId>/court`)
   if (subPath === '/court') {
     const [rulingsRes, statsRes, myCasesRes] = await Promise.all([
-      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 40`)
+      env.LAWS.prepare(
+        `SELECT * FROM polity_proposals
+         WHERE guild_id = ?1
+           AND LOWER(status) NOT IN ('sandbox_failed', 'forbidden')
+           AND (court_approved = 1 OR LOWER(status) = 'court_rejected' OR LENGTH(TRIM(COALESCE(court_notes, ''))) > 0)
+         ORDER BY created_at_ms DESC LIMIT 40`,
+      )
         .bind(guildId)
         .all<ProposalRow>(),
       env.LAWS.prepare(
@@ -512,6 +515,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         courtRulings: rulingsRes.results ?? [],
         caseStats: statsRes.results ?? [],
         appealed: url.searchParams.get('appealed') === '1',
+        errorCode: url.searchParams.get('err') ?? undefined,
         returnTo: url.pathname,
       }),
     );
@@ -558,6 +562,7 @@ export async function handlePolityNativeRequest(request: Request, env: PolityEnv
         saved: url.searchParams.get('saved') === '1',
         deleted: url.searchParams.get('deleted') === '1',
         autoTriggered: url.searchParams.get('auto') === '1',
+        errorCode: url.searchParams.get('err') ?? undefined,
         returnTo: url.pathname,
       }),
     );

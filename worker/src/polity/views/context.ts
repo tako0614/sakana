@@ -1,12 +1,11 @@
 import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
-import { approvalPill, type CitizenEvalRow } from './shared.ts';
+import { approvalPill, flashErrorMessage, type CitizenEvalRow } from './shared.ts';
 
 /**
- * Tab 3 View (`worker/src/polity/views/context.ts`):
+ * Tab 4 View (`worker/src/polity/views/context.ts`):
  * Citizen Sovereign Context Slot Editor (`/<guildId>/context`).
- * Equal ballot weight 1.0 (1 person = 1 vote) across auto-updated and manually edited contexts,
- * with hybrid auto-update + manual editing enabled by default.
+ * Equal ballot weight 1.0 (1 person = 1 vote) across auto-updated and manually edited contexts.
  */
 
 export function renderContextView(input: {
@@ -25,27 +24,29 @@ export function renderContextView(input: {
   readonly saved: boolean;
   readonly deleted?: boolean;
   readonly autoTriggered?: boolean;
+  readonly errorCode?: string;
   readonly returnTo: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
   const liveMaxChars = input.charterMaxChars ?? input.row?.max_chars ?? 2000;
   const formattedLimit = liveMaxChars.toLocaleString('en-US');
+  const errMsg = flashErrorMessage(input.errorCode);
 
   if (!input.session) {
     return `
       <div class="wrap-writing">
         <div class="page-header">
           <h1>コンテキスト</h1>
-          <p class="page-lead">このサーバーに望む雰囲気や仕組みへの考えを、あなたの言葉でそのまま置いておける場所です。</p>
+          <p class="page-lead">このサーバーに望む雰囲気や仕組みへの考えを、あなたの言葉で置いておける場所です。</p>
         </div>
 
         <div class="surface login-preview">
-          <div class="empty-title">メンバー1人あたり、同じ ${formattedLimit} 文字・等しい 1人1票 で意見を残せます</div>
-          <ul class="preview-points">
-            <li><strong>今のアクティブメンバー限定・全員等しく 1人1票</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、自動更新でも手動編集でも重みは同じ 1.0 です。休眠・脱退アカウントは自動で棄権になります。</li>
-            <li><strong>自動更新を使いながら、自分で編集もできる</strong>普段の公開発言から自動でコンテキストが更新されます。自分で書き換えて保存しても、自動更新をオンにしたままなら「書いた内容を土台に保ちつつ、これからの公開発言の変化も自動反映」できます。</li>
-            <li><strong>手動固定も停止（棄権）も自由</strong>自動更新をオフにして完全に手動固定にしたり、空にして即・棄権＆自動更新停止にしたりもワンクリックで選べます。各改正案は関係あるメンバーの賛成率（0%〜100%）が 50% を超えた場合のみ可決されます。</li>
+          <div class="empty-title">メンバー1人あたり ${formattedLimit} 文字・等しい 1人1票 で意見を残せます</div>
+          <ul class="preview-list">
+            <li><strong>アクティブメンバー限定・全員等しく 1人1票</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、自動更新でも手動編集でも重みは同じです。休眠・脱退アカウントは自動で棄権扱いになります。</li>
+            <li><strong>自動更新を使いながら、自分で編集もできる</strong>普段の公開発言から自動でコンテキストが更新されます。自分で書き換えて保存しても、自動更新をオンにしたままなら「書いた内容を土台に保ちつつ、これからの公開発言の変化も反映」できます。</li>
+            <li><strong>手動固定も停止（棄権）も自由</strong>自動更新をオフにして完全に手動固定にしたり、空にして停止（棄権扱い）にしたりもワンクリックで選べます。各改正案は関係あるメンバーの賛成率が 50% を超えた場合のみ可決されます。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
@@ -76,7 +77,7 @@ export function renderContextView(input: {
   const statusBadgeHtml = !hasContent
     ? input.autoTriggered
       ? '<span class="pill pill-accent ml-xs">公開発言から生成中</span>'
-      : '<span class="pill ml-xs">未登録・棄権</span>'
+      : '<span class="pill ml-xs">未登録・棄権扱い</span>'
     : !autoUpdateEnabled
       ? '<span class="pill pill-ok ml-xs">手動固定（自動更新 OFF）</span>'
       : hasHuman
@@ -107,13 +108,14 @@ export function renderContextView(input: {
         <p class="page-lead">アクティブメンバーのコンテキストから各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新でも手動編集でも重みは全員等しく 1人1票 です。</p>
       </div>
 
-      ${input.autoTriggered ? '<div class="notice ok">現在の内容を土台に、最近の公開発言を反映するリクエストを送信しました。まもなく更新されます。</div>' : ''}
+      ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
+      ${input.autoTriggered ? '<div class="notice ok" id="context-poll-status">現在の内容を土台に、最近の公開発言を反映するリクエストを送信しました。まもなく更新されます。</div>' : ''}
       ${
         input.saved
           ? `<div class="notice ok">保存しました（自動更新: ${autoUpdateEnabled ? 'ON — あなたの内容を保ちつつ今後の公開発言も反映します' : 'OFF — 手動固定で自動更新しません'}）。</div>`
           : ''
       }
-      ${input.deleted ? '<div class="notice ok">コンテキストを空にして自動更新を停止（棄権）しました。いつでも編集や「今すぐ公開発言を反映」で再開できます。</div>' : ''}
+      ${input.deleted ? '<div class="notice ok">コンテキストを空にして自動更新を停止（棄権扱い）しました。いつでも編集や「今すぐ公開発言を反映」で再開できます。</div>' : ''}
 
       <form method="POST" action="${base}/context" class="surface editor-card" id="citizen-context-form" data-updated-at="${Number(input.row?.updated_at_ms ?? 0)}">
         <div class="editor-top">
@@ -134,9 +136,9 @@ export function renderContextView(input: {
 
         <div class="prompt-strip">
           <span class="prompt-label">書くヒント:</span>
-          <button type="button" class="prompt-chip" data-insert="【雰囲気・居心地】\n">雰囲気・居心地</button>
-          <button type="button" class="prompt-chip" data-insert="【避けてほしいこと】\n">避けてほしいこと</button>
-          <button type="button" class="prompt-chip" data-insert="【残したい自由・仕組み】\n">残したい自由・仕組み</button>
+          <button type="button" class="prompt-chip" data-insert="雰囲気・居心地: ">雰囲気・居心地</button>
+          <button type="button" class="prompt-chip" data-insert="避けてほしいこと: ">避けてほしいこと</button>
+          <button type="button" class="prompt-chip" data-insert="残したい自由・仕組み: ">残したい自由・仕組み</button>
         </div>
 
         <div class="editor-toggle">

@@ -1,20 +1,11 @@
-import { readCookie, resolveSessionSecret, verifySession, type Session } from './auth.ts';
+import { readCookie, resolveSessionSecret, verifySession, type AuthEnv, type Session } from './auth.ts';
 
-export type { Session };
+export type { AuthEnv, Session };
 
-export interface PolityEnv {
+export interface PolityEnv extends AuthEnv {
   readonly LAWS: D1Database;
   readonly GOVERNANCE_LAW_API_TOKEN?: string;
-  readonly POLITY_SIGNING_KEY?: string;
-  readonly SESSION_SECRET?: string;
-  readonly MEMORY_SESSION_SECRET?: string;
-  readonly DEFAULT_GUILD_ID?: string;
-  readonly MEMORY_GUILD_IDS?: string;
-  readonly MEMORY_GUILD_ID?: string;
   readonly MEMORY_ACCESS?: string;
-  readonly MEMORY_SITE_ORIGIN?: string;
-  readonly DISCORD_CLIENT_ID?: string;
-  readonly DISCORD_CLIENT_SECRET?: string;
 }
 
 export const STRICT_SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -34,6 +25,23 @@ export function esc(value: unknown): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function loadPolityMeta<T>(env: PolityEnv, guildId: string, key: string): Promise<T | null> {
+  const row = await env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id = ?1 AND meta_key = ?2`)
+    .bind(guildId, key)
+    .first<{ value_json: string }>();
+  if (!row?.value_json) return null;
+  return safeJsonParse<T | null>(row.value_json, null);
 }
 
 export function jsonResponse(value: unknown, status = 200): Response {
@@ -100,6 +108,26 @@ export function normalizeAllowedCodePath(raw: string): string | null {
   return cleaned;
 }
 
+/** Resolves a relative repo path (e.g. `./charter.ts` or `../laws/police/rules.ts`) safely within the public code scope. */
+export function resolveRelativePublicCodePath(baseDir: string, href: string): string | null {
+  const raw = String(href ?? '').trim();
+  if (!raw || raw.includes('\0') || /^https?:\/\//i.test(raw) || raw.startsWith('/') || raw.startsWith('#')) return null;
+  const cleanHref = raw.split('#')[0]?.split('?')[0] ?? '';
+  if (!cleanHref) return null;
+  const baseSegs = baseDir ? baseDir.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean) : [];
+  const stack = [...baseSegs];
+  for (const seg of cleanHref.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return normalizeAllowedCodePath(stack.join('/'));
+}
+
 /** Same-origin CSRF verification for state-changing human POST forms. */
 export function isSameOriginPost(request: Request, url: URL): boolean {
   const origin = request.headers.get('origin');
@@ -135,7 +163,9 @@ export interface WebActionInput {
   readonly data: Record<string, unknown>;
 }
 
-export async function signWebAction(payload: WebActionInput, signingKey: string): Promise<WebActionInput & { readonly signature: string }> {
+export type SignedWebAction = WebActionInput & { readonly signature: string };
+
+export async function signWebAction(payload: WebActionInput, signingKey: string): Promise<SignedWebAction> {
   const preimage = canonicalJson({
     actionId: payload.actionId,
     kind: payload.kind,
@@ -152,6 +182,24 @@ export async function signWebAction(payload: WebActionInput, signingKey: string)
   const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(preimage));
   const signature = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, '0')).join('');
   return { ...payload, signature };
+}
+
+export function insertSignedWebActionStmt(env: PolityEnv, signed: SignedWebAction): D1PreparedStatement {
+  return env.LAWS.prepare(`
+    INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
+    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+  `).bind(
+    signed.actionId,
+    signed.kind,
+    signed.guildId,
+    signed.actorUserId,
+    JSON.stringify(signed.actorRoleIds),
+    signed.targetId,
+    signed.source,
+    signed.timestampMs,
+    JSON.stringify(signed.data),
+    signed.signature,
+  );
 }
 
 export async function getAuthenticatedSession(request: Request, env: PolityEnv, guildId: string): Promise<Session | null> {
@@ -187,11 +235,20 @@ export interface MarkdownHeading {
   readonly text: string;
 }
 
+export interface MarkdownRenderOptions {
+  readonly guildId?: string;
+  readonly baseDir?: string;
+}
+
 /**
- * XSS-safe Markdown subset renderer that also extracts h2/h3 headings for sticky TOC navigation.
- * No raw HTML allowed; links strictly `https://` or relative `/`.
+ * XSS-safe Markdown subset renderer that extracts h2/h3 headings for sticky TOC navigation.
+ * Supports headings (h1-h4), ordered/unordered lists, horizontal rules, blockquotes, fenced code,
+ * inline code, bold, italic, `https://`, single-slash `/`, and safe relative repo `.ts`/`.md` links.
  */
-export function renderSafeMarkdownWithToc(md: string): {
+export function renderSafeMarkdownWithToc(
+  md: string,
+  options: MarkdownRenderOptions = {},
+): {
   readonly html: string;
   readonly headings: readonly MarkdownHeading[];
 } {
@@ -199,7 +256,7 @@ export function renderSafeMarkdownWithToc(md: string): {
   const out: string[] = [];
   const headings: MarkdownHeading[] = [];
   let inCode = false;
-  let inList = false;
+  let listTag: 'ul' | 'ol' | null = null;
   let headingSeq = 0;
 
   const formatInline = (text: string): string => {
@@ -209,20 +266,28 @@ export function renderSafeMarkdownWithToc(md: string): {
       const idx = codeSpans.push(`<code>${code}</code>`) - 1;
       return `\u0000CODE${idx}\u0000`;
     });
-    // Reject protocol-relative `//evil.example` URLs: only allow `https://` or single-slash relative `/...`.
-    s = s.replace(
-      /\[([^\]]+)\]\(((?:https:\/\/|\/(?!\/))[^)\s"<>]+)\)/g,
-      '<a href="$2" rel="noopener noreferrer">$1</a>',
-    );
+    s = s.replace(/\[([^\]]+)\]\(([^)\s"<>]+)\)/g, (full, label: string, rawHref: string) => {
+      if (/^(?:https:\/\/|\/(?!\/))/.test(rawHref)) {
+        return `<a href="${rawHref}" rel="noopener noreferrer">${label}</a>`;
+      }
+      if (options.guildId) {
+        const resolved = resolveRelativePublicCodePath(options.baseDir ?? '', rawHref);
+        if (resolved) {
+          return `<a href="/${esc(options.guildId)}/blob/${esc(resolved)}">${label}</a>`;
+        }
+      }
+      return full;
+    });
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
     s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] ?? '');
     return s;
   };
 
   const closeList = () => {
-    if (inList) {
-      out.push('</ul>');
-      inList = false;
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
     }
   };
 
@@ -242,7 +307,13 @@ export function renderSafeMarkdownWithToc(md: string): {
       out.push(`${esc(line)}\n`);
       continue;
     }
-    if (/^###\s+/.test(line)) {
+    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
+      closeList();
+      out.push('<hr>');
+    } else if (/^####\s+/.test(line)) {
+      closeList();
+      out.push(`<h5>${formatInline(line.replace(/^####\s+/, ''))}</h5>`);
+    } else if (/^###\s+/.test(line)) {
       closeList();
       out.push(`<h4>${formatInline(line.replace(/^###\s+/, ''))}</h4>`);
     } else if (/^##\s+/.test(line)) {
@@ -263,11 +334,19 @@ export function renderSafeMarkdownWithToc(md: string): {
       closeList();
       out.push(`<blockquote>${formatInline(line.replace(/^>\s?/, ''))}</blockquote>`);
     } else if (/^\s*[-*]\s+/.test(line)) {
-      if (!inList) {
+      if (listTag !== 'ul') {
+        closeList();
         out.push('<ul>');
-        inList = true;
+        listTag = 'ul';
       }
       out.push(`<li>${formatInline(line.replace(/^\s*[-*]\s+/, ''))}</li>`);
+    } else if (/^\s*\d+\.\s+/.test(line)) {
+      if (listTag !== 'ol') {
+        closeList();
+        out.push('<ol>');
+        listTag = 'ol';
+      }
+      out.push(`<li>${formatInline(line.replace(/^\s*\d+\.\s+/, ''))}</li>`);
     } else if (!line.trim()) {
       closeList();
     } else {
@@ -280,11 +359,8 @@ export function renderSafeMarkdownWithToc(md: string): {
   return { html: out.join('\n'), headings };
 }
 
-/**
- * XSS-safe Markdown subset renderer (no raw HTML allowed; links strictly `https://` or relative `/`).
- */
-export function renderSafeMarkdown(md: string): string {
-  return renderSafeMarkdownWithToc(md).html;
+export function renderSafeMarkdown(md: string, options: MarkdownRenderOptions = {}): string {
+  return renderSafeMarkdownWithToc(md, options).html;
 }
 
 export function formatJst(ms: number | null | undefined): string {

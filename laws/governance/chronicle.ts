@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
+import { parseJsonFromLlm, sha256Short } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { ChronicleDocument } from './api.js';
@@ -232,10 +232,10 @@ export async function compileGovernanceChronicle(
 
   const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
   const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
-  const currentWillHash = createHash('sha256')
-    .update(activeSlots.map((s) => `${s.userId}:${s.source}:${s.effectiveText}`).join('\n'))
-    .digest('hex')
-    .slice(0, 24);
+  const currentWillHash = sha256Short(
+    activeSlots.map((s) => `${s.userId}:${s.source}:${s.effectiveText}`).join('\n'),
+    24,
+  );
   const lastWillHash = storage.getLawKv<string>('governance', `chronicle_will_hash:${guildId}`) ?? '';
   const willChanged = activeSlots.length > 0 && currentWillHash !== lastWillHash;
 
@@ -307,7 +307,8 @@ export async function compileGovernanceChronicle(
       ],
     });
     try {
-      const parsed = JSON.parse(String(res.text ?? '{}')) as { whitepaperMd?: unknown; dossiers?: unknown[] };
+      const parsed = parseJsonFromLlm<{ whitepaperMd?: unknown; dossiers?: unknown[] }>(String(res.text ?? ''));
+      if (!parsed) throw new Error('Invalid JSON from chronicle AI');
       if (typeof parsed.whitepaperMd === 'string' && parsed.whitepaperMd.trim()) {
         whitepaperMd = parsed.whitepaperMd.trim().slice(0, 12_000);
       }

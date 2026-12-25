@@ -591,8 +591,4 @@ export class PolityWatchdog {
   async stopAll(gracefulStopMs = 10_000): Promise<void> {
     await this.supervisor.stopAll(gracefulStopMs);
   }
-
-  stopActiveProcess(): void {
-    this.supervisor.stopActiveProcess();
-  }
 }

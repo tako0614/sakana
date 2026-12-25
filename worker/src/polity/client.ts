@@ -1,17 +1,19 @@
 /**
+ * Synchronous tiny theme initializer (`/assets/theme-init.js`) loaded in `<head>`
+ * under strict CSP (`script-src 'self'`, zero inline scripts) to prevent dark-mode FOUC.
+ */
+export const POLITY_THEME_INIT_JS = `try{if(localStorage.getItem('polity-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch{}`;
+
+/**
  * Minimal CSP-strict client script served at `/assets/polity.js`.
- * Light-first theme toggle, safe TS syntax highlighting, Dual View toggle,
- * Context editor progress & prompt chips, Whitepaper TOC scrollspy, and Web Crypto SHA-256 verifier.
+ * Theme toggle, safe TS syntax highlighting (with multiline template & regex handling),
+ * Dual View toggle, Context editor progress & prompt chips, Whitepaper TOC scrollspy,
+ * polling with timeout notice, and Web Crypto SHA-256 verifier.
  */
 export const POLITY_CLIENT_JS = `(() => {
   'use strict';
 
-  // Light-first default: only activate dark theme when explicitly chosen
   const root = document.documentElement;
-  const savedTheme = localStorage.getItem('polity-theme');
-  if (savedTheme === 'dark') {
-    root.setAttribute('data-theme', 'dark');
-  }
   const isDarkNow = () => root.getAttribute('data-theme') === 'dark';
   const themeBtn = document.getElementById('theme-toggle');
   if (themeBtn) {
@@ -21,12 +23,12 @@ export const POLITY_CLIENT_JS = `(() => {
       const next = isDarkNow() ? 'light' : 'dark';
       if (next === 'dark') root.setAttribute('data-theme', 'dark');
       else root.removeAttribute('data-theme');
-      localStorage.setItem('polity-theme', next);
+      try { localStorage.setItem('polity-theme', next); } catch {}
       syncLabel();
     });
   }
 
-  // Safe DOM TypeScript syntax highlighting (scans strings BEFORE comments so 'constitution/**' is never treated as a block comment)
+  // Safe DOM TypeScript syntax highlighter (handles block comments, multiline template strings, and regex literals)
   const KEYWORDS = new Set([
     'import', 'export', 'from', 'const', 'let', 'var', 'function', 'async', 'await',
     'return', 'if', 'else', 'for', 'of', 'in', 'while', 'switch', 'case', 'break',
@@ -34,6 +36,7 @@ export const POLITY_CLIENT_JS = `(() => {
     'interface', 'type', 'readonly', 'class', 'extends', 'implements', 'private',
     'public', 'true', 'false', 'null', 'undefined', 'as', 'default', 'void'
   ]);
+  const REGEX_PRECEDING_KW = new Set(['return', 'case', 'throw', 'typeof', 'in', 'of', 'else', 'do', 'void']);
   const appendTok = (cell, cls, text) => {
     if (!text) return;
     if (!cls) { cell.appendChild(document.createTextNode(text)); return; }
@@ -44,11 +47,21 @@ export const POLITY_CLIENT_JS = `(() => {
   };
 
   let inBlockComment = false;
+  let inTemplate = false;
   document.querySelectorAll('td.lc[data-lang="ts"]').forEach((cell) => {
     const raw = cell.textContent || '';
     cell.textContent = '';
     let i = 0;
     const len = raw.length;
+    let lastNonWs = '';
+    let lastWord = '';
+
+    const canStartRegex = () => {
+      if (!lastNonWs) return true;
+      if ('([{,;=!?:&|+-*%^~<>'.includes(lastNonWs)) return true;
+      return REGEX_PRECEDING_KW.has(lastWord);
+    };
+
     while (i < len) {
       if (inBlockComment) {
         const endIdx = raw.indexOf('*/', i);
@@ -59,6 +72,19 @@ export const POLITY_CLIENT_JS = `(() => {
         appendTok(cell, 'tok-com', raw.slice(i, endIdx + 2));
         inBlockComment = false;
         i = endIdx + 2;
+        continue;
+      }
+      if (inTemplate) {
+        let j = i;
+        while (j < len) {
+          if (raw[j] === '\\\\') { j += 2; continue; }
+          if (raw[j] === '\`') { j += 1; inTemplate = false; break; }
+          j += 1;
+        }
+        appendTok(cell, 'tok-str', raw.slice(i, j));
+        i = j;
+        lastNonWs = '\`';
+        lastWord = '';
         continue;
       }
       const ch = raw[i];
@@ -78,15 +104,40 @@ export const POLITY_CLIENT_JS = `(() => {
         i = endIdx + 2;
         continue;
       }
-      if (ch === "'" || ch === '"' || ch === '\`') {
+      if (ch === '/' && next !== '/' && next !== '*' && canStartRegex()) {
         let j = i + 1;
+        let inClass = false;
+        let closed = false;
         while (j < len) {
-          if (raw[j] === '\\\\') { j += 2; continue; }
-          if (raw[j] === ch) { j += 1; break; }
+          const c = raw[j];
+          if (c === '\\\\') { j += 2; continue; }
+          if (c === '[') inClass = true;
+          else if (c === ']') inClass = false;
+          else if (c === '/' && !inClass) { j += 1; closed = true; break; }
           j += 1;
         }
+        if (closed) {
+          while (j < len && /[a-z]/i.test(raw[j])) j += 1;
+          appendTok(cell, 'tok-str', raw.slice(i, j));
+          i = j;
+          lastNonWs = '/';
+          lastWord = '';
+          continue;
+        }
+      }
+      if (ch === "'" || ch === '"' || ch === '\`') {
+        let j = i + 1;
+        let closed = false;
+        while (j < len) {
+          if (raw[j] === '\\\\') { j += 2; continue; }
+          if (raw[j] === ch) { j += 1; closed = true; break; }
+          j += 1;
+        }
+        if (ch === '\`' && !closed) inTemplate = true;
         appendTok(cell, 'tok-str', raw.slice(i, j));
         i = j;
+        lastNonWs = ch;
+        lastWord = '';
         continue;
       }
       if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(raw[i - 1]))) {
@@ -94,6 +145,8 @@ export const POLITY_CLIENT_JS = `(() => {
         while (j < len && /[0-9_.]/.test(raw[j])) j += 1;
         appendTok(cell, 'tok-num', raw.slice(i, j));
         i = j;
+        lastNonWs = '0';
+        lastWord = '';
         continue;
       }
       if (/[A-Za-z_$]/.test(ch)) {
@@ -103,6 +156,8 @@ export const POLITY_CLIENT_JS = `(() => {
         const cls = KEYWORDS.has(tok) ? 'tok-kw' : /^[A-Z]/.test(tok) ? 'tok-type' : '';
         appendTok(cell, cls, tok);
         i = j;
+        lastNonWs = tok[tok.length - 1];
+        lastWord = tok;
         continue;
       }
       let j = i + 1;
@@ -111,7 +166,13 @@ export const POLITY_CLIENT_JS = `(() => {
         if (c === '/' || c === "'" || c === '"' || c === '\`' || /[A-Za-z0-9_$]/.test(c)) break;
         j += 1;
       }
-      appendTok(cell, '', raw.slice(i, j));
+      const chunk = raw.slice(i, j);
+      appendTok(cell, '', chunk);
+      const trimmedChunk = chunk.trim();
+      if (trimmedChunk) {
+        lastNonWs = trimmedChunk[trimmedChunk.length - 1];
+        lastWord = '';
+      }
       i = j;
     }
   });
@@ -141,7 +202,7 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   });
 
-  // Context C(u) char counter, progress bar, prompt starter chips & auto-draft copy
+  // Context C(u) char counter, progress bar, prompt starter chips & draft adopt
   const ctxTextarea = document.getElementById('citizen-context-input');
   const ctxCounter = document.getElementById('citizen-context-counter');
   const ctxProgress = document.getElementById('citizen-context-progress');
@@ -178,7 +239,7 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // Auto-poll /api/my-context when redirected to /context?auto=1 so freshly generated C(u) appears automatically
+  // Auto-poll /api/my-context when redirected to /context?auto=1 (with timeout notice)
   const ctxForm = document.getElementById('citizen-context-form');
   const pageGuildId = document.body.getAttribute('data-guild-id') || '';
   if (ctxForm && pageGuildId && new URLSearchParams(window.location.search).get('auto') === '1') {
@@ -186,8 +247,13 @@ export const POLITY_CLIENT_JS = `(() => {
     let attempts = 0;
     const pollTimer = window.setInterval(async () => {
       attempts += 1;
-      if (attempts > 15) {
+      if (attempts > 20) {
         window.clearInterval(pollTimer);
+        const statusEl = document.getElementById('context-poll-status');
+        if (statusEl) {
+          statusEl.className = 'notice warn';
+          statusEl.textContent = '反映に少し時間がかかっています。しばらく待ってからページを再読み込みしてください。';
+        }
         return;
       }
       try {
@@ -204,7 +270,7 @@ export const POLITY_CLIENT_JS = `(() => {
     }, 3000);
   }
 
-  // Auto-poll /api/my-cases when redirected to /court?appealed=1 (or pending adjudication) so verdict appears automatically
+  // Auto-poll /api/my-cases when redirected to /court?appealed=1 (with timeout notice)
   const courtPanel = document.getElementById('court-cases-panel');
   if (
     courtPanel &&
@@ -218,6 +284,11 @@ export const POLITY_CLIENT_JS = `(() => {
       courtAttempts += 1;
       if (courtAttempts > 20) {
         window.clearInterval(courtTimer);
+        const statusEl = document.getElementById('court-poll-status');
+        if (statusEl) {
+          statusEl.className = 'notice warn';
+          statusEl.textContent = '再審の反映に少し時間がかかっています。数十秒後にページを再読み込みしてください。';
+        }
         return;
       }
       try {
@@ -336,9 +407,9 @@ export const POLITY_CLIENT_JS = `(() => {
           verifyBanner.className = 'surface verify-card fail';
           verifyStatusText.textContent = '整合性エラー: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
         } else if (skippedSeqs > 0 || truncated) {
-          verifyBanner.className = 'surface verify-card ok';
+          verifyBanner.className = 'surface verify-card warn';
           verifyStatusText.textContent =
-            '各ブロックの SHA-256 一致（' + blocks.length + '件 / #' + blocks[0].seq + '〜#' + prevSeq + '・他ギルド等による未連続 ' + skippedSeqs + '件' + (truncated ? '・上限到達' : '') + '）';
+            '取得できたブロックの SHA-256 は一致しましたが、未連続ブロックがあります（' + blocks.length + '件 / #' + blocks[0].seq + '〜#' + prevSeq + '・未連続 ' + skippedSeqs + '件' + (truncated ? '・上限到達' : '') + '）';
         } else {
           verifyBanner.className = 'surface verify-card ok';
           verifyStatusText.textContent = '完全検証一致: #1〜#' + prevSeq + ' の全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';

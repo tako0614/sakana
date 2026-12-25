@@ -17,16 +17,16 @@ export interface AuditBlock extends AuditBlockInput {
 
 export const GENESIS_AUDIT_HASH = '0'.repeat(64);
 
-function canonicalStringify(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((v) => canonicalStringify(v)).join(',')}]`;
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
   const rec = value as Record<string, unknown>;
   const keys = Object.keys(rec).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(rec[k])}`).join(',')}}`;
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(',')}}`;
 }
 
 export function computeAuditHash(input: AuditBlockInput): string {
-  const preimage = canonicalStringify({
+  const preimage = canonicalJson({
     createdAtMs: input.createdAtMs,
     eventType: input.eventType,
     guildId: input.guildId,

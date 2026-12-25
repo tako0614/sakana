@@ -1,13 +1,6 @@
 import type { AmendmentTier } from '../../constitution/types.js';
-import type { SandboxFileEdit, SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
+import type { SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
 import type { DeterministicSocialScore } from '../democracy/api.js';
-
-export type GovernanceUndoPayload =
-  | { readonly kind: 'delete_message'; readonly channelId: string; readonly messageId: string }
-  | { readonly kind: 'delete_channel'; readonly channelId: string }
-  | { readonly kind: 'restore_topic'; readonly channelId: string; readonly previousTopic: string }
-  | { readonly kind: 'restore_name'; readonly channelId: string; readonly previousName: string }
-  | { readonly kind: 'revert_role'; readonly userId: string; readonly roleId: string; readonly undoAction: 'add' | 'remove' };
 
 export interface GovernanceActionRecord {
   readonly tool: string;
@@ -15,13 +8,6 @@ export interface GovernanceActionRecord {
   readonly ok: boolean;
   readonly detail: string;
   readonly atMs: number;
-  readonly undo?: GovernanceUndoPayload;
-  readonly reverted?: boolean;
-}
-
-export interface GovernanceVetoTally {
-  readonly approve: number;
-  readonly reject: number;
 }
 
 export interface PublicDeliberationRecord {
@@ -52,6 +38,8 @@ export interface AmendmentPlan {
   readonly deliberationId?: string;
   /** Optional `#議会` Forum thread ID for the preceding deliberation. */
   readonly deliberationThreadId?: string;
+  /** Optional `#裁判所` unconstitutional petition ID remediated by this amendment. */
+  readonly petitionId?: string;
 }
 
 export interface ProposalRecord {
@@ -98,12 +86,11 @@ export interface GovernanceCycleRecord {
   readonly guildId: string;
   readonly triggerId: string;
   readonly triggerReason: string;
-  readonly status: 'running' | 'completed' | 'vetoed_reverted' | 'failed';
+  readonly status: 'running' | 'completed' | 'failed';
   readonly summary: string;
   readonly actions: readonly GovernanceActionRecord[];
   readonly initiatedProposalId: string | null;
   readonly initiatedProposalIds: readonly string[];
-  readonly vetoTally: GovernanceVetoTally;
   readonly startedAtMs: number;
   readonly finishedAtMs: number | null;
 }
@@ -116,18 +103,9 @@ export interface GovernanceLawApi {
       readonly reason?: string;
       readonly triggerId?: string;
       readonly verifyCommand?: SandboxVerifyCommand;
-      readonly skipAutoDraft?: boolean;
       readonly skipChronicle?: boolean;
     },
   ): Promise<GovernanceCycleRecord>;
-  /** Direct patch submission helper (runs Court Constitutional Review -> Final Ballot -> H_old Gate -> Enact). */
-  proposePatchFromEdits(input: {
-    readonly guildId: string;
-    readonly title: string;
-    readonly summary: string;
-    readonly edits: readonly SandboxFileEdit[];
-    readonly verifyCommand?: SandboxVerifyCommand;
-  }): Promise<ProposalRecord>;
   /** Drafts a single amendment plan in an isolated sandbox and sends it through Court -> Final Ballot -> Brake. */
   legislateAmendmentPlan(
     guildId: string,
@@ -143,15 +121,6 @@ export interface GovernanceLawApi {
   /** Advances open proposal pre-veto / post-veto windows via Watchdog H_old gate. */
   advanceOpenProposals(guildId?: string): Promise<BrakeOutcome[]>;
   publishAndAdvanceProposal(proposalId: string): Promise<BrakeOutcome>;
-  /** Observer veto on a completed governance cycle's reversible Discord actions. */
-  recordCycleObserverVeto(input: {
-    readonly guildId: string;
-    readonly runId: string;
-    readonly actorUserId: string;
-    readonly actorRoleIds: readonly string[];
-    readonly choice: 'approve' | 'veto';
-    readonly source: 'discord' | 'web_oauth';
-  }): Promise<{ readonly ok: boolean; readonly reverted: boolean; readonly tally: GovernanceVetoTally; readonly message: string }>;
   compileChronicle(guildId: string): Promise<{ readonly whitepaper: ChronicleDocument; readonly dossiers: readonly ChronicleDocument[] }>;
   listChronicleDocuments(guildId: string, kind?: ChronicleDocument['kind']): ChronicleDocument[];
   listCycleRuns(guildId: string, limit?: number): GovernanceCycleRecord[];

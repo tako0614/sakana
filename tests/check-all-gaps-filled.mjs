@@ -551,7 +551,6 @@ process.on('SIGTERM', () => process.exit(0));
     await slot1.reconcileAll();
     const gov1 = slot1.getService('governance');
     await gov1.runGovernanceCycle(GUILD_ID, {
-      skipAutoDraft: true,
       skipChronicle: true,
       verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 },
     });

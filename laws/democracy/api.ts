@@ -83,24 +83,6 @@ export interface WillSliceResult {
   readonly rawEntries?: readonly { readonly userId: string; readonly text: string }[];
 }
 
-export interface CandidateComparisonInput {
-  readonly candidateId: string;
-  readonly title: string;
-  readonly summary: string;
-  readonly diffText: string;
-}
-
-export interface CandidateComparisonResult {
-  readonly winnerId: string | null;
-  readonly ranked: readonly {
-    readonly candidateId: string;
-    readonly title: string;
-    readonly diffLines: number;
-    readonly score: DeterministicSocialScore;
-  }[];
-  readonly rationale: string;
-}
-
 export interface DemocracyLawApi {
   // Layer 1: Sovereign Store (intact whole C(u))
   getCitizenContext(guildId: string, userId: string): CitizenContextSlot;
@@ -110,6 +92,7 @@ export interface DemocracyLawApi {
     text: string,
     options?: { readonly autoUpdateEnabled?: boolean },
   ): CitizenContextSlot;
+  setAutoUpdateEnabled?(guildId: string, userId: string, enabled: boolean): CitizenContextSlot;
   enableAutoContextAndRefresh(
     guildId: string,
     userId: string,
@@ -131,5 +114,4 @@ export interface DemocracyLawApi {
     guildId: string,
     proposal: { readonly proposalId: string; readonly title: string; readonly summary: string; readonly diffText: string },
   ): Promise<DeterministicSocialScore>;
-  compareCandidates(guildId: string, candidates: readonly CandidateComparisonInput[]): Promise<CandidateComparisonResult>;
 }

@@ -1,6 +1,6 @@
 /**
  * Design Tokens & Base Reset (`worker/src/polity/styles/tokens.ts`).
- * Light-first palette + explicit dark mode custom properties.
+ * Light-first palette + explicit dark mode custom properties with WCAG AA (>=4.5:1) contrast.
  */
 export const TOKENS_CSS = `
 :root {
@@ -13,8 +13,8 @@ export const TOKENS_CSS = `
 
   --ink: #111827;
   --ink-2: #374151;
-  --muted: #6b7280;
-  --faint: #9ca3af;
+  --muted: #525d6d;
+  --faint: #596370;
 
   --border: #e5e7eb;
   --border-soft: #eef0f4;
@@ -22,6 +22,7 @@ export const TOKENS_CSS = `
 
   --accent: #2563eb;
   --accent-ink: #1d4ed8;
+  --accent-badge-ink: #ffffff;
   --accent-soft: #eff6ff;
   --accent-border: #bfdbfe;
 
@@ -48,7 +49,7 @@ export const TOKENS_CSS = `
 
   --tok-kw: #9b1c1c;
   --tok-str: #0369a1;
-  --tok-com: #6b7280;
+  --tok-com: #596370;
   --tok-num: #1d4ed8;
   --tok-type: #9a3412;
 
@@ -72,8 +73,8 @@ export const TOKENS_CSS = `
 
   --ink: #f3f4f6;
   --ink-2: #c5ccd6;
-  --muted: #8b95a5;
-  --faint: #646e7d;
+  --muted: #98a2b3;
+  --faint: #8d98a8;
 
   --border: #232a35;
   --border-soft: #1b212b;
@@ -81,6 +82,7 @@ export const TOKENS_CSS = `
 
   --accent: #60a5fa;
   --accent-ink: #93c5fd;
+  --accent-badge-ink: #0d1014;
   --accent-soft: rgba(96, 165, 250, 0.12);
   --accent-border: rgba(96, 165, 250, 0.28);
 
@@ -107,7 +109,7 @@ export const TOKENS_CSS = `
 
   --tok-kw: #f87171;
   --tok-str: #7dd3fc;
-  --tok-com: #6b7280;
+  --tok-com: #8d98a8;
   --tok-num: #60a5fa;
   --tok-type: #fdba74;
 
@@ -136,6 +138,10 @@ body {
 
 a { color: var(--accent-ink); text-decoration: none; }
 a:hover { text-decoration: underline; }
+a:focus-visible, button:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 code, pre { font-family: var(--mono); }
 code {
   font-size: 0.85em;
@@ -144,9 +150,9 @@ code {
   padding: 1px 6px;
   border-radius: 5px;
 }
-h1, h2, h3, h4 {
+h1, h2, h3, h4, h5 {
   margin: 0;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.35;
   color: var(--ink);

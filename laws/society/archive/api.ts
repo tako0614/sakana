@@ -88,4 +88,6 @@ export interface ArchiveLawApi {
     authorId: string,
     options?: { readonly maxMessages?: number },
   ): ArchivedPublicMessage[];
+  /** Live list of public text channel IDs visible to `@everyone` (empty when Discord client is offline). */
+  listPublicChannelIds?(guildId: string): string[];
 }

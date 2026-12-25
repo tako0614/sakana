@@ -2,8 +2,10 @@ import { isProposalActive } from '../../../constitution/proposal-state.ts';
 import type { Session } from './auth.ts';
 import {
   clearSessionCookie,
+  insertSignedWebActionStmt,
   isSameOriginPost,
   jsonResponse,
+  loadPolityMeta,
   redirectResponse,
   signWebAction,
   type PolityEnv,
@@ -36,16 +38,16 @@ async function safeFormData(request: Request): Promise<FormData | null> {
   }
 }
 
-async function loadMetaJson<T>(env: PolityEnv, guildId: string, key: string): Promise<T | null> {
-  const row = await env.LAWS.prepare(`SELECT value_json FROM polity_meta WHERE guild_id = ?1 AND meta_key = ?2`)
-    .bind(guildId, key)
-    .first<{ value_json: string }>();
-  if (!row?.value_json) return null;
-  try {
-    return JSON.parse(row.value_json) as T;
-  } catch {
-    return null;
+function prefersHtmlRedirect(request: Request): boolean {
+  return (request.headers.get('accept') ?? '').includes('text/html');
+}
+
+function formErrorResponse(request: Request, redirectPath: string, errorCode: string, jsonMessage: string, status: number): Response {
+  if (prefersHtmlRedirect(request)) {
+    const sep = redirectPath.includes('?') ? '&' : '?';
+    return redirectResponse(`${redirectPath}${sep}err=${encodeURIComponent(errorCode)}`, 303);
   }
+  return jsonResponse({ error: jsonMessage }, status);
 }
 
 async function isUserPostRateLimited(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
@@ -101,10 +103,10 @@ export async function handleHumanPostAction(input: {
 
     const now = Date.now();
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
-      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+      return formErrorResponse(request, `/${guildId}/context`, 'rate_limit', 'too many requests; please wait a moment', 429);
     }
 
-    const charterMeta = await loadMetaJson<CharterMeta>(env, guildId, 'charter');
+    const charterMeta = await loadPolityMeta<CharterMeta>(env, guildId, 'charter');
     const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
     const form = await safeFormData(request);
     if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
@@ -120,7 +122,13 @@ export async function handleHumanPostAction(input: {
           ? form.get('autoUpdate') === '1'
           : form.get('autoUpdate') !== '0';
     if (isAuto && (await isAutoContextCoolingDown(env, guildId, session.uid, now))) {
-      return jsonResponse({ error: '公開発言の反映は5分に1回までです。少し待ってから再度お試しください。' }, 429);
+      return formErrorResponse(
+        request,
+        `/${guildId}/context`,
+        'auto_cooldown',
+        '公開発言の反映は5分に1回までです。少し待ってから再度お試しください。',
+        429,
+      );
     }
     const kind = isAuto ? 'citizen_context_auto' : isDelete ? 'citizen_context_delete' : 'citizen_context_edit';
 
@@ -134,33 +142,19 @@ export async function handleHumanPostAction(input: {
         targetId: session.uid,
         source: 'web_oauth',
         timestampMs: now,
-        data: isDelete ? {} : isAuto ? { text } : { text, autoUpdateEnabled },
+        data: isDelete ? {} : isAuto ? (text ? { text } : {}) : { text, autoUpdateEnabled },
       },
       signingKey,
     );
     await env.LAWS.batch([
-      env.LAWS.prepare(`
-        INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-      `).bind(
-        signed.actionId,
-        signed.kind,
-        signed.guildId,
-        signed.actorUserId,
-        JSON.stringify(signed.actorRoleIds),
-        signed.targetId,
-        signed.source,
-        signed.timestampMs,
-        JSON.stringify(signed.data),
-        signed.signature,
-      ),
+      insertSignedWebActionStmt(env, signed),
       isAuto
         ? env.LAWS.prepare(`
             INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
             VALUES (?1,?2,?3,'',?3,1,?4,?5)
             ON CONFLICT(guild_id, user_id) DO UPDATE SET
-              human_text=excluded.human_text,
-              effective_text=excluded.effective_text,
+              human_text=CASE WHEN LENGTH(TRIM(excluded.human_text)) > 0 THEN excluded.human_text ELSE polity_citizen_contexts.human_text END,
+              effective_text=CASE WHEN LENGTH(TRIM(excluded.effective_text)) > 0 THEN excluded.effective_text ELSE polity_citizen_contexts.effective_text END,
               auto_update_enabled=1,
               max_chars=excluded.max_chars,
               updated_at_ms=excluded.updated_at_ms
@@ -196,30 +190,35 @@ export async function handleHumanPostAction(input: {
     if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
     const proposalId = safeDecodeUriComponent(voteMatch[1]!);
     if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
-    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/parliament/${proposalId}`)}`);
+    const detailPath = `/${guildId}/parliament/${encodeURIComponent(proposalId)}`;
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(detailPath)}`);
     const signingKey = env.POLITY_SIGNING_KEY;
     if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
 
-    const obsMeta = await loadMetaJson<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
+    const obsMeta = await loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
     if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ投票できます。' }, 403);
 
     const existingProp = await env.LAWS.prepare(`SELECT status FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
       .bind(guildId, proposalId)
       .first<{ status: string }>();
     if (!existingProp) return jsonResponse({ error: 'proposal not found' }, 404);
-    if (!isProposalActive(existingProp.status)) {
-      return jsonResponse({ error: 'この議案はすでに終了しているため投票できません。' }, 409);
+    const propStatus = String(existingProp.status || '').toLowerCase();
+    if (!isProposalActive(propStatus) || propStatus === 'rollback_conflict') {
+      return formErrorResponse(request, detailPath, 'closed', 'この議案はすでに終了しているため投票できません。', 409);
     }
 
     const now = Date.now();
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
-      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+      return formErrorResponse(request, detailPath, 'rate_limit', 'too many requests; please wait a moment', 429);
     }
 
     const form = await safeFormData(request);
     if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const choice = String(form.get('choice') ?? '');
     if (!['approve', 'reject', 'rollback'].includes(choice)) return jsonResponse({ error: 'invalid choice' }, 400);
+    if (choice === 'rollback' && propStatus !== 'enacted_post_veto') {
+      return formErrorResponse(request, detailPath, 'invalid_choice', '事後ロールバック要請は施行済みの事後受付期間のみ選択できます。', 400);
+    }
     const kind = choice === 'approve' ? 'observer_vote_approve' : choice === 'rollback' ? 'observer_rollback' : 'observer_vote_reject';
 
     const signed = await signWebAction(
@@ -236,87 +235,8 @@ export async function handleHumanPostAction(input: {
       },
       signingKey,
     );
-    await env.LAWS.prepare(`
-      INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
-      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-    `)
-      .bind(
-        signed.actionId,
-        signed.kind,
-        signed.guildId,
-        signed.actorUserId,
-        JSON.stringify(signed.actorRoleIds),
-        signed.targetId,
-        signed.source,
-        signed.timestampMs,
-        JSON.stringify(signed.data),
-        signed.signature,
-      )
-      .run();
-    return redirectResponse(`/${guildId}/parliament/${encodeURIComponent(proposalId)}?voted=1`, 303);
-  }
-
-  const execVetoMatch = subPath.match(/^\/executive\/([^/]+)\/veto$/);
-  if (execVetoMatch) {
-    if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
-    const runId = safeDecodeUriComponent(execVetoMatch[1]!);
-    if (!runId) return jsonResponse({ error: 'malformed run id' }, 400);
-    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/parliament#sessions`)}`);
-    const signingKey = env.POLITY_SIGNING_KEY;
-    if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
-
-    const obsMeta = await loadMetaJson<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
-    if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ拒否権を行使できます。' }, 403);
-
-    const existingRun = await env.LAWS.prepare(`SELECT status FROM polity_executive_runs WHERE guild_id = ?1 AND run_id = ?2`)
-      .bind(guildId, runId)
-      .first<{ status: string }>();
-    if (!existingRun) return jsonResponse({ error: 'executive run not found' }, 404);
-    if (existingRun.status === 'vetoed_reverted') {
-      return jsonResponse({ error: 'この執行記録はすでに拒否・取消済みです。' }, 409);
-    }
-
-    const now = Date.now();
-    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
-      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
-    }
-
-    const form = await safeFormData(request);
-    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
-    const choice = String(form.get('choice') ?? '');
-    if (!['approve', 'veto'].includes(choice)) return jsonResponse({ error: 'invalid choice' }, 400);
-    const signed = await signWebAction(
-      {
-        actionId: `web-exec-veto-${now}-${crypto.randomUUID().slice(0, 8)}`,
-        kind: choice === 'veto' ? 'observer_executive_veto' : 'observer_executive_approve',
-        guildId,
-        actorUserId: session.uid,
-        actorRoleIds: obsMeta?.roleId ? [obsMeta.roleId] : [],
-        targetId: runId,
-        source: 'web_oauth',
-        timestampMs: now,
-        data: { choice },
-      },
-      signingKey,
-    );
-    await env.LAWS.prepare(`
-      INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
-      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-    `)
-      .bind(
-        signed.actionId,
-        signed.kind,
-        signed.guildId,
-        signed.actorUserId,
-        JSON.stringify(signed.actorRoleIds),
-        signed.targetId,
-        signed.source,
-        signed.timestampMs,
-        JSON.stringify(signed.data),
-        signed.signature,
-      )
-      .run();
-    return redirectResponse(`/${guildId}/parliament?vetoed=1#sessions`, 303);
+    await insertSignedWebActionStmt(env, signed).run();
+    return redirectResponse(`${detailPath}?voted=1`, 303);
   }
 
   const courtDefenseMatch = subPath.match(/^\/court\/cases\/([^/]+)\/defense$/);
@@ -340,17 +260,25 @@ export async function handleHumanPostAction(input: {
     const now = Date.now();
     const withinWindow = now - Number(existingCase.created_at_ms || 0) <= 7 * 24 * 60 * 60 * 1000;
     if (!appealableStatus || alreadyAppealed || !withinWindow) {
-      return jsonResponse({ error: 'この案件はすでに再審済み・確定済み、または異議申し立て期限（7日）を過ぎています。' }, 409);
+      return formErrorResponse(
+        request,
+        `/${guildId}/court`,
+        'appeal_closed',
+        'この案件はすでに再審済み・確定済み、または異議申し立て期限（7日）を過ぎています。',
+        409,
+      );
     }
 
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
-      return jsonResponse({ error: 'too many requests; please wait a moment' }, 429);
+      return formErrorResponse(request, `/${guildId}/court`, 'rate_limit', 'too many requests; please wait a moment', 429);
     }
 
     const form = await safeFormData(request);
     if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
     const defense = String(form.get('defense') ?? '').trim().slice(0, 1800);
-    if (!defense) return jsonResponse({ error: '異議申し立て内容を入力してください。' }, 400);
+    if (!defense) {
+      return formErrorResponse(request, `/${guildId}/court`, 'empty_defense', '異議申し立て内容を入力してください。', 400);
+    }
 
     const signed = await signWebAction(
       {
@@ -367,21 +295,7 @@ export async function handleHumanPostAction(input: {
       signingKey,
     );
     await env.LAWS.batch([
-      env.LAWS.prepare(`
-        INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-      `).bind(
-        signed.actionId,
-        signed.kind,
-        signed.guildId,
-        signed.actorUserId,
-        JSON.stringify(signed.actorRoleIds),
-        signed.targetId,
-        signed.source,
-        signed.timestampMs,
-        JSON.stringify(signed.data),
-        signed.signature,
-      ),
+      insertSignedWebActionStmt(env, signed),
       env.LAWS.prepare(`
         UPDATE polity_police_cases
         SET status = 'adjudicating', defense_text = ?1, updated_at_ms = ?2

@@ -1,5 +1,5 @@
 /**
- * Shell Navigation, Containers, Surfaces, Buttons, Forms & Footer (`worker/src/polity/styles/base.ts`).
+ * Shell Navigation, Containers, Surfaces, Buttons, Tables, Notices & Footer (`worker/src/polity/styles/base.ts`).
  */
 export const BASE_CSS = `
 /* ---------- Top Navigation ---------- */
@@ -70,7 +70,7 @@ export const BASE_CSS = `
   padding: 0 5px;
   border-radius: 999px;
   background: var(--accent);
-  color: #ffffff;
+  color: var(--accent-badge-ink);
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -133,7 +133,7 @@ export const BASE_CSS = `
   background: var(--subtle);
   color: var(--ink-2);
   font-size: 11.5px;
-  font-weight: 650;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -155,7 +155,7 @@ export const BASE_CSS = `
   text-decoration: none;
 }
 
-/* ---------- Main Containers (Width matched to screen purpose) ---------- */
+/* ---------- Main Containers ---------- */
 .main-wrap {
   flex: 1;
   width: 100%;
@@ -163,7 +163,6 @@ export const BASE_CSS = `
 }
 .wrap-home { max-width: 820px; margin: 0 auto; }
 .wrap-writing { max-width: 680px; margin: 0 auto; }
-.wrap-reading { max-width: 1200px; margin: 0 auto; }
 .wrap-wide { max-width: 1120px; margin: 0 auto; }
 .wrap-code { max-width: 1240px; margin: 0 auto; }
 
@@ -203,7 +202,7 @@ export const BASE_CSS = `
 }
 .back-link:hover { color: var(--ink); text-decoration: none; }
 
-.block { margin-top: 40px; }
+.block { margin-top: 36px; }
 .block:first-child { margin-top: 0; }
 .block-head {
   display: flex;
@@ -212,7 +211,7 @@ export const BASE_CSS = `
   gap: 12px;
   margin-bottom: 14px;
 }
-.block-head h2 { font-size: 16px; font-weight: 650; }
+.block-head h2 { font-size: 16px; font-weight: 600; }
 .quiet-link { font-size: 13px; color: var(--muted); }
 .quiet-link:hover { color: var(--accent-ink); }
 
@@ -229,7 +228,7 @@ export const BASE_CSS = `
   color: var(--primary-ink);
   font: inherit;
   font-size: 13.5px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
   text-decoration: none;
   transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
@@ -265,7 +264,7 @@ export const BASE_CSS = `
   padding: 2px 9px;
   border-radius: 999px;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   background: var(--subtle);
   color: var(--ink-2);
   border: 1px solid transparent;
@@ -276,7 +275,7 @@ export const BASE_CSS = `
 .pill-warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
 .pill-danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }
 
-/* ---------- Tables, Forms, Notices & Spacing Utilities ---------- */
+/* ---------- Tables, Forms, Notices & Fold Cards ---------- */
 .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .data-table th, .data-table td {
   text-align: left;
@@ -294,23 +293,8 @@ export const BASE_CSS = `
 .data-table tr:last-child td { border-bottom: 0; }
 .table-wrap { overflow-x: auto; }
 
-.input, .select {
-  width: 100%;
-  background: var(--paper);
-  color: var(--ink);
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  padding: 8px 11px;
-  font: inherit;
-  font-size: 13.5px;
-}
-.input:focus, .select:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 .field-stack { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
-.btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 
 .notice {
   padding: 12px 16px;
@@ -322,6 +306,7 @@ export const BASE_CSS = `
   margin-bottom: 18px;
 }
 .notice.ok { border-color: var(--ok-border); background: var(--ok-bg); color: var(--ok); }
+.notice.warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn); }
 .notice.fail { border-color: var(--danger-border); background: var(--danger-bg); color: var(--danger); }
 
 .fold-card { overflow: hidden; }
@@ -329,14 +314,16 @@ export const BASE_CSS = `
   cursor: pointer;
   padding: 15px 22px;
   font-size: 13.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--ink-2);
 }
 .fold-card > summary:hover { background: var(--canvas); color: var(--ink); }
 .fold-body {
-  padding: 0 22px 20px;
+  padding: 14px 22px 20px;
   border-top: 1px solid var(--border-soft);
-  padding-top: 14px;
+}
+.fold-list {
+  border-top: 1px solid var(--border-soft);
 }
 
 .mt-xs { margin-top: 6px; }
@@ -345,7 +332,7 @@ export const BASE_CSS = `
 .mt-lg { margin-top: 28px; }
 .ml-xs { margin-left: 6px; }
 
-/* ---------- Quiet Transparency Footer ---------- */
+/* ---------- Footer ---------- */
 .footer {
   border-top: 1px solid var(--border);
   background: var(--paper);

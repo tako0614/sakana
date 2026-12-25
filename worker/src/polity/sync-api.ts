@@ -3,6 +3,7 @@ import {
   jsonResponse,
   normalizeAllowedCodePath,
   resolveDefaultGuildId,
+  safeJsonParse,
   type PolityEnv,
 } from './security.ts';
 
@@ -371,11 +372,11 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         kind: r.kind,
         guildId: r.guild_id,
         actorUserId: r.actor_user_id,
-        actorRoleIds: JSON.parse(String(r.actor_role_ids_json || '[]')),
+        actorRoleIds: safeJsonParse<string[]>(String(r.actor_role_ids_json || '[]'), []),
         targetId: r.target_id,
         source: r.source,
         timestampMs: Number(r.timestamp_ms),
-        data: JSON.parse(String(r.data_json || '{}')),
+        data: safeJsonParse<Record<string, unknown>>(String(r.data_json || '{}'), {}),
         signature: r.signature,
       })),
     });

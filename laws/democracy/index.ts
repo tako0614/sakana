@@ -1,28 +1,29 @@
 import {
   ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   MessageFlags,
   ModalBuilder,
   SlashCommandBuilder,
   TextInputBuilder,
   TextInputStyle,
   type ChatInputCommandInteraction,
-  type Client,
   type ModalSubmitInteraction,
 } from 'discord.js';
-import { envOrConfig, POLITY_CONFIG } from '../../config.js';
+import { resolvePrimaryGuildId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
+import { getReadyDiscordClient } from '../shared/discord.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
-import type { CandidateComparisonInput, DemocracyLawApi } from './api.js';
+import type { DemocracyLawApi } from './api.js';
 import {
   aggregateSocialScores,
   approvalFromJevChoice,
   clampApprovalPct,
   EVAL_BATCH_SIZE,
-  rankEvaluatedCandidates,
   runFinalProposalBallot,
   sliceWillHitsWithOracle,
   weightForSlotSource,
@@ -33,6 +34,7 @@ import {
   getCitizenContext,
   listActiveContexts,
   runOptionalAutoDraftBatch,
+  setAutoUpdateEnabled,
   setHumanContext,
   updateAutoDraftHelper,
 } from './store.js';
@@ -51,17 +53,23 @@ export {
   buildDeterministicTopicTree,
   clampApprovalPct,
   EVAL_BATCH_SIZE,
-  rankEvaluatedCandidates,
   weightForSlotSource,
 };
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
-  .setDescription('あなたのコンテキスト（意見・方針）を確認・編集・公開発言反映・停止します。')
-  .addSubcommand((sc) => sc.setName('view').setDescription('現在のあなたのコンテキストと自動更新設定を確認します'))
-  .addSubcommand((sc) => sc.setName('auto').setDescription('現在の内容を土台に、最近の公開発言を反映して自動更新を有効にします'))
-  .addSubcommand((sc) => sc.setName('edit').setDescription('コンテキストを手動で編集します（自動更新との併用も維持）'))
-  .addSubcommand((sc) => sc.setName('delete').setDescription('コンテキストを空（棄権・自動更新停止）にします'));
+  .setDescription('あなたのコンテキスト（意見・方針）を確認・編集・自動更新・手動固定・停止します')
+  .addSubcommand((sc) => sc.setName('view').setDescription('現在のコンテキストと自動更新設定を確認します'))
+  .addSubcommand((sc) => sc.setName('edit').setDescription('コンテキストを手動で編集します'))
+  .addSubcommand((sc) => sc.setName('auto').setDescription('現在の内容を土台に、最近の公開発言を反映して自動更新を ON にします'))
+  .addSubcommand((sc) => sc.setName('lock').setDescription('自動更新を OFF にして現在の内容を手動固定します'))
+  .addSubcommand((sc) => sc.setName('delete').setDescription('コンテキストを空（棄権扱い・自動更新停止）にします'));
+
+function formatSafeCodePreview(text: string, maxChars = 1600): string {
+  const safe = text.replace(/```/g, "'''");
+  if (safe.length <= maxChars) return `\`\`\`\n${safe}\n\`\`\``;
+  return `\`\`\`\n${safe.slice(0, maxChars)}\n\`\`\`\n-# 長文のため一部のみ表示しています（全文は下のボタンから Web で確認・編集できます）。`;
+}
 
 /**
  * Context Democracy Module (`laws/democracy`).
@@ -77,11 +85,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
   const MANUAL_AUTO_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
 
   const primaryGuildId = (): string | null => {
-    const configured = envOrConfig('POLITY_PRIMARY_GUILD_ID', POLITY_CONFIG.discord.primaryGuildId);
-    if (configured) return configured;
+    const explicit = process.env.POLITY_PRIMARY_GUILD_ID?.trim();
+    if (explicit) return explicit;
     if (readyGuildId) return readyGuildId;
-    const client = (ctxRef?.host.discord as { client?: Client } | null)?.client;
-    return client?.guilds.cache.first()?.id ?? null;
+    const client = ctxRef ? getReadyDiscordClient(ctxRef) : null;
+    return client?.guilds.cache.first()?.id ?? resolvePrimaryGuildId() ?? null;
   };
 
   const getStorage = (): PolityStorage => {
@@ -103,13 +111,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     if (cached && now - cached.fetchedAtMs < MEMBER_CACHE_TTL_MS && cached.ids.size > 0) {
       return cached.ids;
     }
-    const client = (ctxRef?.host.discord as { client?: Client } | null)?.client;
-    if (!client?.isReady()) return getCachedMemberIds(guildId);
+    const client = ctxRef ? getReadyDiscordClient(ctxRef) : null;
+    if (!client) return getCachedMemberIds(guildId);
     try {
       const guild = await client.guilds.fetch(guildId).catch(() => null);
       if (!guild) return getCachedMemberIds(guildId);
-      // NEVER fall back to partial `guild.members.cache` on fetch failure — doing so would
-      // treat uncached active citizens as departed and disenfranchise them!
       const members = await guild.members.fetch();
       const ids = new Set<string>();
       for (const m of members.values()) {
@@ -120,7 +126,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         return ids;
       }
     } catch {
-      // Preserve last known full member roster (or null if none yet) on transient gateway errors.
+      // Preserve last known full member roster on transient gateway errors.
     }
     return getCachedMemberIds(guildId);
   };
@@ -142,6 +148,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
   const api: DemocracyLawApi = {
     getCitizenContext: (guildId, userId) => getCitizenContext(getStorage(), guildId, userId),
     setHumanContext: (guildId, userId, text, options) => setHumanContext(ctxRef, getStorage(), guildId, userId, text, options),
+    setAutoUpdateEnabled: (guildId, userId, enabled) => setAutoUpdateEnabled(ctxRef, getStorage(), guildId, userId, enabled),
     async enableAutoContextAndRefresh(guildId, userId, options) {
       const slot = await enableAutoContextAndRefresh(ctxRef, getStorage(), guildId, userId, options);
       await api.syncWillTopicIndex(guildId).catch(() => {});
@@ -213,30 +220,13 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         currentMemberIds: memberIds,
       });
     },
-
-    async compareCandidates(guildId, candidates: readonly CandidateComparisonInput[]) {
-      const evaluated = [];
-      for (const cand of candidates) {
-        const score = await api.evaluateProposal(guildId, {
-          proposalId: cand.candidateId,
-          title: cand.title,
-          summary: cand.summary,
-          diffText: cand.diffText,
-        });
-        const diffLines = cand.diffText
-          .split('\n')
-          .filter((l) => (l.startsWith('+') && !l.startsWith('+++')) || (l.startsWith('-') && !l.startsWith('---'))).length;
-        evaluated.push({ candidateId: cand.candidateId, title: cand.title, diffLines, score });
-      }
-      return rankEvaluatedCandidates(evaluated);
-    },
   };
 
   return {
     manifest: {
       domain: 'democracy',
       title: 'コンテキスト民主主義（3層民意・最終開票）',
-      version: '4.0.0',
+      version: '4.1.0',
       summary: 'アクティブ市民限定の1人1枠C(u)（Layer 1）・話題インデックス（Layer 2）・最終賛否開票（Layer 3）を提供。',
       capabilities: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
       dependsOn: ['society/archive'],
@@ -258,21 +248,37 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           const sub = interaction.options.getSubcommand();
           const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
           const webUrl = portal?.contextUrl(interaction.guildId);
+          const webComponents = webUrl
+            ? [
+                new ActionRowBuilder<ButtonBuilder>().addComponents(
+                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で確認・編集').setURL(webUrl),
+                ),
+              ]
+            : undefined;
 
           if (sub === 'view') {
             const slot = api.getCitizenContext(interaction.guildId, interaction.user.id);
             const hasHuman = slot.humanText.trim().length > 0;
             const sourceLabel = !slot.effectiveText
-              ? '未登録（未知・棄権）'
+              ? '未登録（棄権扱い）'
               : !slot.autoUpdateEnabled
                 ? '手動固定・自動更新 OFF（1人1票）'
                 : hasHuman
                   ? '本人編集＋自動更新 ON（1人1票）'
                   : '公開発言から自動更新 ON（1人1票）';
             const body = slot.effectiveText
-              ? `あなたのコンテキスト（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
-              : `あなたのコンテキストは現在 ${sourceLabel}（上限 ${slot.maxChars} 文字）です。\`/mycontext edit\` でいつでも登録できます。`;
-            await interaction.reply({ content: webUrl ? `${body}\nWeb編集: ${webUrl}` : body, flags: MessageFlags.Ephemeral });
+              ? `あなたのコンテキスト（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）\n${formatSafeCodePreview(slot.effectiveText)}`
+              : `あなたのコンテキストは現在 **${sourceLabel}** です（上限 ${slot.maxChars} 文字）。\`/mycontext edit\` または下のボタンから登録できます。`;
+            await interaction.reply({ content: body, ...(webComponents ? { components: webComponents } : {}), flags: MessageFlags.Ephemeral });
+            return;
+          }
+
+          if (sub === 'lock') {
+            const slot = api.setAutoUpdateEnabled!(interaction.guildId, interaction.user.id, false);
+            const msg = slot.effectiveText
+              ? `自動更新を OFF（手動固定）にしました。現在の内容（${slot.effectiveText.length}/${slot.maxChars}文字）がそのまま維持されます。再開するには \`/mycontext auto\` を実行してください。`
+              : '自動更新を OFF にしました（現在は未登録・棄権扱いです）。内容を登録するには `/mycontext edit` を使ってください。';
+            await interaction.reply({ content: msg, ...(webComponents ? { components: webComponents } : {}), flags: MessageFlags.Ephemeral });
             return;
           }
 
@@ -292,15 +298,15 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
             const slot = await api.enableAutoContextAndRefresh(interaction.guildId, interaction.user.id);
             const body = slot.effectiveText
-              ? `自動更新を ON にし、最近の公開発言を反映しました（${slot.effectiveText.length}/${slot.maxChars}文字）：\n\`\`\`\n${slot.effectiveText.slice(0, 1700)}\n\`\`\``
-              : '自動更新を ON にしました（まだ十分な公開発言がないため現在は未生成・棄権です。発言が溜まると自動で生成されます）。';
-            await interaction.editReply({ content: webUrl ? `${body}\nWeb確認・編集: ${webUrl}` : body });
+              ? `自動更新を ON にし、最近の公開発言を反映しました（${slot.effectiveText.length}/${slot.maxChars}文字）\n${formatSafeCodePreview(slot.effectiveText)}`
+              : '自動更新を ON にしました（まだ十分な公開発言がないため現在は未登録・棄権扱いです。発言が溜まると自動で生成されます）。';
+            await interaction.editReply({ content: body, ...(webComponents ? { components: webComponents } : {}) });
             return;
           }
 
           if (sub === 'delete') {
             api.deleteHumanContext(interaction.guildId, interaction.user.id);
-            await interaction.reply({ content: 'あなたのコンテキストを空（棄権・自動更新停止）にしました。', flags: MessageFlags.Ephemeral });
+            await interaction.reply({ content: 'あなたのコンテキストを空（棄権扱い・自動更新停止）にしました。', flags: MessageFlags.Ephemeral });
             return;
           }
 
@@ -419,7 +425,7 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         await modal.reply({
           content: slot.effectiveText
             ? `コンテキストを保存しました（${slot.effectiveText.length}/${slot.maxChars}文字 / 自動更新: ${slot.autoUpdateEnabled ? 'ON' : 'OFF'}）。`
-            : 'コンテキストを空（棄権・自動更新停止）にしました。',
+            : 'コンテキストを空（棄権扱い・自動更新停止）にしました。',
           flags: MessageFlags.Ephemeral,
         });
         return;
@@ -433,7 +439,6 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
           action.kind === 'citizen_context_auto' ||
           action.kind === 'citizen_context_delete'
         ) {
-          // Verify live guild membership so departed/banned users with stale cookies cannot mutate contexts.
           const memberIds = await refreshMemberIds(action.guildId);
           if (memberIds && !memberIds.has(action.actorUserId)) {
             ctx.host.auditAppend?.({

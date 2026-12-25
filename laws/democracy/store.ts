@@ -6,6 +6,7 @@ import {
   wrapUntrustedData,
 } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { stripJsonCodeFence } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { CitizenContextSlot } from './api.js';
@@ -234,6 +235,40 @@ export function setHumanContext(
   return slot;
 }
 
+export function setAutoUpdateEnabled(
+  ctx: LawExecutionContext | null,
+  storage: PolityStorage,
+  guildId: string,
+  userId: string,
+  enabled: boolean,
+): CitizenContextSlot {
+  const existing = getCitizenContext(storage, guildId, userId);
+  const now = ctx?.now() ?? Date.now();
+  const flag = enabled ? 1 : 0;
+  if (!existing.effectiveText && !enabled) {
+    storage.polityDb
+      .prepare(
+        `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, deleted_at_ms, auto_update_enabled)
+         VALUES (?, ?, '', '', ?, NULL, 0)
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET auto_update_enabled = 0`,
+      )
+      .run(guildId, userId, now);
+  } else {
+    storage.polityDb
+      .prepare(
+        `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, deleted_at_ms, auto_update_enabled)
+         VALUES (?, ?, ?, '', ?, NULL, ?)
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET
+           deleted_at_ms = CASE WHEN ? = 1 THEN NULL ELSE deleted_at_ms END,
+           auto_update_enabled = excluded.auto_update_enabled`,
+      )
+      .run(guildId, userId, existing.effectiveText, now, flag, flag);
+  }
+  const slot = getCitizenContext(storage, guildId, userId);
+  syncSlotToWeb(ctx, slot);
+  return slot;
+}
+
 export function deleteHumanContext(
   ctx: LawExecutionContext | null,
   storage: PolityStorage,
@@ -395,12 +430,12 @@ export function listActiveContexts(
 
 const AUTO_DRAFT_CONCURRENCY = 4;
 
-function parseAutoContextOutput(rawText: string): { readonly hasClearContext: boolean; readonly context: string } {
-  const trimmed = String(rawText ?? '').trim();
-  if (!trimmed) return { hasClearContext: false, context: '' };
-  if (trimmed.startsWith('{')) {
+export function parseAutoContextOutput(rawText: string): { readonly hasClearContext: boolean; readonly context: string } {
+  const cleaned = stripJsonCodeFence(rawText);
+  if (!cleaned) return { hasClearContext: false, context: '' };
+  if (cleaned.startsWith('{')) {
     try {
-      const parsed = JSON.parse(trimmed) as { hasClearContext?: unknown; context?: unknown };
+      const parsed = JSON.parse(cleaned) as { hasClearContext?: unknown; context?: unknown };
       const ctxStr = typeof parsed.context === 'string' ? parsed.context.trim() : '';
       const hasClear = typeof parsed.hasClearContext === 'boolean' ? parsed.hasClearContext : ctxStr.length > 0;
       return { hasClearContext: hasClear && ctxStr.length > 0, context: hasClear ? ctxStr : '' };
@@ -408,7 +443,7 @@ function parseAutoContextOutput(rawText: string): { readonly hasClearContext: bo
       // Fall through to plain-text handling
     }
   }
-  return { hasClearContext: true, context: trimmed };
+  return { hasClearContext: true, context: cleaned };
 }
 
 function formatSampledMessages(
@@ -449,16 +484,11 @@ function buildAutoContextMessages(
         content: [
           UNTRUSTED_DATA_SYSTEM_RULE,
           'あなたはコンテキスト民主主義の市民コンテキスト C(u) 初回生成エンジンです。',
-          `この市民の過去〜直近の公開発言サンプル（最大約100件）をじっくり読み込み、「この市民がサーバーに対して持っている価値観・関心・大事にしたい自由・避けてほしい振る舞い・欲しい仕組みやルール判断の条件」を具体的かつ解像度高く整理してください（目安 500〜1,200 文字、最大 ${maxLen} 文字）。`,
-          '記載観点（発言に根拠がある観点だけを具体的に書く）：',
-          '- 【関心・活動領域】よく話すテーマ、取り組んでいる技術・創作・遊び、サーバーの楽しみ方',
-          '- 【望む雰囲気・大事にしたい自由】心地よい距離感、残したい文化、規制されたくない領域や条件',
-          '- 【避けてほしいこと・問題意識】不快感や懸念を示した振る舞い、トラブル観、気をつけている点',
-          '- 【仕組み・運営への要望や判断基準】欲しい機能・ルールへの考え方（「〜はOKだが〜はNG」のような条件があれば明確に）',
-          '厳守ルール:',
-          '1. 発言に根拠のない一般論・推測・架空の意見は絶対に創作しない（情報が少ない場合は短くてよい）。',
-          '2. 挨拶や単発リアクション（「w」「おはよう」等）ばかりで具体的な関心・価値観が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未知＝棄権）。',
-          '3. 抽象的な 1 行要約で済ませず、実際の発言内容に根ざした具体的な特徴や条件が伝わる自然な日本語で書く（本人が後から Web や /mycontext edit で追記・編集しやすい形式）。',
+          `この市民の過去〜直近の公開発言サンプル（最大約100件）を読み、サーバーに対する関心・大事にしたい自由や雰囲気・避けてほしい振る舞い・ルールや仕組みへの要望・判断条件を具体的にまとめてください（目安 400〜1,100 文字、最大 ${maxLen} 文字）。`,
+          '書き方の原則:',
+          '1. 発言に根拠がある内容だけを書く。根拠のない推測や一般論は書かない（情報が少なければ短くてよい）。',
+          '2. 挨拶や短いリアクション（「w」「おはよう」等）ばかりで具体的な関心や価値観が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未登録・棄権扱い）。',
+          '3. テンプレート見出し（【関心・活動領域】等の定型見出し）は使わず、本人が Web や /mycontext edit でそのまま書き足したり直したりしやすい自然な日本語の段落・箇条書きで書く。',
           '出力JSON: {"hasClearContext": boolean, "context": string}',
         ].join('\n'),
       },
@@ -466,7 +496,10 @@ function buildAutoContextMessages(
     ];
   }
 
-  const baseBlock = `\n【現在のコンテキスト（${hasHumanEdits ? '本人編集を含む土台。本人が明記した価値観・条件・要望は消さずに尊重し、最近の新着公開発言で見えた新しい関心や変化だけを自然に追記・統合してください' : '既存のコンテキスト。これまでの具体像を削らず維持しつつ、最近の新着発言で見えた変化・新しい関心だけを軽く反映してください'}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
+  const baseDesc = hasHumanEdits
+    ? '本人編集を含む土台。本人が明記した価値観・条件・要望は削らず残し、最近の新着公開発言で見えた新しい関心や変化だけを自然に追記・統合する'
+    : '既存のコンテキスト。これまでの具体像を維持しつつ、最近の新着発言で見えた変化・新しい関心だけを軽く反映する';
+  const baseBlock = `\n【現在のコンテキスト（${baseDesc}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
 
   return [
     {
@@ -476,9 +509,9 @@ function buildAutoContextMessages(
         'あなたはコンテキスト民主主義の市民コンテキスト C(u) 差分更新エンジンです。',
         `現在のコンテキストを土台として、最近の新着公開発言から読み取れる新しい関心・要望・方針の変化だけを自然に反映してください（最大 ${maxLen} 文字）。`,
         '厳守ルール:',
-        '1. 既存のコンテキストに書かれている具体的な価値観・条件・本人編集内容は勝手に削ったり薄めたりせず維持する。',
-        '2. 発言に根拠のない推測や創作は禁止。新着発言から追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容をそのまま保つ。',
-        '3. 本人が後から Web や /mycontext edit で読みやすく編集できる自然な日本語で書く。',
+        '1. 既存の具体内容や本人編集は削ったり薄めたりせず維持する。',
+        '2. 発言に根拠のない推測は書かない。追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容を保つ。',
+        '3. 定型見出しで固めず、本人が Web や /mycontext edit で読みやすく編集できる自然な日本語で書く。',
         '出力JSON: {"hasClearContext": boolean, "context": string}',
       ].join('\n'),
     },

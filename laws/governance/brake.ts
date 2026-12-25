@@ -1,5 +1,4 @@
-import type { Client } from 'discord.js';
-import { POLITY_CONFIG } from '../../config.js';
+import { resolveObserverRoleId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -7,9 +6,10 @@ import type { PolityStorage } from '../../host/physics/storage.js';
 import type { GateEvidence, GateVerdict, WatchdogSlotState } from '../../host/physics/types.js';
 import type { SlotActivationResult } from '../../host/watchdog/index.js';
 import type { WatchdogIpcTransport } from '../../host/watchdog/ipc.js';
+import { safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { BrakeOutcome, ProposalRecord } from './api.js';
-import { postGovernanceChannelNotice, syncProposalPublicChannels, voteChannelIdFor } from './channels.js';
+import { postGovernanceChannelNotice, syncProposalPublicChannels } from './channels.js';
 
 export { postGovernanceChannelNotice };
 
@@ -22,11 +22,7 @@ export { postGovernanceChannelNotice };
  */
 
 export function observerRoleIdFor(): string | null {
-  return (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? POLITY_CONFIG.discord.observerRoleId).trim() || null;
-}
-
-export function noticeChannelIdFor(): string | null {
-  return voteChannelIdFor();
+  return resolveObserverRoleId();
 }
 
 export function persistProposalRecord(
@@ -209,12 +205,12 @@ async function syncProposalStatus(
         baseCommit: String(row.base_commit),
         candidateCommit: row.candidate_commit ? String(row.candidate_commit) : null,
         diffText: String(row.diff_text),
-        changedFiles: JSON.parse(String(row.changed_files_json || '[]')),
+        changedFiles: safeJsonParse<string[]>(String(row.changed_files_json || '[]'), []),
         testPassed: Number(row.test_passed) === 1,
         testSummary: String(row.test_summary),
         courtApproved: Number(row.court_approved) === 1,
         courtNotes: String(row.court_notes),
-        socialScore: JSON.parse(String(row.social_score_json || '{}')),
+        socialScore: safeJsonParse<Record<string, unknown>>(String(row.social_score_json || '{}'), {}),
         tally: updates.tally ?? {},
         createdAtMs: Number(row.created_at_ms),
       })
@@ -303,6 +299,11 @@ export async function advanceSingleProposal(
     if (rb.verdict.rollbackTriggered) {
       // Automatic revert hit a Git merge conflict: NEVER silently mark an Observer-vetoed proposal `finalized`!
       await syncProposalStatus(ctx, storage, proposalId, { status: 'rollback_conflict', resolvedAtMs: now, tally: rb.verdict.tally });
+      await syncProposalChannelsFromDb(ctx, storage, proposalId, {
+        tally: rb.verdict.tally,
+        eventNote: rb.verdict.reason,
+        emitRecordLog: true,
+      });
       ctx.host.auditAppend?.({
         eventType: 'proposal_rollback_conflict',
         guildId: String(row.guild_id),

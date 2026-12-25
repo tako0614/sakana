@@ -1,7 +1,9 @@
-import { esc, formatJst, renderSafeMarkdown, renderSafeMarkdownWithToc } from '../security.ts';
+import { esc, formatJst, renderSafeMarkdown, renderSafeMarkdownWithToc, safeJsonParse } from '../security.ts';
 import {
+  auditEventLabel,
   docKindLabel,
   renderUnifiedTreeHtml,
+  ruleNameLabel,
   tierPill,
   wrapUnifiedWorkspace,
   type AuditRow,
@@ -15,11 +17,29 @@ import {
  * Code Blob Explorer, Chronicle Whitepaper, and Audit Chain.
  */
 
+function summarizeAuditPayload(b: AuditRow): string {
+  const p = safeJsonParse<Record<string, unknown>>(b.payload_json, {});
+  const parts: string[] = [];
+  if (typeof p.title === 'string' && p.title.trim()) parts.push(p.title.trim().slice(0, 60));
+  if (typeof p.subject === 'string' && p.subject.trim()) parts.push(p.subject.trim().slice(0, 60));
+  if (typeof p.ruleId === 'string' && p.ruleId.trim()) parts.push(ruleNameLabel(p.ruleId));
+  if (typeof p.domain === 'string' && p.domain.trim()) parts.push(p.domain.trim());
+  if (typeof p.tagName === 'string' && p.tagName.trim()) parts.push(`判決: ${p.tagName.trim()}`);
+  if (typeof p.version === 'string' && p.version.trim()) parts.push(p.version.trim());
+  if (typeof p.summary === 'string' && p.summary.trim() && parts.length === 0) parts.push(p.summary.trim().slice(0, 72));
+  if (typeof p.reason === 'string' && p.reason.trim() && parts.length === 0) parts.push(p.reason.trim().slice(0, 72));
+  if (b.new_commit) {
+    parts.push(`${(b.old_commit || '—').slice(0, 7)} → ${b.new_commit.slice(0, 7)}`);
+  }
+  return parts.join(' · ') || '—';
+}
+
 export function renderCodeBlobView(input: {
   readonly guildId: string;
   readonly tree: WorkspaceTreeData;
   readonly selectedFile: CodeFileRow | null;
   readonly pairedLawMd: string | null;
+  readonly pairedLawDir?: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   if (!input.selectedFile) {
@@ -30,6 +50,7 @@ export function renderCodeBlobView(input: {
   }
   const f = input.selectedFile;
   const isMd = f.path.endsWith('.md');
+  const fileDir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
   const lang = isMd ? 'md' : 'ts';
   const lines = f.content.split('\n');
   const codeRows = lines
@@ -58,9 +79,20 @@ export function renderCodeBlobView(input: {
     <div class="surface code-shell">
       <div class="code-bar"><div class="mono">${esc(f.path)}</div>${dualTabsHtml}</div>
       <div id="dual-pane" class="dual-pane">
-        ${hasDual ? `<div id="dual-md" class="dual-md prose hidden">${renderSafeMarkdown(input.pairedLawMd!)}</div>` : ''}
+        ${
+          hasDual
+            ? `<div id="dual-md" class="dual-md prose hidden">${renderSafeMarkdown(input.pairedLawMd!, {
+                guildId: input.guildId,
+                baseDir: input.pairedLawDir ?? fileDir,
+              })}</div>`
+            : ''
+        }
         <div id="dual-code" class="code-scroll">
-          ${isMd ? `<div class="prose md-pad">${renderSafeMarkdown(f.content)}</div>` : `<table class="code-table"><tbody>${codeRows}</tbody></table>`}
+          ${
+            isMd
+              ? `<div class="prose md-pad">${renderSafeMarkdown(f.content, { guildId: input.guildId, baseDir: fileDir })}</div>`
+              : `<table class="code-table"><tbody>${codeRows}</tbody></table>`
+          }
         </div>
       </div>
     </div>
@@ -88,7 +120,7 @@ export function renderChronicleWorkspaceView(input: {
 
   const doc = input.selectedDoc;
   const cleanedMd = doc.content_md.replace(/^\s*#\s+([^\n]+)\n+/, (full, h1) => (String(h1).trim() === doc.title.trim() ? '' : full));
-  const rendered = renderSafeMarkdownWithToc(cleanedMd);
+  const rendered = renderSafeMarkdownWithToc(cleanedMd, { guildId: input.guildId });
 
   const tocHtml =
     rendered.headings.length > 0
@@ -99,7 +131,7 @@ export function renderChronicleWorkspaceView(input: {
 
   const mainHtml = `
     <div class="crumb-bar">
-      <div class="crumb-path"><a href="${base}">Sakana</a><span>/</span><span class="mono">chronicle</span><span>/</span><span class="crumb-current">${esc(doc.title)}</span></div>
+      <div class="crumb-path"><a href="${base}">Sakana</a><span>/</span><span>白書・歴史</span><span>/</span><span class="crumb-current">${esc(doc.title)}</span></div>
     </div>
     <article class="surface article-paper">
       <div class="article-meta"><span class="pill">${esc(docKindLabel(doc.kind))}</span><span class="faint mono">v${doc.version}</span><span class="faint">${formatJst(doc.updated_at_ms)}</span></div>
@@ -122,11 +154,11 @@ export function renderAuditWorkspaceView(input: {
       ? input.auditBlocks
           .map(
             (b) => `<tr>
-              <td class="mono">#${b.seq}</td>
-              <td><code>${esc(b.event_type)}</code></td>
+              <td class="mono num">#${b.seq}</td>
+              <td><span class="audit-ev">${esc(auditEventLabel(b.event_type))}</span></td>
+              <td class="muted">${esc(summarizeAuditPayload(b))}</td>
               <td class="muted num">${formatJst(b.created_at_ms)}</td>
-              <td class="mono muted">${b.new_commit ? `${esc((b.old_commit || '—').slice(0, 7))} → ${esc(b.new_commit.slice(0, 7))}` : '—'}</td>
-              <td class="mono">${esc(b.entry_hash.slice(0, 16))}…</td>
+              <td class="mono faint" title="${esc(b.entry_hash)}">${esc(b.entry_hash.slice(0, 12))}…</td>
             </tr>`,
           )
           .join('')
@@ -134,7 +166,7 @@ export function renderAuditWorkspaceView(input: {
 
   const mainHtml = `
     <div class="crumb-bar">
-      <div class="crumb-path"><a href="${base}">Sakana</a><span>/</span><span class="crumb-current mono">audit</span></div>
+      <div class="crumb-path"><a href="${base}">Sakana</a><span>/</span><span class="crumb-current">監査ログ</span></div>
     </div>
     <div id="verify-banner" class="surface verify-card">
       <div>
@@ -145,7 +177,7 @@ export function renderAuditWorkspaceView(input: {
     </div>
     <div class="surface table-wrap mt-md">
       <table class="data-table">
-        <thead><tr><th>Seq</th><th>イベント</th><th>日時</th><th>コミット</th><th>SHA-256</th></tr></thead>
+        <thead><tr><th>Seq</th><th>イベント</th><th>概要</th><th>日時</th><th>SHA-256</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
     </div>

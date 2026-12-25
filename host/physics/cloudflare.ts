@@ -1,5 +1,4 @@
 import type { WatchdogIpcTransport } from '../watchdog/ipc.js';
-import type { PolityStorage } from './storage.js';
 import type { SignedHumanAction } from './types.js';
 
 export interface CloudflareBridgeConfig {
@@ -7,7 +6,6 @@ export interface CloudflareBridgeConfig {
   readonly apiToken: string;
   /** Single privileged verification path: ALL incoming Web actions verify through Watchdog IPC. */
   readonly ipcClient?: WatchdogIpcTransport | null;
-  readonly storage: PolityStorage;
 }
 
 export class CloudflarePhysicsBridge {

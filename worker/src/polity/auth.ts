@@ -193,7 +193,12 @@ async function discordJson(deps: AuthDeps, path: string, init: RequestInit): Pro
   return response.json();
 }
 
-export async function finishLogin(request: Request, env: AuthEnv, deps: AuthDeps = defaultAuthDeps): Promise<CallbackResult> {
+export async function finishLogin(
+  request: Request,
+  env: AuthEnv,
+  deps: AuthDeps = defaultAuthDeps,
+  ctx?: { waitUntil?(promise: Promise<unknown>): void },
+): Promise<CallbackResult> {
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
@@ -240,7 +245,7 @@ export async function finishLogin(request: Request, env: AuthEnv, deps: AuthDeps
   } catch {
     return { ok: false, reason: 'Discord からユーザー情報を取得できませんでした。', status: 502 };
   } finally {
-    void deps
+    const revokePromise = deps
       .fetch(`${DISCORD_API}/oauth2/token/revoke`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -252,6 +257,11 @@ export async function finishLogin(request: Request, env: AuthEnv, deps: AuthDeps
         signal: AbortSignal.timeout(5000),
       })
       .catch(() => undefined);
+    if (typeof ctx?.waitUntil === 'function') {
+      ctx.waitUntil(revokePromise);
+    } else {
+      void revokePromise;
+    }
   }
 
   const uid = stringField(user, 'id');

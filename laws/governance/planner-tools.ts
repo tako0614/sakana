@@ -1,15 +1,15 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { PermissionFlagsBits, type Guild } from 'discord.js';
+import type { Guild } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
-import type { PolityStorage } from '../../host/physics/storage.js';
 import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
+import { isPrivilegedRole, isPublicTextChannel } from '../shared/discord.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
-import { publicChannels } from '../society/archive/lib/visibility.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
 import { observerRoleIdFor } from './brake.js';
 import {
@@ -19,11 +19,11 @@ import {
   readPublicDeliberationMessages,
 } from './channels.js';
 import { listChronicleDocs } from './chronicle.js';
-import { listCitizenCourtPetitions } from './court-intake.js';
+import { listCitizenCourtPetitions, markCourtPetitionRemediated } from './court-intake.js';
 
 /**
  * Governance Planner Tool Definitions & Execution Handlers (`laws/governance/planner-tools.ts`).
- * Keeps `planner.ts` focused purely on the Step 2 agent loop.
+ * Keeps `planner.ts` focused purely on the Step 2 legislative survey & planning loop.
  */
 
 export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
@@ -31,7 +31,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'inspect_state',
-      description: 'サーバー全体の現況（公開チャンネル・一般ロール・民意地図の概要・警察の事件/無罪実績・過去の却下/Observer拒否履歴・直近の改正案・公開コード一覧）を一括取得する。',
+      description: 'サーバー全体の現況（公開チャンネル・一般ロール・民意地図・警察実績・進行中の議会議論・未是正の違憲判決・直近の改正案・公開コード一覧）を一括取得する。',
       parameters: { type: 'object', properties: {} },
     },
   },
@@ -39,7 +39,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'browse_will_tree',
-      description: 'Layer 2 民意トピック木を俯瞰・ズームし、市民コンテキスト {C(u)} の話題分布を読む（追加コスト0）。',
+      description: '民意トピック木を俯瞰・ズームし、市民コンテキスト {C(u)} の話題分布を読む。',
       parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
     },
   },
@@ -47,7 +47,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_will',
-      description: '任意の話題で市民の生のコンテキスト C(u) 全文を検索する（Layer 2 -> 1、追加コスト0）。',
+      description: '任意の話題で市民の生のコンテキスト C(u) 全文を検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, limit: { type: 'integer' } },
@@ -59,7 +59,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'slice_will',
-      description: '検索ヒットが20人超のときのみ開票モデルで立場別に集計する（20人以下なら生C(u)を0円で返却、1サイクル上限あり）。',
+      description: '検索ヒットが20人超のときのみ立場別に集計する（20人以下なら生C(u)をそのまま返却、1サイクル上限あり）。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, categories: { type: 'array', items: { type: 'string' } } },
@@ -83,7 +83,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_archive',
-      description: '200万件の公開ログ（archive.sqlite）をキーワード検索する。',
+      description: '公開ログアーカイブをキーワード検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, limit: { type: 'integer' } },
@@ -107,7 +107,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_code',
-      description: '改正可能なリポジトリコード（constitution/**, laws/**, worker/src/polity/**, tests/**）を読む（host/**・秘密設定は不可）。現行憲法・法・警察条件・社会実装は必ずここで確認する。',
+      description: '改正可能なリポジトリコード（constitution/**, laws/**, worker/src/polity/**, tests/**）を読む（host/**・config.ts・秘密設定は不可）。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
@@ -119,7 +119,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'list_repo_files',
-      description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する（host/** は不可）。',
+      description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -127,7 +127,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'open_public_deliberation',
-      description: 'いきなり法改正コードを書く前に、#議会 フォーラムへ公開議論スレッド（議論中）を立てて市民の意見を募る。賛否が割れやすい大きな制度変更・新規規制・憲法改正（Tier 3）・具体仕様の詰めに議論が有益な論点で使用する。',
+      description: 'いきなり法改正コードを書く前に、#議会 フォーラムへ公開議論スレッド（議論中）を立てて市民の意見を募る。賛否が割れやすい大きな制度変更・新規規制・憲法改正・具体仕様の詰めに議論が有益な論点で使用する。',
       parameters: {
         type: 'object',
         properties: {
@@ -157,7 +157,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'close_public_deliberation',
-      description: '公開議論の結果、今回の法改正を見送る（不要と判断した）場合に #議会 議論スレッドへ理由を明記して閉じる。法案化へ進む場合は閉じずに queue_amendment(deliberationId) を使う。',
+      description: '公開議論の結果、今回の法改正を見送る場合に #議会 議論スレッドへ理由を明記して閉じる。法案化へ進む場合は閉じずに queue_amendment(deliberationId) を使う。',
       parameters: {
         type: 'object',
         properties: { deliberationId: { type: 'string' }, closingSummary: { type: 'string' } },
@@ -169,7 +169,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'queue_amendment',
-      description: '今回のループで実行すべきコード改正を登録する。対象は constitution/**（Tier 3 憲法）・laws/**（通常/Tier 2 警察・社会実装）・worker/src/polity/**（Tier 2 Web UI）・tests/**（host/**・秘密設定は禁止）。先行する #議会 公開議論から法案化する場合は deliberationId を指定すると同一スレッドをそのまま投票中へ移行できる（最大15件）。',
+      description: '今回のループで実行すべきコード改正を登録する。対象は constitution/**・laws/**・worker/src/polity/**・tests/**（最大15件）。先行する #議会 公開議論から法案化する場合は deliberationId、#裁判所 の違憲判決を是正する場合は petitionId を指定する。',
       parameters: {
         type: 'object',
         properties: {
@@ -179,6 +179,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
           evidenceSummary: { type: 'string' },
           targetPaths: { type: 'array', items: { type: 'string' } },
           deliberationId: { type: 'string' },
+          petitionId: { type: 'string' },
         },
         required: ['kind', 'title', 'problemStatement', 'evidenceSummary', 'targetPaths'],
       },
@@ -188,7 +189,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'finish_cycle',
-      description: '今回のループの調査・運営実行・改正登録を完了し、要約を返す。',
+      description: '今回の審議の調査・改正登録を完了し、簡潔な要約を返す。',
       parameters: {
         type: 'object',
         properties: {
@@ -222,31 +223,20 @@ function resolveEditableCodePath(
     return { ok: false, error: `閲覧・改正対象外パスです（constitution/**, laws/**, worker/src/polity/**, tests/** のみ可）: ${rel}` };
   }
   if (!/\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) return { ok: false, error: 'テキストコードファイルのみ閲覧できます。' };
-  if (!existsSync(abs) || !statSync(abs).isFile()) return { ok: false, error: `ファイルが見つかりません: ${rel}` };
+  if (!existsSync(abs)) return { ok: false, error: `ファイルが見つかりません: ${rel}` };
+  const lst = lstatSync(abs);
+  if (lst.isSymbolicLink() || !lst.isFile()) return { ok: false, error: `通常ファイルのみ閲覧できます: ${rel}` };
+  const realRepo = realpathSync(repoDir);
+  const realAbs = realpathSync(abs);
+  const realRel = relative(realRepo, realAbs).replace(/\\/g, '/');
+  if (!isAmendableRepoPath(realRel)) {
+    return { ok: false, error: `改正対象外へのシンボリックリンクは閲覧禁止です: ${rel}` };
+  }
   return { ok: true, relPath: rel, absPath: abs };
-}
-
-const PRIVILEGED_ROLE_PERMS = [
-  PermissionFlagsBits.Administrator,
-  PermissionFlagsBits.ManageGuild,
-  PermissionFlagsBits.ManageRoles,
-  PermissionFlagsBits.BanMembers,
-  PermissionFlagsBits.KickMembers,
-  PermissionFlagsBits.ModerateMembers,
-  PermissionFlagsBits.ManageChannels,
-  PermissionFlagsBits.ManageMessages,
-  PermissionFlagsBits.ManageWebhooks,
-  PermissionFlagsBits.MentionEveryone,
-] as const;
-
-function isPrivilegedRole(role: { readonly managed: boolean; readonly id: string; readonly permissions: { has(p: bigint): boolean } }, guildId: string): boolean {
-  if (role.managed || role.id === guildId || role.id === observerRoleIdFor()) return true;
-  return PRIVILEGED_ROLE_PERMS.some((perm) => role.permissions.has(perm));
 }
 
 function isSafeArchiveRegex(pattern: string): boolean {
   if (!pattern || pattern.length > 100) return false;
-  // Reject classic catastrophic backtracking constructs (nested quantifiers / backreferences)
   if (/(?:\([^)]*[+*][^)]*\)[+*?{])|(?:[+*]\s*[+*])|(?:\\[1-9])/.test(pattern)) return false;
   try {
     new RegExp(pattern, 'i');
@@ -259,24 +249,31 @@ function isSafeArchiveRegex(pattern: string): boolean {
 function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120): string[] {
   const cleanDir = String(dirRel || 'laws').trim().replace(/^\/+/, '').replace(/\\/g, '/').replace(/\/+$/, '');
   const roots = cleanDir === '.' || cleanDir === '' ? ['constitution', 'laws', 'worker/src/polity', 'tests'] : [cleanDir];
+  const realRepo = existsSync(repoDir) ? realpathSync(repoDir) : repoDir;
   const out: string[] = [];
   for (const r of roots) {
     if (FORBIDDEN_PLANNER_PATHS.some((p) => r === p.replace(/\/$/, '') || r.startsWith(p))) continue;
     const start = resolve(repoDir, r);
     const relStart = relative(repoDir, start).replace(/\\/g, '/');
     if (relStart.startsWith('..') || !existsSync(start)) continue;
+    const startLst = lstatSync(start);
+    if (startLst.isSymbolicLink()) continue;
     const walk = (dir: string) => {
       if (out.length >= maxFiles) return;
       for (const entry of readdirSync(dir)) {
         if (entry === '.git' || entry === 'node_modules' || entry === 'dist') continue;
         const full = join(dir, entry);
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
         const rel = relative(repoDir, full).replace(/\\/g, '/');
         if (FORBIDDEN_PLANNER_PATHS.some((p) => rel === p || rel.startsWith(p))) continue;
-        const st = statSync(full);
         if (st.isDirectory()) walk(full);
-        else if (isAmendableRepoPath(rel) && /\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) {
-          out.push(rel);
-          if (out.length >= maxFiles) return;
+        else if (st.isFile() && isAmendableRepoPath(rel) && /\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) {
+          const realRel = relative(realRepo, realpathSync(full)).replace(/\\/g, '/');
+          if (isAmendableRepoPath(realRel)) {
+            out.push(rel);
+            if (out.length >= maxFiles) return;
+          }
         }
       }
     };
@@ -310,15 +307,64 @@ function offlinePublicChannelSql(db: ReturnType<PolityStorage['getArchiveDb']>):
   return { join: '', where: '1 = 1' };
 }
 
-function isPublicTextChannel(guild: Guild, channelId: string): boolean {
-  const ch = guild.channels.cache.get(channelId);
-  if (!ch || !('permissionsFor' in ch) || !ch.isTextBased()) return false;
-  return Boolean(ch.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel));
+function resolveLivePublicChannelIds(ctx: LawExecutionContext, guildId: string, guild: Guild | null): string[] | null {
+  const archiveApi = ctx.services.get<ArchiveLawApi>('society/archive');
+  if (archiveApi && typeof archiveApi.listPublicChannelIds === 'function') {
+    const ids = archiveApi.listPublicChannelIds(guildId);
+    if (ids.length > 0 || !guild) return ids.length > 0 ? ids : null;
+  }
+  if (!guild) return null;
+  return [...guild.channels.cache.values()]
+    .filter((ch) => isPublicTextChannel(ch, guild))
+    .map((ch) => ch.id);
 }
 
-export const MAX_DIRECT_NOTICES_PER_CYCLE = 2;
-export const MAX_CHANNEL_MUTATIONS_PER_CYCLE = 3;
-export const MAX_ROLE_MUTATIONS_PER_CYCLE = 5;
+/**
+ * Serializes `inspect_state` into guaranteed-valid bounded JSON (never mid-JSON truncated!).
+ * If serialized size exceeds `maxChars`, trims verbose optional fields progressively first.
+ */
+function serializeBoundedStateJson(payload: Record<string, unknown>, maxChars = 8200): string {
+  const tryFit = (obj: Record<string, unknown>): string | null => {
+    const s = JSON.stringify(obj);
+    return s.length <= maxChars ? s : null;
+  };
+  let fitted = tryFit(payload);
+  if (fitted) return fitted;
+
+  const trimmed1: Record<string, unknown> = {
+    ...payload,
+    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 900),
+    historicalEpochs: Array.isArray(payload.historicalEpochs) ? payload.historicalEpochs.slice(0, 4) : [],
+    topicDossiers: Array.isArray(payload.topicDossiers) ? payload.topicDossiers.slice(0, 3) : [],
+    publicCodeFiles: Array.isArray(payload.publicCodeFiles) ? payload.publicCodeFiles.slice(0, 45) : [],
+  };
+  fitted = tryFit(trimmed1);
+  if (fitted) return fitted;
+
+  const trimmed2: Record<string, unknown> = {
+    ...trimmed1,
+    publicChannels: Array.isArray(payload.publicChannels) ? payload.publicChannels.slice(0, 18) : [],
+    communityRoles: Array.isArray(payload.communityRoles) ? payload.communityRoles.slice(0, 12) : [],
+    recentProposals: Array.isArray(payload.recentProposals) ? payload.recentProposals.slice(0, 6) : [],
+    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 450),
+    historicalEpochs: [],
+    topicDossiers: [],
+    publicCodeFiles: Array.isArray(payload.publicCodeFiles) ? payload.publicCodeFiles.slice(0, 25) : [],
+  };
+  fitted = tryFit(trimmed2);
+  if (fitted) return fitted;
+
+  return JSON.stringify({
+    guildId: payload.guildId,
+    memberCount: payload.memberCount,
+    activeCitizensCount: payload.activeCitizensCount,
+    openDeliberations: payload.openDeliberations,
+    courtRulingsRequiringRemediation: payload.courtRulingsRequiringRemediation,
+    policeCaseStats: payload.policeCaseStats,
+    recentProposals: Array.isArray(payload.recentProposals) ? payload.recentProposals.slice(0, 4) : [],
+    note: '詳細は list_repo_files / browse_will_tree / read_code で確認してください。',
+  });
+}
 
 export function createPlannerToolExecutor(input: {
   readonly ctx: LawExecutionContext;
@@ -337,30 +383,37 @@ export function createPlannerToolExecutor(input: {
     const now = ctx.now();
     const democracy = ctx.services.get<DemocracyLawApi>('democracy');
     const police = ctx.services.get<PoliceLawApi>('police');
+    const obsRoleId = observerRoleIdFor();
 
     if (name === 'inspect_state') {
       const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
-      const publicChannels = guild
+      const publicChannelsList = guild
         ? [...guild.channels.cache.values()]
-            .filter((ch) => ch.isTextBased() && isPublicTextChannel(guild, ch.id))
-            .slice(0, 40)
-            .map((ch) => ({ id: ch.id, name: ch.name, topic: 'topic' in ch ? String(ch.topic ?? '').slice(0, 120) : '' }))
+            .filter((ch) => isPublicTextChannel(ch, guild))
+            .slice(0, 30)
+            .map((ch) => ({ id: ch.id, name: ch.name, topic: 'topic' in ch ? String(ch.topic ?? '').slice(0, 90) : '' }))
         : [];
       const communityRoles = guild
         ? [...guild.roles.cache.values()]
-            .filter((r) => !isPrivilegedRole(r, guild.id))
-            .slice(0, 30)
+            .filter((r) => !isPrivilegedRole(r) && r.id !== obsRoleId)
+            .slice(0, 20)
             .map((r) => ({ id: r.id, name: r.name }))
         : [];
-      const recentProposals = storage.polityDb
-        .prepare(`SELECT proposal_id, tier, status, title, court_notes, created_at_ms FROM proposals WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 12`)
-        .all(guildId);
-      const vetoedRuns = storage.polityDb
-        .prepare(`SELECT run_id, trigger_id, summary, started_at_ms FROM executive_runs WHERE guild_id = ? AND status = 'vetoed_reverted' ORDER BY started_at_ms DESC LIMIT 8`)
-        .all(guildId);
+      const recentProposals = (
+        storage.polityDb
+          .prepare(`SELECT proposal_id, tier, status, title, court_notes, created_at_ms FROM proposals WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 10`)
+          .all(guildId) as Array<Record<string, unknown>>
+      ).map((p) => ({
+        proposalId: String(p.proposal_id),
+        tier: String(p.tier),
+        status: String(p.status),
+        title: String(p.title),
+        courtNotes: String(p.court_notes ?? '').slice(0, 140),
+        createdAtMs: Number(p.created_at_ms),
+      }));
       const whitepaper = listChronicleDocs(storage, guildId, 'whitepaper')[0];
-      const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 8);
-      const dossierDocs = listChronicleDocs(storage, guildId, 'dossier').slice(0, 6);
+      const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 6);
+      const dossierDocs = listChronicleDocs(storage, guildId, 'dossier').slice(0, 5);
       const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
       const ctxStatsRow = storage.polityDb
         .prepare(
@@ -376,16 +429,16 @@ export function createPlannerToolExecutor(input: {
           deliberationId: d.deliberationId,
           threadId: d.threadId,
           title: d.title,
-          topicSummary: d.topicSummary.slice(0, 180),
+          topicSummary: d.topicSummary.slice(0, 160),
           targetPaths: d.targetPaths,
           readyToConclude: now >= d.closesAtMs,
           closesAtIso: new Date(d.closesAtMs).toISOString(),
         }));
-      const openProposalThreads = (recentProposals as Array<Record<string, unknown>>)
+      const openProposalThreads = recentProposals
         .filter((p) => p.status === 'voting_window' || p.status === 'enacted_post_veto')
         .map((p) => {
-          const ref = storage.getLawKv<{ threadId?: string }>('governance', `parliament_thread:${String(p.proposal_id)}`);
-          return ref?.threadId ? { proposalId: String(p.proposal_id), title: String(p.title), status: String(p.status), threadId: ref.threadId } : null;
+          const ref = storage.getLawKv<{ threadId?: string }>('governance', `parliament_thread:${p.proposalId}`);
+          return ref?.threadId ? { proposalId: p.proposalId, title: p.title, status: p.status, threadId: ref.threadId } : null;
         })
         .filter(Boolean);
       const courtRulingsRequiringRemediation = listCitizenCourtPetitions(storage, guildId)
@@ -398,17 +451,17 @@ export function createPlannerToolExecutor(input: {
           recommendedRemediationPaths: p.recommendedRemediationPaths,
           threadId: p.threadId,
         }));
-      return wrapUntrustedData(
-        'GUILD_GOVERNANCE_STATE',
-        JSON.stringify({
+
+      const boundedJson = serializeBoundedStateJson(
+        {
           guildId,
           memberCount: guild?.memberCount ?? null,
-          publicChannels,
+          publicChannels: publicChannelsList,
           communityRoles,
           activeCitizensCount: willRoot?.totalCitizens ?? activeSlots.length,
           citizenContextStats: {
             activeEqualWeightVoters: activeSlots.length,
-            ballotWeightRule: '全アクティブ市民（自動更新・手動編集いずれも）等しく重み 1.0（1人1票）',
+            ballotWeightRule: '全アクティブ市民（自動更新・手動編集いずれも）1人1票',
             dormantCount: Math.max(0, Number(ctxStatsRow?.totalActiveOrDormantRows ?? 0) - activeSlots.length),
             deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
           },
@@ -421,23 +474,23 @@ export function createPlannerToolExecutor(input: {
                   nodeId: c.nodeId,
                   citizenCount: c.citizenCount,
                   sharePercent: c.sharePercent,
-                  samples: c.sampleSnippets.map((s) => s.text.slice(0, 140)),
+                  samples: c.sampleSnippets.map((s) => s.text.slice(0, 120)),
                 })),
-                directEntries: willRoot.entries.slice(0, 15).map((e) => ({
-                  text: e.text.slice(0, 180),
+                directEntries: willRoot.entries.slice(0, 12).map((e) => ({
+                  text: e.text.slice(0, 150),
                 })),
               }
             : null,
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
           recentProposals,
-          vetoedGovernanceRuns: vetoedRuns,
-          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 2200) ?? '（白書未作成）',
-          historicalEpochs: epochDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 240) })),
-          topicDossiers: dossierDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 220) })),
+          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 1400) ?? '（白書未作成）',
+          historicalEpochs: epochDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 180) })),
+          topicDossiers: dossierDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 180) })),
           publicCodeFiles: listAllowedPublicLawFiles(ctx.host.repoDir),
-        }),
-        8500,
-      ).block;
+        },
+        8000,
+      );
+      return wrapUntrustedData('GUILD_GOVERNANCE_STATE', boundedJson, 9000).block;
     }
 
     if (name === 'browse_will_tree') {
@@ -463,8 +516,7 @@ export function createPlannerToolExecutor(input: {
     if (name === 'read_channel_messages') {
       const channelId = String(args.channelId ?? '').trim();
       const limit = Math.max(1, Math.min(40, Number(args.limit ?? 20)));
-      // Strictly fail-closed if live Discord confirms this channel is private (never fall back to stale archive.sqlite!).
-      if (guild && !isPublicTextChannel(guild, channelId)) {
+      if (guild && !isPublicTextChannel(guild.channels.cache.get(channelId), guild)) {
         return JSON.stringify({ ok: false, error: '非公開チャンネルまたは存在しないチャンネルのため閲覧禁止です。' });
       }
       let lines: string[] = [];
@@ -498,7 +550,6 @@ export function createPlannerToolExecutor(input: {
       const limit = Math.max(1, Math.min(25, Number(args.limit ?? 12)));
       if (!query) return '（検索語なし）';
       try {
-        // Always route through ArchiveLawApi / live public-channel allowlist so private role-only channels NEVER leak!
         const archiveApi = ctx.services.get<ArchiveLawApi>('society/archive');
         if (archiveApi && typeof archiveApi.searchPublicMessages === 'function') {
           const hits = archiveApi.searchPublicMessages(guildId, query, limit);
@@ -508,7 +559,7 @@ export function createPlannerToolExecutor(input: {
             4500,
           ).block;
         }
-        const livePubIds = guild ? publicChannels(guildId, guild) : null;
+        const livePubIds = resolveLivePublicChannelIds(ctx, guildId, guild);
         if (livePubIds && livePubIds.length === 0) return '（一致なし）';
         const archDb = storage.getArchiveDb(true);
         const pub = offlinePublicChannelSql(archDb);
@@ -548,7 +599,7 @@ export function createPlannerToolExecutor(input: {
       const days = Math.max(1, Math.min(90, Number(args.days ?? 30)));
       const sinceMs = Math.max(0, now - days * 24 * 60 * 60 * 1000);
       try {
-        const livePubIds = guild ? publicChannels(guildId, guild) : null;
+        const livePubIds = resolveLivePublicChannelIds(ctx, guildId, guild);
         if (livePubIds && livePubIds.length === 0) {
           return wrapUntrustedData(
             'ARCHIVE_PATTERN',
@@ -610,13 +661,6 @@ export function createPlannerToolExecutor(input: {
 
     if (name === 'list_repo_files') {
       return JSON.stringify({ files: listEditableRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') });
-    }
-
-    if (name === 'post_notice' || name === 'manage_channel' || name === 'manage_community_role') {
-      return JSON.stringify({
-        ok: false,
-        error: '国会（governance）では直接の告知・チャンネル・ロール操作を行いません。必要なら警察/パトロール法（laws/police/**）の改正案として queue_amendment で起草してください。',
-      });
     }
 
     if (name === 'open_public_deliberation') {
@@ -700,6 +744,10 @@ export function createPlannerToolExecutor(input: {
       if (matchedDelib) {
         await closePublicDeliberationThread(ctx, storage, guildId, matchedDelib.deliberationId, 'drafting', `議論を踏まえて改正案「${String(args.title ?? matchedDelib.title)}」の起草へ進みます。`);
       }
+      const requestedPetitionId = typeof args.petitionId === 'string' ? args.petitionId.trim() : '';
+      const remediatedPetition = requestedPetitionId
+        ? markCourtPetitionRemediated(ctx, storage, guildId, requestedPetitionId)
+        : false;
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
@@ -707,12 +755,26 @@ export function createPlannerToolExecutor(input: {
         evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
         targetPaths,
         ...(matchedDelib ? { deliberationId: matchedDelib.deliberationId, deliberationThreadId: matchedDelib.threadId } : {}),
+        ...(remediatedPetition ? { petitionId: requestedPetitionId } : {}),
       };
       amendmentPlans.push(plan);
-      actions.push({ tool: name, target: plan.title, ok: true, detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}${matchedDelib ? ` [議論:${matchedDelib.deliberationId}]` : ''}`, atMs: now });
-      return JSON.stringify({ ok: true, queuedCount: amendmentPlans.length, acceptedPaths: plan.targetPaths, ignoredPaths: forbidden, linkedDeliberationId: matchedDelib?.deliberationId ?? null });
+      actions.push({
+        tool: name,
+        target: plan.title,
+        ok: true,
+        detail: `改正計画を登録 (${kind}): ${plan.targetPaths.join(', ')}${matchedDelib ? ` [議論連携]` : ''}${remediatedPetition ? ` [違憲是正]` : ''}`,
+        atMs: now,
+      });
+      return JSON.stringify({
+        ok: true,
+        queuedCount: amendmentPlans.length,
+        acceptedPaths: plan.targetPaths,
+        ignoredPaths: forbidden,
+        linkedDeliberationId: matchedDelib?.deliberationId ?? null,
+        remediatedPetitionId: remediatedPetition ? requestedPetitionId : null,
+      });
     }
 
-    return JSON.stringify({ error: `Unknown tool: ${name}` });
+    return JSON.stringify({ ok: false, error: `Unknown tool: ${name}` });
   };
 }

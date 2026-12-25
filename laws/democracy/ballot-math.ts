@@ -1,5 +1,5 @@
 import type { DecisionAnswer } from '../../constitution/types.js';
-import type { CandidateComparisonResult, CitizenEvaluationEntry, DeterministicSocialScore } from './api.js';
+import type { CitizenEvaluationEntry, DeterministicSocialScore } from './api.js';
 
 /**
  * Pure Deterministic Social-Choice Math (`laws/democracy/ballot-math.ts`).
@@ -34,15 +34,15 @@ export function approvalFromJevChoice(
     const normIrr = pIrr / totalProb;
     const relevantProb = (pSupport + pOppose) / totalProb;
     if (normIrr >= 0.6 || (answer.choice === 'irrelevant' && normIrr >= 0.45) || relevantProb < 0.1) {
-      return { relevant: false, approvalPct: null, reason: 'Jev開票 (無関係・棄権)' };
+      return { relevant: false, approvalPct: null, reason: '無関係（棄権）' };
     }
     const pct = clampApprovalPct((100 * pSupport) / (pSupport + pOppose));
-    return { relevant: true, approvalPct: pct, reason: `Jev開票 (賛成度 ${pct}%)` };
+    return { relevant: true, approvalPct: pct, reason: `賛成度 ${pct}%` };
   }
 
-  if (answer.choice === 'support') return { relevant: true, approvalPct: 100, reason: 'Jev開票 (賛成 100%)' };
-  if (answer.choice === 'oppose') return { relevant: true, approvalPct: 0, reason: 'Jev開票 (反対 0%)' };
-  return { relevant: false, approvalPct: null, reason: 'Jev開票 (無関係・棄権)' };
+  if (answer.choice === 'support') return { relevant: true, approvalPct: 100, reason: '賛成（100%）' };
+  if (answer.choice === 'oppose') return { relevant: true, approvalPct: 0, reason: '反対（0%）' };
+  return { relevant: false, approvalPct: null, reason: '無関係（棄権）' };
 }
 
 export function aggregateSocialScores(
@@ -137,33 +137,4 @@ export function aggregateSocialScores(
     batchesExecuted,
     entries,
   };
-}
-
-export function rankEvaluatedCandidates(
-  evaluated: readonly {
-    readonly candidateId: string;
-    readonly title: string;
-    readonly diffLines: number;
-    readonly score: DeterministicSocialScore;
-  }[],
-): CandidateComparisonResult {
-  const ranked = [...evaluated].sort((a, b) => {
-    if (a.score.recommended !== b.score.recommended) return a.score.recommended ? -1 : 1;
-    if (a.score.approvalRatePct !== b.score.approvalRatePct) return b.score.approvalRatePct - a.score.approvalRatePct;
-    if (a.score.weightedMargin !== b.score.weightedMargin) return b.score.weightedMargin - a.score.weightedMargin;
-    if (a.score.strongOpposeCount !== b.score.strongOpposeCount) return a.score.strongOpposeCount - b.score.strongOpposeCount;
-    if (a.score.opposeCount !== b.score.opposeCount) return a.score.opposeCount - b.score.opposeCount;
-    return a.diffLines - b.diffLines;
-  });
-
-  const best = ranked[0];
-  const winnerId = best && best.score.recommended ? best.candidateId : null;
-  const rationale = ranked
-    .map(
-      (r, idx) =>
-        `#${idx + 1} ${r.title} (${r.candidateId}): 賛成率 ${r.score.approvalRatePct}% (賛成${r.score.supportCount}/反対${r.score.opposeCount}/棄権${r.score.abstainCount}), diff=${r.diffLines}行${r.candidateId === winnerId ? ' [採択]' : ''}`,
-    )
-    .join(' | ');
-
-  return { winnerId, ranked, rationale };
 }

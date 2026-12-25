@@ -3,13 +3,10 @@ import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import {
-  createAndVerifyProposalPatch,
-  type SandboxFileEdit,
-  type SandboxPatchResult,
-  type SandboxVerifyCommand,
-} from '../../host/watchdog/sandbox.js';
+import type { SandboxPatchResult, SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
+import { safeJsonParse } from '../shared/polity-utils.js';
+import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
 import { bindDeliberationThreadToProposal, syncProposalPublicChannels } from './channels.js';
@@ -17,23 +14,17 @@ import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
 import { draftPatchInSandbox } from './legislator.js';
 import { runGovernancePlanner } from './planner.js';
-import { persistCycleRun, rowToCycleRun } from './veto.js';
 
 /**
  * ★ THE SINGLE LINEAR PERIODIC GOVERNANCE PIPELINE (`laws/governance/cycle.ts`) ★
  *
- * Step 1. Prepare   — Advance open windows, auto-generate/refresh active citizen C(u) slots,
- *                     sync Layer 2 will index, compile ALL remaining historical epochs + whitepaper.
- * Step 2. Plan/Act  — Survey whole guild, chronicle & {C(u)} in one holistic pass, execute ALL
- *                     reversible Discord admin actions, and persist ALL needed code amendment
- *                     packages (with shared Blueprint) into the crash-safe queue.
- * Step 3. Legislate — Drain ALL queued amendment packages sequentially against the latest `activeCommit`:
+ * Step 1. Prepare   — Advance open windows, sync Layer 2 will index, compile remaining historical epochs + whitepaper.
+ * Step 2. Plan      — Survey guild, chronicle, {C(u)}, `#議会` deliberations, and `#裁判所` rulings;
+ *                     queue all needed code amendment packages into the crash-safe queue.
+ * Step 3. Legislate — Drain queued amendment packages sequentially against `activeCommit`:
  *                     [3a] Sandbox code draft + verify -> [3b] Judicial Constitutional Review (違憲審査)
- *                     -> [3c] Final-Approval Full Ballot (Score > 0) -> [3d] H_old Gate + Watchdog A/B Enact.
- *                     When a Tier 1 patch enacts & triggers a slot restart, remaining plans stay persisted
- *                     (linked to the same `cycleRunId`) and resume immediately on the new slot's `ready`
- *                     event on top of the updated `HEAD` (ZERO Git conflicts, ZERO lost work).
- * Step 4. Report    — Persist cycle summary & sync Web (Discord gets crisp proposal/enacted notices only).
+ *                     -> [3c] Final-Approval Full Ballot (approvalRatePct > 50%) -> [3d] H_old Gate + Watchdog A/B Enact.
+ * Step 4. Report    — Persist cycle summary & sync Web.
  */
 
 export const MAX_PENDING_PLANS = 15;
@@ -42,6 +33,81 @@ let drainInProgress = false;
 
 export function isGovernanceLoopBusy(): boolean {
   return cycleInProgress || drainInProgress;
+}
+
+export function rowToCycleRun(r: Record<string, unknown>): GovernanceCycleRecord {
+  const initiatedId = r.initiated_proposal_id ? String(r.initiated_proposal_id) : null;
+  const actions = safeJsonParse<GovernanceActionRecord[]>(String(r.actions_json || '[]'), []);
+  const ids = new Set<string>();
+  if (initiatedId) ids.add(initiatedId);
+  for (const act of actions) {
+    if (act.tool === 'legislate_amendment' && typeof act.target === 'string' && act.target.trim()) {
+      ids.add(act.target.trim());
+    }
+  }
+  const rawStatus = String(r.status);
+  const status: GovernanceCycleRecord['status'] =
+    rawStatus === 'running' || rawStatus === 'failed' ? rawStatus : 'completed';
+  return {
+    runId: String(r.run_id),
+    guildId: String(r.guild_id),
+    triggerId: String(r.trigger_id),
+    triggerReason: String(r.trigger_reason),
+    status,
+    summary: String(r.summary ?? ''),
+    actions,
+    initiatedProposalId: initiatedId,
+    initiatedProposalIds: [...ids],
+    startedAtMs: Number(r.started_at_ms),
+    finishedAtMs: r.finished_at_ms ? Number(r.finished_at_ms) : null,
+  };
+}
+
+export function persistCycleRun(ctx: LawExecutionContext, storage: PolityStorage, run: GovernanceCycleRecord): void {
+  storage.polityDb
+    .prepare(
+      `INSERT INTO executive_runs (
+        run_id, guild_id, trigger_id, trigger_reason, status, summary,
+        actions_json, initiated_proposal_id, veto_tally_json, started_at_ms, finished_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{"approve":0,"reject":0}', ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET
+        status = excluded.status,
+        summary = excluded.summary,
+        actions_json = excluded.actions_json,
+        initiated_proposal_id = excluded.initiated_proposal_id,
+        finished_at_ms = excluded.finished_at_ms`,
+    )
+    .run(
+      run.runId,
+      run.guildId,
+      run.triggerId,
+      run.triggerReason,
+      run.status,
+      run.summary,
+      JSON.stringify(run.actions),
+      run.initiatedProposalId,
+      run.startedAtMs,
+      run.finishedAtMs,
+    );
+
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured()) {
+    void portal
+      .syncExecutiveRun({
+        guildId: run.guildId,
+        runId: run.runId,
+        triggerId: run.triggerId,
+        triggerReason: run.triggerReason,
+        status: run.status,
+        summary: run.summary,
+        actions: run.actions,
+        initiatedProposalId: run.initiatedProposalId,
+        vetoTally: { approve: 0, reject: 0 },
+        startedAtMs: run.startedAtMs,
+        finishedAtMs: run.finishedAtMs,
+      })
+      .catch(() => {});
+  }
 }
 
 export function readPendingAmendmentPlans(storage: PolityStorage, guildId: string): AmendmentPlan[] {
@@ -76,7 +142,8 @@ export async function finalizeVerifiedPatch(
   const tier = classifyAmendmentTier(sandbox.changedFiles, INITIAL_CONSTITUTION, sandbox.diffText);
   let status = !sandbox.ok || !sandbox.candidateCommit ? 'sandbox_failed' : tier === 'forbidden' ? 'forbidden' : 'pending_review';
   let courtApproved = false;
-  let courtNotes = sandbox.error ?? '';
+  let courtNotes = '';
+  let ballotRejectionNote = '';
   let socialScore: ProposalRecord['socialScore'];
 
   if (status === 'pending_review' && sandbox.candidateCommit) {
@@ -98,11 +165,12 @@ export async function finalizeVerifiedPatch(
     if (!courtApproved) {
       status = 'court_rejected';
     } else {
-      // [3c] Final-Approval-Only Full Citizen Ballot (1x only, Score(Δ) > 0)
+      // [3c] Final-Approval-Only Full Citizen Ballot (1x only, approvalRatePct > 50%)
+      // Keep `courtNotes` strictly pure as the Court's constitutional opinion (never append ballot failure onto it).
       const democracy = ctx.services.get<DemocracyLawApi>('democracy');
       if (!democracy) {
         status = 'ballot_rejected';
-        courtNotes = `${courtNotes} ／ 民主主義モジュール未接続のため安全側否決`;
+        ballotRejectionNote = '民主主義モジュール未接続のため安全側で不成立としました。';
       } else {
         socialScore = await democracy.evaluateProposal(input.guildId, {
           proposalId: input.proposalId,
@@ -112,10 +180,10 @@ export async function finalizeVerifiedPatch(
         });
         if (!socialScore.recommended) {
           status = 'ballot_rejected';
-          courtNotes =
+          ballotRejectionNote =
             socialScore.consistencyChecksPassed === false
-              ? `${courtNotes} ／ 開票ブレ検知により安全側否決`
-              : `${courtNotes} ／ 市民最終開票で否決 (賛成率 ${socialScore.approvalRatePct}% <= 50%)`;
+              ? '開票の整合性検証でブレを検知したため安全側で不成立としました。'
+              : `市民最終開票で過半数に届きませんでした（賛成率 ${socialScore.approvalRatePct.toFixed(1)}%）。`;
         } else {
           status = 'reviewed_approved';
         }
@@ -123,8 +191,6 @@ export async function finalizeVerifiedPatch(
     }
   }
 
-  // [3d-pre] Register bundle with Watchdog BEFORE persisting `created_at_ms` so Watchdog's authoritative
-  // `firstSeenAtMs` (T1) and `proposals.created_at_ms` are aligned (eliminates T0/T1 24h window skew!).
   let effectiveCreatedAtMs = now;
   if (status === 'reviewed_approved') {
     const wd = ctx.host.watchdog as {
@@ -180,7 +246,6 @@ export async function finalizeVerifiedPatch(
     },
   });
 
-  // [3d] Advance through isolated H_old Constitutional Gate (or publish rejected/court review thread transparently)
   if (status === 'reviewed_approved') {
     const outcome = await advanceSingleProposal(ctx, storage, input.proposalId);
     return { ...record, status: outcome.status };
@@ -188,28 +253,10 @@ export async function finalizeVerifiedPatch(
   const freshRow = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(input.proposalId) as Record<string, unknown> | undefined;
   if (freshRow) {
     await syncProposalPublicChannels(ctx, storage, freshRow, {
-      eventNote: status === 'court_rejected' ? courtNotes : status === 'ballot_rejected' ? '市民最終開票で過半数未達のため不成立となりました。' : undefined,
+      eventNote: status === 'court_rejected' ? courtNotes : status === 'ballot_rejected' ? ballotRejectionNote : sandbox.error,
     });
   }
   return record;
-}
-
-export async function proposeEditsDirectly(
-  ctx: LawExecutionContext,
-  storage: PolityStorage,
-  input: { readonly guildId: string; readonly title: string; readonly summary: string; readonly edits: readonly SandboxFileEdit[]; readonly verifyCommand?: SandboxVerifyCommand },
-): Promise<ProposalRecord> {
-  const proposalId = `p-${ctx.now()}-${randomUUID().slice(0, 6)}`;
-  const baseCommit = ctx.host.activeCommit;
-  const sandbox = createAndVerifyProposalPatch({
-    repoDir: ctx.host.repoDir,
-    baseCommit,
-    proposalId,
-    commitMessage: `law(${proposalId}): ${input.title}`,
-    edits: input.edits,
-    verifyCommand: input.verifyCommand,
-  });
-  return finalizeVerifiedPatch(ctx, storage, { proposalId, guildId: input.guildId, title: input.title, summary: input.summary, baseCommit, sandbox });
 }
 
 export async function executeAmendmentPlan(
@@ -272,7 +319,7 @@ function appendResumedProposalToCycleRun(
  * Drains persisted amendment plans one-by-one against the CURRENT `activeCommit`.
  * Stops cleanly right after an immediate enactment (`enacted_post_veto` / `finalized`)
  * so the Watchdog restarts onto the new commit and the next slot resumes remaining plans
- * immediately on `ready` on top of the updated `HEAD` with zero Git conflicts!
+ * immediately on `ready` on top of the updated `HEAD` with zero Git conflicts.
  */
 export async function drainPendingAmendmentPlans(
   ctx: LawExecutionContext,
@@ -296,20 +343,17 @@ export async function drainPendingAmendmentPlans(
       if (queue.length === 0) break;
 
       const [head, ...rest] = queue;
-      // Persist dequeued tail BEFORE running Watchdog enactment so a slot restart NEVER re-runs `head`.
       writePendingAmendmentPlans(ctx, storage, guildId, rest);
 
       const prop = await executeAmendmentPlan(ctx, storage, guildId, head!, options);
       if (prop) {
         proposals.push(prop);
-        // Immediately record proposal link in executive_runs BEFORE Watchdog SIGTERM can interrupt Step 4!
         if (options.onProposal) {
           await options.onProposal(prop);
         } else if (head?.cycleRunId) {
           appendResumedProposalToCycleRun(ctx, storage, guildId, head.cycleRunId, prop);
         }
         const enactedNow = prop.status === 'enacted_post_veto' || prop.status === 'finalized';
-        // Re-read SQLite queue AFTER async enactment so concurrently appended plans are never lost on dying slot!
         const liveRemaining = readPendingAmendmentPlans(storage, guildId);
         if (enactedNow && liveRemaining.length > 0) {
           pausedForSlotSwitch = true;
@@ -331,14 +375,13 @@ export async function runPeriodicGovernanceCycle(
     readonly reason?: string;
     readonly triggerId?: string;
     readonly verifyCommand?: SandboxVerifyCommand;
-    readonly skipAutoDraft?: boolean;
     readonly skipChronicle?: boolean;
   } = {},
 ): Promise<GovernanceCycleRecord> {
   const startedAtMs = ctx.now();
   const runId = `cycle-${startedAtMs}-${randomUUID().slice(0, 6)}`;
   const triggerId = options.triggerId ?? 'periodic_governance_cycle';
-  const triggerReason = options.reason ?? '定期統治サイクル：サーバー全体調査・運営・必要法改正を一括実行';
+  const triggerReason = options.reason ?? '定期審議：サーバー全体の状況・民意・現行コードを確認して必要な法改正を検討';
 
   if (cycleInProgress || drainInProgress) {
     return {
@@ -347,11 +390,10 @@ export async function runPeriodicGovernanceCycle(
       triggerId,
       triggerReason,
       status: 'completed',
-      summary: '別の定期統治サイクルまたは継続改正が実行中のためスキップしました。',
+      summary: '別の定期審議または継続改正が実行中のためスキップしました。',
       actions: [],
       initiatedProposalId: null,
       initiatedProposalIds: [],
-      vetoTally: { approve: 0, reject: 0 },
       startedAtMs,
       finishedAtMs: ctx.now(),
     };
@@ -360,7 +402,7 @@ export async function runPeriodicGovernanceCycle(
   cycleInProgress = true;
   const actions: GovernanceActionRecord[] = [];
   const initiatedProposalIds: string[] = [];
-  let summary = '定期統治サイクルを完了しました。';
+  let summary = '定期審議を完了しました。';
   let status: GovernanceCycleRecord['status'] = 'completed';
 
   const saveCycle = (s: GovernanceCycleRecord['status'], finishedAtMs: number | null): GovernanceCycleRecord => {
@@ -374,7 +416,6 @@ export async function runPeriodicGovernanceCycle(
       actions,
       initiatedProposalId: initiatedProposalIds[0] ?? null,
       initiatedProposalIds,
-      vetoTally: { approve: 0, reject: 0 },
       startedAtMs,
       finishedAtMs,
     };
@@ -384,9 +425,6 @@ export async function runPeriodicGovernanceCycle(
   saveCycle('running', null);
 
   try {
-    // Step 1: Prepare (open windows, fast hash-checked Layer 2 will index sync, chronicle/whitepaper).
-    // Citizen auto-context generation/refresh is decoupled into `laws/democracy`'s own low-frequency schedule
-    // so Parliament cycles never redundantly run context LLM updates.
     await advanceAllOpenProposals(ctx, storage, guildId).catch(() => {});
     const democracy = ctx.services.get<DemocracyLawApi>('democracy');
     if (democracy) {
@@ -394,7 +432,6 @@ export async function runPeriodicGovernanceCycle(
     }
     if (!options.skipChronicle) await compileGovernanceChronicle(ctx, storage, guildId).catch(() => null);
 
-    // Step 2: Comprehensive Investigation, Admin Execution & Complete Amendment Blueprint Queueing
     const planned = await runGovernancePlanner(ctx, storage, guildId, triggerReason);
     summary = planned.summary;
     actions.push(...planned.actions);
@@ -404,10 +441,8 @@ export async function runPeriodicGovernanceCycle(
       const taggedNew = planned.amendmentPlans.map((p) => ({ ...p, cycleRunId: runId }));
       writePendingAmendmentPlans(ctx, storage, guildId, [...existing, ...taggedNew]);
     }
-    // Persist Step 2 summary & admin actions BEFORE Step 3 slot switch can restart the process!
     saveCycle('completed', ctx.now());
 
-    // Step 3: Drain persisted amendment plans cleanly (stops after 1 immediate slot enactment; new slot resumes rest)
     await drainPendingAmendmentPlans(ctx, storage, guildId, {
       verifyCommand: options.verifyCommand,
       onProposal: (prop) => {
@@ -419,19 +454,17 @@ export async function runPeriodicGovernanceCycle(
           detail: `${prop.title} (${prop.status})`,
           atMs: ctx.now(),
         });
-        // Persist immediately so Watchdog SIGTERM right after Tier 1 enactment NEVER drops `/records` links.
         saveCycle('completed', ctx.now());
       },
     });
   } catch (error) {
     status = 'failed';
-    summary = `定期統治サイクルエラー: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);
+    summary = `定期審議エラー: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);
     ctx.log('warn', summary);
   } finally {
     cycleInProgress = false;
   }
 
-  // Step 4: Final persist & Web sync (Discord channel receives crisp proposal/enacted notices via brake.ts only).
   const completed = saveCycle(status, ctx.now());
   ctx.host.auditAppend?.({
     eventType: 'governance_cycle_completed',

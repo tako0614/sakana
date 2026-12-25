@@ -19,8 +19,6 @@ export const POLICE_THRESHOLDS = {
   massMentionCount: 2,
   /** Per-user cooldown between automatic police cases (ms). */
   perUserCooldownMs: 30_000,
-  /** Base provisional timeout (ms) on first medium-severity automatic detection. */
-  provisionalTimeoutMs: 30 * 60_000,
   /** Lookback window (ms) for repeat-offender sanction escalation (7 days). */
   repeatEscalationWindowMs: 7 * 24 * 60 * 60 * 1000,
 } as const;

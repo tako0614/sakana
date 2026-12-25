@@ -89,6 +89,7 @@ function isForbiddenSecretOrHostPath(rel: string): boolean {
   return (
     clean === 'host' ||
     clean.startsWith('host/') ||
+    clean === 'config.ts' ||
     clean === '.env' ||
     clean.startsWith('.env.') ||
     clean === 'worker/.dev.vars' ||
@@ -498,10 +499,6 @@ export class ProposalSandboxSession {
     return this.dirtySinceLastVerify || !this.lastVerifyPassed;
   }
 
-  hasPassedVerification(): boolean {
-    return !this.dirtySinceLastVerify && this.lastVerifyPassed;
-  }
-
   commitAndFinalize(options: {
     readonly commitMessage: string;
     readonly verifyCommand?: SandboxVerifyCommand;
@@ -676,8 +673,4 @@ export function readFileAtCommit(repoDir: string, commit: string, relPath: strin
   } catch {
     return null;
   }
-}
-
-export function readSandboxText(filePath: string): string {
-  return readFileSync(filePath, 'utf8');
 }

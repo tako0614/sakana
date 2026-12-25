@@ -1,6 +1,9 @@
-import { createHash } from 'node:crypto';
+import { deterministicLocalEmbed } from '../../host/physics/ai-providers.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { sha256Short as sha256HexShort } from '../shared/polity-utils.js';
 import type { CitizenContextSlot, WillSearchHit, WillTopicNode, WillTreeBrowseResult } from './api.js';
+
+export const fallbackLocalVector = deterministicLocalEmbed;
 
 /**
  * Layer 2: Topic Index (`laws/democracy/topic-index.ts`)
@@ -15,34 +18,7 @@ const MAX_PARAGRAPH_POINTERS = 6;
 const PARAGRAPH_SPLIT_THRESHOLD_CHARS = 260;
 
 function sha256Short(text: string): string {
-  return createHash('sha256').update(text).digest('hex').slice(0, 24);
-}
-
-export function fallbackLocalVector(text: string, dim = 64): number[] {
-  const vec = new Float64Array(dim);
-  const norm = text.toLowerCase().replace(/[\s\u3000]+/g, ' ').trim();
-  if (!norm) return Array.from(vec);
-  const add = (feat: string, w: number): void => {
-    let h = 2166136261;
-    for (let i = 0; i < feat.length; i++) {
-      h ^= feat.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    const idx = (h >>> 0) % dim;
-    vec[idx] = (vec[idx] ?? 0) + ((h & 1) === 0 ? 1 : -1) * w;
-  };
-  const compact = norm.replace(/\s+/g, '');
-  for (let i = 0; i < compact.length; i++) {
-    if (i + 2 <= compact.length) add(`2:${compact.slice(i, i + 2)}`, 1.0);
-    if (i + 3 <= compact.length) add(`3:${compact.slice(i, i + 3)}`, 1.4);
-  }
-  for (const tok of norm.split(/[^a-z0-9ぁ-んァ-ヶ一-龠]+/).filter((t) => t.length >= 2)) {
-    add(`w:${tok}`, 2.0);
-  }
-  let magSq = 0;
-  for (let i = 0; i < dim; i++) magSq += (vec[i] ?? 0) ** 2;
-  const mag = Math.sqrt(magSq) || 1;
-  return Array.from(vec, (v) => Math.round((v / mag) * 1e6) / 1e6);
+  return sha256HexShort(text, 24);
 }
 
 export function cosineSimilarity(a: readonly number[], b: readonly number[]): number {

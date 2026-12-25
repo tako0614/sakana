@@ -227,22 +227,6 @@ export function syncVersionedPublicGitMirror(options: VersionedMirrorSyncOptions
   }
 }
 
-export function syncPublicGitMirror(
-  repoDir: string,
-  publicMirrorRemote: string | null,
-  commit: string,
-  label: string,
-): boolean {
-  const safeTag = `polity-${label.replace(/[^a-zA-Z0-9._-]/g, '-')}-${Date.now()}`;
-  return syncVersionedPublicGitMirror({
-    repoDir,
-    publicMirrorRemote,
-    commit,
-    version: safeTag,
-    tagMessage: `Polity OS state transition (${label}): ${commit}`,
-  }).pushed;
-}
-
 export function materializeSlotCommit(
   repoDir: string,
   runtimeRootDir: string,

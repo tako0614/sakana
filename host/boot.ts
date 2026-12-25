@@ -74,7 +74,6 @@ export function createHostPolityStack(options: {
             baseUrl: process.env.GOVERNANCE_LAW_API_URL?.trim() || POLITY_CONFIG.web.apiUrl,
             apiToken: process.env.GOVERNANCE_LAW_API_TOKEN,
             ipcClient,
-            storage,
           })
         : null;
 

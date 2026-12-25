@@ -1,104 +1,89 @@
-import { createHash } from 'node:crypto';
 import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
-  type Client,
   type ForumChannel,
   type ThreadChannel,
 } from 'discord.js';
-import { POLITY_CONFIG } from '../../config.js';
+import {
+  POLITY_CONFIG,
+  resolveCourtChannelId,
+  resolveObserverRoleId,
+  resolveParliamentChannelId,
+  resolveRecordChannelId,
+  resolveVoteChannelId,
+} from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
+import { formatGateReasonJa, formatJstShort, safeJsonParse, sha256Short } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PublicDeliberationRecord } from './api.js';
 
+export { resolveForumTagIds };
+
 /**
  * Public Governance Discord Channels (`laws/governance/channels.ts`):
- *   - `#議会` (Forum): Public deliberation thread per proposal with live Observer voting buttons + auto status tags (`議論中`/`投票中`/`成立`/`不成立`).
- *   - `#投票` (Text): Observer voting card with direct interactive voting buttons (`賛成` / `反対・拒否` / `拒否・ロールバック`) + live tally + `#議会` / Web links.
- *   - `#裁判所` (Forum): Public constitutional review thread per proposal tagged `合憲` / `違憲`.
+ *   - `#議会` (Forum): Public deliberation threads (`議論中` -> `投票中` -> `成立`/`不成立`).
+ *   - `#投票` (Text): Observer voting cards with direct interactive voting buttons + live tally.
+ *   - `#裁判所` (Forum): Public constitutional review threads tagged `合憲` / `違憲`.
  *   - `#記録` (Text): Concise archival log for enactments, finalizations, rollbacks, and rejections.
- *
- * Every post/edit is persisted via `law_kv` so restarts never create duplicate threads or messages.
  */
 
 export function voteChannelIdFor(): string | null {
-  const raw =
-    process.env.POLITY_VOTE_CHANNEL_ID ??
-    process.env.POLITY_NOTICE_CHANNEL_ID ??
-    process.env.GOVERNANCE_CHANNEL_ID;
-  if (raw !== undefined) return raw.trim() || null;
-  return (POLITY_CONFIG.discord.voteChannelId || POLITY_CONFIG.discord.noticeChannelId).trim() || null;
+  if (process.env.POLITY_VOTE_CHANNEL_ID !== undefined || process.env.POLITY_NOTICE_CHANNEL_ID !== undefined) {
+    return resolveVoteChannelId();
+  }
+  if (process.env.GOVERNANCE_CHANNEL_ID !== undefined) {
+    return process.env.GOVERNANCE_CHANNEL_ID.trim() || null;
+  }
+  return resolveVoteChannelId();
 }
 
 export function parliamentChannelIdFor(): string | null {
-  const raw = process.env.POLITY_PARLIAMENT_CHANNEL_ID;
-  if (raw !== undefined) return raw.trim() || null;
-  return POLITY_CONFIG.discord.parliamentChannelId.trim() || null;
+  return resolveParliamentChannelId();
 }
 
 export function courtChannelIdFor(): string | null {
-  const raw = process.env.POLITY_COURT_CHANNEL_ID;
-  if (raw !== undefined) return raw.trim() || null;
-  return POLITY_CONFIG.discord.courtChannelId.trim() || null;
+  return resolveCourtChannelId();
 }
 
 export function recordChannelIdFor(): string | null {
-  const raw = process.env.POLITY_RECORD_CHANNEL_ID;
-  if (raw !== undefined) return raw.trim() || null;
-  return POLITY_CONFIG.discord.recordChannelId.trim() || null;
-}
-
-function getObserverRoleId(): string | null {
-  return (
-    process.env.POLITY_OBSERVER_ROLE_ID ??
-    process.env.GOVERNANCE_OBSERVER_ROLE_ID ??
-    POLITY_CONFIG.discord.observerRoleId
-  ).trim() || null;
-}
-
-function formatJstShort(ms: number | null | undefined): string {
-  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
-  return (
-    new Intl.DateTimeFormat('ja-JP', {
-      timeZone: 'Asia/Tokyo',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(ms)) + ' JST'
-  );
+  return resolveRecordChannelId();
 }
 
 function tierBadgeLabel(tier: string): string {
-  if (tier === 'constitutional') return 'Tier 3 憲法（24h・Observer過半数承認必須）';
-  if (tier === 'restricted') return 'Tier 2 制限法（24h事前拒否権・過半数拒否で否決）';
-  return 'Tier 1 通常法（即時発効・72h事後拒否権）';
+  if (tier === 'constitutional') return '憲法改正（24時間投票・Observer 過半数承認）';
+  if (tier === 'restricted') return '重要改正（24時間事前投票・過半数反対で否決）';
+  return '通常改正（即時発効・72時間事後ロールバック受付）';
 }
 
-function statusBadgeLabel(status: string): string {
+function statusBadgeLabel(status: string, tier?: string): string {
   switch (status) {
     case 'voting_window':
-      return 'Observer 投票受付中';
+      return tier === 'constitutional' ? '憲法改正の投票受付中' : '投票受付中';
     case 'enacted_post_veto':
-      return 'ルール反映（72h事後拒否権受付中）';
+      return 'ルール反映（72時間ロールバック受付中）';
     case 'finalized':
       return '成立・確定';
     case 'rolled_back':
     case 'boot_rollback':
-      return '取消（ロールバック）';
+      return 'ロールバック済み';
+    case 'rollback_conflict':
+      return 'ロールバック要確認';
     case 'court_rejected':
-      return '違憲却下（不成立）';
+      return '違憲判断により不成立';
     case 'ballot_rejected':
-      return '市民開票否決（不成立）';
+      return '市民開票により不成立';
     case 'rejected':
-      return 'Observer 拒否・否決（不成立）';
-    case 'test_failed':
-      return 'テスト失敗（不成立）';
+      return '否決（不成立）';
+    case 'sandbox_failed':
+      return '自動検証失敗（不成立）';
+    case 'forbidden':
+      return '編集禁止領域のため却下';
     case 'stale_conflict':
-      return '競合により失効';
+      return '差分競合により失効';
     default:
       return '審議中';
   }
@@ -110,24 +95,17 @@ function resolveParliamentTagName(status: string): string {
   if (
     status === 'rolled_back' ||
     status === 'boot_rollback' ||
+    status === 'rollback_conflict' ||
     status === 'rejected' ||
     status === 'ballot_rejected' ||
     status === 'court_rejected' ||
-    status === 'test_failed' ||
+    status === 'sandbox_failed' ||
+    status === 'forbidden' ||
     status === 'stale_conflict'
   ) {
     return '不成立';
   }
   return '議論中';
-}
-
-export function resolveForumTagIds(forum: ForumChannel, preferredNames: readonly string[]): string[] {
-  const tags = Array.isArray(forum.availableTags) ? forum.availableTags : [];
-  for (const name of preferredNames) {
-    const found = tags.find((t) => t.name === name);
-    if (found?.id) return [found.id];
-  }
-  return [];
 }
 
 function computeLiveObserverTally(
@@ -136,7 +114,7 @@ function computeLiveObserverTally(
   proposalId: string,
   fallbackTally?: { approve?: number; reject?: number },
 ): { approve: number; reject: number } {
-  const observerRoleId = getObserverRoleId();
+  const observerRoleId = resolveObserverRoleId();
   const actions = storage.listSignedHumanActions(guildId, proposalId);
   const latestByUser = new Map<string, 'approve' | 'reject'>();
   for (const a of actions) {
@@ -157,28 +135,20 @@ function computeLiveObserverTally(
 }
 
 function formatBallotSummaryLine(socialScoreJson: unknown): string {
-  try {
-    const s = JSON.parse(String(socialScoreJson || '{}')) as Record<string, unknown>;
-    if (typeof s.approvalRatePct === 'number') {
-      const total = Number(s.totalActiveCitizens ?? 0);
-      const sup = Number(s.supportCount ?? 0);
-      const opp = Number(s.opposeCount ?? 0);
-      const abs = Number(s.abstainCount ?? 0);
-      return `市民開票: 賛成率 **${s.approvalRatePct.toFixed(1)}%**（賛成 ${sup} / 反対 ${opp} / 棄権 ${abs}・全 ${total} 名）`;
-    }
-  } catch {
-    // ignore malformed score JSON
+  const s = safeJsonParse<Record<string, unknown>>(String(socialScoreJson || '{}'), {});
+  if (typeof s.approvalRatePct === 'number') {
+    const total = Number(s.totalActiveCitizens ?? 0);
+    const sup = Number(s.supportCount ?? 0);
+    const opp = Number(s.opposeCount ?? 0);
+    const abs = Number(s.abstainCount ?? 0);
+    return `市民開票: 賛成率 **${s.approvalRatePct.toFixed(1)}%**（賛成 ${sup} / 反対 ${opp} / 棄権 ${abs}・対象 ${total} 名）`;
   }
   return '';
 }
 
 function parseChangedFiles(rawJson: unknown): string[] {
-  try {
-    const parsed = JSON.parse(String(rawJson || '[]')) as unknown;
-    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
-  } catch {
-    return [];
-  }
+  const parsed = safeJsonParse<unknown>(String(rawJson || '[]'), []);
+  return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
 }
 
 export function buildProposalVoteComponents(input: {
@@ -197,30 +167,26 @@ export function buildProposalVoteComponents(input: {
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
         .setCustomId(`polity:vote:reject:${input.proposalId}`)
-        .setLabel(`反対・拒否 (${input.tally.reject})`)
+        .setLabel(`反対 (${input.tally.reject})`)
         .setStyle(ButtonStyle.Danger),
     );
   } else if (input.status === 'enacted_post_veto') {
     buttons.push(
       new ButtonBuilder()
         .setCustomId(`polity:vote:approve:${input.proposalId}`)
-        .setLabel(`維持・賛成 (${input.tally.approve})`)
+        .setLabel(`維持 (${input.tally.approve})`)
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
         .setCustomId(`polity:vote:rollback:${input.proposalId}`)
-        .setLabel(`拒否・ロールバック (${input.tally.reject})`)
+        .setLabel(`ロールバック要請 (${input.tally.reject})`)
         .setStyle(ButtonStyle.Danger),
     );
   }
   if (input.threadUrl) {
-    buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会スレッドで議論').setURL(input.threadUrl));
+    buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会スレッド').setURL(input.threadUrl));
   }
-  buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で詳細・コード差分').setURL(input.webUrl));
+  buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('詳細・差分を見る').setURL(input.webUrl));
   return [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons.slice(0, 5))];
-}
-
-function hashText(s: string): string {
-  return createHash('sha256').update(s).digest('hex').slice(0, 16);
 }
 
 interface StoredThreadRef {
@@ -241,8 +207,8 @@ function threadUrlFor(guildId: string, threadId: string | null | undefined): str
 }
 
 async function fetchForumChannel(ctx: LawExecutionContext, channelId: string | null): Promise<ForumChannel | null> {
-  const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  if (!client?.isReady?.() || !channelId) return null;
+  const client = getReadyDiscordClient(ctx);
+  if (!client || !channelId) return null;
   const ch = await client.channels?.fetch?.(channelId).catch((err) => {
     ctx.log('warn', 'Failed to fetch forum channel', { channelId, error: String(err) });
     return null;
@@ -256,9 +222,9 @@ export async function postGovernanceChannelNotice(
   payload: { readonly content: string; readonly components?: readonly ActionRowBuilder<ButtonBuilder>[] },
   explicitChannelId?: string | null,
 ): Promise<boolean> {
-  const client = (ctx.host.discord as { client?: Client } | null)?.client;
+  const client = getReadyDiscordClient(ctx);
   const channelId = explicitChannelId ?? voteChannelIdFor();
-  if (!client?.isReady?.() || !channelId) return false;
+  if (!client || !channelId) return false;
   const ch = await client.channels?.fetch?.(channelId).catch((err) => {
     ctx.log('warn', 'Failed to fetch governance text channel', { channelId, error: String(err) });
     return null;
@@ -271,7 +237,7 @@ export async function postGovernanceChannelNotice(
     .send({
       content: payload.content,
       ...(payload.components ? { components: [...payload.components] } : {}),
-      allowedMentions: { parse: [] },
+      allowedMentions: NO_MENTIONS,
     })
     .then(() => true)
     .catch((err) => {
@@ -282,10 +248,10 @@ export async function postGovernanceChannelNotice(
 
 /**
  * Synchronizes a proposal across all public Discord governance channels:
- *   1. `#議会` Forum thread (full deliberation + live Observer voting buttons + auto status tags)
+ *   1. `#議会` Forum thread (only for deliberated bills — evolves `議論中` -> `投票中` -> `成立`/`不成立`)
  *   2. `#裁判所` Forum thread (public constitutional review verdict tagged `合憲`/`違憲`)
- *   3. `#投票` Text channel card (interactive voting buttons + live tally + link to `#議会` & Web)
- *   4. `#記録` Text channel log (one-time archival entry on enactment / finalization / rollback / rejection)
+ *   3. `#投票` Text channel card (interactive voting buttons + live tally)
+ *   4. `#記録` Text channel log (one-time archival entry on major outcomes)
  */
 export async function syncProposalPublicChannels(
   ctx: LawExecutionContext,
@@ -297,8 +263,8 @@ export async function syncProposalPublicChannels(
     readonly emitRecordLog?: boolean;
   } = {},
 ): Promise<{ readonly parliamentThreadUrl: string | null; readonly courtThreadUrl: string | null }> {
-  const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  if (!client?.isReady?.()) return { parliamentThreadUrl: null, courtThreadUrl: null };
+  const client = getReadyDiscordClient(ctx);
+  if (!client) return { parliamentThreadUrl: null, courtThreadUrl: null };
 
   const guildId = String(row.guild_id ?? '');
   const proposalId = String(row.proposal_id ?? '');
@@ -318,9 +284,6 @@ export async function syncProposalPublicChannels(
   const webUrl =
     portal?.proposalUrl(guildId, proposalId) ??
     `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/parliament/${encodeURIComponent(proposalId)}`;
-  const webCourtUrl =
-    portal?.courtUrl?.(guildId) ??
-    `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/court`;
 
   const deadlineMs =
     status === 'voting_window'
@@ -331,11 +294,12 @@ export async function syncProposalPublicChannels(
   const deadlineLine = deadlineMs > 0 ? `期限: ${formatJstShort(deadlineMs)}` : '';
   const filesLine =
     changedFiles.length > 0
-      ? `対象コード: ${changedFiles.slice(0, 6).map((f) => `\`${f}\``).join(', ')}${changedFiles.length > 6 ? ` 他${changedFiles.length - 6}件` : ''}`
+      ? `変更ファイル: ${changedFiles.slice(0, 6).map((f) => `\`${f}\``).join(', ')}${changedFiles.length > 6 ? ` ほか${changedFiles.length - 6}件` : ''}`
       : '';
+  const isVotingOpen = status === 'voting_window' || status === 'enacted_post_veto';
+  const cleanNote = options.eventNote ? formatGateReasonJa(options.eventNote) : '';
 
-  // 1. `#議会` Forum Thread — ONLY for proposals that originated from a `#議会` public deliberation!
-  //    Fast-track proposals without deliberation skip `#議会` and go straight to `#投票` + `#裁判所` + `#記録`.
+  // 1. `#議会` Forum Thread (deliberated bills only)
   let parliamentThreadUrl: string | null = null;
   const parlKvKey = `parliament_thread:${proposalId}`;
   const existingParl = storage.getLawKv<StoredThreadRef>('governance', parlKvKey);
@@ -346,24 +310,28 @@ export async function syncProposalPublicChannels(
       const parlTagName = resolveParliamentTagName(status);
       const parlTagIds = resolveForumTagIds(parlForum, [parlTagName, '議題']);
       const parlLines = [
-        `**[${statusBadgeLabel(status)}] ${title}**`,
-        `区分: ${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
+        `### ${title}`,
+        `状態: **${statusBadgeLabel(status, tier)}** ｜ ${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
         summary ? `\n${summary.slice(0, 650)}` : '',
         filesLine,
-        `自動テスト: ${testPassed ? 'PASS' : 'FAIL'} ｜ 違憲審査: ${courtNotes ? (courtApproved ? '合憲（承認）' : '違憲（却下）') : '審査前'}`,
+        `自動検証: ${testPassed ? '通過' : '失敗'} ｜ 違憲審査: ${courtNotes ? (courtApproved ? '合憲' : '違憲') : '審査前'}`,
         ballotLine,
-        `Observer 投票状況: 賛成 **${tally.approve}** / 反対・拒否 **${tally.reject}**`,
-        courtNotes ? `\n**裁判所意見（抜粋）:** ${courtNotes.replace(/\s+/g, ' ').slice(0, 320)}` : '',
-        `\nこのスレッドで公開議論を続けられます。Observer は下のボタンまたは Web から投票できます。\nWeb: ${webUrl}`,
+        `Observer 投票: 賛成 **${tally.approve}** / 反対 **${tally.reject}**`,
+        courtNotes ? `\n**裁判所の意見**\n${courtNotes.replace(/\s+/g, ' ').slice(0, 320)}` : '',
+        isVotingOpen ? '\n-# Observer は下のボタンまたは Web 議会から投票できます。' : '',
       ].filter(Boolean);
       const parlContent = parlLines.join('\n').slice(0, 1980);
       const parlComponents = buildProposalVoteComponents({ proposalId, status, tally, webUrl });
-      const parlHash = hashText(`${status}|${tally.approve}|${tally.reject}|${parlContent}`);
+      const parlHash = sha256Short(`${status}|${tally.approve}|${tally.reject}|${parlContent}`);
 
       if (existingParl.lastHash !== parlHash) {
         try {
           const thread = (await client.channels?.fetch?.(existingParl.threadId).catch(() => null)) as ThreadChannel | null;
           if (thread && thread.isThread()) {
+            // Drop stale `【議論】` prefix once the thread transitions into voting or final outcome.
+            if (typeof thread.name === 'string' && thread.name.startsWith('【議論】') && typeof thread.setName === 'function') {
+              await thread.setName(title.slice(0, 96)).catch(() => {});
+            }
             if (parlTagIds.length > 0 && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {
               await thread.setAppliedTags(parlTagIds).catch(() => {});
             }
@@ -371,13 +339,13 @@ export async function syncProposalPublicChannels(
               ? await thread.messages.fetch(existingParl.starterMessageId).catch(() => null)
               : await thread.fetchStarterMessage().catch(() => null);
             if (starter && typeof starter.edit === 'function') {
-              await starter.edit({ content: parlContent, components: parlComponents, allowedMentions: { parse: [] } }).catch(() => {});
+              await starter.edit({ content: parlContent, components: parlComponents, allowedMentions: NO_MENTIONS }).catch(() => {});
             }
-            if (existingParl.lastStatus !== status && options.eventNote) {
+            if (existingParl.lastStatus !== status && cleanNote) {
               await thread
                 .send({
-                  content: `**状態更新: ${statusBadgeLabel(status)}**\n${options.eventNote.slice(0, 400)}\nObserver 集計: 賛成 ${tally.approve} / 反対・拒否 ${tally.reject}`,
-                  allowedMentions: { parse: [] },
+                  content: `**${statusBadgeLabel(status, tier)}**\n${cleanNote.slice(0, 400)}\nObserver 集計: 賛成 ${tally.approve} / 反対 ${tally.reject}`,
+                  allowedMentions: NO_MENTIONS,
                 })
                 .catch(() => {});
             }
@@ -411,20 +379,18 @@ export async function syncProposalPublicChannels(
     const courtForum = await fetchForumChannel(ctx, courtChId);
     if (courtForum) {
       const courtTagIds = resolveForumTagIds(courtForum, [courtApproved ? '合憲' : '違憲', '判断不能']);
-      const verdictTitle = `【違憲審査・${courtApproved ? '合憲' : '違憲'}】${title}`.slice(0, 96);
+      const verdictTitle = `違憲審査: ${title}`.slice(0, 96);
       const courtLines = [
-        `**[独立司法・違憲審査] ${title}**`,
-        `判決: **${courtApproved ? '合憲（承認）' : '違憲（却下）'}** ｜ 区分: ${tierBadgeLabel(tier)}`,
+        `### ${title}`,
+        `判決: **${courtApproved ? '合憲' : '違憲'}** ｜ ${tierBadgeLabel(tier)}`,
         filesLine,
-        `\n**審査意見:**\n${courtNotes.slice(0, 1200)}`,
-        parliamentThreadUrl ? `\n議会スレッド: ${parliamentThreadUrl}` : '',
-        `Web 裁判所: ${webCourtUrl} ｜ 改正案詳細: ${webUrl}`,
+        `\n**審査意見**\n${courtNotes.slice(0, 1200)}`,
       ].filter(Boolean);
       const courtButtons = [
         ...(parliamentThreadUrl
-          ? [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会スレッドを見る').setURL(parliamentThreadUrl)]
+          ? [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会スレッド').setURL(parliamentThreadUrl)]
           : []),
-        new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web でコード差分を見る').setURL(webUrl),
+        new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コード差分を見る').setURL(webUrl),
       ];
       try {
         const created = await courtForum.threads.create({
@@ -433,7 +399,7 @@ export async function syncProposalPublicChannels(
           message: {
             content: courtLines.join('\n').slice(0, 1980),
             components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...courtButtons)],
-            allowedMentions: { parse: [] },
+            allowedMentions: NO_MENTIONS,
           },
         });
         courtThreadUrl = threadUrlFor(guildId, created.id);
@@ -444,7 +410,7 @@ export async function syncProposalPublicChannels(
     }
   }
 
-  // 3. `#投票` Text Channel Card (Interactive voting buttons + live tally!)
+  // 3. `#投票` Text Channel Card (Interactive voting buttons + live tally)
   const voteChId = voteChannelIdFor();
   const voteKvKey = voteChId ? `voting_card:${proposalId}:${voteChId}` : '';
   const existingVoteCard = voteKvKey ? storage.getLawKv<StoredMessageRef>('governance', voteKvKey) : null;
@@ -455,13 +421,11 @@ export async function syncProposalPublicChannels(
     const voteCh = await client.channels?.fetch?.(voteChId).catch(() => null);
     if (voteCh && voteCh.isTextBased() && !voteCh.isDMBased()) {
       const voteLines = [
-        `**[${statusBadgeLabel(status)}] ${title}**`,
-        `区分: ${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
+        `**${title}** — ${statusBadgeLabel(status, tier)}`,
+        `${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
         summary ? summary.slice(0, 260) : '',
         ballotLine,
-        `Observer 投票: 賛成 **${tally.approve}** / 反対・拒否 **${tally.reject}**`,
-        parliamentThreadUrl ? `議論スレッド: ${parliamentThreadUrl}` : '',
-        `Web 詳細・差分: ${webUrl}`,
+        `Observer 投票: 賛成 **${tally.approve}** / 反対 **${tally.reject}**`,
       ].filter(Boolean);
       const voteContent = voteLines.join('\n').slice(0, 1980);
       const voteComponents = buildProposalVoteComponents({
@@ -471,14 +435,14 @@ export async function syncProposalPublicChannels(
         webUrl,
         threadUrl: parliamentThreadUrl,
       });
-      const voteHash = hashText(`${status}|${tally.approve}|${tally.reject}|${parliamentThreadUrl ?? ''}|${voteContent}`);
+      const voteHash = sha256Short(`${status}|${tally.approve}|${tally.reject}|${parliamentThreadUrl ?? ''}|${voteContent}`);
 
       if (!existingVoteCard?.messageId) {
         try {
           const sent = await voteCh.send({
             content: voteContent,
             components: voteComponents,
-            allowedMentions: { parse: [] },
+            allowedMentions: NO_MENTIONS,
           });
           storage.setLawKv('governance', voteKvKey, { messageId: sent.id, lastHash: voteHash }, ctx.now());
         } catch (err) {
@@ -488,7 +452,7 @@ export async function syncProposalPublicChannels(
         try {
           const msg = await voteCh.messages.fetch(existingVoteCard.messageId).catch(() => null);
           if (msg && typeof msg.edit === 'function') {
-            await msg.edit({ content: voteContent, components: voteComponents, allowedMentions: { parse: [] } });
+            await msg.edit({ content: voteContent, components: voteComponents, allowedMentions: NO_MENTIONS });
             storage.setLawKv(
               'governance',
               voteKvKey,
@@ -510,18 +474,16 @@ export async function syncProposalPublicChannels(
     status === 'finalized' ||
     status === 'rolled_back' ||
     status === 'boot_rollback' ||
+    status === 'rollback_conflict' ||
     status === 'rejected';
   if (recordChId && (options.emitRecordLog || isArchivalOutcome)) {
     const recKey = `record_notice:${status}:${proposalId}:${recordChId}`;
     if (!storage.getLawKv<number>('governance', recKey)) {
       const recLines = [
-        `**[立法記録・${statusBadgeLabel(status)}] ${title}**`,
-        `区分: ${tierBadgeLabel(tier)} ｜ Observer: 賛成 ${tally.approve} / 反対・拒否 ${tally.reject}`,
+        `**${title}** — ${statusBadgeLabel(status, tier)}`,
+        `${tierBadgeLabel(tier)} ｜ Observer: 賛成 ${tally.approve} / 反対 ${tally.reject}`,
         ballotLine,
-        options.eventNote ? `備考: ${options.eventNote.slice(0, 220)}` : summary.slice(0, 220),
-        [parliamentThreadUrl ? `議会: ${parliamentThreadUrl}` : '', courtThreadUrl ? `裁判所: ${courtThreadUrl}` : '', `Web: ${webUrl}`]
-          .filter(Boolean)
-          .join(' ｜ '),
+        cleanNote ? cleanNote.slice(0, 220) : summary.slice(0, 220),
       ].filter(Boolean);
       const sent = await postGovernanceChannelNotice(
         ctx,
@@ -535,7 +497,7 @@ export async function syncProposalPublicChannels(
               ...(courtThreadUrl
                 ? [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所スレッド').setURL(courtThreadUrl)]
                 : []),
-              new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 差分').setURL(webUrl),
+              new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('詳細・差分').setURL(webUrl),
             ),
           ],
         },
@@ -584,7 +546,7 @@ export async function openPublicDeliberationThread(
   const now = ctx.now();
   const hours = Math.max(6, Math.min(72, Math.round(input.durationHours ?? 24)));
   const closesAtMs = now + hours * 60 * 60_000;
-  const deliberationId = `delib-${now}-${hashText(`${input.title}:${now}`).slice(0, 6)}`;
+  const deliberationId = `delib-${now}-${sha256Short(`${input.title}:${now}`, 6)}`;
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   const origin = POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '');
   const contextUrl = portal?.contextUrl?.(input.guildId) ?? `${origin}/${encodeURIComponent(input.guildId)}/context`;
@@ -594,15 +556,15 @@ export async function openPublicDeliberationThread(
   const qLines = input.questions.slice(0, 5).map((q, idx) => `${idx + 1}. ${q.slice(0, 200)}`);
   const filesLine =
     input.targetPaths.length > 0
-      ? `関連コード領域: ${input.targetPaths.slice(0, 6).map((p) => `\`${p}\``).join(', ')}`
+      ? `対象領域: ${input.targetPaths.slice(0, 6).map((p) => `\`${p}\``).join(', ')}`
       : '';
   const content = [
-    `**[公開議論・意見募集] ${input.title}**`,
-    `議論目安期限: ${formatJstShort(closesAtMs)}（約 ${hours} 時間）`,
-    `\n**論点・背景:**\n${input.topicSummary.slice(0, 700)}`,
-    qLines.length > 0 ? `\n**市民の皆さんに聞きたい点:**\n${qLines.join('\n')}` : '',
+    `### ${input.title}`,
+    `目安期限: ${formatJstShort(closesAtMs)}（約 ${hours} 時間）`,
+    `\n**論点・背景**\n${input.topicSummary.slice(0, 700)}`,
+    qLines.length > 0 ? `\n**意見を募集したい点**\n${qLines.join('\n')}` : '',
     filesLine,
-    `\nこのスレッドの議論内容は次回の国会審議で読み込み、改正案の起草または見送りに反映します。最終採決は全アクティブ市民のコンテキスト民主主義（1人1票・賛成率 > 50%）と Observer 確認で行われます。`,
+    '\n-# このスレッドでの意見は次回の議会審議で読み込み、改正案の起草または見送りに反映します。最終採決は全アクティブ市民のコンテキスト民主主義（1人1票・賛成率 50%超）と Observer 確認で行われます。',
   ]
     .filter(Boolean)
     .join('\n')
@@ -611,18 +573,18 @@ export async function openPublicDeliberationThread(
   const components = [
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('自分のコンテキストを編集').setURL(contextUrl),
-      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 国会を見る').setURL(parliamentUrl),
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 議会').setURL(parliamentUrl),
     ),
   ];
 
   try {
     const created = await forum.threads.create({
-      name: `【議論】${input.title}`.slice(0, 96),
+      name: input.title.slice(0, 96),
       ...(tagIds.length > 0 ? { appliedTags: tagIds } : {}),
       message: {
         content,
         components,
-        allowedMentions: { parse: [] },
+        allowedMentions: NO_MENTIONS,
       },
     });
     const starter = await created.fetchStarterMessage().catch(() => null);
@@ -660,9 +622,9 @@ export async function readPublicDeliberationMessages(
   readonly threadName?: string;
   readonly messages: readonly { readonly authorId: string; readonly content: string; readonly createdAtMs: number }[];
 }> {
-  const client = (ctx.host.discord as { client?: Client } | null)?.client;
+  const client = getReadyDiscordClient(ctx);
   const parliamentChId = parliamentChannelIdFor();
-  if (!client?.isReady?.() || !parliamentChId) {
+  if (!client || !parliamentChId) {
     return { ok: false, error: 'Discord または #議会 チャンネルが未接続です。', messages: [] };
   }
   const ch = await client.channels?.fetch?.(threadId).catch(() => null);
@@ -704,23 +666,21 @@ export async function closePublicDeliberationThread(
   nextList[idx] = updated;
   savePublicDeliberations(ctx, storage, guildId, nextList);
 
-  const client = (ctx.host.discord as { client?: Client } | null)?.client;
-  if (client?.isReady?.() && current.threadId) {
+  const client = getReadyDiscordClient(ctx);
+  if (client && current.threadId) {
     const thread = (await client.channels?.fetch?.(current.threadId).catch(() => null)) as ThreadChannel | null;
-    if (thread && thread.isThread()) {
-      if (outcome === 'closed') {
-        const forum = await fetchForumChannel(ctx, parliamentChannelIdFor());
-        if (forum && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {
-          const tagIds = resolveForumTagIds(forum, ['不成立']);
-          if (tagIds.length > 0) await thread.setAppliedTags(tagIds).catch(() => {});
-        }
-        await thread
-          .send({
-            content: `**【議論終了・見送り】**\n${closingSummary.slice(0, 800)}`,
-            allowedMentions: { parse: [] },
-          })
-          .catch(() => {});
+    if (thread && thread.isThread() && outcome === 'closed') {
+      const forum = await fetchForumChannel(ctx, parliamentChannelIdFor());
+      if (forum && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {
+        const tagIds = resolveForumTagIds(forum, ['不成立']);
+        if (tagIds.length > 0) await thread.setAppliedTags(tagIds).catch(() => {});
       }
+      await thread
+        .send({
+          content: `**議論終了（今回は見送り）**\n${closingSummary.slice(0, 800)}`,
+          allowedMentions: NO_MENTIONS,
+        })
+        .catch(() => {});
     }
   }
   return updated;
@@ -728,8 +688,7 @@ export async function closePublicDeliberationThread(
 
 /**
  * Links an existing `#議会` pre-draft deliberation thread to its drafted proposal so
- * `syncProposalPublicChannels` seamlessly evolves the same thread from `議論中` -> `投票中`
- * with live Observer voting buttons!
+ * `syncProposalPublicChannels` evolves the same thread from `議論中` -> `投票中`.
  */
 export function bindDeliberationThreadToProposal(
   ctx: LawExecutionContext,

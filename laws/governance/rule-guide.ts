@@ -1,15 +1,20 @@
-import { createHash } from 'node:crypto';
 import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
   PermissionFlagsBits,
-  type Client,
   type Message,
 } from 'discord.js';
-import { POLITY_CONFIG } from '../../config.js';
+import {
+  POLITY_CONFIG,
+  resolveCourtChannelId,
+  resolveParliamentChannelId,
+  resolveRulesChannelId,
+} from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
+import { sha256Hex } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 
 /**
@@ -19,9 +24,6 @@ import type { WebPortalSyncApi } from '../society/web-portal/api.js';
  * 1. Discord `#ルール` channel (single auto-updated message, edited in-place whenever rules change)
  * 2. Discord `/rules` command
  * 3. Web Console Server Rules page (`https://sakana.takos.jp/<guildId>`)
- *
- * Periodic governance may amend `SERVER_RULE_GUIDE_ITEMS` alongside `laws/police/rules.ts`
- * so the pinned/persistent guide in `#ルール` stays strictly synchronized with live law.
  */
 
 export interface RuleGuideItem {
@@ -81,16 +83,13 @@ export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = [
     title: '荒らし・スパム行為',
     lines: [
       '連投・同一内容の繰り返し・無意味な全体メンション・禁止表現などの迷惑行為は禁止です。',
-      '違反は自動削除・制限の対象となり、悪質な行為や繰り返し違反には段階的に重い処罰（長期タイムアウトや追放・BAN 対応）が行われます。',
+      '違反は自動削除・制限の対象となり、悪質な行為や繰り返し違反には段階的に重い処分（長期タイムアウトや追放・BAN 対応）が行われます。',
     ],
   },
 ];
 
 export function rulesChannelIdFor(): string | null {
-  const raw = process.env.POLITY_RULES_CHANNEL_ID !== undefined
-    ? process.env.POLITY_RULES_CHANNEL_ID
-    : POLITY_CONFIG.discord.rulesChannelId;
-  return raw.trim() || null;
+  return resolveRulesChannelId();
 }
 
 export interface RenderedRuleGuidePayload {
@@ -106,6 +105,11 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
   const courtUrl = `${rulesUrl}/court`;
   const contextUrl = `${rulesUrl}/context`;
 
+  const parlCh = resolveParliamentChannelId();
+  const courtCh = resolveCourtChannelId();
+  const parlMention = parlCh ? `<#${parlCh}>` : '`#議会`';
+  const courtMention = courtCh ? `<#${courtCh}>` : '`#裁判所`';
+
   const itemBlocks = SERVER_RULE_GUIDE_ITEMS.map(
     (item) => `**${item.title}**\n${item.lines.join('\n')}`,
   );
@@ -113,14 +117,14 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
   const helpBlock = [
     '### 困ったとき',
     '- **違反を通報する**：該当メッセージに返信して `@通報`',
-    `- **誤検知・異議申し立て**：\`#裁判所\` の公開スレッドへの返信、Bot からの DM に返信、\`/appeal submit\`、または [Web 裁判所](<${courtUrl}>)（問題なければ制限を即時解除）`,
+    `- **処分への異議申し立て**：タイムアウト中でも Bot への DM 返信や [Web 裁判所](<${courtUrl}>) からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら即時解除されます）。`,
   ].join('\n');
 
   const contextCtaBlock = [
     '### コンテキストの編集・公開議論',
-    'ルールへの要望やサーバーに望む雰囲気はすべて **コンテキスト民主主義（1人1票）** と **`#議会` での公開議論** に統一されています。',
+    `ルールへの要望やサーバーに望む雰囲気は **コンテキスト民主主義（1人1票）** と ${parlMention} の公開議論に統一されています。`,
     `普段の公開発言から自動で更新され、自分で書き換えた内容を保ちつつ自動更新を続けることも、手動固定や停止もできます → [コンテキストを編集する](<${contextUrl}>)（または \`/mycontext\`）`,
-    `-# 稼働コードと連動して自動更新されます。 [稼働コード](<${rulesUrl}>) · [国会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>)`,
+    `-# 稼働コードと連動して自動更新されます。 [稼働コード](<${rulesUrl}>) · [議会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>)`,
   ].join('\n');
 
   const sections = [
@@ -132,7 +136,6 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
 
   let content = sections.join('\n\n');
   if (content.length > 1980) {
-    // Keep heading, help, and context CTA intact if many items are added in the future.
     const fixedTail = `\n\n${helpBlock}\n\n${contextCtaBlock}`;
     const maxBody = Math.max(200, 1960 - RULE_GUIDE_HEADING.length - fixedTail.length);
     const trimmedBody = itemBlocks.join('\n\n').slice(0, maxBody);
@@ -141,14 +144,12 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コンテキストを編集').setURL(contextUrl),
-    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('国会').setURL(parliamentUrl),
+    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会').setURL(parliamentUrl),
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(courtUrl),
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード').setURL(rulesUrl),
   );
 
-  const contentHash = createHash('sha256')
-    .update(`${content}|${contextUrl}|${rulesUrl}|${parliamentUrl}|${courtUrl}`)
-    .digest('hex');
+  const contentHash = sha256Hex(`${content}|${contextUrl}|${rulesUrl}|${parliamentUrl}|${courtUrl}`);
 
   return { content, contentHash, components: [row] };
 }
@@ -164,9 +165,6 @@ const syncInFlight = new Set<string>();
 /**
  * Ensures the configured `#ルール` channel holds a single up-to-date "かんたんルール" message
  * ending with the Context Editor CTA & link buttons.
- * - Never double-posts (reuses stored messageId or existing Bot message with matching heading).
- * - Only calls Discord `edit()` when content or button links actually changed.
- * - Strictly disables pings (`allowedMentions: { parse: [] }`).
  */
 export async function syncRulesChannelGuide(
   ctx: LawExecutionContext,
@@ -181,24 +179,33 @@ export async function syncRulesChannelGuide(
   syncInFlight.add(lockKey);
 
   try {
-    const client = (ctx.host.discord as { client?: Client } | null)?.client;
+    const rawDiscord = ctx.host.discord as { client?: { isReady?: () => boolean; user?: { id?: string }; channels?: { fetch?: (id: string) => Promise<unknown> } } } | null;
+    const client = getReadyDiscordClient(ctx) ?? (rawDiscord?.client && typeof rawDiscord.client.isReady !== 'function' ? rawDiscord.client : null);
     if (!client) return { status: 'skipped', reason: 'no_discord_client' };
 
     const channel = await client.channels?.fetch?.(channelId).catch(() => null);
-    if (!channel || !('isTextBased' in channel) || !channel.isTextBased() || !('send' in channel)) {
+    if (!channel || typeof channel !== 'object' || !('isTextBased' in channel) || !(channel as { isTextBased: () => boolean }).isTextBased() || !('send' in channel)) {
       return { status: 'skipped', reason: 'channel_unavailable' };
     }
-    if ('id' in channel && channel.id && channel.id !== channelId) {
+    const textCh = channel as {
+      id?: string;
+      guildId?: string;
+      guild?: { members?: { me?: unknown } };
+      permissionsFor?: (target: unknown) => { has: (perms: unknown) => boolean } | null;
+      messages?: { fetch?: (arg: unknown) => Promise<unknown> };
+      send: (payload: unknown) => Promise<{ id: string }>;
+    };
+    if (textCh.id && textCh.id !== channelId) {
       return { status: 'skipped', reason: 'channel_id_mismatch' };
     }
-    if ('guildId' in channel && channel.guildId && channel.guildId !== guildId) {
+    if (textCh.guildId && textCh.guildId !== guildId) {
       return { status: 'skipped', reason: 'guild_mismatch' };
     }
 
     const meId = client.user?.id ?? null;
-    if ('guild' in channel && channel.guild && 'permissionsFor' in channel) {
-      const me = channel.guild.members?.me;
-      const perms = me ? channel.permissionsFor(me) : null;
+    if (textCh.guild && textCh.permissionsFor) {
+      const me = textCh.guild.members?.me;
+      const perms = me ? textCh.permissionsFor(me) : null;
       if (perms && !perms.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
         ctx.log('warn', 'Missing permission to post in rules channel', { guildId, channelId });
         return { status: 'skipped', reason: 'missing_permissions' };
@@ -220,15 +227,15 @@ export async function syncRulesChannelGuide(
     };
 
     let existing: Message | null = null;
-    if (saved?.messageId && 'messages' in channel && channel.messages?.fetch) {
-      const fetched = await channel.messages.fetch(saved.messageId).catch(() => null);
+    if (saved?.messageId && textCh.messages?.fetch) {
+      const fetched = await textCh.messages.fetch(saved.messageId).catch(() => null);
       if (fetched && isOwnGuideMessage(fetched as Message)) {
         existing = fetched as Message;
       }
     }
 
-    if (!existing && 'messages' in channel && channel.messages?.fetch) {
-      const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+    if (!existing && textCh.messages?.fetch) {
+      const recent = await textCh.messages.fetch({ limit: 50 }).catch(() => null);
       if (recent && typeof (recent as { values?: () => Iterable<Message> }).values === 'function') {
         for (const msg of (recent as { values: () => Iterable<Message> }).values()) {
           if (isOwnGuideMessage(msg)) {
@@ -242,7 +249,7 @@ export async function syncRulesChannelGuide(
     const payload = {
       content: rendered.content,
       components: [...rendered.components],
-      allowedMentions: { parse: [] as const },
+      allowedMentions: NO_MENTIONS,
     };
 
     const nowMs = ctx.now();
@@ -260,7 +267,7 @@ export async function syncRulesChannelGuide(
       return { status: 'edited', messageId: existing.id };
     }
 
-    const sent = (await channel.send(payload)) as { id: string };
+    const sent = await textCh.send(payload);
     storage.setLawKv(
       'governance',
       kvKey,
