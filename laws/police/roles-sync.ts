@@ -23,44 +23,27 @@ import type { PoliceSanctionTier } from './api.js';
 export const MUTE_ROLE_FALLBACK_NAME = '刑務所';
 export const BAN_ROLE_FALLBACK_NAME = '終身刑';
 
-const MUTE_DENY_PERMISSIONS = [
-  PermissionFlagsBits.SendMessages,
-  PermissionFlagsBits.SendMessagesInThreads,
-  PermissionFlagsBits.CreatePublicThreads,
-  PermissionFlagsBits.CreatePrivateThreads,
-  PermissionFlagsBits.AddReactions,
-  PermissionFlagsBits.Connect,
-  PermissionFlagsBits.Speak,
-  PermissionFlagsBits.Stream,
-  PermissionFlagsBits.SendVoiceMessages,
+const MUTE_PERM_ENTRIES = [
+  ['SendMessages', PermissionFlagsBits.SendMessages],
+  ['SendMessagesInThreads', PermissionFlagsBits.SendMessagesInThreads],
+  ['CreatePublicThreads', PermissionFlagsBits.CreatePublicThreads],
+  ['CreatePrivateThreads', PermissionFlagsBits.CreatePrivateThreads],
+  ['AddReactions', PermissionFlagsBits.AddReactions],
+  ['Connect', PermissionFlagsBits.Connect],
+  ['Speak', PermissionFlagsBits.Speak],
+  ['Stream', PermissionFlagsBits.Stream],
+  ['SendVoiceMessages', PermissionFlagsBits.SendVoiceMessages],
 ] as const;
 
-const BAN_FULL_DENY_PERMISSIONS = [
-  PermissionFlagsBits.ViewChannel,
-  PermissionFlagsBits.CreateInstantInvite,
-  ...MUTE_DENY_PERMISSIONS,
+const BAN_SILENCE_PERM_ENTRIES = [
+  ['CreateInstantInvite', PermissionFlagsBits.CreateInstantInvite],
+  ...MUTE_PERM_ENTRIES,
 ] as const;
 
-const MUTE_DENY_BITMASK = MUTE_DENY_PERMISSIONS.reduce((acc, bit) => acc | bit, 0n);
-const BAN_FULL_DENY_BITMASK = BAN_FULL_DENY_PERMISSIONS.reduce((acc, bit) => acc | bit, 0n);
-
-const MUTE_OVERWRITE_OBJ = {
-  SendMessages: false,
-  SendMessagesInThreads: false,
-  CreatePublicThreads: false,
-  CreatePrivateThreads: false,
-  AddReactions: false,
-  Connect: false,
-  Speak: false,
-  Stream: false,
-  SendVoiceMessages: false,
-} as const;
-
-const BAN_FULL_OVERWRITE_OBJ = {
-  ViewChannel: false,
-  CreateInstantInvite: false,
-  ...MUTE_OVERWRITE_OBJ,
-} as const;
+const BAN_FULL_PERM_ENTRIES = [
+  ['ViewChannel', PermissionFlagsBits.ViewChannel],
+  ...BAN_SILENCE_PERM_ENTRIES,
+] as const;
 
 const SYNCABLE_CHANNEL_TYPES = new Set<ChannelType>([
   ChannelType.GuildText,
@@ -115,12 +98,28 @@ function isEveryonePrivateChannel(ch: GuildChannel, guildId: string): boolean {
   return Boolean(ow && (ow.deny.bitfield & PermissionFlagsBits.ViewChannel) !== 0n);
 }
 
+function buildApplicableDeny(
+  entries: ReadonlyArray<readonly [string, bigint]>,
+  mePerms: { has: (bit: bigint) => boolean } | null,
+): { readonly mask: bigint; readonly obj: Record<string, false> } {
+  let mask = 0n;
+  const obj: Record<string, false> = {};
+  for (const [key, bit] of entries) {
+    if (mePerms && !mePerms.has(bit)) continue;
+    mask |= bit;
+    obj[key] = false;
+  }
+  return { mask, obj };
+}
+
 const syncedGuilds = new Set<string>();
 
 /**
  * Idempotently ensures `刑務所` (mute) and `終身刑` (ban-equivalent isolation) have
  * proper channel permission overwrites on every public channel in the guild.
- * - Keeps `#ルール` and `#裁判所` viewable even under `終身刑` so due process remains visible.
+ * - Filters deny bits to permissions the bot holds in each channel so read-only channels still sync cleanly.
+ * - Tries `ViewChannel: false` for `終身刑` on non-court/non-rule channels, and gracefully falls back to
+ *   full silence + invite deny when Discord 50013 restricts non-Admin `ViewChannel` denial.
  * - Makes ZERO Discord writes on channels that already carry the required deny bitmask.
  */
 export async function syncSanctionRoleOverwrites(
@@ -143,6 +142,7 @@ export async function syncSanctionRoleOverwrites(
   const banRoleId = resolveSanctionRoleIdForGuild(guild, 'ban');
   if (!muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
 
+  const me = guild.members?.me ?? (client.user?.id ? await guild.members.fetch(client.user.id).catch(() => null) : null);
   const courtChannelId = resolveCourtChannelId();
   const rulesChannelId = resolveRulesChannelId();
   let updated = 0;
@@ -157,13 +157,19 @@ export async function syncSanctionRoleOverwrites(
       continue;
     }
 
+    const mePerms = me && typeof gch.permissionsFor === 'function' ? gch.permissionsFor(me) : null;
+    if (mePerms && !mePerms.has(PermissionFlagsBits.ManageRoles)) {
+      skipped += 1;
+      continue;
+    }
     const isDueProcessChannel = gch.id === courtChannelId || gch.id === rulesChannelId;
 
     if (muteRoleId) {
+      const target = buildApplicableDeny(MUTE_PERM_ENTRIES, mePerms);
       const existingDeny = gch.permissionOverwrites.cache?.get(muteRoleId)?.deny.bitfield ?? 0n;
-      if ((existingDeny & MUTE_DENY_BITMASK) !== MUTE_DENY_BITMASK) {
+      if (target.mask !== 0n && (existingDeny & target.mask) !== target.mask) {
         try {
-          await gch.permissionOverwrites.edit(muteRoleId, MUTE_OVERWRITE_OBJ, {
+          await gch.permissionOverwrites.edit(muteRoleId, target.obj, {
             reason: 'Polity OS: sync 刑務所 sanction role overwrites',
           });
           updated += 1;
@@ -175,18 +181,34 @@ export async function syncSanctionRoleOverwrites(
     }
 
     if (banRoleId) {
-      const targetMask = isDueProcessChannel ? MUTE_DENY_BITMASK : BAN_FULL_DENY_BITMASK;
-      const targetObj = isDueProcessChannel ? MUTE_OVERWRITE_OBJ : BAN_FULL_OVERWRITE_OBJ;
+      const silenceTarget = buildApplicableDeny(isDueProcessChannel ? MUTE_PERM_ENTRIES : BAN_SILENCE_PERM_ENTRIES, mePerms);
+      const fullTarget = isDueProcessChannel ? silenceTarget : buildApplicableDeny(BAN_FULL_PERM_ENTRIES, mePerms);
       const existingDeny = gch.permissionOverwrites.cache?.get(banRoleId)?.deny.bitfield ?? 0n;
-      if ((existingDeny & targetMask) !== targetMask) {
-        try {
-          await gch.permissionOverwrites.edit(banRoleId, targetObj, {
-            reason: 'Polity OS: sync 終身刑 sanction role overwrites',
-          });
-          updated += 1;
-          await new Promise((r) => setTimeout(r, 150));
-        } catch {
-          skipped += 1;
+      // Already meets at least full silence + invite deny -> no redundant API call on reboot.
+      if (silenceTarget.mask !== 0n && (existingDeny & silenceTarget.mask) !== silenceTarget.mask) {
+        let applied = false;
+        if (fullTarget.mask !== silenceTarget.mask) {
+          try {
+            await gch.permissionOverwrites.edit(banRoleId, fullTarget.obj, {
+              reason: 'Polity OS: sync 終身刑 sanction role overwrites',
+            });
+            updated += 1;
+            applied = true;
+            await new Promise((r) => setTimeout(r, 150));
+          } catch {
+            // Non-Administrator bots cannot always set ViewChannel: false (Discord 50013); fall back to full silence + invite deny.
+          }
+        }
+        if (!applied) {
+          try {
+            await gch.permissionOverwrites.edit(banRoleId, silenceTarget.obj, {
+              reason: 'Polity OS: sync 終身刑 sanction role overwrites',
+            });
+            updated += 1;
+            await new Promise((r) => setTimeout(r, 150));
+          } catch {
+            skipped += 1;
+          }
         }
       }
     }
