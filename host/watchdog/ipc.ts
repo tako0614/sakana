@@ -1,7 +1,8 @@
-import { appendFileSync, chmodSync, chownSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, chmodSync, chownSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
-import { POLITY_CONFIG } from '../../config.js';
+import { POLITY_CONFIG, resolveInternalChannelId } from '../../config.js';
 import { signHumanAction, verifyHumanAction } from '../physics/signing.js';
 import type { PolityStorage } from '../physics/storage.js';
 import type { GateEvidence, HumanActionPayload, SignedHumanAction } from '../physics/types.js';
@@ -12,6 +13,9 @@ export type WatchdogIpcOp =
   | 'seal_discord_action'
   | 'verify_discord_observer_vote'
   | 'verify_web_action'
+  | 'register_dual_observer_ban'
+  | 'execute_dual_observer_ban'
+  | 'cancel_dual_observer_ban'
   | 'import_proposal_bundle'
   | 'activate_proposal'
   | 'evaluate_post_veto';
@@ -42,31 +46,59 @@ export type LiveDiscordInteractionVerifier = (
   interactionId: string,
   interactionToken: string,
   applicationId: string,
-) => Promise<{ readonly userId: string; readonly messageId?: string } | null>;
+) => Promise<{ readonly userId: string; readonly messageId?: string; readonly channelId?: string } | null>;
 export type LiveDiscordInteractionResponder = (
   applicationId: string,
   interactionToken: string,
   content: string,
 ) => Promise<void>;
+export type LiveDiscordBanExecutor = (
+  guildId: string,
+  targetUserId: string,
+  deleteMessageSeconds: number,
+  reason: string,
+) => Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }>;
+
+export interface WatchdogDualBanEntry {
+  readonly requestId: string;
+  readonly guildId: string;
+  readonly targetUserId: string;
+  readonly targetTag: string;
+  readonly requesterUserId: string;
+  readonly reason: string;
+  readonly deleteHours: number;
+  readonly status: 'pending' | 'approved' | 'rejected' | 'expired';
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+  readonly decidedByUserId?: string | null;
+  readonly decidedAtMs?: number | null;
+}
 
 export interface WatchdogIpcCoreOptions {
   readonly watchdog?: PolityWatchdog | null;
   readonly storage?: PolityStorage | null;
   readonly signingKey: string;
   readonly verifiedActionsPath?: string;
+  readonly dualBansPath?: string;
   readonly discordToken?: string;
   readonly applicationId?: string;
   readonly observerRoleId?: string | null;
+  readonly internalChannelId?: string | null;
   readonly roleFetcher?: LiveDiscordRoleFetcher;
   readonly interactionVerifier?: LiveDiscordInteractionVerifier;
   readonly interactionResponder?: LiveDiscordInteractionResponder;
+  readonly banExecutor?: LiveDiscordBanExecutor;
   readonly now?: () => number;
 }
+
+const DUAL_BAN_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_DUAL_BAN_DELETE_HOURS = 168;
 
 const OBSERVER_ACTION_KINDS = new Set([
   'observer_vote_approve',
   'observer_vote_reject',
   'observer_rollback',
+  'observer_ban_executed',
 ]);
 
 const DISCORD_VOTE_ACTION_KINDS = new Set(['observer_vote_approve', 'observer_vote_reject', 'observer_rollback']);
@@ -92,11 +124,11 @@ async function verifyDiscordInteractionRest(
   interactionToken: string,
   applicationId: string,
   discordToken: string,
-): Promise<{ readonly userId: string; readonly messageId?: string } | null> {
+): Promise<{ readonly userId: string; readonly messageId?: string; readonly channelId?: string } | null> {
   if (!discordToken || !applicationId || !interactionId || !interactionToken) return null;
   try {
-    // Ephemerally acknowledge the button directly from Watchdog using `with_response=true`
-    // so Discord itself proves the interaction token is real and returns the true clicking userId.
+    // Ephemerally acknowledge the interaction directly from Watchdog using `with_response=true`
+    // so Discord itself proves the interaction token is real and returns the true invoking userId.
     const cbRes = await fetch(
       `https://discord.com/api/v10/interactions/${encodeURIComponent(interactionId)}/${encodeURIComponent(interactionToken)}/callback?with_response=true`,
       {
@@ -111,13 +143,18 @@ async function verifyDiscordInteractionRest(
         resource?: {
           message?: {
             id?: string;
+            channel_id?: string;
             interaction_metadata?: { user?: { id?: string }; interacted_message_id?: string };
           };
         };
       };
       const meta = body.resource?.message?.interaction_metadata;
       if (meta?.user?.id) {
-        return { userId: String(meta.user.id), messageId: meta.interacted_message_id ? String(meta.interacted_message_id) : undefined };
+        return {
+          userId: String(meta.user.id),
+          messageId: meta.interacted_message_id ? String(meta.interacted_message_id) : undefined,
+          channelId: body.resource?.message?.channel_id ? String(body.resource.message.channel_id) : undefined,
+        };
       }
     }
     // Fallback: fetch the original deferred message directly from Discord webhooks endpoint
@@ -130,6 +167,7 @@ async function verifyDiscordInteractionRest(
     );
     if (!origRes.ok) return null;
     const orig = (await origRes.json()) as {
+      channel_id?: string;
       interaction_metadata?: { user?: { id?: string }; interacted_message_id?: string };
     };
     const uid = orig.interaction_metadata?.user?.id;
@@ -137,9 +175,46 @@ async function verifyDiscordInteractionRest(
     return {
       userId: String(uid),
       messageId: orig.interaction_metadata?.interacted_message_id ? String(orig.interaction_metadata.interacted_message_id) : undefined,
+      channelId: orig.channel_id ? String(orig.channel_id) : undefined,
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Privileged Watchdog-only Discord Guild Ban REST call (`PUT /guilds/:id/bans/:user`).
+ * NEVER exposed to `laws/**` or child Discord client; invoked ONLY after Watchdog
+ * independently verifies TWO DISTINCT human Observers via Discord REST API.
+ */
+async function executeDiscordGuildBanRest(
+  guildId: string,
+  targetUserId: string,
+  deleteMessageSeconds: number,
+  reason: string,
+  discordToken: string,
+): Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }> {
+  if (!discordToken) return { ok: false, status: 500, error: 'DISCORD_TOKEN missing in Watchdog' };
+  const clampedSeconds = Math.max(0, Math.min(MAX_DUAL_BAN_DELETE_HOURS * 3600, Math.round(deleteMessageSeconds)));
+  try {
+    const res = await fetch(
+      `https://discord.com/api/v10/guilds/${encodeURIComponent(guildId)}/bans/${encodeURIComponent(targetUserId)}`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          authorization: `Bot ${discordToken}`,
+          'content-type': 'application/json',
+          'x-audit-log-reason': encodeURIComponent(reason.slice(0, 480)),
+        },
+        body: JSON.stringify({ delete_message_seconds: clampedSeconds }),
+      },
+    );
+    if (res.ok) return { ok: true, status: res.status };
+    const errText = await res.text().catch(() => '');
+    return { ok: false, status: res.status, error: errText.slice(0, 300) || `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -163,17 +238,22 @@ async function editDiscordInteractionReplyRest(applicationId: string, interactio
  */
 export class WatchdogIpcDispatcher {
   readonly verifiedActionsPath: string | null;
+  readonly dualBansPath: string | null;
   private readonly watchdog: PolityWatchdog | null;
   private readonly storage: PolityStorage | null;
   private readonly signingKey: string;
   private readonly discordToken: string;
   private readonly applicationId: string;
   private readonly observerRoleId: string | null;
+  private readonly internalChannelId: string | null;
   private readonly roleFetcher: LiveDiscordRoleFetcher;
   private readonly interactionVerifier: LiveDiscordInteractionVerifier;
   private readonly interactionResponder: LiveDiscordInteractionResponder;
+  private readonly banExecutor: LiveDiscordBanExecutor;
   private readonly now: () => number;
   private readonly memoryActions: SignedHumanAction[] = [];
+  private readonly memoryDualBans = new Map<string, WatchdogDualBanEntry>();
+  private readonly inFlightDualBans = new Set<string>();
 
   constructor(options: WatchdogIpcCoreOptions) {
     this.watchdog = options.watchdog ?? null;
@@ -185,6 +265,8 @@ export class WatchdogIpcDispatcher {
       options.observerRoleId !== undefined
         ? options.observerRoleId
         : (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+    this.internalChannelId =
+      options.internalChannelId !== undefined ? options.internalChannelId : resolveInternalChannelId();
     this.roleFetcher =
       options.roleFetcher ?? ((guildId, userId) => fetchDiscordMemberRolesRest(guildId, userId, this.discordToken));
     this.interactionVerifier =
@@ -193,9 +275,50 @@ export class WatchdogIpcDispatcher {
         verifyDiscordInteractionRest(interactionId, interactionToken, appId, this.discordToken));
     this.interactionResponder =
       options.interactionResponder ?? ((appId, token, content) => editDiscordInteractionReplyRest(appId, token, content));
+    this.banExecutor =
+      options.banExecutor ??
+      ((guildId, targetUserId, deleteMessageSeconds, reason) =>
+        executeDiscordGuildBanRest(guildId, targetUserId, deleteMessageSeconds, reason, this.discordToken));
     this.now = options.now ?? (() => Date.now());
     this.verifiedActionsPath =
       options.verifiedActionsPath ?? (this.watchdog ? join(this.watchdog.runtimeRootDir, 'verified-actions.jsonl') : null);
+    this.dualBansPath =
+      options.dualBansPath ?? (this.watchdog ? join(this.watchdog.runtimeRootDir, 'dual-observer-bans.json') : null);
+  }
+
+  private loadDualBans(): Record<string, WatchdogDualBanEntry> {
+    if (this.dualBansPath && existsSync(this.dualBansPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.dualBansPath, 'utf8')) as Record<string, WatchdogDualBanEntry>;
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch {
+        // fallback below
+      }
+    }
+    return Object.fromEntries(this.memoryDualBans.entries());
+  }
+
+  private saveDualBan(entry: WatchdogDualBanEntry): void {
+    const map = this.loadDualBans();
+    map[entry.requestId] = entry;
+    // Retain latest 200 dual-ban entries cleanly
+    const sorted = Object.values(map).sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, 200);
+    const trimmed = Object.fromEntries(sorted.map((e) => [e.requestId, e]));
+    this.memoryDualBans.clear();
+    for (const [k, v] of Object.entries(trimmed)) this.memoryDualBans.set(k, v);
+    if (this.dualBansPath) {
+      mkdirSync(dirname(this.dualBansPath), { recursive: true });
+      writeFileSync(this.dualBansPath, `${JSON.stringify(trimmed, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      try {
+        chmodSync(this.dualBansPath, 0o600);
+      } catch {
+        // Ignore on unsupported filesystems.
+      }
+    }
+  }
+
+  private resolveAuthoritativeInternalChannelId(): string | null {
+    return this.internalChannelId ?? resolveInternalChannelId();
   }
 
   private appendPrivilegedAction(action: SignedHumanAction): void {
@@ -390,6 +513,286 @@ export class WatchdogIpcDispatcher {
           }
           this.appendPrivilegedAction(finalAction);
           return { id, ok: true, result: finalAction };
+        }
+
+        case 'register_dual_observer_ban': {
+          const interactionId = String(payload.interactionId ?? '').trim();
+          const interactionToken = String(payload.interactionToken ?? '').trim();
+          const guildId = String(payload.guildId ?? '').trim();
+          const targetUserId = String(payload.targetUserId ?? '').trim();
+          const targetTag = String(payload.targetTag ?? targetUserId).trim().slice(0, 100);
+          const reason = String(payload.reason ?? '').trim().slice(0, 400);
+          const rawHours = Number(payload.deleteHours ?? 24);
+          const deleteHours = Number.isFinite(rawHours) ? Math.max(0, Math.min(MAX_DUAL_BAN_DELETE_HOURS, Math.round(rawHours))) : 24;
+          if (!interactionId || !interactionToken || !guildId || !targetUserId || !reason) {
+            return { id, ok: false, error: 'Missing required fields for register_dual_observer_ban' };
+          }
+          const verifiedIx = await this.interactionVerifier(interactionId, interactionToken, this.applicationId);
+          if (!verifiedIx?.userId) {
+            return { id, ok: false, error: 'Failed to independently verify /ban interaction via Discord REST API' };
+          }
+          const requesterUserId = verifiedIx.userId;
+          const requesterRoles = await this.roleFetcher(guildId, requesterUserId);
+          if (requesterRoles === null) {
+            await this.interactionResponder(
+              this.applicationId,
+              interactionToken,
+              'Discord API から Observer ロールを確認できなかったため申請を受け付けられませんでした。',
+            );
+            return { id, ok: false, error: 'Failed to verify requester Observer role' };
+          }
+          const requiredRole = this.resolveAuthoritativeObserverRoleId();
+          if (requiredRole && !requesterRoles.includes(requiredRole)) {
+            await this.interactionResponder(
+              this.applicationId,
+              interactionToken,
+              '`/ban` は Observer ロール保持者のみ実行できます。',
+            );
+            return { id, ok: false, error: 'Requester does not hold Observer role' };
+          }
+          if (targetUserId === requesterUserId || targetUserId === this.applicationId) {
+            await this.interactionResponder(this.applicationId, interactionToken, '自分自身または Bot 自身は対象にできません。');
+            return { id, ok: false, error: 'Invalid target user' };
+          }
+          const targetRoles = await this.roleFetcher(guildId, targetUserId);
+          if (requiredRole && targetRoles && targetRoles.includes(requiredRole)) {
+            await this.interactionResponder(this.applicationId, interactionToken, 'Observer ロール保持者は `/ban` の対象にできません。');
+            return { id, ok: false, error: 'Target holds Observer role' };
+          }
+          const nowMs = this.now();
+          const allBans = this.loadDualBans();
+          const existingPending = Object.values(allBans).find(
+            (b) => b.guildId === guildId && b.targetUserId === targetUserId && b.status === 'pending' && nowMs < b.expiresAtMs,
+          );
+          if (existingPending) {
+            await this.interactionResponder(
+              this.applicationId,
+              interactionToken,
+              `<@${targetUserId}> にはすでに承認待ちの BAN 申請（\`${existingPending.requestId}\`）があります。\`#internal\` を確認してください。`,
+            );
+            return { id, ok: false, error: `Duplicate pending dual-ban request: ${existingPending.requestId}` };
+          }
+
+          const requestId = `banreq-${nowMs}-${randomUUID().slice(0, 6)}`;
+          const entry: WatchdogDualBanEntry = {
+            requestId,
+            guildId,
+            targetUserId,
+            targetTag,
+            requesterUserId,
+            reason,
+            deleteHours,
+            status: 'pending',
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + DUAL_BAN_TTL_MS,
+          };
+          this.saveDualBan(entry);
+          return { id, ok: true, result: entry };
+        }
+
+        case 'execute_dual_observer_ban': {
+          const interactionId = String(payload.interactionId ?? '').trim();
+          const interactionToken = String(payload.interactionToken ?? '').trim();
+          const guildId = String(payload.guildId ?? '').trim();
+          const claimedChannelId = String(payload.channelId ?? '').trim();
+          const requestId = String(payload.requestId ?? '').trim();
+          if (!interactionId || !interactionToken || !guildId || !requestId) {
+            return { id, ok: false, error: 'Missing required fields for execute_dual_observer_ban' };
+          }
+          if (this.inFlightDualBans.has(requestId)) {
+            return { id, ok: false, error: 'Dual-Observer BAN request is already being processed' };
+          }
+          this.inFlightDualBans.add(requestId);
+          try {
+            const verifiedIx = await this.interactionVerifier(interactionId, interactionToken, this.applicationId);
+            if (!verifiedIx?.userId) {
+              return { id, ok: false, error: 'Failed to independently verify approval interaction via Discord REST API' };
+            }
+            const approverUserId = verifiedIx.userId;
+            const effectiveChannelId = verifiedIx.channelId || claimedChannelId;
+            const requiredInternalCh = this.resolveAuthoritativeInternalChannelId();
+            if (requiredInternalCh && effectiveChannelId && effectiveChannelId !== requiredInternalCh) {
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                'この承認操作は `#internal` チャンネル内でのみ実行できます。',
+              );
+              return { id, ok: false, error: 'Approval button clicked outside configured #internal channel' };
+            }
+            const approverRoles = await this.roleFetcher(guildId, approverUserId);
+            if (approverRoles === null) {
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                'Discord API から Observer ロールを確認できなかったため承認を保留しました。',
+              );
+              return { id, ok: false, error: 'Failed to verify approver Observer role' };
+            }
+            const requiredRole = this.resolveAuthoritativeObserverRoleId();
+            if (requiredRole && !approverRoles.includes(requiredRole)) {
+              await this.interactionResponder(this.applicationId, interactionToken, 'Observer ロール保持者のみ承認できます。');
+              return { id, ok: false, error: 'Approver does not hold Observer role' };
+            }
+
+            const existing = this.loadDualBans()[requestId];
+            if (!existing || existing.guildId !== guildId) {
+              await this.interactionResponder(this.applicationId, interactionToken, '対象の BAN 申請が見つかりませんでした。');
+              return { id, ok: false, error: 'Dual-ban request not found' };
+            }
+            if (existing.status !== 'pending') {
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                `この申請（\`${requestId}\`）はすでに処理済みです（状態: ${existing.status}）。`,
+              );
+              return { id, ok: false, error: `Dual-ban request already ${existing.status}` };
+            }
+            const nowMs = this.now();
+            if (nowMs > existing.expiresAtMs) {
+              const expired: WatchdogDualBanEntry = { ...existing, status: 'expired', decidedAtMs: nowMs };
+              this.saveDualBan(expired);
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                'この申請は有効期限（24時間）を過ぎているため自動失効しました。仮制限ロールを解除します。',
+              );
+              return { id, ok: true, result: { ...expired, expiredNow: true } };
+            }
+            if (approverUserId === existing.requesterUserId) {
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                '申請者本人は承認できません。別の Observer 1名の承認が必要です（取り消す場合は「却下 / 取消」を押してください）。',
+              );
+              return { id, ok: false, error: 'Requester cannot self-approve dual-Observer BAN' };
+            }
+            const targetRoles = await this.roleFetcher(guildId, existing.targetUserId);
+            if (requiredRole && targetRoles && targetRoles.includes(requiredRole)) {
+              await this.interactionResponder(this.applicationId, interactionToken, '対象が Observer ロールを保持しているため BAN を中止しました。');
+              return { id, ok: false, error: 'Target holds Observer role' };
+            }
+
+            const banReason = `Polity Observer Dual-BAN (req:${existing.requesterUserId}, app:${approverUserId}, id:${requestId}): ${existing.reason}`;
+            const banRes = await this.banExecutor(guildId, existing.targetUserId, existing.deleteHours * 3600, banReason);
+            if (!banRes.ok) {
+              const permHint =
+                banRes.status === 403
+                  ? 'Discord 側で Bot に「メンバーをBAN」権限が無いか、対象のロール順位が Bot より高いため実行できませんでした。Bot に「メンバーをBAN」権限を付与して再度承認してください（仮制限は継続中）。'
+                  : `Discord BAN API エラー（HTTP ${banRes.status}）: ${banRes.error ?? 'unknown'}（仮制限は継続中）。`;
+              await this.interactionResponder(this.applicationId, interactionToken, permHint);
+              return { id, ok: false, error: `Discord BAN failed (HTTP ${banRes.status}): ${banRes.error ?? ''}` };
+            }
+
+            const completed: WatchdogDualBanEntry = {
+              ...existing,
+              status: 'approved',
+              decidedByUserId: approverUserId,
+              decidedAtMs: nowMs,
+            };
+            this.saveDualBan(completed);
+            const sealed = signHumanAction(
+              {
+                actionId: `discord-dual-ban:${requestId}`,
+                kind: 'observer_ban_executed',
+                guildId,
+                actorUserId: approverUserId,
+                actorRoleIds: approverRoles,
+                targetId: existing.targetUserId,
+                source: 'discord',
+                timestampMs: nowMs,
+                data: {
+                  requestId,
+                  requesterUserId: existing.requesterUserId,
+                  approverUserId,
+                  deleteHours: existing.deleteHours,
+                  reason: existing.reason.slice(0, 200),
+                  liveDiscordRoleVerified: true,
+                  liveDiscordInteractionVerified: true,
+                },
+              },
+              this.signingKey,
+            );
+            this.appendPrivilegedAction(sealed);
+            const delNote =
+              existing.deleteHours > 0
+                ? `（直近 ${existing.deleteHours}時間以内のメッセージも一括削除済み）`
+                : '（メッセージ削除なし）';
+            await this.interactionResponder(
+              this.applicationId,
+              interactionToken,
+              `✅ <@${existing.targetUserId}> の **Discord BAN** を確定・執行しました${delNote}。`,
+            );
+            return { id, ok: true, result: { ...completed, expiredNow: false, sealedAction: sealed } };
+          } finally {
+            this.inFlightDualBans.delete(requestId);
+          }
+        }
+
+        case 'cancel_dual_observer_ban': {
+          const interactionId = String(payload.interactionId ?? '').trim();
+          const interactionToken = String(payload.interactionToken ?? '').trim();
+          const guildId = String(payload.guildId ?? '').trim();
+          const claimedChannelId = String(payload.channelId ?? '').trim();
+          const requestId = String(payload.requestId ?? '').trim();
+          if (!interactionId || !interactionToken || !guildId || !requestId) {
+            return { id, ok: false, error: 'Missing required fields for cancel_dual_observer_ban' };
+          }
+          if (this.inFlightDualBans.has(requestId)) {
+            return { id, ok: false, error: 'Dual-Observer BAN request is already being processed' };
+          }
+          this.inFlightDualBans.add(requestId);
+          try {
+            const verifiedIx = await this.interactionVerifier(interactionId, interactionToken, this.applicationId);
+            if (!verifiedIx?.userId) {
+              return { id, ok: false, error: 'Failed to independently verify cancel interaction via Discord REST API' };
+            }
+            const actorUserId = verifiedIx.userId;
+            const effectiveChannelId = verifiedIx.channelId || claimedChannelId;
+            const requiredInternalCh = this.resolveAuthoritativeInternalChannelId();
+            if (requiredInternalCh && effectiveChannelId && effectiveChannelId !== requiredInternalCh) {
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                'この操作は `#internal` チャンネル内でのみ実行できます。',
+              );
+              return { id, ok: false, error: 'Cancel button clicked outside configured #internal channel' };
+            }
+            const actorRoles = await this.roleFetcher(guildId, actorUserId);
+            const requiredRole = this.resolveAuthoritativeObserverRoleId();
+            if (!actorRoles || (requiredRole && !actorRoles.includes(requiredRole))) {
+              await this.interactionResponder(this.applicationId, interactionToken, 'Observer ロール保持者のみ操作できます。');
+              return { id, ok: false, error: 'Actor does not hold Observer role' };
+            }
+            const existing = this.loadDualBans()[requestId];
+            if (!existing || existing.guildId !== guildId) {
+              await this.interactionResponder(this.applicationId, interactionToken, '対象の BAN 申請が見つかりませんでした。');
+              return { id, ok: false, error: 'Dual-ban request not found' };
+            }
+            if (existing.status !== 'pending') {
+              await this.interactionResponder(
+                this.applicationId,
+                interactionToken,
+                `この申請（\`${requestId}\`）はすでに処理済みです（状態: ${existing.status}）。`,
+              );
+              return { id, ok: false, error: `Dual-ban request already ${existing.status}` };
+            }
+            const nowMs = this.now();
+            const rejected: WatchdogDualBanEntry = {
+              ...existing,
+              status: 'rejected',
+              decidedByUserId: actorUserId,
+              decidedAtMs: nowMs,
+            };
+            this.saveDualBan(rejected);
+            const msg =
+              actorUserId === existing.requesterUserId
+                ? 'BAN 申請を取り消し、仮制限（刑務所ロール）解除と元ロールの復元を実行します。'
+                : 'BAN 申請を却下し、仮制限（刑務所ロール）解除と元ロールの復元を実行します。';
+            await this.interactionResponder(this.applicationId, interactionToken, msg);
+            return { id, ok: true, result: rejected };
+          } finally {
+            this.inFlightDualBans.delete(requestId);
+          }
         }
 
         case 'import_proposal_bundle': {

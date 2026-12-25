@@ -68,7 +68,7 @@ const RULE_NAME_MAP: Readonly<Record<string, string>> = {
   'police/patrol-injection': '巡回検知（AI への不正指示）',
   'police/patrol-illegal': '巡回検知（日本国法令違反）',
   'police/japan-law-violation': '日本国法令違反',
-  'police/observer-dual-ban': 'Observer 2名承認による終身刑ロール適用',
+  'police/observer-dual-ban': 'Observer 2名承認による Discord BAN',
   'police/member-report': 'メンバー通報による規約違反',
   'police/user-report': 'メンバー通報による規約違反',
 };

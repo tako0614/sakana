@@ -79,6 +79,7 @@ function main(): void {
     signingKey,
     applicationId: envOrConfig('DISCORD_CLIENT_ID', POLITY_CONFIG.discord.clientId),
     observerRoleId: envOrConfig('POLITY_OBSERVER_ROLE_ID', POLITY_CONFIG.discord.observerRoleId) || null,
+    internalChannelId: envOrConfig('POLITY_INTERNAL_CHANNEL_ID', POLITY_CONFIG.discord.internalChannelId) || null,
     socketMode: 0o660,
     socketGid: ids.gid,
   });

@@ -1,7 +1,6 @@
 import {
   MessageFlags,
   SlashCommandBuilder,
-  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type GuildMember,
   type Message,
@@ -34,8 +33,10 @@ import {
 } from './cases.js';
 import { findCourtThreadCase } from './court-channel.js';
 import {
-  handleObserverBanButtonInteraction,
-  handleObserverBanCommand,
+  handleDualObserverBanExecuted,
+  handleDualObserverBanRegistered,
+  handleDualObserverBanRejected,
+  handleObserverBanCommandFallback,
   observerBanCommand,
 } from './observer-ban.js';
 import { runPolicePatrol } from './patrol.js';
@@ -314,7 +315,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         dataJson: observerBanCommand.toJSON() as unknown as Record<string, unknown>,
         async execute(rawInteraction, ctx) {
           ctxRef = ctx;
-          await handleObserverBanCommand(ctx, getStorage(), rawInteraction as ChatInputCommandInteraction);
+          await handleObserverBanCommandFallback(rawInteraction as ChatInputCommandInteraction);
         },
       },
     ],
@@ -337,11 +338,18 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         return;
       }
 
-      if (event.type === 'interaction' && event.kind === 'button') {
-        const btn = event.raw as ButtonInteraction | undefined;
-        if (btn && typeof btn.isButton === 'function' && btn.isButton()) {
-          await handleObserverBanButtonInteraction(ctx, getStorage(), btn);
-        }
+      if (event.type === 'dualObserverBanRegistered') {
+        await handleDualObserverBanRegistered(ctx, getStorage(), event as unknown as Parameters<typeof handleDualObserverBanRegistered>[2]);
+        return;
+      }
+
+      if (event.type === 'dualObserverBanExecuted') {
+        await handleDualObserverBanExecuted(ctx, getStorage(), event as unknown as Parameters<typeof handleDualObserverBanExecuted>[2]);
+        return;
+      }
+
+      if (event.type === 'dualObserverBanRejected') {
+        await handleDualObserverBanRejected(ctx, getStorage(), event as unknown as Parameters<typeof handleDualObserverBanRejected>[2]);
         return;
       }
 

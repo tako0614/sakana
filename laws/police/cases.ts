@@ -152,10 +152,159 @@ export async function notifySevereSanctionToObservers(
 /** Legacy export alias for `notifySevereSanctionToObservers`. */
 export const escalateSevereCaseToNoticeChannel = notifySevereSanctionToObservers;
 
+function strippedRolesKvKey(guildId: string, userId: string): string {
+  return `stripped_roles:${guildId}:${userId}`;
+}
+
+export function clearStrippedRolesRecord(storage: PolityStorage, guildId: string, userId: string, nowMs: number): void {
+  storage.setLawKv('police', strippedRolesKvKey(guildId, userId), null, nowMs);
+}
+
+function getAllSanctionRoleIdSet(extraRoleId?: string | null): Set<string> {
+  const out = new Set<string>();
+  const muteId = resolveConfiguredSanctionRoleId('mute');
+  const banId = resolveConfiguredSanctionRoleId('ban');
+  if (muteId) out.add(muteId);
+  if (banId) out.add(banId);
+  if (extraRoleId) out.add(extraRoleId);
+  return out;
+}
+
+/**
+ * Strips all removable non-sanction roles from a sanctioned member so no custom role's
+ * channel ALLOW overwrite can bypass `刑務所` / `終身刑`, persisting the removed role IDs
+ * in SQLite so they are cleanly restored once all active sanctions end or are lifted.
+ */
+async function stripAndSaveOtherMemberRoles(
+  storage: PolityStorage,
+  guildId: string,
+  targetUserId: string,
+  guild: { id?: string; members?: { me?: { roles?: { highest?: { position?: number } } } | null } },
+  member: {
+    id?: string;
+    roles?: {
+      cache?: { values?: () => Iterable<{ id: string; managed?: boolean; position?: number }> };
+      remove?: (roles: string | string[], reason?: string) => Promise<unknown>;
+    };
+  },
+  keepRoleIds: ReadonlySet<string>,
+  now: number,
+  reason: string,
+): Promise<string[]> {
+  if (!member.roles?.cache || typeof member.roles.cache.values !== 'function' || typeof member.roles.remove !== 'function') {
+    return [];
+  }
+  const botHighestPos = guild.members?.me?.roles?.highest?.position;
+  const toStrip: string[] = [];
+  for (const role of member.roles.cache.values()) {
+    if (!role || !role.id) continue;
+    if (role.id === guildId) continue; // @everyone
+    if (role.managed) continue; // Booster / integration / bot roles cannot be removed
+    if (keepRoleIds.has(role.id)) continue;
+    if (typeof botHighestPos === 'number' && typeof role.position === 'number' && role.position >= botHighestPos) {
+      continue;
+    }
+    toStrip.push(role.id);
+  }
+  if (toStrip.length === 0) return [];
+
+  const removed: string[] = [];
+  try {
+    await member.roles.remove(toStrip, reason);
+    removed.push(...toStrip);
+  } catch {
+    for (const rid of toStrip) {
+      const ok = await member.roles
+        .remove(rid, reason)
+        .then(() => true)
+        .catch(() => false);
+      if (ok) removed.push(rid);
+    }
+  }
+
+  if (removed.length > 0) {
+    const kvKey = strippedRolesKvKey(guildId, targetUserId);
+    const existing = storage.getLawKv<{ roleIds?: string[] }>('police', kvKey);
+    const merged = [...new Set([...(Array.isArray(existing?.roleIds) ? existing.roleIds : []), ...removed])];
+    storage.setLawKv('police', kvKey, { roleIds: merged, savedAtMs: now }, now);
+  }
+  return removed;
+}
+
+/**
+ * Restores previously stripped roles once ALL active sanctions for `(guildId, targetUserId)`
+ * have expired, been cancelled, acquitted, or lifted.
+ */
+async function restoreStrippedMemberRolesIfClear(
+  storage: PolityStorage,
+  guildId: string,
+  targetUserId: string,
+  guild: {
+    id?: string;
+    roles?: { cache?: { size?: number; get?: (id: string) => { id: string; managed?: boolean; position?: number } | undefined } };
+    members?: { me?: { roles?: { highest?: { position?: number } } } | null };
+  },
+  member: {
+    id?: string;
+    roles?: { add?: (roles: string | string[], reason?: string) => Promise<unknown> };
+  },
+  now: number,
+  reason: string,
+): Promise<string[]> {
+  const remainingAny = storage.polityDb
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM law_sanctions
+       WHERE guild_id = ? AND target_user_id = ? AND kind = 'role'
+         AND status = 'active' AND (expires_at_ms = 0 OR expires_at_ms > ?)`,
+    )
+    .get(guildId, targetUserId, now) as { cnt?: number } | undefined;
+  if (Number(remainingAny?.cnt ?? 0) > 0) return [];
+
+  const kvKey = strippedRolesKvKey(guildId, targetUserId);
+  const saved = storage.getLawKv<{ roleIds?: string[] }>('police', kvKey);
+  const savedIds = Array.isArray(saved?.roleIds) ? saved.roleIds.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
+  if (savedIds.length === 0) return [];
+
+  storage.setLawKv('police', kvKey, null, now);
+  if (typeof member.roles?.add !== 'function') return [];
+
+  const sanctionIds = getAllSanctionRoleIdSet();
+  const botHighestPos = guild.members?.me?.roles?.highest?.position;
+  const hasRoleCache = Boolean(guild.roles?.cache && Number(guild.roles.cache.size ?? 0) > 0 && typeof guild.roles.cache.get === 'function');
+  const restorable = savedIds.filter((rid) => {
+    if (rid === guildId || sanctionIds.has(rid)) return false;
+    if (hasRoleCache) {
+      const r = guild.roles!.cache!.get!(rid);
+      if (!r || r.managed) return false;
+      if (typeof botHighestPos === 'number' && typeof r.position === 'number' && r.position >= botHighestPos) {
+        return false;
+      }
+    }
+    return true;
+  });
+  if (restorable.length === 0) return [];
+
+  const restored: string[] = [];
+  try {
+    await member.roles.add(restorable, reason);
+    restored.push(...restorable);
+  } catch {
+    for (const rid of restorable) {
+      const ok = await member.roles
+        .add(rid, reason)
+        .then(() => true)
+        .catch(() => false);
+      if (ok) restored.push(rid);
+    }
+  }
+  return restored;
+}
+
 /**
  * After revoking or expiring one role sanction row, preserve any remaining active
  * (finite or indefinite) sanction for the same `(guildId, targetUserId, roleId)`
- * instead of prematurely removing the Discord role.
+ * instead of prematurely removing the Discord role, and restore previously stripped
+ * roles once ZERO active sanctions remain.
  */
 async function reconcileDiscordSanctionOnClear(
   client: Client,
@@ -169,7 +318,7 @@ async function reconcileDiscordSanctionOnClear(
   if (!roleId) return;
   const guild = await client.guilds.fetch(guildId).catch(() => null);
   const member = guild ? await guild.members.fetch(targetUserId).catch(() => null) : null;
-  if (!member) return;
+  if (!guild || !member) return;
 
   const remaining = storage.polityDb
     .prepare(
@@ -181,6 +330,7 @@ async function reconcileDiscordSanctionOnClear(
   if (Number(remaining?.cnt ?? 0) === 0) {
     await member.roles.remove(roleId, reason).catch(() => {});
   }
+  await restoreStrippedMemberRolesIfClear(storage, guildId, targetUserId, guild, member, now, reason);
 }
 
 export interface InitialReportVerdict {
@@ -793,6 +943,8 @@ export async function filePoliceCase(
     readonly plannedDurationMs?: number;
     readonly plannedIndefinite?: boolean;
     readonly plannedTimeoutMs?: number;
+    /** When true, skips sending any DM to the target user (used for dual-Observer real BAN). */
+    readonly suppressDm?: boolean;
   },
 ): Promise<PoliceCase> {
   const now = ctx.now();
@@ -851,7 +1003,7 @@ export async function filePoliceCase(
       : null;
 
   let dmDelivered = false;
-  if (initialStatus === 'sanctioned') {
+  if (initialStatus === 'sanctioned' && !input.suppressDm) {
     const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
     const courtUrl =
       portal?.courtUrl?.(record.guildId) ??
@@ -955,8 +1107,18 @@ export async function applyPoliceSanction(
         resolvedRoleId = resolveSanctionRoleIdForGuild(guild, tier, resolvedRoleId);
       }
       const member = guild ? await guild.members.fetch(input.targetUserId).catch(() => null) : null;
-      if (member && resolvedRoleId) {
+      if (guild && member && resolvedRoleId) {
         await member.roles.add(resolvedRoleId, `Polity OS (${input.caseId}): ${input.reason.slice(0, 200)}`);
+        await stripAndSaveOtherMemberRoles(
+          storage,
+          input.guildId,
+          input.targetUserId,
+          guild,
+          member,
+          getAllSanctionRoleIdSet(resolvedRoleId),
+          now,
+          `Polity OS (${input.caseId}): 制裁ロール適用に伴う他ロール一時剥奪`,
+        );
         if (member.voice?.channelId && typeof member.voice.disconnect === 'function') {
           await member.voice.disconnect(`Polity OS (${input.caseId}): 制裁ロール適用`).catch(() => {});
         }
@@ -1211,7 +1373,7 @@ export async function restorePoliceSanctionsOnJoin(
 
   const guild = await client.guilds.fetch(guildId).catch(() => null);
   const member = guild ? await guild.members.fetch(userId).catch(() => null) : null;
-  if (!member) return 0;
+  if (!guild || !member) return 0;
 
   let restored = 0;
   for (const roleId of uniqueRoleIds) {
@@ -1220,6 +1382,20 @@ export async function restorePoliceSanctionsOnJoin(
       .then(() => true)
       .catch(() => false);
     if (ok) restored += 1;
+  }
+  if (restored > 0) {
+    const keepIds = getAllSanctionRoleIdSet();
+    for (const rid of uniqueRoleIds) keepIds.add(rid);
+    await stripAndSaveOtherMemberRoles(
+      storage,
+      guildId,
+      userId,
+      guild,
+      member,
+      keepIds,
+      now,
+      'Strip other roles on rejoin while sanction role is active',
+    );
   }
   return restored;
 }

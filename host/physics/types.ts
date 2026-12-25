@@ -64,4 +64,38 @@ export type PhysicalEvent =
   | { readonly type: 'channelDelete'; readonly guildId: string; readonly channelId: string; readonly raw: unknown }
   | { readonly type: 'interaction'; readonly guildId: string | null; readonly userId: string; readonly roleIds: readonly string[]; readonly kind: 'command' | 'autocomplete' | 'button' | 'select' | 'modal'; readonly nameOrId: string; readonly signedAction?: SignedHumanAction; readonly raw: unknown }
   | { readonly type: 'directMessage'; readonly messageId: string; readonly userId: string; readonly username: string; readonly content: string; readonly createdAtMs: number; readonly raw: unknown }
-  | { readonly type: 'webAction'; readonly action: SignedHumanAction };
+  | { readonly type: 'webAction'; readonly action: SignedHumanAction }
+  | {
+      readonly type: 'dualObserverBanRegistered';
+      readonly requestId: string;
+      readonly guildId: string;
+      readonly originChannelId: string | null;
+      readonly requesterUserId: string;
+      readonly targetUserId: string;
+      readonly targetTag: string;
+      readonly reason: string;
+      readonly deleteHours: number;
+      readonly expiresAtMs: number;
+      readonly replyEdit: (content: string) => Promise<void>;
+    }
+  | {
+      readonly type: 'dualObserverBanExecuted';
+      readonly requestId: string;
+      readonly guildId: string;
+      readonly targetUserId: string;
+      readonly requesterUserId: string;
+      readonly approverUserId: string;
+      readonly reason: string;
+      readonly deleteHours: number;
+      readonly message?: unknown;
+    }
+  | {
+      readonly type: 'dualObserverBanRejected';
+      readonly requestId: string;
+      readonly guildId: string;
+      readonly targetUserId: string;
+      readonly requesterUserId: string;
+      readonly decidedByUserId: string;
+      readonly expired?: boolean;
+      readonly message?: unknown;
+    };

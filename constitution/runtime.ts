@@ -387,7 +387,10 @@ function createScopedWatchdog(rawWatchdog: unknown, domain: string, caps: Readon
           } else if (
             op === 'seal_discord_action' ||
             op === 'verify_web_action' ||
-            op === 'verify_discord_observer_vote'
+            op === 'verify_discord_observer_vote' ||
+            op === 'register_dual_observer_ban' ||
+            op === 'execute_dual_observer_ban' ||
+            op === 'cancel_dual_observer_ban'
           ) {
             throw new Error(`Capability denied for "${domain}": IPC op "${op}" is host-only`);
           }

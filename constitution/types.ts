@@ -148,6 +148,7 @@ export type HumanActionKind =
   | 'observer_vote_approve'
   | 'observer_vote_reject'
   | 'observer_rollback'
+  | 'observer_ban_executed'
   | 'citizen_context_edit'
   | 'citizen_context_auto'
   | 'citizen_context_delete'

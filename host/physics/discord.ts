@@ -380,6 +380,172 @@ export class DiscordPhysicsGateway {
           ? interaction.customId
           : '';
 
+      // Direct Discord Observer `/ban` command & `#internal` approve/reject buttons are
+      // cryptographically verified & executed strictly by the privileged Watchdog parent!
+      if (interaction.isChatInputCommand() && interaction.commandName === 'ban' && interaction.guildId) {
+        if (!this.ipcClient) {
+          await interaction
+            .reply({ content: 'Watchdog IPC 未接続のため `/ban` を実行できません。', flags: 64 })
+            .catch(() => {});
+          return;
+        }
+        const targetUser = interaction.options.getUser('user');
+        const reason = interaction.options.getString('reason')?.trim() ?? '';
+        const deleteHours = interaction.options.getInteger('delete_hours') ?? 24;
+        if (!targetUser || !reason) {
+          await interaction.reply({ content: '対象ユーザーと理由を指定してください。', flags: 64 }).catch(() => {});
+          return;
+        }
+        if (targetUser.bot) {
+          await interaction.reply({ content: 'Bot アカウントは `/ban` の対象にできません。', flags: 64 }).catch(() => {});
+          return;
+        }
+        try {
+          const registered = await this.ipcClient.call<{
+            requestId: string;
+            guildId: string;
+            targetUserId: string;
+            targetTag: string;
+            requesterUserId: string;
+            reason: string;
+            deleteHours: number;
+            expiresAtMs: number;
+          }>('register_dual_observer_ban', {
+            interactionId: interaction.id,
+            interactionToken: interaction.token,
+            guildId: interaction.guildId,
+            targetUserId: targetUser.id,
+            targetTag: targetUser.username || targetUser.id,
+            reason,
+            deleteHours,
+          });
+          this.emit({
+            type: 'dualObserverBanRegistered',
+            requestId: registered.requestId,
+            guildId: registered.guildId,
+            originChannelId: interaction.channelId ?? null,
+            requesterUserId: registered.requesterUserId,
+            targetUserId: registered.targetUserId,
+            targetTag: registered.targetTag,
+            reason: registered.reason,
+            deleteHours: registered.deleteHours,
+            expiresAtMs: registered.expiresAtMs,
+            replyEdit: async (content: string) => {
+              await interaction.webhook
+                .editMessage('@original', { content: content.slice(0, 1950), allowedMentions: { parse: [] } })
+                .catch(() => {});
+            },
+          });
+        } catch (err) {
+          console.warn('[physics:discord] Dual-Observer /ban registration rejected or failed:', String(err));
+          if (!interaction.replied && !interaction.deferred) {
+            await interaction
+              .reply({ content: '`/ban` 申請の処理に失敗しました。権限または重複申請を確認してください。', flags: 64 })
+              .catch(() => {});
+          }
+        }
+        return;
+      }
+
+      if (interaction.isButton() && interaction.customId.startsWith('polity:obsban:') && interaction.guildId) {
+        const parts = interaction.customId.slice('polity:obsban:'.length).split(':');
+        const action = parts[0] ?? '';
+        const targetGuild = parts[1] ?? '';
+        const requestId = parts.slice(2).join(':').trim();
+        if ((action === 'approve' || action === 'reject') && targetGuild === interaction.guildId && requestId) {
+          if (!this.ipcClient) {
+            await interaction
+              .reply({ content: 'Watchdog IPC 未接続のため承認操作を実行できません。', flags: 64 })
+              .catch(() => {});
+            return;
+          }
+          try {
+            if (action === 'approve') {
+              const res = await this.ipcClient.call<{
+                requestId: string;
+                guildId: string;
+                targetUserId: string;
+                requesterUserId: string;
+                decidedByUserId?: string;
+                reason: string;
+                deleteHours: number;
+                expiredNow?: boolean;
+                sealedAction?: SignedHumanAction;
+              }>('execute_dual_observer_ban', {
+                interactionId: interaction.id,
+                interactionToken: interaction.token,
+                guildId: interaction.guildId,
+                channelId: interaction.channelId,
+                requestId,
+              });
+              if (res.expiredNow) {
+                this.emit({
+                  type: 'dualObserverBanRejected',
+                  requestId: res.requestId,
+                  guildId: res.guildId,
+                  targetUserId: res.targetUserId,
+                  requesterUserId: res.requesterUserId,
+                  decidedByUserId: interaction.user.id,
+                  expired: true,
+                  message: interaction.message,
+                });
+              } else {
+                if (res.sealedAction) {
+                  try {
+                    this.storage.appendSignedHumanAction(res.sealedAction);
+                  } catch {
+                    // Best-effort child DB mirror.
+                  }
+                }
+                this.emit({
+                  type: 'dualObserverBanExecuted',
+                  requestId: res.requestId,
+                  guildId: res.guildId,
+                  targetUserId: res.targetUserId,
+                  requesterUserId: res.requesterUserId,
+                  approverUserId: res.decidedByUserId ?? interaction.user.id,
+                  reason: res.reason,
+                  deleteHours: res.deleteHours,
+                  message: interaction.message,
+                });
+              }
+            } else {
+              const res = await this.ipcClient.call<{
+                requestId: string;
+                guildId: string;
+                targetUserId: string;
+                requesterUserId: string;
+                decidedByUserId?: string;
+              }>('cancel_dual_observer_ban', {
+                interactionId: interaction.id,
+                interactionToken: interaction.token,
+                guildId: interaction.guildId,
+                channelId: interaction.channelId,
+                requestId,
+              });
+              this.emit({
+                type: 'dualObserverBanRejected',
+                requestId: res.requestId,
+                guildId: res.guildId,
+                targetUserId: res.targetUserId,
+                requesterUserId: res.requesterUserId,
+                decidedByUserId: res.decidedByUserId ?? interaction.user.id,
+                expired: false,
+                message: interaction.message,
+              });
+            }
+          } catch (err) {
+            console.warn('[physics:discord] Dual-Observer ban button rejected or failed:', String(err));
+            if (!interaction.replied && !interaction.deferred) {
+              await interaction
+                .reply({ content: '承認操作の処理に失敗しました。権限・チャンネル・申請状態を確認してください。', flags: 64 })
+                .catch(() => {});
+            }
+          }
+          return;
+        }
+      }
+
       // Direct Discord Observer voting buttons (`polity:vote:<approve|reject|rollback>:<proposalId>`)
       // are cryptographically verified & acknowledged directly by the privileged Watchdog parent!
       if (interaction.isButton() && interaction.customId.startsWith('polity:vote:') && interaction.guildId) {
