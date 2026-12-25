@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Client } from 'discord.js';
-import { POLITY_CONFIG, resolveVoteChannelId } from '../../config.js';
+import { POLITY_CONFIG, resolvePoliceDryRun, resolveVoteChannelId } from '../../config.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
@@ -1134,8 +1134,9 @@ export async function filePoliceCase(
         })
       : null;
 
+  const isDryRun = resolvePoliceDryRun();
   let dmDelivered = false;
-  if ((initialStatus === 'awaiting_defense' || initialStatus === 'sanctioned') && !input.suppressDm) {
+  if ((initialStatus === 'awaiting_defense' || initialStatus === 'sanctioned') && !input.suppressDm && !isDryRun) {
     const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
     const courtUrl =
       portal?.courtUrl?.(record.guildId) ??
@@ -1250,6 +1251,52 @@ export async function applyPoliceSanction(
       expiresAtMs: now,
       status: 'revoked',
     };
+  }
+
+  if (resolvePoliceDryRun()) {
+    const dryReason = `[テスト運用・実執行停止中] ${input.reason}`.slice(0, 300);
+    const record: PoliceSanction = {
+      sanctionId,
+      guildId: input.guildId,
+      caseId: input.caseId,
+      targetUserId: input.targetUserId,
+      kind: 'role',
+      sanctionTier: tier,
+      roleId: configuredRoleId,
+      reason: dryReason,
+      expiresAtMs: now,
+      status: 'expired',
+    };
+    storage.polityDb
+      .prepare(
+        `INSERT INTO law_sanctions (
+          sanction_id, guild_id, case_id, target_user_id, kind, role_id, reason, expires_at_ms, status, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, 'role', ?, ?, ?, 'expired', ?, ?)`,
+      )
+      .run(
+        record.sanctionId,
+        record.guildId,
+        record.caseId,
+        record.targetUserId,
+        record.roleId,
+        record.reason,
+        record.expiresAtMs,
+        now,
+        now,
+      );
+    ctx.host.auditAppend?.({
+      eventType: 'sanction_dry_run_skipped',
+      guildId: input.guildId,
+      payload: {
+        sanctionId: record.sanctionId,
+        caseId: record.caseId,
+        tier,
+        plannedDurationMs: clampedDuration,
+        indefinite: isIndefinite,
+      },
+    });
+    syncPoliceCaseToWeb(ctx, storage, record.caseId);
+    return record;
   }
 
   const client = getReadyDiscordClient(ctx);
@@ -2098,8 +2145,8 @@ async function runCaseTrialAdjudication(
     recommendedIndefinite: indefiniteBanRole,
   });
 
-  // On automatic 24h default trial, DM the defendant with the verdict (and appeal path if convicted).
-  if (options.isDefaultTrial) {
+  // On automatic 24h default trial, DM the defendant with the verdict (and appeal path if convicted) unless dry-run.
+  if (options.isDefaultTrial && !resolvePoliceDryRun()) {
     const client = getReadyDiscordClient(ctx);
     if (client && client.users?.fetch) {
       const user = await client.users.fetch(userId).catch(() => null);

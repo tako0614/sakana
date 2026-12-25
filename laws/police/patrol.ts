@@ -1,3 +1,4 @@
+import { resolvePoliceDryRun } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { detectPromptInjection, UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
@@ -276,8 +277,8 @@ export async function runPolicePatrol(
                   ? '進行中の実害・被害拡大を防ぐため裁判判決まで仮拘束（逮捕）が必要。'
                   : null;
 
-            // Only delete the message immediately before trial when arrest is necessary to stop ongoing harm.
-            if (arrestNeeded && guild && guild.channels?.cache && isPublicTextChannel(guild.channels.cache.get(msg.channelId), guild)) {
+            // Only delete the message immediately before trial when arrest is necessary to stop ongoing harm (and not in dry-run).
+            if (arrestNeeded && !resolvePoliceDryRun() && guild && guild.channels?.cache && isPublicTextChannel(guild.channels.cache.get(msg.channelId), guild)) {
               const ch = guild.channels.cache.get(msg.channelId);
               if (ch && ch.isTextBased() && 'messages' in ch) {
                 const rawDiscordMsg = await ch.messages.fetch(messageId).catch(() => null);

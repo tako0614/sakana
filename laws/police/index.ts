@@ -6,7 +6,7 @@ import {
   type Message,
   type VoiceState,
 } from 'discord.js';
-import { POLITY_CONFIG, resolveCourtChannelId, resolveObserverRoleId, resolvePrimaryGuildId } from '../../config.js';
+import { POLITY_CONFIG, resolveCourtChannelId, resolveObserverRoleId, resolvePoliceDryRun, resolvePrimaryGuildId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
@@ -331,6 +331,9 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       ctxRef = ctx;
 
       if (event.type === 'ready') {
+        if (resolvePoliceDryRun()) {
+          ctx.log('info', 'Police dry-run enforcement mode ACTIVE (POLITY_POLICE_DRY_RUN=1): actual role/delete/VC/DM enforcement suspended for testing');
+        }
         const guildIds = Array.isArray(event.guildIds) ? (event.guildIds as string[]) : [];
         for (const gid of guildIds) {
           void syncSanctionRoleOverwrites(ctx, gid).catch((err) => {
@@ -363,6 +366,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       }
 
       if (event.type === 'voiceStateUpdate') {
+        if (resolvePoliceDryRun()) return;
         const guildId = String(event.guildId ?? '');
         const userId = String(event.userId ?? '');
         const newChannelId = event.newChannelId ? String(event.newChannelId) : null;
@@ -475,10 +479,9 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           if (adjudicated) return;
         }
 
-        // 0b. Real-time role-sanction backstop: if a member holds an active `刑務所` / `終身刑` sanction
-        //     and posts outside their own `#裁判所` appeal thread (e.g. on a channel with legacy role ALLOW),
-        //     immediately remove the message without opening duplicate cases.
+        // 0b. Real-time role-sanction backstop (bypassed during dry-run enforcement mode).
         if (
+          !resolvePoliceDryRun() &&
           !(courtBinding && courtBinding.targetUserId === snap.authorId) &&
           hasActivePoliceSanction(storage, snap.guildId, snap.authorId, ctx.now())
         ) {
@@ -501,7 +504,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         });
         if (match) {
           const offendingRawMsg = snap.raw as Message | undefined;
-          if (offendingRawMsg && typeof offendingRawMsg.delete === 'function') {
+          if (!resolvePoliceDryRun() && offendingRawMsg && typeof offendingRawMsg.delete === 'function') {
             await offendingRawMsg.delete().catch(() => {});
           }
 
@@ -715,9 +718,9 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               continue;
             }
 
-            // Only delete message before trial when arrest is necessary to stop ongoing harm.
+            // Only delete message before trial when arrest is necessary to stop ongoing harm (and not in dry-run).
             const offendingRaw = rawById.get(finding.messageId);
-            if (finding.arrestNeeded && offendingRaw && typeof offendingRaw.delete === 'function') {
+            if (finding.arrestNeeded && !resolvePoliceDryRun() && offendingRaw && typeof offendingRaw.delete === 'function') {
               await offendingRaw.delete().catch(() => {});
             }
             const cand = candById.get(finding.messageId);
@@ -758,13 +761,16 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           }
           if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
           if (indictedFindings.length > 0) {
+            const dryNote = resolvePoliceDryRun()
+              ? '\n-# 🧪 現在テスト運用中（実執行停止）のため、実際のロール付与・剥奪・メッセージ削除は行われていません。'
+              : '';
             const lines = [
               `⚖️ **直近の会話全体を確認し、${indictedFindings.length}件を裁判へ起訴しました（判決確定まで処罰なし）**`,
               ...indictedFindings.map(
                 (f) =>
                   `・<@${f.targetUserId}>：**${f.arrested ? '逮捕（仮拘束・#裁判所のみ弁明可）' : '在宅起訴（逮捕なし・制限なし）'}**（${f.reason.slice(0, 150)} / 案件 \`${f.caseId}\`）`,
               ),
-              `-# 詳細は ${courtMention} に公開されました。当事者の弁明提出で即審理、24時間無応答なら欠席裁判で判決が確定します。`,
+              `-# 詳細は ${courtMention} に公開されました。当事者の弁明提出で即審理、24時間無応答なら欠席裁判で判決が確定します。${dryNote}`,
             ];
             await replyReport(lines.join('\n'));
           } else if (skippedDupCount > 0) {
@@ -833,8 +839,8 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             ? '起訴審査 AI が応答しなかったため、疑わしきは罰せずの原則により今回は不起訴（不問）としました。'
             : initial.reason;
 
-        // Only delete message pre-trial when arrest is necessary to stop ongoing harm.
-        if (arrestNeeded && reportedRawMsg && typeof reportedRawMsg.delete === 'function') {
+        // Only delete message pre-trial when arrest is necessary to stop ongoing harm (and not in dry-run).
+        if (arrestNeeded && !resolvePoliceDryRun() && reportedRawMsg && typeof reportedRawMsg.delete === 'function') {
           await reportedRawMsg.delete().catch(() => {});
         }
         const filedReport = await api.fileCase({
@@ -864,12 +870,15 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         }
         if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
         if (shouldIndict) {
+          const dryNote = resolvePoliceDryRun()
+            ? '\n-# 🧪 現在テスト運用中（実執行停止）のため、実際のロール付与・剥奪・メッセージ削除は行われていません。'
+            : '';
           await replyReport(
             [
               `⚖️ **通報を捜査し、裁判へ起訴しました（判決確定まで処罰なし）**（案件 \`${filedReport.caseId}\`）`,
               `・対象: <@${targetUserId}> / 仮拘束: **${arrestNeeded ? '逮捕ロール（進行中の実害防止のため仮拘束）' : 'なし（在宅起訴・制限なし）'}**`,
               `・起訴理由: ${verdictReason.slice(0, 260)}`,
-              `-# 詳細は ${courtMention} に公開されました。当事者が弁明を提出すると即審理、24時間無応答なら欠席裁判で判決が確定します。`,
+              `-# 詳細は ${courtMention} に公開されました。当事者が弁明を提出すると即審理、24時間無応答なら欠席裁判で判決が確定します。${dryNote}`,
             ].join('\n'),
           );
         } else {

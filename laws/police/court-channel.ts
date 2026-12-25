@@ -6,7 +6,7 @@ import {
   type ForumChannel,
   type ThreadChannel,
 } from 'discord.js';
-import { POLITY_CONFIG, resolveCourtChannelId } from '../../config.js';
+import { POLITY_CONFIG, resolveCourtChannelId, resolvePoliceDryRun } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
@@ -151,8 +151,12 @@ export async function syncPoliceCaseCourtThread(
             ? `刑罰: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
             : '';
 
+  const dryRunBanner = resolvePoliceDryRun()
+    ? '🧪 **テスト運用中（実執行停止）**: 実際のロール付与・剥奪・メッセージ削除・VC切断は行わず、裁判フローのみ記録しています。'
+    : '';
   const lines = [
     `### ${ruleLabel}`,
+    dryRunBanner,
     `状態: **${statusLabel}** ｜ 重大度: ${severityLabel} ｜ 対象: <@${policeCase.targetUserId}>`,
     sanctionLine,
     isPreTrial && deadlineUnix ? `弁明期限: <t:${deadlineUnix}:F>（<t:${deadlineUnix}:R>・期限経過で欠席裁判）` : '',

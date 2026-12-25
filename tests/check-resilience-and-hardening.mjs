@@ -6126,7 +6126,45 @@ async function main() {
           assert.equal(acqMember.roles.cache.has('1582005014979674223'), false, 'Acquittal immediately removes 逮捕 role');
           assert.equal(acqMember.roles.cache.has('role-member-acq'), true, 'Acquittal immediately restores stripped original roles');
 
-          console.log('[PASS] 27. Dual-Observer BAN + single-role-only + expiry/rejoin restore + arrest/court overwrites + appeal non-escalation + arrest-necessity & mandatory trial gate verified');
+          // 27o. Dry-run enforcement mode (`POLITY_POLICE_DRY_RUN=1`): records cases & runs trials cleanly WITHOUT adding/stripping Discord roles or sending DMs!
+          const prevDryEnv = process.env.POLITY_POLICE_DRY_RUN;
+          process.env.POLITY_POLICE_DRY_RUN = '1';
+          try {
+            const dryMember = makeLiveMember('u-dry-run', [
+              { id: GUILD_ID, managed: false, position: 0 },
+              { id: 'role-member-dry', managed: false, position: 10 },
+            ]);
+            fakeMembers.set('u-dry-run', dryMember);
+            const dmBeforeDry = dmSentToUsers.length;
+            const dryCase = await filePoliceCase(banCtx, storage, {
+              guildId: GUILD_ID,
+              ruleId: 'police/patrol-attack',
+              targetUserId: 'u-dry-run',
+              severity: 'high',
+              evidenceSummary: 'ドライラン検証',
+              initialStatus: 'awaiting_defense',
+              arrested: true,
+            });
+            const drySanc = await applyPoliceSanction(banCtx, storage, {
+              guildId: GUILD_ID,
+              caseId: dryCase.caseId,
+              targetUserId: 'u-dry-run',
+              kind: 'role',
+              sanctionTier: 'mute',
+              durationMs: 60 * 60_000,
+              reason: 'ドライラン制裁',
+            });
+            assert.equal(drySanc.status, 'expired', 'Dry-run sanction must not stay active');
+            assert.equal(dryMember.roles.cache.has('1582005020121899129'), false, 'Dry-run must NOT add 刑務所 role');
+            assert.equal(dryMember.roles.cache.has('role-member-dry'), true, 'Dry-run must NOT strip original roles');
+            assert.equal(dmSentToUsers.length, dmBeforeDry, 'Dry-run must NOT send sanction DMs');
+            assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-dry-run', banNow), false);
+          } finally {
+            if (prevDryEnv === undefined) delete process.env.POLITY_POLICE_DRY_RUN;
+            else process.env.POLITY_POLICE_DRY_RUN = prevDryEnv;
+          }
+
+          console.log('[PASS] 27. Dual-Observer BAN + single-role-only + expiry/rejoin restore + arrest/court overwrites + appeal non-escalation + arrest-necessity/trial + dry-run mode verified');
         } finally {
           if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
           else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;

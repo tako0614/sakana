@@ -35,6 +35,7 @@ export const POLITY_CONFIG = {
     arrestSanctionRoleId: '1582005014979674223', // 逮捕（裁判前の仮拘束ロール・必要性があるときのみ）
     muteSanctionRoleId: '1582005020121899129', // 刑務所（有期制限ロール・有罪判決後）
     banSanctionRoleId: '1582005026132463786', // 終身刑（無期限隔離ロール・有罪判決後）
+    policeDryRun: false, // true / POLITY_POLICE_DRY_RUN=1 で実執行（ロール・削除・VC切断・処分DM）のみ停止
     archiveAdminUserIds: ['1406999581971058888'] as readonly string[],
   },
 
@@ -173,6 +174,13 @@ export function resolveBanSanctionRoleId(): string | null {
   return envOrConfig('POLITY_BAN_SANCTION_ROLE_ID', POLITY_CONFIG.discord.banSanctionRoleId) || null;
 }
 
+export function resolvePoliceDryRun(): boolean {
+  const raw = process.env.POLITY_POLICE_DRY_RUN?.trim().toLowerCase();
+  if (raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on') return true;
+  if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') return false;
+  return POLITY_CONFIG.discord.policeDryRun;
+}
+
 /**
  * Builds the non-secret child environment injected by `host/watchdog/runner.ts` so systemd
  * units stay minimal (only secrets / LoadCredential) while legacy modules reading `process.env`
@@ -201,6 +209,7 @@ export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): R
     POLITY_ARREST_SANCTION_ROLE_ID: POLITY_CONFIG.discord.arrestSanctionRoleId,
     POLITY_MUTE_SANCTION_ROLE_ID: POLITY_CONFIG.discord.muteSanctionRoleId,
     POLITY_BAN_SANCTION_ROLE_ID: POLITY_CONFIG.discord.banSanctionRoleId,
+    POLITY_POLICE_DRY_RUN: POLITY_CONFIG.discord.policeDryRun ? '1' : '0',
     ARCHIVE_ADMIN_USERS: POLITY_CONFIG.discord.archiveAdminUserIds.join(','),
     GOVERNANCE_LAW_API_URL: POLITY_CONFIG.web.apiUrl,
     GOVERNANCE_LAW_SITE_URL: POLITY_CONFIG.web.publicUrl,
