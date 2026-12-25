@@ -189,23 +189,26 @@ export function renderCourtView(input: {
                           c.active_sanction_expires_at_ms === null ||
                           c.active_sanction_expires_at_ms > now),
                     );
+                    const isPreTrial = c.status === 'awaiting_defense';
                     const sanctionLine = hasActiveSanction
-                      ? `<div class="case-section"><span class="case-meta-label">適用中の処分</span><p>${esc(c.active_sanction_summary)}${
+                      ? `<div class="case-section"><span class="case-meta-label">${isPreTrial ? '仮拘束（逮捕中）' : '適用中の刑罰'}</span><p>${esc(c.active_sanction_summary)}${
                           c.active_sanction_expires_at_ms === 0
                             ? ' <span class="faint">（期限: 無期限 — 再審無罪または Observer 解除まで）</span>'
                             : c.active_sanction_expires_at_ms
                               ? ` <span class="faint">（期限: ${formatJst(c.active_sanction_expires_at_ms)}）</span>`
                               : ''
                         }</p></div>`
-                      : '';
+                      : isPreTrial
+                        ? '<div class="case-section"><span class="case-meta-label">仮拘束</span><p>なし（在宅起訴 — 裁判で有罪判決が出るまでロール制限・処罰はありません）</p></div>'
+                        : '';
                     const verdictLine =
                       !isAdjudicating && c.verdict_reason
-                        ? `<div class="case-section"><span class="case-meta-label">${hasDefense ? '再審判決の理由' : '判定理由'}</span><p>${esc(c.verdict_reason)}</p></div>`
+                        ? `<div class="case-section"><span class="case-meta-label">${isPreTrial ? '起訴理由' : hasDefense ? '判決理由' : '判定理由'}</span><p>${esc(c.verdict_reason)}</p></div>`
                         : '';
                     const defenseBlock = canAppeal
                       ? `<form method="POST" action="${base}/court/cases/${esc(c.case_id)}/defense" class="case-section">
                           <div class="prop-top">
-                            <label class="court-label" for="def-${esc(c.case_id)}">異議申し立て（${isIndefiniteActive ? '無期限隔離・1回限り' : '7日以内・1回限り'}・内容と再審判決は #裁判所 に公開されます）</label>
+                            <label class="court-label" for="def-${esc(c.case_id)}">${isPreTrial ? '裁判への弁明提出（提出すると即審理・24時間無応答で欠席裁判・内容は #裁判所 に公開）' : `異議申し立て／控訴（${isIndefiniteActive ? '無期限隔離・1回限り' : '7日以内・1回限り'}・再審で元の刑より重くなりません）`}</label>
                             <span class="faint mono num" data-char-count-for="def-${esc(c.case_id)}">0 / 1800</span>
                           </div>
                           <textarea
@@ -215,11 +218,11 @@ export function renderCourtView(input: {
                             rows="4"
                             maxlength="1800"
                             required
-                            placeholder="誤検知の理由や当時の状況・事情を具体的に書いてください。誤検知と認められた場合、適用中の制裁ロールは即時解除されます。"
+                            placeholder="当時の状況や文脈・誤検知の理由を具体的に書いてください。無罪と認められた場合、逮捕・制裁ロールは即時解除され元のロールが復元されます。"
                           ></textarea>
                           <div class="btn-row mt-xs">
-                            <button type="submit" class="btn btn-sm" data-confirm="この内容で異議申し立てを提出しますか？提出は1案件につき1回限りで、内容と再審判決は #裁判所 に公開されます。">異議申し立てを提出する</button>
-                            <span class="faint">制限・隔離ロール適用中でも Bot への DM 返信から提出できます</span>
+                            <button type="submit" class="btn btn-sm" data-confirm="この内容で弁明・異議申し立てを提出しますか？内容と判決は #裁判所 に公開されます。">${isPreTrial ? '弁明を提出して審理を受ける' : '異議申し立てを提出する'}</button>
+                            <span class="faint">${isPreTrial ? '#裁判所 のスレッド返信や Bot DM からも提出できます' : '制限・隔離ロール適用中でも Bot への DM 返信から提出できます'}</span>
                           </div>
                         </form>`
                       : isAdjudicating

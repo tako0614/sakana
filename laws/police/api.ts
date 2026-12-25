@@ -1,4 +1,4 @@
-export type PoliceSanctionTier = 'mute' | 'ban';
+export type PoliceSanctionTier = 'arrest' | 'mute' | 'ban';
 
 export interface PoliceRuleMatch {
   readonly ruleId: string;
@@ -68,14 +68,18 @@ export interface PoliceLawApi {
     readonly messageId?: string | null;
     readonly severity: 'low' | 'medium' | 'high';
     readonly evidenceSummary: string;
-    readonly initialStatus?: 'sanctioned' | 'acquitted';
+    readonly initialStatus?: 'awaiting_defense' | 'sanctioned' | 'acquitted';
     readonly initialVerdictReason?: string;
+    readonly arrested?: boolean;
+    readonly arrestReason?: string | null;
+    readonly defenseDeadlineMs?: number;
     readonly plannedDurationMs?: number;
     readonly plannedIndefinite?: boolean;
     /** Legacy alias for `plannedDurationMs`. */
     readonly plannedTimeoutMs?: number;
   }): Promise<PoliceCase>;
   submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<PoliceCase | null>;
+  runDueDefaultTrials?(): Promise<number>;
   applySanction(input: {
     readonly guildId: string;
     readonly caseId: string;

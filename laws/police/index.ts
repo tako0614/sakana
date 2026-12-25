@@ -26,9 +26,10 @@ import {
   hasActivePoliceSanction,
   investigateChannelReport,
   liftPoliceCaseSanctions,
-  notifySevereSanctionToObservers,
   restorePoliceSanctionsOnJoin,
   revokePoliceSanction,
+  runDueDefaultTrials,
+  TRIAL_DEFENSE_WINDOW_MS,
   type ChannelReportCandidateMessage,
 } from './cases.js';
 import { findCourtThreadCase } from './court-channel.js';
@@ -41,7 +42,7 @@ import {
 } from './observer-ban.js';
 import { runPolicePatrol } from './patrol.js';
 import { formatSanctionMeasureJa, syncSanctionRoleOverwrites, syncSingleChannelSanctionOverwrites } from './roles-sync.js';
-import { computeEscalatedSanction, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
+import { PoliceRuleEngine } from './rules.js';
 
 const appealCommand = new SlashCommandBuilder()
   .setName('appeal')
@@ -190,6 +191,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     },
     hasActiveSanction: (guildId, userId) => hasActivePoliceSanction(getStorage(), guildId, userId, ctxRef?.now() ?? Date.now()),
     expireDueSanctions: () => expireDuePoliceSanctions(ctxRef, getStorage()),
+    runDueDefaultTrials: () => runDueDefaultTrials(ctxRef, getStorage()),
     restoreSanctionsOnJoin: (guildId, userId) => restorePoliceSanctionsOnJoin(ctxRef, getStorage(), guildId, userId),
     getCaseStats: (guildId) => getPoliceCaseStats(getStorage(), guildId),
     runPatrol: (guildId, options) => {
@@ -219,7 +221,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         'japan_law.read',
       ],
       schedules: [
-        { id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 30_000 },
+        { id: 'expire-sanctions', intervalMs: 60_000, timeoutMs: 180_000 },
         { id: 'patrol-sweep', intervalMs: INITIAL_CONSTITUTION.patrolIntervalMs, timeoutMs: 900_000 },
       ],
       eventTimeoutMs: 45_000,
@@ -301,12 +303,12 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const verdict = await api.submitPrivateDefense(targetRow.case_id, userId, defense);
           if (!verdict) {
-            await interaction.editReply({ content: 'この案件はすでに再審中または確定しています。' });
+            await interaction.editReply({ content: 'この案件はすでに審理中または確定しています。' });
             return;
           }
-          const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制裁ロールを即時解除）' : '処分確定（異議棄却）';
+          const verdictLabel = verdict.status === 'acquitted' ? '無罪判決（釈放・制裁ロール解除）' : '有罪確定';
           await interaction.editReply({
-            content: `**再審判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\n${verdict.verdictReason ?? ''}`,
+            content: `**裁判判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\n${verdict.verdictReason ?? ''}`,
           });
         },
       },
@@ -410,9 +412,9 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
 
         const verdict = await api.submitPrivateDefense(targetRow.case_id, userId, content);
         if (verdict && rawMsg && typeof rawMsg.reply === 'function') {
-          const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制裁ロールを即時解除）' : '処分確定（異議棄却）';
+          const verdictLabel = verdict.status === 'acquitted' ? '無罪判決（釈放・制裁ロール解除）' : '有罪確定';
           await rawMsg
-            .reply(`**再審判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\n${verdict.verdictReason ?? ''}`)
+            .reply(`**裁判判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\n${verdict.verdictReason ?? ''}`)
             .catch(() => {});
         }
         return;
@@ -432,10 +434,10 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           const client = getReadyDiscordClient(ctx);
           if (client && client.users?.fetch) {
             const user = await client.users.fetch(action.actorUserId).catch(() => null);
-            const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制裁ロールを即時解除）' : '処分確定（異議棄却）';
+            const verdictLabel = verdict.status === 'acquitted' ? '無罪判決（釈放・制裁ロール解除）' : '有罪確定';
             await user
               ?.send(
-                `**再審判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\nWeb 裁判所から提出された異議申し立ての審理が完了しました。\n${verdict.verdictReason ?? ''}`,
+                `**裁判判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\nWeb 裁判所から提出された弁明・異議申し立ての審理が完了しました。\n${verdict.verdictReason ?? ''}`,
               )
               .catch(() => {});
           }
@@ -487,7 +489,8 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           return;
         }
 
-        // 1. Deterministic real-time police rules ($0)
+        // 1. Deterministic real-time police rules ($0) — NEVER sentence before trial!
+        //    Only active ongoing disruption (flood / duplicate / mass-ping / high severity) triggers temporary `逮捕` pending trial.
         const match = engine.evaluate({
           guildId: snap.guildId,
           channelId: snap.channelId,
@@ -502,45 +505,39 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             await offendingRawMsg.delete().catch(() => {});
           }
 
-          const priorRecentCount = (
-            storage.polityDb
-              .prepare(
-                `SELECT COUNT(*) AS c FROM law_cases
-                 WHERE guild_id = ? AND target_user_id = ? AND status IN ('awaiting_defense', 'sanctioned') AND created_at_ms >= ?`,
-              )
-              .get(snap.guildId, snap.authorId, ctx.now() - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
-          )?.c ?? 0;
+          const isOngoingSpamDisruption =
+            match.ruleId === 'police/short-burst-flood' ||
+            match.ruleId === 'police/duplicate-spam' ||
+            match.ruleId === 'police/mass-mention-abuse' ||
+            match.severity === 'high';
+          const arrestReason = isOngoingSpamDisruption
+            ? `進行中のリアルタイム荒らし・スパム（${formatRuleNameJa(match.ruleId)}）の継続を防ぐため裁判確定まで仮拘束`
+            : null;
+          const nowMs = ctx.now();
 
-          const escalated = computeEscalatedSanction(match.severity, priorRecentCount);
           const filed = await api.fileCase({
             guildId: snap.guildId,
             ruleId: match.ruleId,
             targetUserId: snap.authorId,
             channelId: snap.channelId,
             messageId: String(snap.id ?? ''),
-            severity: escalated.indefinite ? 'high' : match.severity,
+            severity: match.severity,
             evidenceSummary: match.evidenceSummary,
-            plannedDurationMs: escalated.durationMs,
-            plannedIndefinite: escalated.indefinite,
+            initialStatus: 'awaiting_defense',
+            arrested: isOngoingSpamDisruption,
+            arrestReason,
+            defenseDeadlineMs: nowMs + TRIAL_DEFENSE_WINDOW_MS,
           });
 
-          await api.applySanction({
-            guildId: snap.guildId,
-            caseId: filed.caseId,
-            targetUserId: snap.authorId,
-            kind: 'role',
-            sanctionTier: escalated.tier,
-            indefinite: escalated.indefinite,
-            durationMs: escalated.durationMs,
-            reason: `${formatRuleNameJa(match.ruleId)} 第${escalated.strike}段階（${formatSanctionMeasureJa({ tier: escalated.tier, indefinite: escalated.indefinite, durationMs: escalated.durationMs })}）`,
-          });
-
-          if (escalated.escalateToObservers) {
-            await notifySevereSanctionToObservers(ctx, snap.guildId, {
+          if (isOngoingSpamDisruption) {
+            await api.applySanction({
+              guildId: snap.guildId,
               caseId: filed.caseId,
               targetUserId: snap.authorId,
-              ruleId: match.ruleId,
-              reason: `7日以内の繰り返し違反（第${escalated.strike}回目・${match.evidenceSummary}）のため無期限隔離ロール（終身刑）を適用しました。`,
+              kind: 'role',
+              sanctionTier: 'arrest',
+              durationMs: TRIAL_DEFENSE_WINDOW_MS,
+              reason: `${formatRuleNameJa(match.ruleId)} 現行犯による仮拘束（${formatSanctionMeasureJa({ tier: 'arrest', durationMs: TRIAL_DEFENSE_WINDOW_MS })}）`,
             });
           }
           return;
@@ -702,7 +699,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           }
 
           const candById = new Map(candidates.map((c) => [c.messageId, c]));
-          const appliedFindings: Array<{ caseId: string; targetUserId: string; measureJa: string; reason: string }> = [];
+          const indictedFindings: Array<{ caseId: string; targetUserId: string; arrested: boolean; reason: string }> = [];
           let skippedDupCount = 0;
           for (const finding of investigation.findings) {
             const dupMsg = storage.polityDb
@@ -718,16 +715,14 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               continue;
             }
 
+            // Only delete message before trial when arrest is necessary to stop ongoing harm.
             const offendingRaw = rawById.get(finding.messageId);
-            if (offendingRaw && typeof offendingRaw.delete === 'function') {
+            if (finding.arrestNeeded && offendingRaw && typeof offendingRaw.delete === 'function') {
               await offendingRaw.delete().catch(() => {});
             }
             const cand = candById.get(finding.messageId);
             const snippet = cand?.content ? `対象発言: ${cand.content.slice(0, 500)}` : '対象発言: （直近ログから特定）';
-            const evidenceSummary = `${snippet}\n通報メモ（チャンネル全体審査）: ${trimmed.slice(0, 300)}`.slice(0, 950);
-            const durMs = finding.indefiniteBanRole ? 0 : finding.durationMinutes * 60_000;
-            const tier = finding.indefiniteBanRole ? 'ban' : 'mute';
-            const measureJa = formatSanctionMeasureJa({ tier, indefinite: finding.indefiniteBanRole, durationMs: durMs });
+            const evidenceSummary = `${snippet}\n通報メモ（チャンネル全体捜査）: ${trimmed.slice(0, 300)}`.slice(0, 950);
 
             const filed = await api.fileCase({
               guildId: snap.guildId,
@@ -737,47 +732,47 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               messageId: finding.messageId,
               severity: finding.indefiniteBanRole ? 'high' : 'medium',
               evidenceSummary,
-              initialStatus: 'sanctioned',
+              initialStatus: 'awaiting_defense',
               initialVerdictReason: finding.reason,
-              plannedDurationMs: durMs,
-              plannedIndefinite: finding.indefiniteBanRole,
+              arrested: finding.arrestNeeded,
+              arrestReason: finding.arrestReason || null,
+              defenseDeadlineMs: nowMs + TRIAL_DEFENSE_WINDOW_MS,
             });
-            if (finding.indefiniteBanRole || durMs > 0) {
+            if (finding.arrestNeeded) {
               await api.applySanction({
                 guildId: snap.guildId,
                 caseId: filed.caseId,
                 targetUserId: finding.targetUserId,
                 kind: 'role',
-                sanctionTier: tier,
-                indefinite: finding.indefiniteBanRole,
-                durationMs: durMs,
-                reason: `通報全体審査（${measureJa}）: ${finding.reason.slice(0, 140)}`,
+                sanctionTier: 'arrest',
+                durationMs: TRIAL_DEFENSE_WINDOW_MS,
+                reason: `通報起訴に伴う仮拘束（${formatSanctionMeasureJa({ tier: 'arrest', durationMs: TRIAL_DEFENSE_WINDOW_MS })}）: ${(finding.arrestReason || finding.reason).slice(0, 140)}`,
               });
-              if (finding.indefiniteBanRole) {
-                await notifySevereSanctionToObservers(ctx, snap.guildId, {
-                  caseId: filed.caseId,
-                  targetUserId: finding.targetUserId,
-                  ruleId: 'police/member-report',
-                  reason: finding.reason,
-                });
-              }
             }
-            appliedFindings.push({ caseId: filed.caseId, targetUserId: finding.targetUserId, measureJa, reason: finding.reason });
+            indictedFindings.push({
+              caseId: filed.caseId,
+              targetUserId: finding.targetUserId,
+              arrested: finding.arrestNeeded,
+              reason: finding.reason,
+            });
           }
           if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
-          if (appliedFindings.length > 0) {
+          if (indictedFindings.length > 0) {
             const lines = [
-              `⚖️ **直近の会話全体を確認し、${appliedFindings.length}件の違反を認定しました**`,
-              ...appliedFindings.map((f) => `・<@${f.targetUserId}>：${f.measureJa}（${f.reason.slice(0, 160)} / 案件 \`${f.caseId}\`）`),
-              `-# 詳細は ${courtMention} に記録されました。誤検知の場合は Bot DM または Web 裁判所からいつでも異議申し立てできます。`,
+              `⚖️ **直近の会話全体を確認し、${indictedFindings.length}件を裁判へ起訴しました（判決確定まで処罰なし）**`,
+              ...indictedFindings.map(
+                (f) =>
+                  `・<@${f.targetUserId}>：**${f.arrested ? '逮捕（仮拘束・#裁判所のみ弁明可）' : '在宅起訴（逮捕なし・制限なし）'}**（${f.reason.slice(0, 150)} / 案件 \`${f.caseId}\`）`,
+              ),
+              `-# 詳細は ${courtMention} に公開されました。当事者の弁明提出で即審理、24時間無応答なら欠席裁判で判決が確定します。`,
             ];
             await replyReport(lines.join('\n'));
           } else if (skippedDupCount > 0) {
-            await replyReport('⏳ 通報を確認しましたが、該当の発言・ユーザーはすでに直近で審査・対応済みでした。');
+            await replyReport('⏳ 通報を確認しましたが、該当の発言・ユーザーはすでに直近で起訴・審査済みでした。');
           } else {
             await replyReport(
               [
-                '⚖️ **直近の会話全体を確認しましたが、現行ルール上の明確な違反は確認されませんでした（不問）**',
+                '⚖️ **直近の会話全体を確認しましたが、現行ルール上の明確な違反は確認されませんでした（不起訴・不問）**',
                 `・概要: ${investigation.summary.slice(0, 260)}`,
               ].join('\n'),
             );
@@ -831,37 +826,15 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           messageId: snap.referenceMessageId ?? snap.id,
         });
 
-        let fallbackRepeatEsc: ReturnType<typeof computeEscalatedSanction> | null = null;
-        if (initial.guilty === null) {
-          const priorConfirmed = (
-            storage.polityDb
-              .prepare(
-                `SELECT COUNT(*) AS c FROM law_cases
-                 WHERE guild_id = ? AND target_user_id = ? AND status = 'sanctioned' AND created_at_ms >= ?`,
-              )
-              .get(snap.guildId, targetUserId, nowMs - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
-          )?.c ?? 0;
-          if (priorConfirmed > 0) {
-            fallbackRepeatEsc = computeEscalatedSanction('medium', priorConfirmed);
-          }
-        }
-
-        const initialStatus: 'sanctioned' | 'acquitted' =
-          initial.guilty === true || fallbackRepeatEsc !== null ? 'sanctioned' : 'acquitted';
-        const plannedIndefinite =
-          initial.guilty === true ? initial.indefiniteBanRole : Boolean(fallbackRepeatEsc?.indefinite);
-        const plannedDurationMs =
-          initial.guilty === true
-            ? initial.indefiniteBanRole
-              ? 0
-              : initial.durationMinutes * 60_000
-            : fallbackRepeatEsc?.durationMs;
+        const shouldIndict = initial.guilty === true;
+        const arrestNeeded = shouldIndict && initial.arrestNeeded === true;
         const verdictReason =
-          initial.guilty === null && initialStatus === 'acquitted'
-            ? '一次審査 AI が応答しなかったため、疑わしきは罰せずの原則により今回は不問としました。'
+          initial.guilty === null
+            ? '起訴審査 AI が応答しなかったため、疑わしきは罰せずの原則により今回は不起訴（不問）としました。'
             : initial.reason;
 
-        if (initial.guilty === true && reportedRawMsg && typeof reportedRawMsg.delete === 'function') {
+        // Only delete message pre-trial when arrest is necessary to stop ongoing harm.
+        if (arrestNeeded && reportedRawMsg && typeof reportedRawMsg.delete === 'function') {
           await reportedRawMsg.delete().catch(() => {});
         }
         const filedReport = await api.fileCase({
@@ -870,75 +843,39 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           targetUserId,
           channelId: snap.channelId,
           messageId: targetMsgId,
-          severity: plannedIndefinite ? 'high' : 'medium',
+          severity: initial.indefiniteBanRole ? 'high' : 'medium',
           evidenceSummary,
-          initialStatus,
+          initialStatus: shouldIndict ? 'awaiting_defense' : 'acquitted',
           initialVerdictReason: verdictReason,
-          plannedDurationMs,
-          plannedIndefinite,
+          arrested: arrestNeeded,
+          arrestReason: arrestNeeded ? initial.arrestReason || null : null,
+          defenseDeadlineMs: nowMs + TRIAL_DEFENSE_WINDOW_MS,
         });
-        let appliedMeasureJa: string | null = null;
-        if (initial.guilty === true && (initial.indefiniteBanRole || initial.durationMinutes > 0)) {
-          const tier = initial.indefiniteBanRole ? 'ban' : 'mute';
-          const durMs = initial.indefiniteBanRole ? 0 : initial.durationMinutes * 60_000;
-          appliedMeasureJa = formatSanctionMeasureJa({ tier, indefinite: initial.indefiniteBanRole, durationMs: durMs });
+        if (arrestNeeded) {
           await api.applySanction({
             guildId: snap.guildId,
             caseId: filedReport.caseId,
             targetUserId,
             kind: 'role',
-            sanctionTier: tier,
-            indefinite: initial.indefiniteBanRole,
-            durationMs: durMs,
-            reason: `通報一次審査（${appliedMeasureJa}）: ${initial.reason.slice(0, 140)}`,
+            sanctionTier: 'arrest',
+            durationMs: TRIAL_DEFENSE_WINDOW_MS,
+            reason: `通報起訴に伴う仮拘束（${formatSanctionMeasureJa({ tier: 'arrest', durationMs: TRIAL_DEFENSE_WINDOW_MS })}）: ${(initial.arrestReason || initial.reason).slice(0, 140)}`,
           });
-          if (initial.indefiniteBanRole) {
-            await notifySevereSanctionToObservers(ctx, snap.guildId, {
-              caseId: filedReport.caseId,
-              targetUserId,
-              ruleId: 'police/member-report',
-              reason: initial.reason,
-            });
-          }
-        } else if (fallbackRepeatEsc) {
-          appliedMeasureJa = formatSanctionMeasureJa({
-            tier: fallbackRepeatEsc.tier,
-            indefinite: fallbackRepeatEsc.indefinite,
-            durationMs: fallbackRepeatEsc.durationMs,
-          });
-          await api.applySanction({
-            guildId: snap.guildId,
-            caseId: filedReport.caseId,
-            targetUserId,
-            kind: 'role',
-            sanctionTier: fallbackRepeatEsc.tier,
-            indefinite: fallbackRepeatEsc.indefinite,
-            durationMs: fallbackRepeatEsc.durationMs,
-            reason: `再犯通報による暫定制裁（${appliedMeasureJa}）`,
-          });
-          if (fallbackRepeatEsc.indefinite) {
-            await notifySevereSanctionToObservers(ctx, snap.guildId, {
-              caseId: filedReport.caseId,
-              targetUserId,
-              ruleId: 'police/member-report',
-              reason: '再犯通報により無期限隔離ロール（終身刑）を適用しました。',
-            });
-          }
         }
         if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
-        if (initialStatus === 'sanctioned') {
+        if (shouldIndict) {
           await replyReport(
             [
-              `⚖️ **通報を審査し、違反と認定しました**（案件 \`${filedReport.caseId}\`）`,
-              `・対象: <@${targetUserId}> / 措置: **${appliedMeasureJa ?? '記録のみ'}**`,
-              `・理由: ${verdictReason.slice(0, 260)}`,
-              `-# 詳細は ${courtMention} に記録されました。誤検知の場合は Bot DM または Web 裁判所からいつでも異議申し立てできます。`,
+              `⚖️ **通報を捜査し、裁判へ起訴しました（判決確定まで処罰なし）**（案件 \`${filedReport.caseId}\`）`,
+              `・対象: <@${targetUserId}> / 仮拘束: **${arrestNeeded ? '逮捕ロール（進行中の実害防止のため仮拘束）' : 'なし（在宅起訴・制限なし）'}**`,
+              `・起訴理由: ${verdictReason.slice(0, 260)}`,
+              `-# 詳細は ${courtMention} に公開されました。当事者が弁明を提出すると即審理、24時間無応答なら欠席裁判で判決が確定します。`,
             ].join('\n'),
           );
         } else {
           await replyReport(
             [
-              '⚖️ **通報を審査しましたが、現行ルール上の明確な違反は確認されませんでした（不問）**',
+              '⚖️ **通報を審査しましたが、現行ルール上の明確な違反は確認されませんでした（不起訴・不問）**',
               `・対象: <@${targetUserId}>`,
               `・判断理由: ${verdictReason.slice(0, 260)}`,
             ].join('\n'),

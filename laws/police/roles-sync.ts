@@ -1,6 +1,8 @@
 import { ChannelType, PermissionFlagsBits, type Guild, type GuildChannel } from 'discord.js';
 import {
+  resolveArrestSanctionRoleId,
   resolveBanSanctionRoleId,
+  resolveCourtChannelId,
   resolveMuteSanctionRoleId,
 } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -9,15 +11,21 @@ import { formatDurationJa } from '../shared/polity-utils.js';
 import type { PoliceSanctionTier } from './api.js';
 
 /**
- * Reversible Sanction Role Resolver & Channel Permission Sync (`laws/police/roles-sync.ts`).
+ * Reversible Sanction & Detention Role Resolver & Channel Permission Sync (`laws/police/roles-sync.ts`).
  *
- * Both `刑務所` (`mute`, timed) and `終身刑` (`ban`, indefinite) apply FULL channel-hiding
- * isolation (`ViewChannel: false` + invite/chat/VC deny) across ALL public channels and
- * categories — combined with stripping all other removable roles on sanction — so sanctioned
- * users cannot browse channel member lists to spam unsolicited DMs or friend requests.
- * Appeals remain 100% accessible anytime via Bot DM or Web Court (`/court`).
+ * - `逮捕` (`arrest`, pre-trial temporary detention ONLY when arrest is strictly necessary):
+ *   Hides ALL public channels/categories (`ViewChannel: false` + invite/chat/VC deny) EXCEPT
+ *   `#裁判所`, where it ALLOWS `ViewChannel` + `ReadMessageHistory` + `SendMessagesInThreads`
+ *   so the detained citizen can directly read and reply inside their trial thread while being
+ *   blocked from all other public channels and member lists.
+ * - `刑務所` (`mute`, timed sentence after guilty trial verdict) and `終身刑` (`ban`, indefinite
+ *   sentence after guilty trial verdict):
+ *   Apply FULL channel-hiding isolation (`ViewChannel: false` + invite/chat/VC deny) across ALL
+ *   public channels and categories (including `#裁判所`). Appeals remain accessible via Bot DM or
+ *   Web Court (`/court`).
  */
 
+export const ARREST_ROLE_FALLBACK_NAME = '逮捕';
 export const MUTE_ROLE_FALLBACK_NAME = '刑務所';
 export const BAN_ROLE_FALLBACK_NAME = '終身刑';
 
@@ -39,6 +47,20 @@ const FULL_ISOLATION_PERM_ENTRIES = [
   ...SILENCE_PERM_ENTRIES,
 ] as const;
 
+const ARREST_COURT_ALLOW_ENTRIES = [
+  ['ViewChannel', PermissionFlagsBits.ViewChannel],
+  ['ReadMessageHistory', PermissionFlagsBits.ReadMessageHistory],
+  ['SendMessagesInThreads', PermissionFlagsBits.SendMessagesInThreads],
+] as const;
+
+const ARREST_COURT_DENY_ENTRIES = [
+  ['CreateInstantInvite', PermissionFlagsBits.CreateInstantInvite],
+  ['SendMessages', PermissionFlagsBits.SendMessages],
+  ['CreatePublicThreads', PermissionFlagsBits.CreatePublicThreads],
+  ['CreatePrivateThreads', PermissionFlagsBits.CreatePrivateThreads],
+  ['AddReactions', PermissionFlagsBits.AddReactions],
+] as const;
+
 const SYNCABLE_CHANNEL_TYPES = new Set<ChannelType>([
   ChannelType.GuildCategory,
   ChannelType.GuildText,
@@ -49,7 +71,9 @@ const SYNCABLE_CHANNEL_TYPES = new Set<ChannelType>([
 ]);
 
 export function resolveConfiguredSanctionRoleId(tier: PoliceSanctionTier): string | null {
-  return tier === 'ban' ? resolveBanSanctionRoleId() : resolveMuteSanctionRoleId();
+  if (tier === 'arrest') return resolveArrestSanctionRoleId();
+  if (tier === 'ban') return resolveBanSanctionRoleId();
+  return resolveMuteSanctionRoleId();
 }
 
 export function resolveSanctionRoleIdForGuild(
@@ -61,7 +85,12 @@ export function resolveSanctionRoleIdForGuild(
   const configured = resolveConfiguredSanctionRoleId(tier);
   if (guild?.roles?.cache) {
     if (configured && guild.roles.cache.has(configured)) return configured;
-    const fallbackName = tier === 'ban' ? BAN_ROLE_FALLBACK_NAME : MUTE_ROLE_FALLBACK_NAME;
+    const fallbackName =
+      tier === 'arrest'
+        ? ARREST_ROLE_FALLBACK_NAME
+        : tier === 'ban'
+          ? BAN_ROLE_FALLBACK_NAME
+          : MUTE_ROLE_FALLBACK_NAME;
     for (const role of guild.roles.cache.values()) {
       if (role?.name === fallbackName) return role.id;
     }
@@ -73,6 +102,8 @@ export function inferSanctionTier(roleId: string | null | undefined, expiresAtMs
   if (expiresAtMs === 0) return 'ban';
   const banId = resolveBanSanctionRoleId();
   if (banId && roleId === banId) return 'ban';
+  const arrestId = resolveArrestSanctionRoleId();
+  if (arrestId && roleId === arrestId) return 'arrest';
   return 'mute';
 }
 
@@ -81,6 +112,10 @@ export function formatSanctionMeasureJa(input: {
   readonly indefinite?: boolean;
   readonly durationMs?: number;
 }): string {
+  if (input.tier === 'arrest') {
+    const dur = typeof input.durationMs === 'number' && input.durationMs > 0 ? `（最大${formatDurationJa(input.durationMs)}・判決確定まで）` : '（裁判判決まで）';
+    return `逮捕ロール（仮拘束）${dur}`;
+  }
   if (input.indefinite || input.tier === 'ban') {
     return '隔離ロール（終身刑・無期限）';
   }
@@ -93,18 +128,49 @@ function isEveryonePrivateChannel(ch: GuildChannel, guildId: string): boolean {
   return Boolean(ow && (ow.deny.bitfield & PermissionFlagsBits.ViewChannel) !== 0n);
 }
 
-function buildApplicableDeny(
+function buildApplicablePermObj<V extends boolean>(
   entries: ReadonlyArray<readonly [string, bigint]>,
   mePerms: { has: (bit: bigint) => boolean } | null,
-): { readonly mask: bigint; readonly obj: Record<string, false> } {
+  value: V,
+): { readonly mask: bigint; readonly obj: Record<string, V> } {
   let mask = 0n;
-  const obj: Record<string, false> = {};
+  const obj: Record<string, V> = {};
   for (const [key, bit] of entries) {
     if (mePerms && !mePerms.has(bit)) continue;
     mask |= bit;
-    obj[key] = false;
+    obj[key] = value;
   }
   return { mask, obj };
+}
+
+async function syncArrestOverwriteOnCourtChannel(
+  gch: GuildChannel,
+  roleId: string,
+  mePerms: { has: (bit: bigint) => boolean } | null,
+): Promise<'updated' | 'unchanged' | 'skipped'> {
+  const allowTarget = buildApplicablePermObj(ARREST_COURT_ALLOW_ENTRIES, mePerms, true);
+  const denyTarget = buildApplicablePermObj(ARREST_COURT_DENY_ENTRIES, mePerms, false);
+  const existing = gch.permissionOverwrites.cache?.get(roleId);
+  const existingAllow = existing?.allow.bitfield ?? 0n;
+  const existingDeny = existing?.deny.bitfield ?? 0n;
+
+  if (
+    (allowTarget.mask === 0n || (existingAllow & allowTarget.mask) === allowTarget.mask) &&
+    (denyTarget.mask === 0n || (existingDeny & denyTarget.mask) === denyTarget.mask)
+  ) {
+    return 'unchanged';
+  }
+
+  const combined: Record<string, boolean> = { ...allowTarget.obj, ...denyTarget.obj };
+  if (Object.keys(combined).length === 0) return 'skipped';
+  try {
+    await gch.permissionOverwrites.edit(roleId, combined, {
+      reason: 'Polity OS: allow 逮捕 role to view #裁判所 and submit defense in trial thread only',
+    });
+    return 'updated';
+  } catch {
+    return 'skipped';
+  }
 }
 
 async function syncRoleOverwriteOnChannel(
@@ -112,9 +178,14 @@ async function syncRoleOverwriteOnChannel(
   roleId: string,
   roleLabel: string,
   mePerms: { has: (bit: bigint) => boolean } | null,
+  options: { readonly isArrestOnCourtChannel?: boolean } = {},
 ): Promise<'updated' | 'unchanged' | 'skipped'> {
-  const fullTarget = buildApplicableDeny(FULL_ISOLATION_PERM_ENTRIES, mePerms);
-  const silenceTarget = buildApplicableDeny(SILENCE_PERM_ENTRIES, mePerms);
+  if (options.isArrestOnCourtChannel) {
+    return syncArrestOverwriteOnCourtChannel(gch, roleId, mePerms);
+  }
+
+  const fullTarget = buildApplicablePermObj(FULL_ISOLATION_PERM_ENTRIES, mePerms, false);
+  const silenceTarget = buildApplicablePermObj(SILENCE_PERM_ENTRIES, mePerms, false);
   const existingDeny = gch.permissionOverwrites.cache?.get(roleId)?.deny.bitfield ?? 0n;
 
   if (fullTarget.mask !== 0n && (existingDeny & fullTarget.mask) === fullTarget.mask) {
@@ -150,8 +221,8 @@ async function syncRoleOverwriteOnChannel(
 const syncedGuilds = new Set<string>();
 
 /**
- * Syncs `刑務所` and `終身刑` full-isolation (`ViewChannel: false`) overwrites onto a
- * single channel (used on `channelCreate` so brand-new channels stay hidden immediately).
+ * Syncs `逮捕` (`#裁判所` visible for trial defense, all other public channels hidden),
+ * `刑務所`, and `終身刑` (all public channels hidden) onto a single channel (`channelCreate`).
  */
 export async function syncSingleChannelSanctionOverwrites(
   ctx: LawExecutionContext,
@@ -171,9 +242,10 @@ export async function syncSingleChannelSanctionOverwrites(
   const guild = gch.guild ?? (await client.guilds.fetch(guildId).catch(() => null));
   if (!guild) return { updated: 0, skipped: 0 };
 
+  const arrestRoleId = resolveSanctionRoleIdForGuild(guild, 'arrest');
   const muteRoleId = resolveSanctionRoleIdForGuild(guild, 'mute');
   const banRoleId = resolveSanctionRoleIdForGuild(guild, 'ban');
-  if (!muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
+  if (!arrestRoleId && !muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
 
   const me = guild.members?.me ?? (client.user?.id ? await guild.members.fetch(client.user.id).catch(() => null) : null);
   const mePerms = me && typeof gch.permissionsFor === 'function' ? gch.permissionsFor(me) : null;
@@ -181,14 +253,18 @@ export async function syncSingleChannelSanctionOverwrites(
     return { updated: 0, skipped: 1 };
   }
 
+  const courtChannelId = resolveCourtChannelId();
   let updated = 0;
   let skipped = 0;
-  for (const [roleId, label] of [
-    [muteRoleId, '刑務所'],
-    [banRoleId, '終身刑'],
+  for (const [roleId, label, isArrest] of [
+    [arrestRoleId, '逮捕', true],
+    [muteRoleId, '刑務所', false],
+    [banRoleId, '終身刑', false],
   ] as const) {
     if (!roleId) continue;
-    const res = await syncRoleOverwriteOnChannel(gch, roleId, label, mePerms);
+    const res = await syncRoleOverwriteOnChannel(gch, roleId, label, mePerms, {
+      isArrestOnCourtChannel: Boolean(isArrest && courtChannelId && gch.id === courtChannelId),
+    });
     if (res === 'updated') updated += 1;
     else if (res === 'skipped') skipped += 1;
   }
@@ -196,9 +272,11 @@ export async function syncSingleChannelSanctionOverwrites(
 }
 
 /**
- * Idempotently ensures BOTH `刑務所` (mute) and `終身刑` (ban-equivalent isolation) deny
- * `ViewChannel` + invite + send + VC across EVERY public channel & category in the guild,
- * preventing sanctioned users from seeing member lists to spam DMs or friend requests.
+ * Idempotently syncs channel overwrites for:
+ * - `逮捕` (`arrest`): `#裁判所` allows `ViewChannel` + `ReadMessageHistory` + `SendMessagesInThreads`
+ *   so arrested defendants can reply inside their trial thread, while ALL other public channels/categories
+ *   deny `ViewChannel` + invite + send + VC.
+ * - `刑務所` (`mute`) & `終身刑` (`ban`): ALL public channels/categories deny `ViewChannel` + invite + send + VC.
  */
 export async function syncSanctionRoleOverwrites(
   ctx: LawExecutionContext,
@@ -216,11 +294,13 @@ export async function syncSanctionRoleOverwrites(
   await guild.roles.fetch().catch(() => null);
   await guild.channels.fetch().catch(() => null);
 
+  const arrestRoleId = resolveSanctionRoleIdForGuild(guild, 'arrest');
   const muteRoleId = resolveSanctionRoleIdForGuild(guild, 'mute');
   const banRoleId = resolveSanctionRoleIdForGuild(guild, 'ban');
-  if (!muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
+  if (!arrestRoleId && !muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
 
   const me = guild.members?.me ?? (client.user?.id ? await guild.members.fetch(client.user.id).catch(() => null) : null);
+  const courtChannelId = resolveCourtChannelId();
   let updated = 0;
   let skipped = 0;
 
@@ -239,12 +319,15 @@ export async function syncSanctionRoleOverwrites(
       continue;
     }
 
-    for (const [roleId, label] of [
-      [muteRoleId, '刑務所'],
-      [banRoleId, '終身刑'],
+    for (const [roleId, label, isArrest] of [
+      [arrestRoleId, '逮捕', true],
+      [muteRoleId, '刑務所', false],
+      [banRoleId, '終身刑', false],
     ] as const) {
       if (!roleId) continue;
-      const res = await syncRoleOverwriteOnChannel(gch, roleId, label, mePerms);
+      const res = await syncRoleOverwriteOnChannel(gch, roleId, label, mePerms, {
+        isArrestOnCourtChannel: Boolean(isArrest && courtChannelId && gch.id === courtChannelId),
+      });
       if (res === 'updated') {
         updated += 1;
         await new Promise((r) => setTimeout(r, 120));
@@ -256,7 +339,7 @@ export async function syncSanctionRoleOverwrites(
 
   syncedGuilds.add(guildId);
   if (updated > 0) {
-    ctx.log('info', 'Synced full-isolation sanction role channel overwrites', { guildId, updated, skipped });
+    ctx.log('info', 'Synced sanction & arrest role channel overwrites', { guildId, updated, skipped });
   }
   return { updated, skipped };
 }

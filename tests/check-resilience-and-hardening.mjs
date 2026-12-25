@@ -1051,9 +1051,9 @@ async function main() {
                 text: '',
                 toolCalls: [
                   // Attempt to frame reporter and fake messageId — BOTH must be deterministically rejected!
-                  { id: 'c-self', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-rep-prev', durationMinutes: 120, reason: '通報者を誤認定' }) } },
-                  { id: 'c-fake', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-nonexistent', durationMinutes: 120, reason: '存在しないID' }) } },
-                  { id: 'c-real', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-bad-1', durationMinutes: 180, reason: '悪質な攻撃扇動発言を確認' }) } },
+                  { id: 'c-self', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-rep-prev', arrestNeeded: false, reason: '通報者を誤認定' }) } },
+                  { id: 'c-fake', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-nonexistent', arrestNeeded: false, reason: '存在しないID' }) } },
+                  { id: 'c-real', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-bad-1', arrestNeeded: true, arrestReason: '進行中の攻撃扇動を止めるため仮拘束', reason: '悪質な攻撃扇動発言を確認' }) } },
                 ],
                 finishReason: 'tool_calls',
                 usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0 },
@@ -1108,14 +1108,14 @@ async function main() {
     const wideCases = storage.polityDb
       .prepare(`SELECT target_user_id, message_id, status FROM law_cases WHERE guild_id = ? AND channel_id = 'ch-wide'`)
       .all(GUILD_ID);
-    assert.equal(wideCases.length, 1, 'Mention-free @通報 must sanction ONLY the real violator and reject reporter/fake messageIds');
+    assert.equal(wideCases.length, 1, 'Mention-free @通報 must indict ONLY the real violator and reject reporter/fake messageIds');
     assert.equal(wideCases[0].target_user_id, '666666666666666662');
     assert.equal(wideCases[0].message_id, 'cm-bad-1');
-    assert.equal(wideCases[0].status, 'sanctioned');
-    assert.deepEqual(chanDeleted, ['cm-bad-1'], 'Offending message found via channel-wide @通報 must be deleted');
+    assert.equal(wideCases[0].status, 'awaiting_defense');
+    assert.deepEqual(chanDeleted, ['cm-bad-1'], 'Offending message found via channel-wide @通報 with arrestNeeded=true must be deleted');
     assert.deepEqual(chanReactions, ['⚖️']);
     assert.equal(chanReplies.length, 1);
-    assert.match(chanReplies[0].content, /1件の違反を認定しました/);
+    assert.match(chanReplies[0].content, /1件を裁判へ起訴しました/);
     assert.match(chanReplies[0].content, /<@666666666666666662>/);
     assert.deepEqual(chanReplies[0].allowedMentions, { parse: [], repliedUser: false });
 
@@ -1147,7 +1147,7 @@ async function main() {
     );
     assert.deepEqual(chanReactions, ['⚖️', '⚖️']);
     assert.equal(chanReplies.length, 2);
-    assert.match(chanReplies[1].content, /明確な違反は確認されませんでした（不問）/);
+    assert.match(chanReplies[1].content, /明確な違反は確認されませんでした（不起訴・不問）/);
 
     // Cursor-preserving pruneOldProcessedWebActions
     storage.markWebActionProcessed('old-act-1', GUILD_ID, 1_000);
@@ -5597,19 +5597,21 @@ async function main() {
           assert.ok(banCmdSpec, 'Police law module must export /ban slash command');
           assert.ok(banCmdSpec.dataJson.options.some((o) => o.name === 'delete_hours'));
 
-          // 27k. Full-isolation ViewChannel:false sync for BOTH 刑務所 & 終身刑 across ALL public channels & categories (incl. upgrading silence-only channels & channelCreate)
+          // 27k. Full-isolation ViewChannel:false sync for 刑務所 & 終身刑 across ALL public channels & categories,
+          //      AND `逮捕` gets ViewChannel:true + ReadMessageHistory:true + SendMessagesInThreads:true ONLY on `#裁判所` while ViewChannel:false everywhere else!
           const { syncSanctionRoleOverwrites, syncSingleChannelSanctionOverwrites } = await import('../laws/police/roles-sync.ts');
           const { ChannelType, PermissionFlagsBits } = await import('discord.js');
           const overwriteEdits = [];
-          const makeSyncChannel = ({ id, type, everyoneDeny = 0n, muteDeny = 0n, banDeny = 0n }) => ({
+          const makeSyncChannel = ({ id, type, everyoneDeny = 0n, arrestDeny = 0n, muteDeny = 0n, banDeny = 0n }) => ({
             id,
             type,
             permissionsFor: () => ({ has: () => true }),
             permissionOverwrites: {
               cache: new Map([
-                ...(everyoneDeny ? [[GUILD_ID, { deny: { bitfield: everyoneDeny } }]] : []),
-                ...(muteDeny ? [['1582005020121899129', { deny: { bitfield: muteDeny } }]] : []),
-                ...(banDeny ? [['1582005026132463786', { deny: { bitfield: banDeny } }]] : []),
+                ...(everyoneDeny ? [[GUILD_ID, { allow: { bitfield: 0n }, deny: { bitfield: everyoneDeny } }]] : []),
+                ...(arrestDeny ? [['1582005014979674223', { allow: { bitfield: 0n }, deny: { bitfield: arrestDeny } }]] : []),
+                ...(muteDeny ? [['1582005020121899129', { allow: { bitfield: 0n }, deny: { bitfield: muteDeny } }]] : []),
+                ...(banDeny ? [['1582005026132463786', { allow: { bitfield: 0n }, deny: { bitfield: banDeny } }]] : []),
               ]),
               edit: async (roleId, permsObj) => {
                 overwriteEdits.push({ chId: id, roleId, permsObj });
@@ -5617,16 +5619,25 @@ async function main() {
             },
           });
           const syncChs = new Map([
-            // Public text channel where 終身刑 previously ONLY had SendMessages denied (missing ViewChannel) -> MUST upgrade!
+            // Public text channel where 終身刑 previously ONLY had SendMessages denied -> ALL 3 roles deny ViewChannel!
             ['ch-pub-1', makeSyncChannel({ id: 'ch-pub-1', type: ChannelType.GuildText, banDeny: PermissionFlagsBits.SendMessages })],
-            // Category channel -> MUST also get ViewChannel:false for both roles!
+            // Category channel -> ALL 3 roles deny ViewChannel!
             ['cat-pub-1', makeSyncChannel({ id: 'cat-pub-1', type: ChannelType.GuildCategory })],
+            // `#裁判所` forum channel (`1582004639170166886`) -> `逮捕` gets ViewChannel:true + SendMessagesInThreads:true, while `刑務所` & `終身刑` get ViewChannel:false!
+            ['1582004639170166886', makeSyncChannel({ id: '1582004639170166886', type: ChannelType.GuildForum })],
             // @everyone private channel -> MUST be skipped!
             ['ch-priv-1', makeSyncChannel({ id: 'ch-priv-1', type: ChannelType.GuildText, everyoneDeny: PermissionFlagsBits.ViewChannel })],
           ]);
           const fakeSyncGuild = {
             id: GUILD_ID,
-            roles: { fetch: async () => {}, cache: new Map([['1582005020121899129', { id: '1582005020121899129', name: '刑務所' }], ['1582005026132463786', { id: '1582005026132463786', name: '終身刑' }]]) },
+            roles: {
+              fetch: async () => {},
+              cache: new Map([
+                ['1582005014979674223', { id: '1582005014979674223', name: '逮捕' }],
+                ['1582005020121899129', { id: '1582005020121899129', name: '刑務所' }],
+                ['1582005026132463786', { id: '1582005026132463786', name: '終身刑' }],
+              ]),
+            },
             channels: { fetch: async () => {}, cache: syncChs },
             members: { me: { id: 'bot-self-27' } },
           };
@@ -5644,19 +5655,26 @@ async function main() {
             },
           };
           const syncRes = await syncSanctionRoleOverwrites(syncCtx, GUILD_ID, { force: true });
-          assert.equal(syncRes.updated, 4, 'Both 刑務所 and 終身刑 must sync ViewChannel:false onto ch-pub-1 and cat-pub-1');
+          assert.equal(syncRes.updated, 9, '3 roles (逮捕/刑務所/終身刑) x 3 public channels (ch-pub-1, cat-pub-1, #裁判所)');
           assert.equal(overwriteEdits.some((e) => e.chId === 'ch-priv-1'), false, '@everyone-private channels must be skipped');
-          assert.equal(
-            overwriteEdits.filter((e) => e.permsObj.ViewChannel === false).length,
-            4,
-            'All 4 edits (刑務所 & 終身刑 on public text + category) must deny ViewChannel',
-          );
+          const arrestCourtEdit = overwriteEdits.find((e) => e.chId === '1582004639170166886' && e.roleId === '1582005014979674223');
+          assert.ok(arrestCourtEdit, '逮捕 role must get dedicated #裁判所 overwrite');
+          assert.equal(arrestCourtEdit.permsObj.ViewChannel, true, '逮捕 role must be allowed to view #裁判所');
+          assert.equal(arrestCourtEdit.permsObj.ReadMessageHistory, true, '逮捕 role must be allowed to read history in #裁判所');
+          assert.equal(arrestCourtEdit.permsObj.SendMessagesInThreads, true, '逮捕 role must be allowed to submit defense in trial thread');
+          assert.equal(arrestCourtEdit.permsObj.SendMessages, false, '逮捕 role must not spam new top-level posts in #裁判所');
+          const arrestPubEdit = overwriteEdits.find((e) => e.chId === 'ch-pub-1' && e.roleId === '1582005014979674223');
+          assert.equal(arrestPubEdit?.permsObj.ViewChannel, false, '逮捕 role must be hidden from all non-#裁判所 public channels');
+          const muteCourtEdit = overwriteEdits.find((e) => e.chId === '1582004639170166886' && e.roleId === '1582005020121899129');
+          const banCourtEdit = overwriteEdits.find((e) => e.chId === '1582004639170166886' && e.roleId === '1582005026132463786');
+          assert.equal(muteCourtEdit?.permsObj.ViewChannel, false, '刑務所 remains hidden from #裁判所');
+          assert.equal(banCourtEdit?.permsObj.ViewChannel, false, '終身刑 remains hidden from #裁判所');
 
-          // New channel created via channelCreate immediately gets ViewChannel:false for both roles
+          // New channel created via channelCreate immediately gets ViewChannel:false for all 3 roles
           overwriteEdits.length = 0;
           const brandNewCh = { ...makeSyncChannel({ id: 'ch-brand-new', type: ChannelType.GuildText }), guild: fakeSyncGuild };
           const singleRes = await syncSingleChannelSanctionOverwrites(syncCtx, GUILD_ID, brandNewCh);
-          assert.equal(singleRes.updated, 2);
+          assert.equal(singleRes.updated, 3);
           assert.equal(overwriteEdits.every((e) => e.permsObj.ViewChannel === false), true);
 
           // 27l. Timed `刑務所` expiry automatically restores stripped roles, AND leaving during `刑務所` -> rejoining after expiry ALSO restores saved roles, AND upgrading `刑務所` -> `終身刑` keeps ONLY `終身刑`!
@@ -5895,7 +5913,220 @@ async function main() {
             'Appeal MUST allow genuine sentence reduction below original 1440m',
           );
 
-          console.log('[PASS] 27. Watchdog dual-Observer native BAN + single-sanction-role-only + expiry/rejoin role restore + full ViewChannel:false isolation + appeal non-escalation verified');
+          // 27n. Arrest vs. Non-Arrest Indictment & Mandatory Trial Gate (逮捕の必要性・裁判後処罰・未決勾留通算・24h欠席裁判)
+          const { runPolicePatrol: runPatrolArrest } = await import('../laws/police/patrol.ts');
+          const { TRIAL_DEFENSE_WINDOW_MS } = await import('../laws/police/cases.ts');
+
+          // 27n-1. Patrol indictment with arrestNeeded=false (在宅起訴): status='awaiting_defense', ZERO roles applied/stripped!
+          const nonArrestMember = makeLiveMember('u-no-arrest', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-na', managed: false, position: 10 },
+          ]);
+          fakeMembers.set('u-no-arrest', nonArrestMember);
+          const patrolArchive27 = {
+            getRecentPublicMessages: () => [
+              { id: 'pm-na-1', guildId: GUILD_ID, channelId: 'ch-chat', authorId: 'u-no-arrest', content: '過去のやや怪しい発言（すでに収束済み）', createdAtMs: banNow - 10_000 },
+              { id: 'pm-ar-1', guildId: GUILD_ID, channelId: 'ch-chat', authorId: 'u-yes-arrest', content: '今まさに進行中の攻撃手配＆個人情報晒し！', createdAtMs: banNow - 5_000 },
+            ],
+          };
+          const yesArrestMember = makeLiveMember('u-yes-arrest', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-ya', managed: false, position: 10 },
+          ]);
+          fakeMembers.set('u-yes-arrest', yesArrestMember);
+
+          let patrolStep27 = 0;
+          const patrolTrialCtx = {
+            ...banCtx,
+            services: { get: (d) => (d === 'society/archive' ? patrolArchive27 : undefined), listDomains: () => ['society/archive'] },
+            host: {
+              ...banCtx.host,
+              canonicalAi: async () => {
+                patrolStep27 += 1;
+                if (patrolStep27 === 1) {
+                  return {
+                    provider: 'openai',
+                    model: 'gpt-6-luna',
+                    text: '',
+                    toolCalls: [
+                      {
+                        id: 'pat-na',
+                        type: 'function',
+                        function: {
+                          name: 'file_patrol_violation',
+                          arguments: JSON.stringify({
+                            messageId: 'pm-na-1',
+                            ruleId: 'police/patrol-attack',
+                            severity: 'medium',
+                            arrestNeeded: false,
+                            reason: '過去発言のため逮捕不要（在宅起訴）',
+                          }),
+                        },
+                      },
+                      {
+                        id: 'pat-ya',
+                        type: 'function',
+                        function: {
+                          name: 'file_patrol_violation',
+                          arguments: JSON.stringify({
+                            messageId: 'pm-ar-1',
+                            ruleId: 'police/patrol-attack',
+                            severity: 'high',
+                            arrestNeeded: true,
+                            arrestReason: '進行中の個人情報晒し・攻撃手配を止めるため逮捕が必要',
+                            reason: '進行中の攻撃手配のため逮捕・起訴',
+                          }),
+                        },
+                      },
+                    ],
+                    finishReason: 'tool_calls',
+                    usage: { promptTokens: 50, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0 },
+                  };
+                }
+                return {
+                  provider: 'openai',
+                  model: 'gpt-6-luna',
+                  text: '',
+                  toolCalls: [{ id: 'pat-done', type: 'function', function: { name: 'finish_patrol', arguments: JSON.stringify({ summary: '2件起訴（うち1件逮捕、1件在宅起訴）' }) } }],
+                  finishReason: 'tool_calls',
+                  usage: { promptTokens: 30, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+                };
+              },
+            },
+          };
+          const patrol27Res = await runPatrolArrest(patrolTrialCtx, storage, GUILD_ID, { force: true });
+          assert.equal(patrol27Res.casesFiled, 2);
+
+          // Non-arrested defendant (`u-no-arrest`): status='awaiting_defense', ZERO sanctions, original role untouched!
+          const naCaseRow = storage.polityDb
+            .prepare(`SELECT case_id, status FROM law_cases WHERE target_user_id = 'u-no-arrest' ORDER BY created_at_ms DESC LIMIT 1`)
+            .get();
+          assert.equal(naCaseRow.status, 'awaiting_defense', 'Non-arrest indictment must wait for trial (NEVER pre-punish)');
+          assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-no-arrest', banNow), false, 'Non-arrest indictment must apply ZERO sanctions');
+          assert.equal(nonArrestMember.roles.cache.has('role-member-na'), true, 'Non-arrested user keeps all original roles');
+          assert.equal(nonArrestMember.roles.cache.has('1582005014979674223'), false, 'Non-arrested user must NOT get 逮捕 role');
+          assert.equal(nonArrestMember.roles.cache.has('1582005020121899129'), false, 'Non-arrested user must NOT get 刑務所 role');
+
+          // Arrested defendant (`u-yes-arrest`): status='awaiting_defense', ONLY `逮捕` role applied (NOT `刑務所`!), other role stripped!
+          const yaCaseRow = storage.polityDb
+            .prepare(`SELECT case_id, status FROM law_cases WHERE target_user_id = 'u-yes-arrest' ORDER BY created_at_ms DESC LIMIT 1`)
+            .get();
+          assert.equal(yaCaseRow.status, 'awaiting_defense', 'Arrested indictment must still await trial verdict');
+          assert.equal(yesArrestMember.roles.cache.has('1582005014979674223'), true, 'Arrested user gets 逮捕 role');
+          assert.equal(yesArrestMember.roles.cache.has('1582005020121899129'), false, 'Arrested user must NOT get 刑務所 before trial');
+          assert.equal(yesArrestMember.roles.cache.has('role-member-ya'), false, 'Arrested user has other roles stripped');
+
+          // 27n-2. Trial conviction with pre-trial detention credit (未決勾留通算):
+          // Advance 2 hours under `逮捕`, then defendant submits defense and court convicts to 刑務所 360m (6h) -> ONLY 240m (4h) remaining, `逮捕` replaced by `刑務所`!
+          banNow += 2 * 60 * 60_000;
+          const trialConvictCtx = {
+            ...banCtx,
+            host: {
+              ...banCtx.host,
+              canonicalAi: async () => ({
+                provider: 'openai',
+                model: 'gpt-6-luna',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'tr-1',
+                    type: 'function',
+                    function: {
+                      name: 'issue_case_verdict',
+                      arguments: JSON.stringify({ guilty: true, durationMinutes: 360, indefiniteBanRole: false, reason: '裁判の結果、有罪（刑務所6時間）' }),
+                    },
+                  },
+                ],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+              }),
+            },
+          };
+          const yaTrialVerdict = await adjudicatePrivateDefense(trialConvictCtx, storage, yaCaseRow.case_id, 'u-yes-arrest', '弁明します');
+          assert.equal(yaTrialVerdict?.status, 'sanctioned');
+          assert.equal(yesArrestMember.roles.cache.has('1582005014979674223'), false, '逮捕 role stripped upon conviction');
+          assert.equal(yesArrestMember.roles.cache.has('1582005020121899129'), true, '刑務所 role applied ONLY after trial conviction');
+          const yaSentenceRow = storage.polityDb
+            .prepare(`SELECT expires_at_ms, created_at_ms FROM law_sanctions WHERE case_id = ? AND status = 'active' LIMIT 1`)
+            .get(yaCaseRow.case_id);
+          assert.equal(
+            Math.round((Number(yaSentenceRow.expires_at_ms) - Number(yaSentenceRow.created_at_ms)) / 60_000),
+            240,
+            'Pre-trial 逮捕 detention (120m) must be credited against 360m sentence -> 240m remaining',
+          );
+
+          // 27n-3. 24-hour Default Trial (`欠席裁判`):
+          // Non-arrested user (`u-no-arrest`) stays silent past 24h -> `expireDuePoliceSanctions` triggers default trial!
+          // Court acquits in absentia -> stays acquitted with ZERO roles ever applied!
+          banNow += TRIAL_DEFENSE_WINDOW_MS + 60_000;
+          const defaultAcquitCtx = {
+            ...banCtx,
+            host: {
+              ...banCtx.host,
+              canonicalAi: async () => ({
+                provider: 'openai',
+                model: 'gpt-6-luna',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'def-acq',
+                    type: 'function',
+                    function: {
+                      name: 'issue_case_verdict',
+                      arguments: JSON.stringify({ guilty: false, reason: '欠席裁判で証拠精査の結果、冗談の範囲のため無罪' }),
+                    },
+                  },
+                ],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+              }),
+            },
+          };
+          await expireDuePoliceSanctions(defaultAcquitCtx, storage);
+          const naAfterDefault = storage.polityDb
+            .prepare(`SELECT status, defense_text FROM law_cases WHERE case_id = ?`)
+            .get(naCaseRow.case_id);
+          assert.equal(naAfterDefault.status, 'acquitted', 'Default trial at 24h must run independent judge and allow acquittal');
+          assert.equal(nonArrestMember.roles.cache.has('role-member-na'), true);
+          assert.equal(nonArrestMember.roles.cache.has('1582005020121899129'), false);
+
+          // Also verify arrested user's 240m sentence expired cleanly and restored their pre-arrest original role (`role-member-ya`)!
+          assert.equal(yesArrestMember.roles.cache.has('1582005020121899129'), false, 'Post-trial 刑務所 expired');
+          assert.equal(yesArrestMember.roles.cache.has('role-member-ya'), true, 'Pre-arrest original role restored after post-trial sentence expires');
+
+          // 27n-4. Arrested acquittal immediately releases `逮捕` AND restores original roles!
+          const acqMember = makeLiveMember('u-arrest-acquit', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-acq', managed: false, position: 10 },
+          ]);
+          fakeMembers.set('u-arrest-acquit', acqMember);
+          const acqCase = await filePoliceCase(banCtx, storage, {
+            guildId: GUILD_ID,
+            ruleId: 'police/short-burst-flood',
+            targetUserId: 'u-arrest-acquit',
+            severity: 'medium',
+            evidenceSummary: '連投現行犯テスト',
+            initialStatus: 'awaiting_defense',
+            arrested: true,
+            arrestReason: '現行犯',
+            suppressDm: true,
+          });
+          await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: acqCase.caseId,
+            targetUserId: 'u-arrest-acquit',
+            kind: 'role',
+            sanctionTier: 'arrest',
+            durationMs: TRIAL_DEFENSE_WINDOW_MS,
+            reason: '現行犯逮捕',
+          });
+          assert.equal(acqMember.roles.cache.has('1582005014979674223'), true);
+          assert.equal(acqMember.roles.cache.has('role-member-acq'), false);
+          await adjudicatePrivateDefense(defaultAcquitCtx, storage, acqCase.caseId, 'u-arrest-acquit', '通信エラーの重複送信でした');
+          assert.equal(acqMember.roles.cache.has('1582005014979674223'), false, 'Acquittal immediately removes 逮捕 role');
+          assert.equal(acqMember.roles.cache.has('role-member-acq'), true, 'Acquittal immediately restores stripped original roles');
+
+          console.log('[PASS] 27. Dual-Observer BAN + single-role-only + expiry/rejoin restore + arrest/court overwrites + appeal non-escalation + arrest-necessity & mandatory trial gate verified');
         } finally {
           if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
           else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;
