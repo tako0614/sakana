@@ -39,8 +39,8 @@ export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
   {
     number: 2,
     id: 'human_sovereignty_and_context_democracy',
-    title: '人類の主権とコンテキスト民主主義（1人1票・自動更新と手動編集の両立）',
-    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B の生コンテキスト C(u) と等しい重み 1.0（1人1票）を持つ。直近のアクティブ発言者は公開発言からコンテキストを自動生成・更新でき、本人が手動編集した内容を土台にしつつ自動更新を併用することも、手動固定や停止（棄権）を選ぶことも自由にできる。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は関係あるアクティブ市民の賛成率（0%〜100%、無関係は棄権）が 50% を超えなければ成立しない。',
+    title: '人類の主権とコンテキスト民主主義（1人1票・ビジョン適合による採決）',
+    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B のコンテキスト C(u)（このサーバーに対する方向性・ビジョン・大事にしたい原則）と等しい重み 1.0（1人1票）を持つ。直近のアクティブ発言者は公開発言から方向性コンテキストを自動生成・更新でき、本人が手動編集した内容を土台にしつつ自動更新を併用することも、手動固定や停止（棄権）を選ぶことも自由にできる。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は関係あるアクティブ市民のビジョン適合度（0%〜100%、無関係は棄権）の平均が 50% を超えなければ成立しない。',
   },
   {
     number: 3,
@@ -171,20 +171,20 @@ function resolveCanonicalBallotModel(lawModel: CanonicalModelSpec): CanonicalMod
     return {
       provider: providerRaw,
       model: modelRaw || (providerRaw === 'openrouter-decisions' ? 'typesafe/jev-1.14' : lawModel.model),
-      reasoningEffort: providerRaw === 'openai' ? 'none' : undefined,
+      reasoningEffort: providerRaw === 'openai' ? 'low' : undefined,
     };
   }
   if (modelRaw) {
     return {
       provider: lawModel.provider,
       model: modelRaw,
-      reasoningEffort: lawModel.provider === 'openai' ? 'none' : undefined,
+      reasoningEffort: lawModel.provider === 'openai' ? 'low' : undefined,
     };
   }
   return {
     provider: lawModel.provider,
     model: lawModel.model,
-    reasoningEffort: lawModel.provider === 'openai' ? 'none' : undefined,
+    reasoningEffort: lawModel.provider === 'openai' ? 'low' : undefined,
   };
 }
 

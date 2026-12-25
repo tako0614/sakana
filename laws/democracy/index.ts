@@ -314,10 +314,11 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             const current = api.getCitizenContext(interaction.guildId, interaction.user.id);
             const modal = new ModalBuilder()
               .setCustomId(`polity:context:modal:${interaction.guildId}`)
-              .setTitle('コンテキストを編集');
+              .setTitle('方向性・ビジョンを編集');
             const input = new TextInputBuilder()
               .setCustomId('context_text')
-              .setLabel(`望む社会の方向性・価値観・条件（上限 ${current.maxChars} 文字）`)
+              .setLabel(`このサーバーの方向性・ビジョン・原則（上限 ${current.maxChars} 文字）`)
+              .setPlaceholder('例: 技術や雑談を自由に楽しめる開かれた場にしたい。個人晒しや過剰な通知は避けつつ、実害のある荒らしには対処してほしい。')
               .setStyle(TextInputStyle.Paragraph)
               .setMaxLength(Math.min(4000, current.maxChars))
               .setRequired(false)
@@ -390,6 +391,44 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
       if (event.type === 'ready') {
         const readyIds = Array.isArray(event.guildIds) ? event.guildIds.map(String).filter(Boolean) : [];
         if (readyIds[0]) readyGuildId = readyIds[0];
+        const guildId = primaryGuildId();
+        if (guildId && getReadyDiscordClient(ctx) && typeof ctx.host.canonicalAi === 'function') {
+          const storage = getStorage();
+          const visionDone = Boolean(storage.getLawKv<boolean>('democracy', `vision_context_v3:${guildId}`));
+          if (!visionDone) {
+            const legacyAutoCount = Number(
+              (
+                storage.polityDb
+                  .prepare(
+                    `SELECT COUNT(*) AS c FROM citizen_contexts
+                     WHERE guild_id = ? AND deleted_at_ms IS NULL AND auto_update_enabled != 0
+                       AND LENGTH(TRIM(human_text)) = 0 AND LENGTH(TRIM(auto_draft)) > 0`,
+                  )
+                  .get(guildId) as { c?: number } | undefined
+              )?.c ?? 0,
+            );
+            if (legacyAutoCount > 0) {
+              const upgradeTimer = setTimeout(() => {
+                void (async () => {
+                  const memberIds = await refreshMemberIds(guildId);
+                  const upgraded = await runOptionalAutoDraftBatch(ctx, storage, guildId, 120, memberIds, {
+                    forceVisionUpgrade: true,
+                  });
+                  ctx.log('info', 'Upgraded legacy auto citizen contexts to vision v3', {
+                    guildId,
+                    legacyAutoCount,
+                    upgraded,
+                  });
+                })().catch((err) => {
+                  ctx.log('warn', 'Post-boot vision v3 context upgrade failed', { error: String(err) });
+                });
+              }, 10_000);
+              upgradeTimer.unref?.();
+            } else {
+              storage.setLawKv('democracy', `vision_context_v3:${guildId}`, true, ctx.now());
+            }
+          }
+        }
         return;
       }
       if (event.type === 'guildMemberRemove') {

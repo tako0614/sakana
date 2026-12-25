@@ -30,6 +30,7 @@ export interface DeterministicSocialScore {
   readonly relevantCount: number;
   readonly supportCount: number;
   readonly opposeCount: number;
+  readonly neutralCount?: number;
   readonly abstainCount: number;
   readonly strongOpposeCount: number;
   readonly relevantWeight: number;

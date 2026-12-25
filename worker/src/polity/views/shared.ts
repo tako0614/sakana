@@ -140,6 +140,12 @@ export interface CitizenEvalRow {
   readonly proposal_title?: string;
 }
 
+export interface AnonymousBallotEvalRow {
+  /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). Strictly anonymous (no userId). */
+  readonly score: number;
+  readonly reason: string;
+}
+
 export interface ExecutiveRunRow {
   readonly run_id: string;
   readonly trigger_id: string;

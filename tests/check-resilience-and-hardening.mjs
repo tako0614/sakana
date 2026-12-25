@@ -3798,6 +3798,43 @@ async function main() {
       assert.match(ctxAuthHtml, /投票権:/, 'Context page must show explicit voter eligibility status');
       assert.match(ctxAuthHtml, /data-confirm=/, 'Destructive clear button must require confirmation dialog');
 
+      // 24e. Vision-based Context Democracy: neutral 50% does NOT double-count into abstainCount, ballot model uses reasoningEffort='low', and /parliament/:id shows anonymous ballot reasoning with zero user IDs
+      const { aggregateSocialScores } = await import('../laws/democracy/ballot-math.ts');
+      const neutralAgg = aggregateSocialScores([
+        { userId: 'u1', relevant: true, approvalPct: 80, weight: 1, reason: 'ビジョン適合' },
+        { userId: 'u2', relevant: true, approvalPct: 50, weight: 1, reason: 'トレードオフで中立' },
+        { userId: 'u3', relevant: true, approvalPct: 30, weight: 1, reason: '懸念あり' },
+        { userId: 'u4', relevant: false, approvalPct: null, weight: 1, reason: '純粋内部整理のため棄権' },
+      ]);
+      assert.equal(neutralAgg.supportCount, 1);
+      assert.equal(neutralAgg.neutralCount, 1);
+      assert.equal(neutralAgg.opposeCount, 1);
+      assert.equal(neutralAgg.abstainCount, 1, '50% neutral vote MUST NOT double-count into abstainCount');
+      assert.equal(neutralAgg.relevantCount, 3);
+      assert.equal(
+        neutralAgg.supportCount + neutralAgg.neutralCount + neutralAgg.opposeCount + neutralAgg.abstainCount,
+        neutralAgg.evaluatedCitizens,
+      );
+      if (INITIAL_CONSTITUTION.canonicalBallotModel.provider === 'openai') {
+        assert.equal(INITIAL_CONSTITUTION.canonicalBallotModel.reasoningEffort, 'low', 'Ballot model must use low reasoning effort for vision alignment');
+      }
+      await pushApi('/api/polity/proposal-evals', {
+        guildId: GUILD_ID,
+        proposalId: 'p-24-git-pr',
+        entries: [
+          { userId: 'secret-uid-alpha-999', relevant: true, approvalPct: 82, reason: '自由な技術交流と晒し防止の方向性に合致するため賛成。' },
+          { userId: 'secret-uid-beta-888', relevant: true, approvalPct: 50, reason: 'プライバシー保護と透明性のトレードオフで中立。' },
+          { userId: 'secret-uid-gamma-777', relevant: false, approvalPct: null, reason: '内部実装の整理のみで方向性に影響しないため棄権。' },
+        ],
+      });
+      const prAnonHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/p-24-git-pr`), env)).text();
+      assert.equal(prAnonHtml.includes('style="'), false);
+      assert.match(prAnonHtml, /市民開票の判定理由を見る（匿名・全 3 件：有効 2 \/ 棄権 1）/);
+      assert.match(prAnonHtml, /自由な技術交流と晒し防止の方向性に合致するため賛成/);
+      assert.match(prAnonHtml, /中立 50%/);
+      assert.equal(prAnonHtml.includes('secret-uid-alpha-999'), false, 'Anonymous ballot breakdown MUST NEVER leak user IDs');
+      assert.equal(prAnonHtml.includes('secret-uid-beta-888'), false, 'Anonymous ballot breakdown MUST NEVER leak user IDs');
+
       await gitStack.runtime.shutdown();
       console.log('[PASS] 24. Git-native /law command, Vex git_log/git_show, PR countdown/Discord/test/diff UX, commits API & Context craft verified');
     }

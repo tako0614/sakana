@@ -141,8 +141,10 @@ function formatBallotSummaryLine(socialScoreJson: unknown): string {
     const total = Number(s.totalActiveCitizens ?? 0);
     const sup = Number(s.supportCount ?? 0);
     const opp = Number(s.opposeCount ?? 0);
+    const neu = Number(s.neutralCount ?? 0);
     const abs = Number(s.abstainCount ?? 0);
-    return `市民開票: 賛成率 **${s.approvalRatePct.toFixed(1)}%**（賛成 ${sup} / 反対 ${opp} / 棄権 ${abs}・対象 ${total} 名）`;
+    const neutralSeg = neu > 0 ? ` / 中立 ${neu}` : '';
+    return `市民開票（ビジョン適合）: 適合率 **${s.approvalRatePct.toFixed(1)}%**（賛成 ${sup}${neutralSeg} / 反対 ${opp} / 棄権 ${abs}・対象 ${total} 名）`;
   }
   return '';
 }

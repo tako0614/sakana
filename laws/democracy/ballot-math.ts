@@ -71,6 +71,7 @@ export function aggregateSocialScores(
       relevantCount: 0,
       supportCount: 0,
       opposeCount: 0,
+      neutralCount: 0,
       abstainCount: 0,
       strongOpposeCount: 0,
       relevantWeight: 0,
@@ -86,6 +87,7 @@ export function aggregateSocialScores(
   let relevantCount = 0;
   let supportCount = 0;
   let opposeCount = 0;
+  let neutralCount = 0;
   let abstainCount = 0;
   let strongOpposeCount = 0;
   let relevantWeight = 0;
@@ -103,7 +105,7 @@ export function aggregateSocialScores(
     weightedMargin += w * (pct - 50);
     if (pct > 50) supportCount += 1;
     else if (pct < 50) opposeCount += 1;
-    else abstainCount += 1;
+    else neutralCount += 1;
     if (pct <= 15) strongOpposeCount += 1;
   }
 
@@ -127,6 +129,7 @@ export function aggregateSocialScores(
     relevantCount,
     supportCount,
     opposeCount,
+    neutralCount,
     abstainCount,
     strongOpposeCount,
     relevantWeight: roundedWeight,

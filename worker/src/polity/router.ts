@@ -30,6 +30,7 @@ import {
   renderGitCommitsView,
   renderParliamentView,
   renderProposalDetailView,
+  type AnonymousBallotEvalRow,
   type AuditRow,
   type CharterMeta,
   type ChronicleRow,
@@ -479,7 +480,7 @@ export async function handlePolityNativeRequest(
         404,
       );
     }
-    const [obsMeta, myEval, myLastVoteRow] = await Promise.all([
+    const [obsMeta, myEval, myLastVoteRow, anonEvals] = await Promise.all([
       loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
       session
         ? env.LAWS.prepare(
@@ -500,6 +501,16 @@ export async function handlePolityNativeRequest(
             .first<{ kind: string; timestamp_ms: number }>()
             .catch(() => null)
         : Promise.resolve(null),
+      env.LAWS.prepare(
+        `SELECT score, reason FROM polity_proposal_citizen_evals
+         WHERE guild_id = ?1 AND proposal_id = ?2
+         ORDER BY CASE WHEN score >= 0 THEN 0 ELSE 1 END, score DESC
+         LIMIT 120`,
+      )
+        .bind(guildId, proposalId)
+        .all<AnonymousBallotEvalRow>()
+        .then((r) => r.results ?? [])
+        .catch(() => []),
     ]);
     const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
     const myVoteChoice =
@@ -520,6 +531,7 @@ export async function handlePolityNativeRequest(
         session,
         isObserver,
         myEval,
+        anonEvals,
         myVoteChoice,
         voted: url.searchParams.get('voted') === '1',
         errorCode: url.searchParams.get('err') ?? undefined,

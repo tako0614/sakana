@@ -46,15 +46,15 @@ export function renderContextView(input: {
       <div class="wrap-writing">
         <div class="page-header">
           <div class="page-header-top"><h1>コンテキスト</h1>${activeCountChip}</div>
-          <p class="page-lead">このサーバーに望む雰囲気や仕組みへの考えを、あなたの言葉で置いておける場所です。</p>
+          <p class="page-lead">このサーバーがどうあってほしいか（方向性・ビジョン・大事にしたい原則）をあなたの言葉で置いておける場所です。</p>
         </div>
 
         <div class="surface login-preview">
-          <div class="empty-title">メンバー1人あたり ${formattedLimit} 文字・等しい 1人1票 で意見を残せます</div>
+          <div class="empty-title">メンバー1人あたり ${formattedLimit} 文字・等しい 1人1票 でサーバーの方向性・ビジョンを残せます</div>
           <ul class="preview-list">
-            <li><strong>アクティブメンバー限定・全員等しく 1人1票</strong>直近 30 日に活動している在籍メンバー（または直近 90 日に手動保存したメンバー）だけが民意・採決の対象になり、自動更新でも手動編集でも重みは同じです。休眠・脱退アカウントは自動で棄権扱いになります。</li>
-            <li><strong>自動更新を使いながら、自分で編集もできる</strong>普段の公開発言から自動でコンテキストが更新されます。自分で書き換えて保存しても、自動更新をオンにしたままなら「書いた内容を土台に保ちつつ、これからの公開発言の変化も反映」できます。</li>
-            <li><strong>手動固定も停止（棄権）も自由</strong>自動更新をオフにして完全に手動固定にしたり、空にして停止（棄権扱い）にしたりも選べます。各改正案は関係あるメンバーの賛成率が 50% を超えた場合のみ可決されます。</li>
+            <li><strong>方向性・ビジョンへの適合度で採決（1人1票）</strong>各改正案は、アクティブメンバー全員の方向性・ビジョンに照らして適合度（0%〜100%）が開票され、平均 50% 超で可決されます。自動更新でも手動編集でも重みは等しく 1人1票 です。</li>
+            <li><strong>自動更新を使いながら、自分で編集もできる</strong>普段の公開発言から「このサーバーに望む方向性・大事にしたい原則」が自動で更新されます。自分で書き換えて保存しても、自動更新をオンにしたままなら書いた内容を土台に保ちつつ変化を反映できます。</li>
+            <li><strong>手動固定も停止（棄権）も自由</strong>自動更新をオフにして完全に手動固定にしたり、空にして停止（棄権扱い）にしたりも選べます。休眠・脱退アカウントは自動で棄権扱いになります。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
         </div>
@@ -123,7 +123,7 @@ export function renderContextView(input: {
     <div class="wrap-writing">
       <div class="page-header">
         <div class="page-header-top"><h1>コンテキスト</h1>${activeCountChip}</div>
-        <p class="page-lead">アクティブメンバーのコンテキストから各改正案の賛成率（0%〜100%・無関係は棄権、50%超で可決）が算出されます。自動更新でも手動編集でも重みは全員等しく 1人1票 です。</p>
+        <p class="page-lead">「このサーバーがどうあってほしいか」というあなたの方向性・ビジョンから、各改正案の適合度（0%〜100%、平均 50% 超で可決）が開票されます。自動更新でも手動編集でも重みは全員等しく 1人1票 です。</p>
       </div>
 
       ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
@@ -157,7 +157,7 @@ export function renderContextView(input: {
           name="humanText"
           rows="11"
           maxlength="${maxChars}"
-          placeholder="このサーバーに望む雰囲気、大事にしたい自由、避けてほしい振る舞いや欲しい仕組みをあなたの言葉で自由に書いてください。"
+          placeholder="このサーバーがどうあってほしいか（方向性・ビジョン・守りたい自由・避けたい振る舞いや運用原則など）をあなたの言葉で書いてください。"
         >${esc(editorValue)}</textarea>
 
         <div class="editor-toggle">

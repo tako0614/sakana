@@ -20,6 +20,7 @@ import {
   tierLabel,
   tierPill,
   triggerLabel,
+  type AnonymousBallotEvalRow,
   type CitizenEvalRow,
   type ExecutiveRunRow,
   type ProposalRow,
@@ -236,6 +237,7 @@ export function renderProposalDetailView(input: {
   readonly session: Session | null;
   readonly isObserver: boolean;
   readonly myEval: CitizenEvalRow | null;
+  readonly anonEvals?: readonly AnonymousBallotEvalRow[];
   readonly myVoteChoice?: 'approve' | 'reject' | 'rollback' | null;
   readonly voted?: boolean;
   readonly errorCode?: string;
@@ -252,6 +254,7 @@ export function renderProposalDetailView(input: {
     approvalRatePct?: number;
     supportCount?: number;
     opposeCount?: number;
+    neutralCount?: number;
     abstainCount?: number;
     strongOpposeCount?: number;
   }>(p.social_score_json, {});
@@ -289,6 +292,40 @@ export function renderProposalDetailView(input: {
         </div>
       </details>`
     : '';
+
+  const anonList = input.anonEvals ?? [];
+  const relevantEvals = anonList.filter((e) => Number.isFinite(e.score) && e.score >= 0);
+  const abstainEvals = anonList.filter((e) => !Number.isFinite(e.score) || e.score < 0);
+  const renderAnonEvalRow = (e: AnonymousBallotEvalRow, idx: number): string => `<div class="exec-run-row">
+    <div class="prop-top">
+      <span class="muted num">匿名市民 #${idx + 1}</span>
+      ${approvalPill(e.score)}
+    </div>
+    <div class="prop-summary">${esc(e.reason)}</div>
+  </div>`;
+  const anonBallotBreakdownCard =
+    anonList.length > 0
+      ? `<details class="surface fold-card mt-md">
+          <summary>市民開票の判定理由を見る（匿名・全 ${anonList.length} 件：有効 ${relevantEvals.length} / 棄権 ${abstainEvals.length}）</summary>
+          <div class="fold-list">
+            ${
+              relevantEvals.length > 0
+                ? relevantEvals.map((e, i) => renderAnonEvalRow(e, i)).join('')
+                : '<div class="exec-run-row"><div class="prop-summary muted">有効票（方向性との関連あり）はありませんでした。</div></div>'
+            }
+            ${
+              abstainEvals.length > 0
+                ? `<div class="exec-run-row">
+                    <details class="fold-card">
+                      <summary>棄権の理由を見る（${abstainEvals.length} 件）</summary>
+                      <div class="fold-list">${abstainEvals.map((e, i) => renderAnonEvalRow(e, relevantEvals.length + i)).join('')}</div>
+                    </details>
+                  </div>`
+                : ''
+            }
+          </div>
+        </details>`
+      : '';
 
   const myEvalCard = input.session
     ? `<div class="surface surface-pad-sm">
@@ -382,7 +419,8 @@ export function renderProposalDetailView(input: {
               : ''
           }
           ${testSummaryCard}
-          <section class="${p.court_notes || testSummaryText ? 'mt-md' : ''}">
+          ${anonBallotBreakdownCard}
+          <section class="${p.court_notes || testSummaryText || anonList.length > 0 ? 'mt-md' : ''}">
             <div class="block-head"><h2>変更差分</h2></div>
             ${renderDiffBlocks(base, p.diff_text, { showFileIndex: true })}
           </section>
@@ -394,7 +432,7 @@ export function renderProposalDetailView(input: {
             <ul class="check-list">
               <li><span class="check-label">自動テスト・安全検証</span><span class="check-val">${p.test_passed ? '<span class="pill pill-ok">通過</span>' : '<span class="pill pill-danger">失敗</span>'}</span></li>
               <li><span class="check-label">違憲審査</span><span class="check-val">${courtVerdictPill(p)}</span></li>
-              <li><span class="check-label">市民開票内訳</span><span class="check-val num">賛成 ${score.supportCount ?? 0} / 反対 ${score.opposeCount ?? 0} / 棄権 ${score.abstainCount ?? 0}</span></li>
+              <li><span class="check-label">市民開票内訳</span><span class="check-val num">賛成 ${score.supportCount ?? 0}${(score.neutralCount ?? 0) > 0 ? ` / 中立 ${score.neutralCount}` : ''} / 反対 ${score.opposeCount ?? 0} / 棄権 ${score.abstainCount ?? 0}</span></li>
               ${typeof score.totalActiveCitizens === 'number' && score.totalActiveCitizens > 0 ? `<li><span class="check-label">開票対象アクティブ市民</span><span class="check-val num">${score.totalActiveCitizens}名</span></li>` : ''}
               ${(score.strongOpposeCount ?? 0) > 0 ? `<li><span class="check-label">強い反対（15%以下）</span><span class="check-val"><span class="pill pill-danger num">${score.strongOpposeCount}名</span></span></li>` : ''}
               <li><span class="check-label">Observer 投票</span><span class="check-val num" id="observer-tally-summary">賛成 ${tally.approve ?? 0} / 反対 ${tally.reject ?? 0}</span></li>

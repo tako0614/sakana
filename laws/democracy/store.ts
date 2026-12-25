@@ -483,12 +483,16 @@ function buildAutoContextMessages(
         role: 'system',
         content: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたはコンテキスト民主主義の市民コンテキスト C(u) 初回生成エンジンです。',
-          `この市民の過去〜直近の公開発言サンプル（最大約100件）を読み、サーバーに対する関心・大事にしたい自由や雰囲気・避けてほしい振る舞い・ルールや仕組みへの要望・判断条件を具体的にまとめてください（目安 400〜1,100 文字、最大 ${maxLen} 文字）。`,
-          '書き方の原則:',
-          '1. 発言に根拠がある内容だけを書く。根拠のない推測や一般論は書かない（情報が少なければ短くてよい）。',
-          '2. 挨拶や短いリアクション（「w」「おはよう」等）ばかりで具体的な関心や価値観が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未登録・棄権扱い）。',
-          '3. テンプレート見出し（【関心・活動領域】等の定型見出し）は使わず、本人が Web や /mycontext edit でそのまま書き足したり直したりしやすい自然な日本語の段落・箇条書きで書く。',
+          'あなたはコンテキスト民主主義の市民コンテキスト（方向性・ビジョン）C(u) 初回生成エンジンです。',
+          `この市民の過去〜直近の公開発言サンプル（最大約100件）を読み、「このサーバー（Sakana）がどうあってほしいか」という方向性・ビジョン・大事にしたい原則をまとめてください（目安 350〜950 文字、最大 ${maxLen} 文字）。`,
+          '重要な設計原則（趣味紹介ではなく「方向性・ビジョン」を書く）:',
+          '1. 使っている OS・言語・ゲームの単なる自己紹介や趣味一覧で紙面を埋めない。技術・創作・雑談の具体的な関心は「このサーバーで守りたい自由や活動の場」という文脈の中に位置づけて書く。',
+          '2. 発言や振る舞いから読み取れる次の観点を、根拠のある範囲で自然な日本語に落とし込む：',
+          '   - 望むサーバーの空気感・文化（気軽な雑談と深い技術議論の両立、試行錯誤や学習のしやすさ、異論や初心者への接し方など）',
+          '   - 守りたい自由と、逆に避けたい害や負担（晒し・プライバシー侵害・スパム・詐欺・過剰な通知・息苦しい細かい規制など）',
+          '   - ルール運用・自動化・AI・透明性に対するスタンスや判断条件（「実害がなければ過度に縛らない」「根拠と説明を重視する」等）',
+          '3. 発言に根拠のない創作や美辞麗句は書かない。挨拶や短いリアクション（「w」「おはよう」等）ばかりで方向性や価値観が全く読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未登録・棄権扱い）。',
+          '4. 定型見出し（【関心】等）で固めず、本人が Web や /mycontext edit で「自分の望むサーバー像」としてそのまま書き直しやすい自然な日本語で書く。',
           '出力JSON: {"hasClearContext": boolean, "context": string}',
         ].join('\n'),
       },
@@ -497,8 +501,8 @@ function buildAutoContextMessages(
   }
 
   const baseDesc = hasHumanEdits
-    ? '本人編集を含む土台。本人が明記した価値観・条件・要望は削らず残し、最近の新着公開発言で見えた新しい関心や変化だけを自然に追記・統合する'
-    : '既存のコンテキスト。これまでの具体像を維持しつつ、最近の新着発言で見えた変化・新しい関心だけを軽く反映する';
+    ? '本人編集を含む土台。本人が明記したサーバーの方向性・ビジョン・条件は削らず残し、最近の新着公開発言で見えた新しい関心やスタンスの変化だけを自然に追記・統合する'
+    : '既存の方向性コンテキスト。これまでのビジョン・原則を維持しつつ、最近の新着発言で見えたスタンスの変化や新しい重視点だけを反映する';
   const baseBlock = `\n【現在のコンテキスト（${baseDesc}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
 
   return [
@@ -506,10 +510,10 @@ function buildAutoContextMessages(
       role: 'system',
       content: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたはコンテキスト民主主義の市民コンテキスト C(u) 差分更新エンジンです。',
-        `現在のコンテキストを土台として、最近の新着公開発言から読み取れる新しい関心・要望・方針の変化だけを自然に反映してください（最大 ${maxLen} 文字）。`,
+        'あなたはコンテキスト民主主義の市民コンテキスト（方向性・ビジョン）C(u) 差分更新エンジンです。',
+        `現在の方向性・ビジョンを土台として、最近の新着公開発言から読み取れるスタンス・要望・重視点の変化だけを自然に反映してください（最大 ${maxLen} 文字）。`,
         '厳守ルール:',
-        '1. 既存の具体内容や本人編集は削ったり薄めたりせず維持する。',
+        '1. 単なる最近の雑談トピック一覧にせず、「このサーバーに何を望み、何を避けたいか」という方向性・ビジョンとして統合する。既存の具体内容や本人編集は削ったり薄めたりせず維持する。',
         '2. 発言に根拠のない推測は書かない。追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容を保つ。',
         '3. 定型見出しで固めず、本人が Web や /mycontext edit で読みやすく編集できる自然な日本語で書く。',
         '出力JSON: {"hasClearContext": boolean, "context": string}',
@@ -664,6 +668,7 @@ export async function runOptionalAutoDraftBatch(
   guildId: string,
   maxUsers = 120,
   currentMemberIds?: ReadonlySet<string> | null,
+  options?: { readonly forceVisionUpgrade?: boolean },
 ): Promise<number> {
   if (!ctx.host.canonicalAi) return 0;
   const archive = ctx.services.get<ArchiveLawApi>('society/archive');
@@ -688,7 +693,10 @@ export async function runOptionalAutoDraftBatch(
 
   const refreshIntervalMs = INITIAL_CONSTITUTION.autoContextRefreshIntervalMs;
   const deepUpgradeKey = `deep_auto_context_v2:${guildId}`;
+  const visionUpgradeKey = `vision_context_v3:${guildId}`;
   const deepUpgradeDone = Boolean(storage.getLawKv<boolean>('democracy', deepUpgradeKey));
+  const visionUpgradeDone = Boolean(storage.getLawKv<boolean>('democracy', visionUpgradeKey));
+  const forceVisionUpgrade = Boolean(options?.forceVisionUpgrade) && !visionUpgradeDone;
   const existingByUser = new Map<string, (typeof existingRows)[number]>();
   const skipAuthorIds: string[] = [];
 
@@ -698,11 +706,13 @@ export async function runOptionalAutoDraftBatch(
   };
 
   const needsOneTimeDeepUpgrade = (r: (typeof existingRows)[number] | undefined): boolean => {
-    if (deepUpgradeDone || !r) return false;
+    if (!r) return false;
     if (r.deleted_at_ms != null || r.auto_update_enabled === 0) return false;
     if (r.human_text && r.human_text.trim().length > 0) return false;
     const draftLen = String(r.auto_draft ?? '').trim().length;
-    return draftLen > 0 && draftLen < 260;
+    if (draftLen === 0) return false;
+    if (forceVisionUpgrade) return true;
+    return !deepUpgradeDone && draftLen < 260;
   };
 
   for (const r of existingRows) {
@@ -874,6 +884,9 @@ export async function runOptionalAutoDraftBatch(
   }
   if (!deepUpgradeDone && upgradeFailures === 0 && candidates.length <= batchList.length) {
     storage.setLawKv('democracy', deepUpgradeKey, true, now);
+  }
+  if (forceVisionUpgrade && upgradeFailures === 0 && candidates.length <= batchList.length) {
+    storage.setLawKv('democracy', visionUpgradeKey, true, now);
   }
   return updated;
 }
