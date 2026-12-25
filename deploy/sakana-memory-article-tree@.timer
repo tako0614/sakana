@@ -1,9 +1,0 @@
-[Unit]
-Description=Refresh Vex Wiki after original messages change (%i)
-
-[Timer]
-OnCalendar=*-*-* 00:00:00 UTC
-Persistent=true
-
-[Install]
-WantedBy=timers.target
