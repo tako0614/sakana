@@ -100,8 +100,10 @@ export const WORKSPACE_CSS = `
 
 /* ---------- Code Explorer ---------- */
 .tree-link {
-  display: block;
-  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
   border-radius: 6px;
   font-size: 12.5px;
   line-height: 1.45;
@@ -115,8 +117,27 @@ export const WORKSPACE_CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.tree-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .tree-link:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
 .tree-link.active { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+
+.tree-repo-root {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.tree-repo-root:hover { background: var(--subtle); text-decoration: none; }
+.tree-repo-root.active { background: var(--accent-soft); color: var(--accent-ink); }
+.tree-root-body { display: flex; flex-direction: column; gap: 1px; }
 
 .code-shell { overflow: hidden; }
 .code-bar {
@@ -240,26 +261,50 @@ export const WORKSPACE_CSS = `
 }
 .tree-section { margin-top: 12px; }
 .tree-section:first-child { margin-top: 0; }
-.tree-folder > summary {
+.tree-folder > summary.tree-dir-row {
   list-style: none;
   cursor: pointer;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 6px 8px;
+  gap: 5px;
+  padding: 4px 6px;
   border-radius: 6px;
-  font-family: var(--mono);
   font-size: 12px;
-  font-weight: 600;
   color: var(--ink-2);
 }
-.tree-folder > summary::-webkit-details-marker { display: none; }
-.tree-folder > summary:hover { background: var(--subtle); color: var(--ink); }
+.tree-folder > summary.tree-dir-row::-webkit-details-marker { display: none; }
+.tree-folder > summary.tree-dir-row:hover { background: var(--subtle); color: var(--ink); }
+.tree-folder > summary.tree-dir-row.active { background: var(--accent-soft); color: var(--accent-ink); }
+.tree-dir-caret {
+  width: 0;
+  height: 0;
+  border-left: 4.5px solid var(--muted);
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  margin-right: 1px;
+  transition: transform 0.12s ease;
+  flex-shrink: 0;
+}
+.tree-folder[open] > summary .tree-dir-caret { transform: rotate(90deg); }
+.tree-dir-link {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  font-weight: 500;
+}
+.tree-dir-link:hover { color: var(--accent-ink); text-decoration: none; }
+.tree-dir-count { font-size: 11px; flex-shrink: 0; }
 .tree-children {
-  margin-top: 2px;
-  padding-left: 8px;
+  margin-top: 1px;
+  padding-left: 10px;
   border-left: 1px solid var(--border-soft);
-  margin-left: 8px;
+  margin-left: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 .tree-root-link {
   display: flex;

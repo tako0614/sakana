@@ -50,11 +50,13 @@ import {
 
 const CLOSED_STATUS_SQL = CLOSED_PROPOSAL_STATUSES_LIST.map((s) => `'${s}'`).join(',');
 const ALLOWED_TREE_ROOTS = ['constitution', 'laws', 'worker/src/polity'] as const;
+const ALLOWED_TREE_ANCESTORS = new Set(['worker', 'worker/src']);
 
 function normalizeAllowedDirPath(raw: string): string | null {
   const clean = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!clean) return '';
   if (clean.includes('..') || clean.includes('\0') || !/^[a-zA-Z0-9._/-]+$/.test(clean)) return null;
+  if (ALLOWED_TREE_ANCESTORS.has(clean)) return clean;
   if (ALLOWED_TREE_ROOTS.some((root) => clean === root || clean.startsWith(`${root}/`))) return clean;
   return null;
 }

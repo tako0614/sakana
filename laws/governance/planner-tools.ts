@@ -333,7 +333,7 @@ function serializeBoundedStateJson(payload: Record<string, unknown>, maxChars = 
 
   const trimmed1: Record<string, unknown> = {
     ...payload,
-    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 900),
+    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 1400),
     historicalEpochs: Array.isArray(payload.historicalEpochs) ? payload.historicalEpochs.slice(0, 4) : [],
     topicDossiers: Array.isArray(payload.topicDossiers) ? payload.topicDossiers.slice(0, 3) : [],
     publicCodeFiles: Array.isArray(payload.publicCodeFiles) ? payload.publicCodeFiles.slice(0, 45) : [],
@@ -346,7 +346,7 @@ function serializeBoundedStateJson(payload: Record<string, unknown>, maxChars = 
     publicChannels: Array.isArray(payload.publicChannels) ? payload.publicChannels.slice(0, 18) : [],
     communityRoles: Array.isArray(payload.communityRoles) ? payload.communityRoles.slice(0, 12) : [],
     recentProposals: Array.isArray(payload.recentProposals) ? payload.recentProposals.slice(0, 6) : [],
-    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 450),
+    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 800),
     historicalEpochs: [],
     topicDossiers: [],
     publicCodeFiles: Array.isArray(payload.publicCodeFiles) ? payload.publicCodeFiles.slice(0, 25) : [],
@@ -483,7 +483,7 @@ export function createPlannerToolExecutor(input: {
             : null,
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
           recentProposals,
-          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 1400) ?? '（白書未作成）',
+          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 2200) ?? '（白書未作成）',
           historicalEpochs: epochDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 180) })),
           topicDossiers: dossierDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 180) })),
           publicCodeFiles: listAllowedPublicLawFiles(ctx.host.repoDir),

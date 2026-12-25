@@ -602,6 +602,51 @@ export function renderRepoHeaderBar(
   `;
 }
 
+interface RepoTreeDirNode {
+  readonly name: string;
+  readonly path: string;
+  readonly dirs: Map<string, RepoTreeDirNode>;
+  readonly files: CodeFileSummary[];
+}
+
+function buildRepoTree(files: readonly CodeFileSummary[]): RepoTreeDirNode {
+  const root: RepoTreeDirNode = { name: '', path: '', dirs: new Map(), files: [] };
+  for (const f of files) {
+    const segs = f.path.split('/').filter(Boolean);
+    if (segs.length === 0) continue;
+    let cur = root;
+    for (let i = 0; i < segs.length - 1; i += 1) {
+      const seg = segs[i]!;
+      let child = cur.dirs.get(seg);
+      if (!child) {
+        const nextPath = cur.path ? `${cur.path}/${seg}` : seg;
+        child = { name: seg, path: nextPath, dirs: new Map(), files: [] };
+        cur.dirs.set(seg, child);
+      }
+      cur = child;
+    }
+    cur.files.push(f);
+  }
+  return root;
+}
+
+function countDirFiles(node: RepoTreeDirNode): number {
+  let total = node.files.length;
+  for (const child of node.dirs.values()) total += countDirFiles(child);
+  return total;
+}
+
+function compactSingleChildDir(node: RepoTreeDirNode): { readonly label: string; readonly target: RepoTreeDirNode } {
+  let label = node.name;
+  let cur = node;
+  while (cur.files.length === 0 && cur.dirs.size === 1) {
+    const onlyChild = [...cur.dirs.values()][0]!;
+    label = `${label}/${onlyChild.name}`;
+    cur = onlyChild;
+  }
+  return { label, target: cur };
+}
+
 export function renderUnifiedTreeHtml(
   guildId: string,
   tree: WorkspaceTreeData,
@@ -614,121 +659,80 @@ export function renderUnifiedTreeHtml(
     | { kind: 'audit' },
 ): string {
   const base = `/${esc(guildId)}`;
-  const constitutionFiles = tree.files.filter((f) => f.path.startsWith('constitution/'));
-  const lawFiles = tree.files.filter((f) => f.path.startsWith('laws/'));
-  const webFiles = tree.files.filter((f) => f.path.startsWith('worker/src/polity/'));
 
+  if (active.kind === 'chronicle') {
+    const docsHtml =
+      tree.docs.length > 0
+        ? tree.docs
+            .map((d) => {
+              const isActive = active.docKey === d.doc_key;
+              return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/chronicle/${encodeURIComponent(d.doc_key)}">${esc(d.title)}</a>`;
+            })
+            .join('')
+        : '<span class="faint">白書は準備中です</span>';
+    return `
+      <div class="tree-section">
+        <div class="side-label">白書・歴史</div>
+        ${docsHtml}
+      </div>
+    `;
+  }
+
+  const rootNode = buildRepoTree(tree.files);
   const activePath =
     active.kind === 'blob' ? active.path : active.kind === 'tree' ? active.dirPath : '';
-  const openConstitution = activePath === 'constitution' || activePath.startsWith('constitution/');
-  const openLaws = activePath === 'laws' || activePath.startsWith('laws/');
-  const openWeb = activePath === 'worker/src/polity' || activePath.startsWith('worker/src/polity/');
-  const openChronicle = active.kind === 'chronicle';
 
-  const renderFileLinks = (items: readonly CodeFileSummary[], stripPrefix: string) =>
-    items
-      .map((f) => {
-        const short = f.path.startsWith(stripPrefix) ? f.path.slice(stripPrefix.length) : f.path;
-        const isActive = active.kind === 'blob' && active.path === f.path;
-        return `<a class="tree-link tree-file${isActive ? ' active' : ''}" data-tree-path="${esc(f.path.toLowerCase())}" href="${base}/blob/${esc(f.path)}" title="${esc(f.path)}">${esc(short)}</a>`;
-      })
-      .join('');
+  const renderDirContents = (node: RepoTreeDirNode, depth: number): string => {
+    const sortedDirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const sortedFiles = [...node.files].sort((a, b) => a.path.localeCompare(b.path));
 
-  const renderDocLinks = (items: readonly ChronicleSummary[]) =>
-    items
-      .map((d) => {
-        const isActive = active.kind === 'chronicle' && active.docKey === d.doc_key;
-        return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/chronicle/${encodeURIComponent(d.doc_key)}">${esc(d.title)}</a>`;
-      })
-      .join('');
-
-  const renderNestedLawTree = (items: readonly CodeFileSummary[]): string => {
-    if (items.length === 0) return '<span class="faint">同期待機中</span>';
-    const rootFiles: CodeFileSummary[] = [];
-    const groups = new Map<string, CodeFileSummary[]>();
-    for (const f of items) {
-      const rel = f.path.startsWith('laws/') ? f.path.slice(5) : f.path;
-      const parts = rel.split('/');
-      if (parts.length === 1) {
-        rootFiles.push(f);
-        continue;
-      }
-      const groupKey = parts[0] === 'society' && parts.length >= 3 ? `society/${parts[1]}/` : `${parts[0]}/`;
-      const list = groups.get(groupKey) ?? [];
-      list.push(f);
-      groups.set(groupKey, list);
-    }
-    const groupHtml = [...groups.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([prefix, list]) => {
-        const fullPrefix = `laws/${prefix}`;
-        const folderPath = fullPrefix.replace(/\/$/, '');
-        const isGroupOpen = activePath === folderPath || activePath.startsWith(fullPrefix);
-        return `<details class="tree-folder"${isGroupOpen ? ' open' : ''}>
-          <summary><span>${esc(prefix)}</span><span class="faint num">${list.length}</span></summary>
-          <div class="tree-children">${renderFileLinks(list, fullPrefix)}</div>
+    const dirsHtml = sortedDirs
+      .map((dir) => {
+        const { label, target } = compactSingleChildDir(dir);
+        const dirPath = target.path;
+        const isCurrentDir = active.kind === 'tree' && (activePath === dirPath || activePath === dir.path);
+        const isAncestor =
+          Boolean(activePath) &&
+          (activePath === dirPath ||
+            activePath.startsWith(`${dirPath}/`) ||
+            activePath === dir.path ||
+            activePath.startsWith(`${dir.path}/`));
+        const openAttr = isAncestor || (depth === 0 && !activePath) ? ' open' : '';
+        const count = countDirFiles(target);
+        return `<details class="tree-folder" data-dir-path="${esc(dirPath.toLowerCase())}"${openAttr}>
+          <summary class="tree-dir-row${isCurrentDir ? ' active' : ''}">
+            <span class="tree-dir-caret" aria-hidden="true"></span>
+            ${ICON_FOLDER}
+            <a class="tree-dir-link mono" href="${base}/tree/${esc(dirPath)}" title="${esc(dirPath)}/">${esc(label)}</a>
+            <span class="faint num tree-dir-count">${count}</span>
+          </summary>
+          <div class="tree-children">${renderDirContents(target, depth + 1)}</div>
         </details>`;
       })
       .join('');
-    return `${renderFileLinks(rootFiles, 'laws/')}${groupHtml}`;
+
+    const filesHtml = sortedFiles
+      .map((f) => {
+        const baseName = f.path.includes('/') ? f.path.slice(f.path.lastIndexOf('/') + 1) : f.path;
+        const isActive = active.kind === 'blob' && active.path === f.path;
+        return `<a class="tree-link tree-file${isActive ? ' active' : ''}" data-tree-path="${esc(f.path.toLowerCase())}" href="${base}/blob/${esc(f.path)}" title="${esc(f.path)}">${ICON_FILE}<span>${esc(baseName)}</span></a>`;
+      })
+      .join('');
+
+    return `${dirsHtml}${filesHtml}`;
   };
 
-  const hasConstitutionMd = tree.files.some((f) => f.path === 'constitution/CONSTITUTION.md');
-  const hasCharter = tree.files.some((f) => f.path === 'constitution/charter.ts');
-  const hasPoliceRules = tree.files.some((f) => f.path === 'laws/police/rules.ts');
+  const treeContent = tree.files.length > 0 ? renderDirContents(rootNode, 0) : '<span class="faint">同期待機中</span>';
 
   return `
     <div class="tree-filter-wrap">
       <input type="search" class="tree-filter-input" placeholder="ファイル絞り込み…" aria-label="ツリー内のファイルを絞り込む">
     </div>
-
-    ${
-      hasConstitutionMd || hasCharter || hasPoliceRules
-        ? `<div class="tree-section">
-            <a class="tree-root-link${active.kind === 'tree' && active.dirPath === '' ? ' active' : ''}" href="${base}/code"><span>リポジトリ概要</span><span class="faint mono">/</span></a>
-            ${hasConstitutionMd ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'constitution/CONSTITUTION.md' ? ' active' : ''}" href="${base}/blob/constitution/CONSTITUTION.md"><span>憲法本文</span><span class="faint mono">md</span></a>` : ''}
-            ${hasCharter ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'constitution/charter.ts' ? ' active' : ''}" href="${base}/blob/constitution/charter.ts"><span>憲法コード</span><span class="faint mono">ts</span></a>` : ''}
-            ${hasPoliceRules ? `<a class="tree-root-link${active.kind === 'blob' && active.path === 'laws/police/rules.ts' ? ' active' : ''}" href="${base}/blob/laws/police/rules.ts"><span>警察ルール</span><span class="faint mono">ts</span></a>` : ''}
-          </div>`
-        : ''
-    }
-
-    <div class="tree-section">
-      <details class="tree-folder"${openConstitution ? ' open' : ''}>
-        <summary><span>constitution/</span><span class="faint num">${constitutionFiles.length}</span></summary>
-        <div class="tree-children">${renderFileLinks(constitutionFiles, 'constitution/') || '<span class="faint">同期待機中</span>'}</div>
-      </details>
-    </div>
-
-    <div class="tree-section">
-      <details class="tree-folder"${openLaws ? ' open' : ''}>
-        <summary><span>laws/</span><span class="faint num">${lawFiles.length}</span></summary>
-        <div class="tree-children">${renderNestedLawTree(lawFiles)}</div>
-      </details>
-    </div>
-
-    ${
-      webFiles.length > 0
-        ? `<div class="tree-section">
-            <details class="tree-folder"${openWeb ? ' open' : ''}>
-              <summary><span>worker/src/polity/</span><span class="faint num">${webFiles.length}</span></summary>
-              <div class="tree-children">${renderFileLinks(webFiles, 'worker/src/polity/')}</div>
-            </details>
-          </div>`
-        : ''
-    }
-
-    <div class="tree-section">
-      <details class="tree-folder"${openChronicle ? ' open' : ''}>
-        <summary><span>白書・歴史</span><span class="faint num">${tree.docs.length}</span></summary>
-        <div class="tree-children">${renderDocLinks(tree.docs) || '<span class="faint">準備中</span>'}</div>
-      </details>
-    </div>
-
-    <div class="tree-section">
-      <a class="tree-root-link${active.kind === 'commits' ? ' active' : ''}" href="${base}/commits"><span>コミット履歴</span><span class="faint mono">git</span></a>
-      <a class="tree-root-link${active.kind === 'audit' ? ' active' : ''}" href="${base}/audit"><span>監査ログ</span><span class="faint mono">SHA-256</span></a>
-    </div>
+    <a class="tree-repo-root mono${active.kind === 'tree' && active.dirPath === '' ? ' active' : ''}" href="${base}/code">
+      <span>sakana-evex/</span>
+      <span class="faint num">${tree.files.length}</span>
+    </a>
+    <div class="tree-root-body">${treeContent}</div>
   `;
 }
 

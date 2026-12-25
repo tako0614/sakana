@@ -131,7 +131,7 @@ export function buildRuleGuidePayload(
     '### コンテキストの編集・公開議論',
     `ルールへの要望やサーバーに望む雰囲気は **コンテキスト民主主義（1人1票）** と ${parlMention} の公開議論に統一されています。`,
     `普段の公開発言から自動で更新され、自分で書き換えた内容を保ちつつ自動更新を続けることも、手動固定や停止もできます → [コンテキストを編集する](<${contextUrl}>)（または \`/mycontext\`）`,
-    `-# 稼働コードと連動して自動更新されます${refSuffix}。 [議会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>) · [稼働コード](<${codeUrl}>) · \`/law\``,
+    `-# 稼働コードと連動して自動更新されます${refSuffix}。 [議会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>) · [稼働コード](<${codeUrl}>)`,
   ].join('\n');
 
   const sections = [

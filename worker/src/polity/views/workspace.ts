@@ -95,11 +95,9 @@ function buildDirEntries(
       });
     } else {
       const subName = rest.slice(0, slash);
-      // Collapse `worker/src/polity` at root so users don't click through 2 empty wrapper dirs!
-      const effectiveName = !dirPath && subName === 'worker' && f.path.startsWith('worker/src/polity/') ? 'worker/src/polity' : subName;
-      const cur = dirCounts.get(effectiveName);
+      const cur = dirCounts.get(subName);
       if (!cur) {
-        dirCounts.set(effectiveName, { count: 1, tier: f.tier });
+        dirCounts.set(subName, { count: 1, tier: f.tier });
       } else {
         cur.count += 1;
         if (tierRank(f.tier) > tierRank(cur.tier)) cur.tier = f.tier;
@@ -107,17 +105,36 @@ function buildDirEntries(
     }
   }
 
+  // Compact single-child empty directories (GitHub-style: `worker` -> `worker/src/polity`)
+  const compactSubdir = (name: string): { displayName: string; fullPath: string } => {
+    let displayName = name;
+    let fullPath = prefix ? `${prefix}${name}` : name;
+    while (true) {
+      const p = `${fullPath}/`;
+      const matching = files.filter((f) => f.path.startsWith(p));
+      if (matching.length === 0) break;
+      const directChildFiles = matching.some((f) => !f.path.slice(p.length).includes('/'));
+      if (directChildFiles) break;
+      const childDirs = new Set(matching.map((f) => f.path.slice(p.length).split('/')[0]!));
+      if (childDirs.size !== 1) break;
+      const only = [...childDirs][0]!;
+      displayName = `${displayName}/${only}`;
+      fullPath = `${fullPath}/${only}`;
+    }
+    return { displayName, fullPath };
+  };
+
   const dirs: DirEntryRow[] = [...dirCounts.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([name, info]) => {
-      const fullPath = prefix ? `${prefix}${name}` : name;
+      const compacted = compactSubdir(name);
       return {
-        name,
-        fullPath,
+        name: compacted.displayName,
+        fullPath: compacted.fullPath,
         isDir: true,
         tier: info.tier,
         sizeOrCount: `${info.count} 件`,
-        lastCommit: findLastCommit(fullPath, true),
+        lastCommit: findLastCommit(compacted.fullPath, true),
       };
     });
 
@@ -137,12 +154,9 @@ export function renderCodeTreeView(input: {
   const base = `/${esc(input.guildId)}`;
   const entries = buildDirEntries(input.tree.files, input.dirPath, input.commits);
   const latestCommit = input.commits[0] ?? null;
-  const parentDir =
-    input.dirPath === 'worker/src/polity'
-      ? ''
-      : input.dirPath.includes('/')
-        ? input.dirPath.slice(0, input.dirPath.lastIndexOf('/'))
-        : '';
+  const parentDir = input.dirPath.includes('/')
+    ? input.dirPath.slice(0, input.dirPath.lastIndexOf('/'))
+    : '';
 
   const parentRowHtml = input.dirPath
     ? `<tr>

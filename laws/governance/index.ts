@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -15,21 +14,15 @@ import {
   resolveParliamentChannelId,
   resolvePrimaryGuildId,
 } from '../../config.js';
-import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
-import {
-  listPublicGitCommits,
-  readPublicGitCommitDiff,
-  readPublicGitHeadInfo,
-  resolveAllowedPublicLawPath,
-} from '../../host/physics/public-code.js';
+import { readPublicGitHeadInfo } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import { getReadyDiscordClient } from '../shared/discord.js';
-import { formatJstShort, formatProposalStatusJa, formatTierJa, formatTriggerLabelJa } from '../shared/polity-utils.js';
+import { formatJstShort, formatProposalStatusJa, formatTriggerLabelJa } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
@@ -68,33 +61,6 @@ const governCommand = new SlashCommandBuilder()
       .addStringOption((o) => o.setName('focus').setDescription('重点テーマ（任意）').setRequired(false)),
   )
   .addSubcommand((sc) => sc.setName('status').setDescription('次回定期審議の予定と直近の実行履歴を表示します'));
-
-const lawCommand = new SlashCommandBuilder()
-  .setName('law')
-  .setDescription('稼働中の法律・憲法コードを Git リポジトリとして閲覧・追跡します')
-  .addSubcommand((sc) => sc.setName('status').setDescription('稼働ブランチ・バージョン・HEAD コミット・審議中議案を表示します'))
-  .addSubcommand((sc) =>
-    sc
-      .setName('log')
-      .setDescription('法律・憲法コードの Git コミット履歴を表示します')
-      .addStringOption((o) =>
-        o.setName('path').setDescription('絞り込むファイルまたはフォルダ（例: laws/police/rules.ts）').setRequired(false),
-      ),
-  )
-  .addSubcommand((sc) =>
-    sc
-      .setName('show')
-      .setDescription('指定した法律・憲法ファイルの中身と最終更新コミットを表示します')
-      .addStringOption((o) =>
-        o.setName('path').setDescription('公開パス（例: constitution/CONSTITUTION.md, laws/police/rules.ts）').setRequired(true),
-      ),
-  )
-  .addSubcommand((sc) =>
-    sc
-      .setName('diff')
-      .setDescription('指定した Git コミットの法律・コード差分を表示します')
-      .addStringOption((o) => o.setName('commit').setDescription('コミット SHA（7文字以上）').setRequired(true)),
-  );
 
 function configuredPrimaryGuildId(fallbackGuildId?: string | null): string | null {
   const fromAllowed =
@@ -310,163 +276,6 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
         },
       },
       {
-        name: 'law',
-        dataJson: lawCommand.toJSON() as unknown as Record<string, unknown>,
-        async execute(rawInteraction, ctx) {
-          ctxRef = ctx;
-          const interaction = rawInteraction as ChatInputCommandInteraction;
-          if (!interaction.guildId) {
-            await interaction.reply({ content: 'サーバー内で実行してください。', flags: MessageFlags.Ephemeral });
-            return;
-          }
-          const sub = interaction.options.getSubcommand();
-          const guildId = interaction.guildId;
-          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-          const codeUrl = portal?.codeUrl(guildId);
-          const commitsUrl = portal?.commitsUrl(guildId);
-          const parlUrl = portal?.parliamentUrl(guildId);
-
-          if (sub === 'status') {
-            const head = readPublicGitHeadInfo(ctx.host.repoDir);
-            const storage = getStorage();
-            const openPlaceholders = OPEN_PROPOSAL_STATUSES_LIST.map(() => '?').join(',');
-            const openProps = storage.polityDb
-              .prepare(
-                `SELECT proposal_id, tier, title, status, base_commit, candidate_commit FROM proposals
-                 WHERE guild_id = ? AND LOWER(status) IN (${openPlaceholders}) ORDER BY created_at_ms DESC LIMIT 5`,
-              )
-              .all(guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as Array<{
-                proposal_id: string;
-                tier: string;
-                title: string;
-                status: string;
-                base_commit: string;
-                candidate_commit: string | null;
-              }>;
-            const latest = listPublicGitCommits(ctx.host.repoDir, { limit: 1 })[0];
-            const lines = [
-              '**稼働法リポジトリ（Git Status）**',
-              `ブランチ: \`${head.branch}\` ｜ バージョン: \`${head.tag ?? 'untagged'}\` ｜ HEAD: \`${head.shortCommit}\`（公開履歴 ${head.commitCount} コミット）`,
-              latest ? `最新コミット: \`${latest.sha.slice(0, 7)}\` ${latest.subject}（${formatJstShort(latest.committedAtMs)}）` : '',
-              '',
-              `**進行中の改正 PR（${openProps.length}件）**`,
-              ...(openProps.length > 0
-                ? openProps.map(
-                    (p) =>
-                      `- **${p.title}**（${formatProposalStatusJa(p.status, p.tier)} · \`${p.base_commit.slice(0, 7)}..${(p.candidate_commit ?? 'pending').slice(0, 7)}\`）`,
-                  )
-                : ['- 現在進行中の改正案はありません']),
-            ].filter(Boolean);
-            const buttons: ButtonBuilder[] = [];
-            if (codeUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コードを見る').setURL(codeUrl));
-            if (commitsUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コミット履歴').setURL(commitsUrl));
-            if (parlUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会').setURL(parlUrl));
-            await interaction.reply({
-              content: lines.join('\n').slice(0, 1980),
-              ...(buttons.length > 0 ? { components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)] } : {}),
-              flags: MessageFlags.Ephemeral,
-            });
-            return;
-          }
-
-          if (sub === 'log') {
-            const pathFilter = interaction.options.getString('path')?.trim() || '';
-            const commits = listPublicGitCommits(ctx.host.repoDir, {
-              limit: 8,
-              ...(pathFilter ? { path: pathFilter } : {}),
-            });
-            if (commits.length === 0) {
-              await interaction.reply({
-                content: pathFilter
-                  ? `公開コード範囲に該当する履歴が見つかりませんでした: \`${pathFilter}\`（対象: \`constitution/\`, \`laws/\`, \`worker/src/polity/\`）`
-                  : 'Git コミット履歴を取得できませんでした。',
-                flags: MessageFlags.Ephemeral,
-              });
-              return;
-            }
-            const lines = [
-              `**法コード Git 履歴${pathFilter ? `（\`${pathFilter}\`）` : ''}**`,
-              ...commits.map((c) => {
-                const tag = c.tagName ? ` \`${c.tagName}\`` : '';
-                const stat = c.files.length > 0 ? ` (\`+${c.additions}/-${c.deletions}\` · ${c.files.length}件)` : '';
-                return `- \`${c.sha.slice(0, 7)}\`${tag} **${c.subject.slice(0, 80)}**${stat} — ${formatJstShort(c.committedAtMs)}`;
-              }),
-            ];
-            const buttons: ButtonBuilder[] = [];
-            if (commitsUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で全履歴を見る').setURL(commitsUrl));
-            await interaction.reply({
-              content: lines.join('\n').slice(0, 1980),
-              ...(buttons.length > 0 ? { components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)] } : {}),
-              flags: MessageFlags.Ephemeral,
-            });
-            return;
-          }
-
-          if (sub === 'show') {
-            const reqPath = interaction.options.getString('path', true).trim();
-            const resolved = resolveAllowedPublicLawPath(ctx.host.repoDir, reqPath);
-            if (!resolved.ok || !resolved.absPath || !resolved.relPath) {
-              await interaction.reply({
-                content: resolved.error ?? 'このパスは公開対象外です。',
-                flags: MessageFlags.Ephemeral,
-              });
-              return;
-            }
-            const content = readFileSync(resolved.absPath, 'utf8');
-            const tier = classifyAmendmentTier([resolved.relPath], INITIAL_CONSTITUTION);
-            const lastCommit = listPublicGitCommits(ctx.host.repoDir, { limit: 1, path: resolved.relPath })[0];
-            const lineCount = content.split('\n').length;
-            const lang = resolved.relPath.endsWith('.md') ? 'md' : 'ts';
-            const safeExcerpt = content.slice(0, 1300).replace(/```/g, '`\u200b``');
-            const truncated = content.length > 1300 ? '\n…（続きは Web コード画面で閲覧できます）' : '';
-            const header = [
-              `**\`${resolved.relPath}\`**（${formatTierJa(tier)} · ${lineCount}行）`,
-              lastCommit ? `-# 最終更新: \`${lastCommit.sha.slice(0, 7)}\` ${lastCommit.subject.slice(0, 70)}（${formatJstShort(lastCommit.committedAtMs)}）` : '',
-            ]
-              .filter(Boolean)
-              .join('\n');
-            const blobUrl = portal?.codeUrl(guildId, resolved.relPath);
-            const buttons: ButtonBuilder[] = [];
-            if (blobUrl) buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で全文を見る').setURL(blobUrl));
-            if (lastCommit && portal?.commitUrl(guildId, lastCommit.sha)) {
-              buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('最終コミット差分').setURL(portal.commitUrl(guildId, lastCommit.sha)!));
-            }
-            await interaction.reply({
-              content: `${header}\n\`\`\`${lang}\n${safeExcerpt}\n\`\`\`${truncated}`.slice(0, 1980),
-              ...(buttons.length > 0 ? { components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)] } : {}),
-              flags: MessageFlags.Ephemeral,
-            });
-            return;
-          }
-
-          if (sub === 'diff') {
-            const sha = interaction.options.getString('commit', true).trim();
-            if (!/^[0-9a-f]{7,40}$/i.test(sha)) {
-              await interaction.reply({ content: '7〜40桁のコミット SHA（16進数）を指定してください。', flags: MessageFlags.Ephemeral });
-              return;
-            }
-            const diff = readPublicGitCommitDiff(ctx.host.repoDir, sha, 1450);
-            if (!diff) {
-              await interaction.reply({
-                content: `公開コード範囲の変更を含むコミット \`${sha}\` が見つかりませんでした。`,
-                flags: MessageFlags.Ephemeral,
-              });
-              return;
-            }
-            const safeDiff = diff.replace(/```/g, '`\u200b``');
-            const commitUrl = portal?.commitUrl(guildId, sha);
-            await interaction.reply({
-              content: `**Git Diff \`${sha.slice(0, 7)}\`**\n\`\`\`diff\n${safeDiff}\n\`\`\``.slice(0, 1980),
-              ...(commitUrl
-                ? { components: [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で差分全体を見る').setURL(commitUrl))] }
-                : {}),
-              flags: MessageFlags.Ephemeral,
-            });
-            return;
-          }
-        },
-      },
-      {
         name: 'govern',
         dataJson: governCommand.toJSON() as unknown as Record<string, unknown>,
         async execute(rawInteraction, ctx) {
@@ -614,6 +423,30 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           void api.advanceOpenProposals(guildId).catch((err) => {
             ctx.log('warn', 'Post-boot open proposal notice sync failed', { error: String(err) });
           });
+          // One-time upgrade of legacy degraded whitepaper to rich editorial v2 on live boot
+          const storage = getStorage();
+          const hasLegacyWhitepaper = Boolean(
+            storage.polityDb.prepare(`SELECT 1 FROM chronicle_docs WHERE doc_key = ?`).get(`whitepaper:${guildId}`),
+          );
+          const alreadyEditorialV2 = storage.getLawKv<boolean>('governance', `chronicle_editorial_v2:${guildId}`) === true;
+          if (hasLegacyWhitepaper && !alreadyEditorialV2 && getReadyDiscordClient(ctx) && typeof ctx.host.canonicalAi === 'function') {
+            const upgradeTimer = setTimeout(() => {
+              if (isGovernanceLoopBusy()) return;
+              void compileGovernanceChronicle(ctx, storage, guildId, { force: true })
+                .then((res) => {
+                  ctx.log('info', 'Upgraded legacy whitepaper to editorial v2', {
+                    guildId,
+                    version: res.whitepaper.version,
+                    chars: res.whitepaper.contentMd.length,
+                    dossiers: res.dossiers.length,
+                  });
+                })
+                .catch((err) => {
+                  ctx.log('warn', 'Post-boot editorial v2 whitepaper upgrade failed', { error: String(err) });
+                });
+            }, 5_000);
+            upgradeTimer.unref?.();
+          }
         }
         if (guildId && api.listPendingAmendments(guildId).length > 0 && !isGovernanceLoopBusy()) {
           const t = setTimeout(() => {

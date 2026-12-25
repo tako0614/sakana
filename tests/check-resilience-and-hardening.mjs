@@ -3599,10 +3599,10 @@ async function main() {
       console.log('[PASS] 23. De-slop & craft hardening regressions (modal <=45, scoped IPC/Discord, config.ts + dynamic import closure, fenced JSON, extended markdown, focused patrol & rollback gating) verified');
     }
 
-    // 24. Git-Native Law & Web UI Functional Craft (`/law` slash command, Vex git_log/git_show,
-    //     PR countdown/Discord links/test_summary/diff index, Git commits/tree/blob/raw/search, Web court petition dispatch)
+    // 24. Git-Native Law & Web UI Functional Craft (minimal commands without /law bloat, Vex git_log/git_show,
+    //     real recursive Git directory tree, PR countdown/Discord links/test_summary/diff index, Git commits/raw/search)
     {
-      // 24a. `/law` slash command (`status`, `log`, `show`, `diff`) + strict host/ block!
+      // 24a. Keep Discord slash command list lean (no bloated /law command) while Git helpers stay strictly path-scoped!
       const gitStack = createHostPolityStack({
         repoDir,
         storage,
@@ -3612,36 +3612,13 @@ async function main() {
         now: () => 1_770_000_000_000,
       });
       await gitStack.runtime.reconcileAll();
-      assert.equal(gitStack.runtime.getCommandJsonList().some((c) => c.name === 'law'), true, '/law slash command must be registered');
-
-      const invokeLaw = async (sub, strings = {}) => {
-        let out = '';
-        await gitStack.runtime.dispatchEvent({
-          type: 'interaction',
-          kind: 'command',
-          nameOrId: 'law',
-          raw: {
-            guildId: GUILD_ID,
-            user: { id: 'u-git-24' },
-            options: {
-              getSubcommand: () => sub,
-              getString: (k) => strings[k] ?? null,
-            },
-            reply: async (p) => {
-              out = String(p.content ?? '');
-            },
-          },
-        });
-        return out;
-      };
-      const lawStatusOut = await invokeLaw('status');
-      assert.match(lawStatusOut, /稼働法リポジトリ（Git Status）/);
-      const lawLogOut = await invokeLaw('log');
-      assert.match(lawLogOut, /法コード Git 履歴/);
-      const lawShowOk = await invokeLaw('show', { path: 'constitution/charter.ts' });
-      assert.match(lawShowOk, /constitution\/charter\.ts/);
-      const lawShowBlocked = await invokeLaw('show', { path: 'host/boot.ts' });
-      assert.match(lawShowBlocked, /公開コード閲覧範囲外/);
+      assert.equal(gitStack.runtime.getCommandJsonList().some((c) => c.name === 'law'), false, 'Keep Discord slash commands lean without redundant /law command');
+      const { listPublicGitCommits, readPublicGitCommitDiff, readPublicGitHeadInfo } = await import('../host/physics/public-code.ts');
+      const head24 = readPublicGitHeadInfo(repoDir);
+      assert.ok(head24.shortCommit.length === 7);
+      const pubCommits24 = listPublicGitCommits(repoDir, { limit: 5 });
+      assert.ok(pubCommits24.length >= 1);
+      assert.ok(readPublicGitCommitDiff(repoDir, pubCommits24[0].sha, 4000).length > 0);
 
       // 24b. Vex governance tool `git_log` & `git_show` work on public law paths only
       const { queryPolityGovernanceInfo, registerLivePolityInspector } = await import('../laws/society/vex-bot/agent/boundary.ts');
@@ -3660,6 +3637,33 @@ async function main() {
       } finally {
         registerLivePolityInspector(null);
       }
+
+      // 24b2. Real recursive directory tree (nested folders like laws/society/vex-bot/agent & worker/src/polity/views, zero flat slash filenames!)
+      await pushApi('/api/polity/code-snapshot', {
+        guildId: GUILD_ID,
+        commitSha: '2222222abcdef',
+        updatedAtMs: Date.now() + 5000,
+        finalize: false,
+        files: [
+          { path: 'constitution/charter.ts', tier: 'constitutional', sha256: 'a'.repeat(64), sizeBytes: 120, content: 'export const X = 1;' },
+          { path: 'laws/police/rules.ts', tier: 'restricted', sha256: 'd'.repeat(64), sizeBytes: 100, content: 'export const r = 1;' },
+          { path: 'laws/society/archive/index.ts', tier: 'ordinary', sha256: 'e'.repeat(64), sizeBytes: 100, content: 'export const a = 1;' },
+          { path: 'laws/society/vex-bot/index.ts', tier: 'ordinary', sha256: 'f'.repeat(64), sizeBytes: 100, content: 'export const vb = 1;' },
+          { path: 'laws/society/vex-bot/agent/llm.ts', tier: 'ordinary', sha256: 'b'.repeat(64), sizeBytes: 220, content: 'export const llm = 1;' },
+          { path: 'worker/src/polity/router.ts', tier: 'ordinary', sha256: '1'.repeat(64), sizeBytes: 200, content: 'export const rt = 1;' },
+          { path: 'worker/src/polity/views/shared.ts', tier: 'ordinary', sha256: 'c'.repeat(64), sizeBytes: 320, content: 'export const v = 1;' },
+        ],
+      });
+      const nestedTreeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/laws/society/vex-bot/agent`), env);
+      assert.equal(nestedTreeRes.status, 200);
+      const nestedTreeHtml = await nestedTreeRes.text();
+      assert.equal(nestedTreeHtml.includes('style="'), false);
+      assert.match(nestedTreeHtml, /data-dir-path="laws\/society"/, 'Sidebar must nest society/ as a real folder');
+      assert.match(nestedTreeHtml, /data-dir-path="laws\/society\/vex-bot\/agent"/, 'Sidebar must nest agent/ recursively');
+      assert.match(nestedTreeHtml, /data-dir-path="worker\/src\/polity\/views"/, 'Sidebar must nest worker/src/polity/views/ recursively');
+      assert.equal(nestedTreeHtml.includes('>agent/llm.ts<'), false, 'Sidebar must NEVER flatten nested paths as slash-strings');
+      assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/worker`), env)).status, 200, 'Ancestor /tree/worker must be navigable via breadcrumbs');
+      assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/worker/src`), env)).status, 200, 'Ancestor /tree/worker/src must be navigable via breadcrumbs');
 
       // 24c. Proposal countdown, Discord links, test_summary, collapsible diff index, Git commits API & zero inline styles
       const futureDeadline = Date.now() + 12 * 3600 * 1000;
