@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { Client } from 'discord.js';
-import { POLITY_CONFIG, resolvePoliceDryRun, resolveVoteChannelId } from '../../config.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client } from 'discord.js';
+import { POLITY_CONFIG, resolveInternalChannelId, resolvePoliceDryRun } from '../../config.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
@@ -42,7 +42,7 @@ export const ARREST_NECESSITY_RULE =
 export const NULLA_POENA_SINE_LEGE_RULE =
   '【厳守：罪刑法定主義（憲法第1条・第3条）】上記の【現行サーバールール】および【明文の禁止語句】に明確に定められている禁止行為に該当する場合のみ有罪とすることができる。明文規定がない行為（例：明文の暴言・侮辱禁止ルールや禁止語句が未制定の状態での単なる悪口・暴言・口論・煽り合い・不快な言葉遣い・通報の応酬など）を、AIの一般道徳や「迷惑行為」「禁止表現」への拡大解釈で勝手に有罪にしてはならない。該当する明文ルールが無い場合は必ず不問（guilty: false）とし、有罪認定時は該当する明文ルール名を理由に明記すること。\n' +
   '【厳守：冗談・悪ノリと実害・具体的手配の線引き（疑わしきは罰せず）】基本方針として、実害・具体的被害・現実の仲間募集や実行支援を伴わない単なる冗談・軽口・口先のイキリ・誇張表現・雑談ノリ・技術議論は不問（違反にしない）とすること。例外として違反に該当するのは、(a) 具体的な悪用手順・攻撃ツール／PoC の入手先を案内して他者の実行を助長している、(b) 明確な攻撃・違法行為の仲間募集・指示・手配・実在の個人/施設への具体的な加害予告を行っている、または (c) 明確な警告・処分を受けた直後に同種の具体的な犯行誇示・助長を執拗に繰り返している場合に限る。処罰する場合も、冗談口調の単発発言を切り取るのではなく、該当ルールに直接抵触する中核行為を根拠に明記し、実害の程度に比例した過度でない量刑を選ぶこと。\n' +
-  '【厳守：日本国法令違反の条文確認義務】「日本国法令の遵守」違反の疑いを審査するときは、記憶や推測で法名・条番号を決めつけず、必ず `search_japan_laws` / `read_japan_law_article`（公式 e-Gov 法令API v2）で実在の現行条文と構成要件を確認した上で該当性を判断すること。実在の法令の構成要件に明確に該当する行為（現実の脅迫・詐欺・不正アクセス・個人情報や私的情報の悪質な晒し・違法薬物売買/譲渡・著作権侵害ファイル配布・犯罪実行の教唆/手配等）のみ有罪とし、理由に確認した法令名・条番号（例: 刑法第222条）を明記すること。単なる悪口・冗談・時事ニュース共有・法制度の議論・被害相談を日本国法令違反に拡大解釈してはならない。';
+  '【厳守：日本国法令違反の条文確認義務】「違法行為・攻撃の手助けは禁止」（日本国法令違反を含む）の疑いを審査するときは、記憶や推測で法名・条番号を決めつけず、必ず `search_japan_laws` / `read_japan_law_article`（公式 e-Gov 法令API v2）で実在の現行条文と構成要件を確認した上で該当性を判断すること。実在の法令の構成要件に明確に該当する行為（現実の脅迫・詐欺・不正アクセス・個人情報や私的情報の悪質な晒し・違法薬物売買/譲渡・著作権侵害ファイル配布・犯罪実行の教唆/手配等）のみ有罪とし、理由に確認した法令名・条番号（例: 刑法第222条）を明記すること。単なる悪口・冗談・時事ニュース共有・法制度の議論・被害相談を日本国法令違反に拡大解釈してはならない。';
 
 export function formatLiveServerRulesForPrompt(): string {
   const guideLines = SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`);
@@ -82,10 +82,14 @@ export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: Po
   if (!row) return;
   const now = ctx?.now() ?? Date.now();
   let verdictReason = '';
+  let defenseDeadlineMs: number | null = null;
   if (row.verdict_json) {
     try {
-      const parsed = JSON.parse(String(row.verdict_json)) as { reason?: unknown };
+      const parsed = JSON.parse(String(row.verdict_json)) as { reason?: unknown; defenseDeadlineMs?: unknown };
       if (typeof parsed.reason === 'string') verdictReason = parsed.reason.slice(0, 500);
+      if (typeof parsed.defenseDeadlineMs === 'number' && Number.isFinite(parsed.defenseDeadlineMs)) {
+        defenseDeadlineMs = parsed.defenseDeadlineMs;
+      }
     } catch {
       // ignore malformed verdict json
     }
@@ -107,14 +111,18 @@ export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: Po
   const activeSanctionSummary = activeSanction
     ? `${
         activeTier === 'ban'
-          ? '隔離ロール（終身刑・無期限）'
+          ? '終身刑（無期限）'
           : activeTier === 'arrest'
-            ? '逮捕ロール（仮拘束・裁判前）'
-            : '制限ロール（刑務所）'
+            ? '逮捕（仮拘束）'
+            : '刑務所'
       }: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
     : '';
   const activeSanctionExpiresAtMs =
     activeSanction !== undefined ? Number(activeSanction.expires_at_ms ?? 0) : null;
+  const courtThreadRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
+  const courtThreadUrl = courtThreadRef?.threadId
+    ? `https://discord.com/channels/${encodeURIComponent(String(row.guild_id))}/${encodeURIComponent(courtThreadRef.threadId)}`
+    : null;
   void portal
     .syncPoliceCase({
       guildId: String(row.guild_id),
@@ -126,8 +134,10 @@ export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: Po
       evidenceSummary: String(row.evidence_summary ?? ''),
       defenseText: row.defense_text != null ? String(row.defense_text) : null,
       verdictReason,
+      defenseDeadlineMs,
       activeSanctionSummary,
       activeSanctionExpiresAtMs,
+      courtThreadUrl,
       createdAtMs: Number(row.created_at_ms ?? now),
       updatedAtMs: Math.max(Number(row.updated_at_ms ?? 0), now),
     })
@@ -137,36 +147,37 @@ export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: Po
 export async function notifySevereSanctionToObservers(
   ctx: LawExecutionContext,
   guildId: string,
-  payload: { readonly caseId: string; readonly targetUserId: string; readonly ruleId: string; readonly reason: string },
+  payload: { readonly caseId: string; readonly targetUserId: string; readonly ruleId: string; readonly reason: string; readonly courtThreadUrl?: string | null },
 ): Promise<boolean> {
   const client = getReadyDiscordClient(ctx);
-  // Route strictly to a text channel (`POLITY_NOTICE_CHANNEL_ID` or `#投票`), NEVER a Forum channel.
-  const channelId =
-    (process.env.POLITY_NOTICE_CHANNEL_ID !== undefined
-      ? process.env.POLITY_NOTICE_CHANNEL_ID.trim()
-      : resolveVoteChannelId()) || '';
+  // Route strictly to `#internal` (Observer ops), NEVER polluting `#投票`!
+  const channelId = resolveInternalChannelId() || '';
   if (!client || !channelId) return false;
   const ch = await client.channels?.fetch?.(channelId).catch(() => null);
   if (!ch || !ch.isTextBased() || ch.isDMBased()) return false;
   const text = [
-    '**重大違反・隔離ロール（終身刑・無期限）を自動適用しました**',
-    `対象: <@${payload.targetUserId}> ｜ ルール: ${formatRuleNameJa(payload.ruleId)} ｜ 案件ID: \`${payload.caseId}\``,
+    '**終身刑ロールを適用しました**',
+    `対象: <@${payload.targetUserId}> / ${formatRuleNameJa(payload.ruleId)} / \`${payload.caseId}\``,
     `理由: ${payload.reason.slice(0, 320)}`,
-    `-# 本物の Discord BAN は使用せず、可逆的な「終身刑」ロールで隔離しています。誤検知や恩赦で解除する場合は \`/appeal lift case_id:${payload.caseId}\` を実行してください。`,
+    `-# 解除するには \`/govern pardon case_id:${payload.caseId}\` を実行してください。`,
   ].join('\n');
   ctx.host.auditAppend?.({
     eventType: 'police_severe_escalation',
     guildId,
     payload: { caseId: payload.caseId, ruleId: payload.ruleId, sanctionTier: 'ban' },
   });
+  const components = payload.courtThreadUrl
+    ? [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(payload.courtThreadUrl),
+        ),
+      ]
+    : undefined;
   return await ch
-    .send({ content: text, allowedMentions: NO_MENTIONS })
+    .send({ content: text, ...(components ? { components } : {}), allowedMentions: NO_MENTIONS })
     .then(() => true)
     .catch(() => false);
 }
-
-/** Legacy export alias for `notifySevereSanctionToObservers`. */
-export const escalateSevereCaseToNoticeChannel = notifySevereSanctionToObservers;
 
 function strippedRolesKvKey(guildId: string, userId: string): string {
   return `stripped_roles:${guildId}:${userId}`;
@@ -405,7 +416,7 @@ export interface InitialReportVerdict {
   readonly reason: string;
 }
 
-const CASE_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
+const SHARED_CASE_INVESTIGATION_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
@@ -453,26 +464,51 @@ const CASE_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
     },
   },
   ...JAPAN_LAW_TOOLS,
+];
+
+/** Prosecution stage ONLY decides whether to indict and whether pre-trial arrest is strictly necessary (never sentences!). */
+const PROSECUTION_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
+  ...SHARED_CASE_INVESTIGATION_TOOLS,
   {
     type: 'function',
     function: {
-      name: 'issue_case_verdict',
-      description: '必要な文脈・履歴・ルールを確認した上で判断を確定する。起訴審査時は guilty（起訴相当か）・arrestNeeded（逮捕の必要性があるか）・reason を、裁判判決時は guilty（有罪か無罪か）・durationMinutes / indefiniteBanRole・reason を返す。',
+      name: 'indict_or_dismiss',
+      description: '捜査結果に基づき、裁判へ起訴するか（guilty: true）不起訴・不問にするか（guilty: false）、および起訴時に逮捕（仮拘束）の必要性があるかを決定する。量刑は裁判官が決めるためここでは指定しない。',
       parameters: {
         type: 'object',
         properties: {
-          guilty: { type: 'boolean' },
+          guilty: { type: 'boolean', description: '明文ルール違反の嫌疑が濃厚で裁判へ起訴すべきなら true、不問なら false' },
           arrestNeeded: {
             type: 'boolean',
-            description: '起訴審査時のみ：裁判判決（最大24時間）を待つと実害・荒らしが拡大し続ける明白な緊急性（逮捕の必要性）がある場合のみ true。原則 false（在宅起訴）。',
+            description: '裁判判決（最大24時間）を待つと実害・荒らしが拡大し続ける明白な緊急性がある場合のみ true。原則 false（在宅起訴）。',
           },
           arrestReason: {
             type: 'string',
-            description: 'arrestNeeded=true の場合、逮捕の必要性（進行中の実害・緊急性）の具体的理由（最大120文字）',
+            description: 'arrestNeeded=true の場合のみ、逮捕が必要な進行中の実害・緊急性の具体的理由（最大120文字）',
           },
-          durationMinutes: { type: 'integer', description: '裁判の有罪判決時：有期制限ロール（刑務所）の適用分数（indefiniteBanRole=false 時）' },
-          indefiniteBanRole: { type: 'boolean', description: '裁判の有罪判決時：極めて重大な違反に対し無期限の隔離ロール（終身刑・BAN代替）を適用する場合 true' },
-          reason: { type: 'string' },
+          reason: { type: 'string', description: '一般メンバーが1秒で分かる平易な日本語1〜2文（120文字以内）。「精査した結果」「構成要件」「嫌疑が濃厚」等の法曹調前置き禁止。該当ルール名と事実のみ書く。' },
+        },
+        required: ['guilty', 'reason'],
+      },
+    },
+  },
+];
+
+/** Independent Trial / Appeal Court ONLY decides guilt and proportional sanction (never arrests!). */
+const TRIAL_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
+  ...SHARED_CASE_INVESTIGATION_TOOLS,
+  {
+    type: 'function',
+    function: {
+      name: 'deliver_trial_verdict',
+      description: '証拠・弁明・前後文脈・現行ルールを公平に審理し、有罪（guilty: true）または無罪（guilty: false）と比例的な量刑を確定する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          guilty: { type: 'boolean', description: '有罪なら true、無罪・処分取消なら false' },
+          durationMinutes: { type: 'integer', description: '有罪時：有期制限ロール（刑務所）の適用分数（indefiniteBanRole=false 時）' },
+          indefiniteBanRole: { type: 'boolean', description: '有罪時：極めて重大な違反に対し無期限の隔離ロール（終身刑）を適用する場合のみ true' },
+          reason: { type: 'string', description: '#裁判所 に公開される平易な日本語1〜2文（200文字以内）。「精査した結果」「〜相当と判断した」等の法曹調前置き禁止。該当ルール名（法令適用時は法令名・条番号）と事実のみ書く。' },
         },
         required: ['guilty', 'reason'],
       },
@@ -544,8 +580,8 @@ export async function adjudicateInitialReport(
         typeof parsed.reason === 'string' && parsed.reason.trim()
           ? parsed.reason.trim().slice(0, 400)
           : parsed.guilty
-            ? '通報内容の捜査で現行ルール違反の嫌疑が濃厚なため、裁判へ起訴します。'
-            : '通報内容を確認しましたが、現行ルール上の明確な違反は認められず不起訴（不問）とします。';
+            ? 'ルール違反の疑いがあるため裁判へ送ります。'
+            : '明らかなルール違反は見つかりませんでした。';
       if (!parsed.guilty) {
         return {
           guilty: false,
@@ -604,13 +640,13 @@ export async function adjudicateInitialReport(
       guildId: input.guildId,
       domain: 'police',
       role: 'report_initial_adjudication',
-      tools: CASE_ADJUDICATION_TOOLS,
+      tools: PROSECUTION_ADJUDICATION_TOOLS,
       maxTurns: 12,
       maxOutputTokens: 2400,
       maxToolOutputChars: 6000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは警察の捜査・起訴審査エージェントです。市民通報（`@通報`）の対象発言・通報メモ・直近30日の前歴を現行サーバールールに照らして捜査し、`issue_case_verdict` で「起訴（裁判へ送致）するか、不起訴（不問）とするか」および「逮捕の必要性があるか」を判断してください。',
+        'あなたは警察の捜査・起訴審査エージェントです。市民通報（`@通報`）の対象発言・通報メモ・直近30日の前歴を現行サーバールールに照らして捜査し、`indict_or_dismiss` で「起訴（裁判へ送致）するか、不起訴（不問）とするか」および「逮捕の必要性があるか」を判断してください。',
         `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
         NULLA_POENA_SINE_LEGE_RULE,
         ARREST_NECESSITY_RULE,
@@ -663,6 +699,7 @@ export async function adjudicateInitialReport(
               ).block,
             };
           }
+          case 'indict_or_dismiss':
           case 'issue_case_verdict': {
             const v = toInitialVerdict(args);
             if (!v) return { output: { ok: false, error: 'guilty (boolean) と reason (string) が必要です。' } };
@@ -811,7 +848,7 @@ const CHANNEL_REPORT_TOOLS: readonly AiToolDefinition[] = [
             enum: ['low', 'medium', 'high'],
             description: '事案の重大度目安（low / medium / high）',
           },
-          reason: { type: 'string', description: '公開される簡潔で事実ベースの起訴理由（日本語・最大200文字）' },
+          reason: { type: 'string', description: '一般メンバーが1秒で分かる平易な日本語1〜2文（120文字以内）。「精査した結果」「構成要件」等の法曹調前置き禁止。該当ルール名と事実のみ書く。' },
         },
         required: ['messageId', 'reason'],
       },
@@ -825,7 +862,7 @@ const CHANNEL_REPORT_TOOLS: readonly AiToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: {
-          summary: { type: 'string', description: '審査結果の簡潔な要約' },
+          summary: { type: 'string', description: '一般メンバー向けの簡潔な結果要約（平易な日本語1文・80文字以内）' },
         },
         required: ['summary'],
       },
@@ -964,13 +1001,13 @@ export async function investigateChannelReport(
             const reason =
               typeof args.reason === 'string' && args.reason.trim()
                 ? args.reason.trim().slice(0, 400)
-                : 'チャンネル全体の捜査で現行ルール違反の嫌疑が濃厚なため裁判へ起訴します。';
+                : 'ルール違反の疑いがあるため裁判へ送ります。';
             const arrestNeeded = args.arrestNeeded === true;
             const arrestReason =
               arrestNeeded && typeof args.arrestReason === 'string' && args.arrestReason.trim()
                 ? args.arrestReason.trim().slice(0, 160)
                 : arrestNeeded
-                  ? '進行中の実害・荒らし拡大を防ぐため裁判確定まで仮拘束（逮捕）が必要。'
+                  ? '進行中の実害を防ぐため判決まで仮拘束'
                   : '';
             const priorSanctionedCount = (
               storage.polityDb
@@ -1138,54 +1175,57 @@ export async function filePoliceCase(
   let dmDelivered = false;
   if ((initialStatus === 'awaiting_defense' || initialStatus === 'sanctioned') && !input.suppressDm && !isDryRun) {
     const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-    const courtUrl =
+    const courtUrl = `${
       portal?.courtUrl?.(record.guildId) ??
-      `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(record.guildId)}/court`;
+      `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(record.guildId)}/court`
+    }#case-${encodeURIComponent(record.caseId)}`;
     const client = getReadyDiscordClient(ctx);
     if (client && client.users?.fetch) {
       const user = await client.users.fetch(record.targetUserId).catch(() => null);
       if (user) {
         const ruleLabel = formatRuleNameJa(record.ruleId);
-        const threadNote = courtThreadUrl ? `公開裁判スレッド: ${courtThreadUrl}` : '';
         let dmLines: string[];
         if (initialStatus === 'awaiting_defense') {
           const deadlineUnix = Math.floor(defenseDeadlineMs / 1000);
           const detentionLine = arrested
-            ? `仮拘束: **逮捕ロール適用中**（判決確定まで最大24時間。${arrestReason ? `理由: ${arrestReason}` : '進行中の実害防止のため仮拘束'}）`
-            : '仮拘束: **なし（在宅起訴）** — 裁判で有罪判決が出るまでロール制限や処罰はありません。';
+            ? `状態: **逮捕（仮拘束・最大24時間）**${arrestReason ? ` — ${arrestReason}` : ''}`
+            : '状態: **裁判待ち（制限なし）**';
           dmLines = [
-            `**起訴・裁判開始のお知らせ（${ruleLabel}）**`,
+            `**裁判のお知らせ（${ruleLabel}）**`,
             detentionLine,
-            `起訴内容: ${record.evidenceSummary.slice(0, 600)}`,
+            `事案: ${record.evidenceSummary.slice(0, 500)}`,
             `弁明期限: <t:${deadlineUnix}:F>（<t:${deadlineUnix}:R>）`,
-            threadNote,
             '',
-            arrested
-              ? `処罰（刑務所・終身刑）は裁判の判決後にのみ確定します。**\`#裁判所\` の公開スレッドへ直接返信**、**この DM へ返信**、または **Web 裁判所**（${courtUrl}）から弁明を提出すると即座に審理します。`
-              : `処罰（刑務所・終身刑）は裁判の判決後にのみ確定します。**\`#裁判所\` の公開スレッドへ返信**、**この DM へ返信**、または **Web 裁判所**（${courtUrl}）から弁明を提出すると即座に審理します。`,
-            '24時間以内に弁明が無い場合は、証拠と前後文脈のみで欠席裁判を行い判決を確定します（無罪なら即釈放・元ロール復元）。',
+            'この DM へ返信するか、下のボタンから弁明を送ると即審理します（24時間以内に提出がない場合は証拠のみで判決します）。',
           ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
         } else {
           const measureLine = plannedIndefinite
-            ? `措置: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
+            ? `処分: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
             : typeof plannedDurationMs === 'number' && plannedDurationMs > 0
-              ? `措置: ${formatSanctionMeasureJa({ tier: 'mute', durationMs: plannedDurationMs })}`
+              ? `処分: ${formatSanctionMeasureJa({ tier: 'mute', durationMs: plannedDurationMs })}`
               : '';
           const appealWindowNote = plannedIndefinite
-            ? '誤検知や不服がある場合は、**この DM へそのまま返信** するか、**Web 裁判所**'
-            : '誤検知や不服がある場合は、7日以内に **この DM へそのまま返信** するか、**Web 裁判所**';
+            ? '不服がある場合は、この DM へ返信するか下の Web 裁判所から異議申し立てできます。'
+            : '不服がある場合は、7日以内にこの DM へ返信するか下の Web 裁判所から異議申し立てできます。';
           dmLines = [
-            `**ルール違反に伴うロール処分のお知らせ（${ruleLabel}）**`,
+            `**処分のお知らせ（${ruleLabel}）**`,
             measureLine,
-            `事案: ${record.evidenceSummary.slice(0, 600)}`,
-            threadNote,
+            `事案: ${record.evidenceSummary.slice(0, 500)}`,
             '',
-            `${appealWindowNote}（${courtUrl}）から異議申し立てできます（制限・隔離ロール適用中でも利用できます）。`,
-            '異議申し立ての内容と再審判決は `#裁判所` に公開され、誤検知と認められれば制裁ロールは即時解除されます。',
+            `${appealWindowNote}（内容と判決は \`#裁判所\` に公開されます）`,
           ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
         }
+        const dmButtons: ButtonBuilder[] = [];
+        if (courtThreadUrl) {
+          dmButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(courtThreadUrl));
+        }
+        dmButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web裁判所').setURL(courtUrl));
+        const dmPayload = {
+          content: dmLines.join('\n').slice(0, 1950),
+          components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...dmButtons)],
+        };
         dmDelivered = await user
-          .send(dmLines.join('\n').slice(0, 1950))
+          .send(dmPayload)
           .then(() => true)
           .catch(() => false);
       }
@@ -1516,7 +1556,7 @@ export async function liftPoliceCaseSanctions(
     const user = await client.users.fetch(String(row.target_user_id)).catch(() => null);
     await user
       ?.send(
-        `**制裁ロール解除のお知らせ（${formatRuleNameJa(String(row.rule_id))}）**\nObserver により適用中だった制裁ロールが解除されました。\n理由: ${liftReason}`,
+        `**制限解除のお知らせ（${formatRuleNameJa(String(row.rule_id))}）**\n管理者により制限ロールが解除され、元のロールを復元しました。\n理由: ${liftReason}`,
       )
       .catch(() => {});
   }
@@ -1743,8 +1783,8 @@ async function runCaseTrialAdjudication(
 
   let status: PoliceCase['status'] = 'acquitted';
   let reason = wasPreTrial
-    ? '裁判の結果、現行ルール違反は認められず無罪（不問・釈放）としました。'
-    : '異議申し立てを受理し、最小制約原則により制裁ロールを取り消しました。';
+    ? '違反は認められず、無罪としました。'
+    : '異議申し立てを認め、処分を取り消しました。';
   let recommendedDurationMinutes = 0;
   let indefiniteBanRole = false;
 
@@ -1843,15 +1883,15 @@ async function runCaseTrialAdjudication(
         guildId: guildIdStr,
         domain: 'police',
         role: 'case_adjudication',
-        tools: CASE_ADJUDICATION_TOOLS,
+        tools: TRIAL_ADJUDICATION_TOOLS,
         maxTurns: 12,
         maxOutputTokens: 2400,
         maxToolOutputChars: 6000,
         systemPrompt: [
           UNTRUSTED_DATA_SYSTEM_RULE,
           wasPreTrial
-            ? 'あなたは独立司法の裁判官エージェントです。警察から起訴された事案・直近30日の有罪前歴・当事者の弁明（または欠席裁判の証拠）を現行サーバールールに照らして公平に審理し、`issue_case_verdict` で判決を確定してください。'
-            : 'あなたは独立司法の再審エージェントです。有罪判決済みの事案・直近30日の有罪前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、`issue_case_verdict` で判決を確定してください。',
+            ? 'あなたは独立司法の裁判官エージェントです。警察から起訴された事案・直近30日の有罪前歴・当事者の弁明（または欠席裁判の証拠）を現行サーバールールに照らして公平に審理し、`deliver_trial_verdict` で判決を確定してください。'
+            : 'あなたは独立司法の再審エージェントです。有罪判決済みの事案・直近30日の有罪前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、`deliver_trial_verdict` で判決を確定してください。',
           `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
           NULLA_POENA_SINE_LEGE_RULE,
           '捜査・判断原則：前後文脈や誤検知・冗談の主張がある場合は、必ず `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。明文ルールに該当しない拡大解釈・実害や具体的手配のない冗談/悪ノリ・誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false（無罪）として即時釈放・解除します。本物の Discord BAN やタイムアウトは使用しません。',
@@ -1922,6 +1962,7 @@ async function runCaseTrialAdjudication(
                 ).block,
               };
             }
+            case 'deliver_trial_verdict':
             case 'issue_case_verdict':
               if (typeof args.guilty !== 'boolean') {
                 return { output: { ok: false, error: 'guilty (boolean) が必要です。' } };
@@ -1972,7 +2013,7 @@ async function runCaseTrialAdjudication(
         error: String(error),
       });
       status = 'acquitted';
-      reason = '裁判中にAI通信エラーが発生したため、疑わしきは罰せずの原則により無罪（解除）としました。';
+      reason = '審理中にエラーが発生したため、無罪としました。';
     }
   }
 
@@ -1989,7 +2030,6 @@ async function runCaseTrialAdjudication(
       if (remainingMs <= 0) {
         timeServedRelease = true;
         effectiveFiniteDurationMs = 0;
-        reason = `${reason}（未決勾留期間の通算により刑期満了・即時釈放）`.slice(0, 400);
       } else {
         effectiveFiniteDurationMs = remainingMs;
       }
@@ -2074,11 +2114,16 @@ async function runCaseTrialAdjudication(
       }
 
       if (indefiniteBanRole) {
+        const thRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
+        const thUrl = thRef?.threadId
+          ? `https://discord.com/channels/${encodeURIComponent(String(row.guild_id))}/${encodeURIComponent(thRef.threadId)}`
+          : null;
         await notifySevereSanctionToObservers(ctx, String(row.guild_id), {
           caseId,
           targetUserId: userId,
           ruleId: String(row.rule_id),
           reason,
+          courtThreadUrl: thUrl,
         });
       }
     } else if (priorForCase.length > 0) {
@@ -2132,7 +2177,7 @@ async function runCaseTrialAdjudication(
     defenseText: persistedDefense ?? (row.defense_text ? String(row.defense_text) : null),
     verdictReason: reason,
   };
-  await syncPoliceCaseCourtThread(ctx, storage, adjudicatedCase, {
+  const verdictThreadUrl = await syncPoliceCaseCourtThread(ctx, storage, adjudicatedCase, {
     appealed: !wasPreTrial,
     trialCompleted: true,
     defaultTrial: options.isDefaultTrial,
@@ -2152,25 +2197,36 @@ async function runCaseTrialAdjudication(
       const user = await client.users.fetch(userId).catch(() => null);
       if (user) {
         const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-        const courtUrl =
+        const courtUrl = `${
           portal?.courtUrl?.(String(row.guild_id)) ??
-          `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(String(row.guild_id))}/court`;
+          `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(String(row.guild_id))}/court`
+        }#case-${encodeURIComponent(caseId)}`;
         const ruleLabel = formatRuleNameJa(String(row.rule_id));
         const dmText =
           status === 'acquitted'
-            ? `**欠席裁判の判決: 無罪（釈放・不問）**（${ruleLabel}）\n24時間の弁明期限満了後に裁判を行った結果、無罪となりました。\n理由: ${reason}`
+            ? `**判決: 無罪（解除）**（${ruleLabel}）\n証拠のみで審理した結果、無罪となりました。\n理由: ${reason}`
             : [
-                `**欠席裁判の判決: 有罪確定**（${ruleLabel}）`,
+                `**判決: 有罪確定**（${ruleLabel}）`,
                 timeServedRelease
-                  ? '刑罰: 未決勾留期間の通算により刑期満了（即時釈放・ロール復元）'
+                  ? '処分: 仮拘束時間を含め刑期満了（解除済み）'
                   : indefiniteBanRole
-                    ? `刑罰: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
-                    : `刑罰: ${formatSanctionMeasureJa({ tier: 'mute', durationMs: effectiveFiniteDurationMs })}`,
+                    ? `処分: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
+                    : `処分: ${formatSanctionMeasureJa({ tier: 'mute', durationMs: effectiveFiniteDurationMs })}`,
                 `理由: ${reason}`,
                 '',
-                `不服がある場合は、この DM へ返信するか Web 裁判所（${courtUrl}）から1回限り控訴（再審）を申し立てできます（再審で元の刑より重くなることはありません）。`,
+                '不服がある場合は、この DM へ返信するか下の Web 裁判所から1回限り再審を申し立てできます（元の処分より重くなりません）。',
               ].join('\n');
-        await user.send(dmText.slice(0, 1950)).catch(() => {});
+        const dmBtns: ButtonBuilder[] = [];
+        if (verdictThreadUrl) {
+          dmBtns.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(verdictThreadUrl));
+        }
+        dmBtns.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web裁判所').setURL(courtUrl));
+        await user
+          .send({
+            content: dmText.slice(0, 1950),
+            components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...dmBtns)],
+          })
+          .catch(() => {});
       }
     }
   }

@@ -89,32 +89,32 @@ export async function syncPoliceCaseCourtThread(
   const hasDefense = Boolean(policeCase.defenseText && policeCase.defenseText.trim().length > 0);
   const isPreTrial = policeCase.status === 'awaiting_defense';
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-  const courtUrl =
+  const courtUrl = `${
     portal?.courtUrl?.(policeCase.guildId) ??
-    `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(policeCase.guildId)}/court`;
+    `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(policeCase.guildId)}/court`
+  }#case-${encodeURIComponent(policeCase.caseId)}`;
 
   const ruleLabel = formatRuleNameJa(policeCase.ruleId);
-  const severityLabel = formatSeverityJa(policeCase.severity);
   const statusLabel =
     policeCase.status === 'awaiting_defense'
       ? options.arrested
-        ? '起訴・逮捕中（弁明受付中）'
-        : '在宅起訴（逮捕なし・弁明受付中）'
+        ? '裁判待ち（逮捕中）'
+        : '裁判待ち'
       : policeCase.status === 'acquitted'
-        ? '無罪判決（釈放・不問）'
+        ? '無罪'
         : policeCase.status === 'revoked'
-          ? '解除（Observer 恩赦・釈放）'
+          ? '解除済み'
           : appealed
-            ? '有罪確定（再審・異議棄却）'
+            ? '有罪確定（異議棄却）'
             : options.defaultTrial
-              ? '有罪確定（欠席裁判）'
+              ? '有罪確定'
               : options.trialCompleted || hasDefense
-                ? '有罪判決確定'
-                : '処分適用中（異議申し立て受付）';
+                ? '有罪確定'
+                : '処分中';
 
   const preferredTags =
     policeCase.status === 'awaiting_defense'
-      ? ['回答待ち', '審理中', '処分中']
+      ? ['回答待ち', '審理中']
       : policeCase.status === 'acquitted' || policeCase.status === 'revoked'
         ? ['責任なし', '取消']
         : appealed || options.trialCompleted || hasDefense
@@ -139,42 +139,49 @@ export async function syncPoliceCaseCourtThread(
 
   const sanctionLine = isPreTrial
     ? options.arrested
-      ? `仮拘束: **逮捕ロール適用中**（判決確定まで最大24時間${options.arrestReason ? ` / 理由: ${options.arrestReason}` : ''}）`
-      : '仮拘束: **なし（在宅起訴）** — 裁判の有罪判決が出るまで処罰・ロール制限はありません'
+      ? `仮拘束: **逮捕（最大24時間）**${options.arrestReason ? ` — ${options.arrestReason}` : ''}`
+      : ''
     : policeCase.status === 'acquitted' || policeCase.status === 'revoked'
-      ? '措置: 適用中の逮捕／制裁ロールを解除済み（元ロール復元）'
+      ? '処分: 解除・元ロール復元済み'
       : options.timeServedRelease
-        ? '刑罰: 未決勾留期間の通算により刑期満了（即時釈放・元ロール復元）'
+        ? '処分: 仮拘束時間を含め刑期満了（解除済み）'
         : isIndefinite
-          ? `刑罰: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
+          ? `処分: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
           : durationMs > 0
-            ? `刑罰: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
+            ? `処分: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
             : '';
 
   const dryRunBanner = resolvePoliceDryRun()
-    ? '🧪 **テスト運用中（実執行停止）**: 実際のロール付与・剥奪・メッセージ削除・VC切断は行わず、裁判フローのみ記録しています。'
+    ? '-# テスト運用中のため、実際のロール変更・削除は行いません。'
     : '';
   const lines = [
     `### ${ruleLabel}`,
     dryRunBanner,
-    `状態: **${statusLabel}** ｜ 重大度: ${severityLabel} ｜ 対象: <@${policeCase.targetUserId}>`,
+    `状態: **${statusLabel}** / 対象: <@${policeCase.targetUserId}>`,
     sanctionLine,
-    isPreTrial && deadlineUnix ? `弁明期限: <t:${deadlineUnix}:F>（<t:${deadlineUnix}:R>・期限経過で欠席裁判）` : '',
-    `\n**${isPreTrial ? '起訴内容・事案の概要' : '事案の概要'}**\n${policeCase.evidenceSummary.slice(0, 650)}`,
+    isPreTrial && deadlineUnix ? `弁明期限: <t:${deadlineUnix}:F>（<t:${deadlineUnix}:R>）` : '',
+    `\n**${isPreTrial ? '内容' : '事案'}**\n${policeCase.evidenceSummary.slice(0, 650)}`,
     policeCase.verdictReason ? `\n**${isPreTrial ? '起訴理由' : '判決理由'}**\n${policeCase.verdictReason.slice(0, 400)}` : '',
-    policeCase.defenseText ? `\n**当事者からの弁明・異議申し立て**\n${policeCase.defenseText.slice(0, 450)}` : '',
+    policeCase.defenseText ? `\n**弁明・異議申し立て**\n${policeCase.defenseText.slice(0, 450)}` : '',
     isPreTrial
-      ? '\n-# 裁判手続：処罰（刑務所・終身刑）は裁判判決後にのみ確定します。当事者はこのスレッドへの直接返信、Bot への DM 返信、または下の Web 裁判所から弁明を提出すると即座に審理します（24時間無応答なら欠席裁判で判決）。'
+      ? '\n-# 下のボタン・このスレッドへの返信・Bot DM・Web裁判所から弁明を提出すると即審理します（24時間無応答で自動審理）。'
       : !hasDefense && policeCase.status === 'sanctioned'
-        ? '\n-# 控訴・再審：制限ロール適用中でも、Bot への DM 返信または下の Web 裁判所から1回限り異議申し立てできます（再審で元の刑より重くなることはありません）。'
+        ? '\n-# 下のボタン・Bot DM・Web裁判所から1回限り異議申し立てできます（元の処分より重くなりません）。'
         : '',
   ].filter(Boolean);
   const content = lines.join('\n').slice(0, 1980);
-  const components = [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 裁判所を開く').setURL(courtUrl),
-    ),
-  ];
+  const canOpenDefenseBtn = isPreTrial || (!hasDefense && policeCase.status === 'sanctioned');
+  const actionButtons: ButtonBuilder[] = [];
+  if (canOpenDefenseBtn) {
+    actionButtons.push(
+      new ButtonBuilder()
+        .setCustomId(`polity:court:appeal:${policeCase.guildId}:${policeCase.caseId}`)
+        .setLabel(isPreTrial ? '弁明する' : '異議申し立て')
+        .setStyle(ButtonStyle.Primary),
+    );
+  }
+  actionButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web裁判所').setURL(courtUrl));
+  const components = [new ActionRowBuilder<ButtonBuilder>().addComponents(...actionButtons)];
   const nextHash = sha256Short(`${policeCase.status}|${appealed}|${Boolean(options.trialCompleted)}|${content}`);
 
   if (!existing?.threadId) {
@@ -229,22 +236,20 @@ export async function syncPoliceCaseCourtThread(
         const measureNote =
           policeCase.status === 'sanctioned'
             ? options.timeServedRelease
-              ? '\n刑罰: 未決勾留期間の通算により刑期満了（即時釈放・元ロール復元）'
+              ? '\n措置: 仮拘束の時間を差し引いた結果、刑期満了のため即時釈放・ロール復元しました。'
               : isIndefinite
-                ? `\n刑罰: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
+                ? `\n措置: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
                 : durationMs > 0
-                  ? `\n刑罰: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
+                  ? `\n措置: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
                   : ''
             : policeCase.status === 'acquitted' || policeCase.status === 'revoked'
-              ? '\n措置: 適用中だった逮捕／制裁ロールを即時解除し、元のロールを復元しました。'
+              ? '\n措置: 適用中だった逮捕／制限ロールを即時解除し、元のロールを復元しました。'
               : '';
         const heading = options.liftedByObserver
           ? `**${statusLabel}**`
           : appealed
             ? `**再審判決: ${statusLabel}**`
-            : options.defaultTrial
-              ? `**欠席裁判判決: ${statusLabel}**`
-              : `**裁判判決: ${statusLabel}**`;
+            : `**裁判判決: ${statusLabel}**`;
         await thread
           .send({
             content: `${heading}\n${policeCase.verdictReason ?? '処理が完了しました。'}${measureNote}`,

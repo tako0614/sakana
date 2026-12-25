@@ -32,7 +32,7 @@ export function approvalFromJevChoice(
   if (answer.type === 'noul') {
     const p = typeof answer.noul === 'number' && Number.isFinite(answer.noul) ? Math.max(0, Math.min(1, answer.noul)) : 0.5;
     const pct = clampApprovalPct(p * 100);
-    return { relevant: true, approvalPct: pct, weight: 1, reason: `適合確率 ${pct}%（Jev）` };
+    return { relevant: true, approvalPct: pct, weight: 1, reason: `マイ方針との適合度 ${pct}%` };
   }
   if (answer.type !== 'choice') {
     return { relevant: false, approvalPct: null, weight: 0, reason: '無関係（棄権）' };
@@ -53,18 +53,23 @@ export function approvalFromJevChoice(
     const normIrr = pIrr / totalProb;
     const relWeight = normSup + normOpp;
     if (relWeight < 1e-4) {
-      return { relevant: false, approvalPct: null, weight: 0, reason: `賛成 0% / 反対 0% / 無関係 100%（Jev）` };
+      return { relevant: false, approvalPct: null, weight: 0, reason: 'マイ方針と無関係（棄権）' };
     }
     const pct = clampApprovalPct((100 * normSup) / relWeight);
     const roundedWeight = Math.round(relWeight * 10_000) / 10_000;
+    const relPct = Math.round(relWeight * 100);
     const supPct = Math.round(normSup * 100);
     const oppPct = Math.round(normOpp * 100);
     const irrPct = Math.round(normIrr * 100);
+    const reason =
+      relWeight < 0.2
+        ? `マイ方針との関わりが薄い判定（関連度 ${relPct}%）`
+        : `マイ方針との関連度 ${relPct}%（賛成 ${supPct}%・反対 ${oppPct}%・無関係 ${irrPct}%）`;
     return {
       relevant: true,
       approvalPct: pct,
       weight: roundedWeight,
-      reason: `賛成 ${supPct}% / 反対 ${oppPct}% / 無関係 ${irrPct}%（Jev）`,
+      reason,
     };
   }
 
@@ -82,6 +87,7 @@ export function aggregateSocialScores(
         readonly batchesExecuted?: number;
         readonly earlyStopped?: boolean;
         readonly consistencyChecksPassed?: boolean;
+        readonly impactBrief?: string;
       } = {},
 ): DeterministicSocialScore {
   const opts = typeof options === 'number' ? { batchesExecuted: options } : options;
@@ -90,6 +96,7 @@ export function aggregateSocialScores(
   const batchesExecuted = opts.batchesExecuted ?? 0;
   const earlyStopped = opts.earlyStopped ?? false;
   const consistencyChecksPassed = opts.consistencyChecksPassed ?? true;
+  const impactBrief = typeof opts.impactBrief === 'string' && opts.impactBrief.trim() ? opts.impactBrief.trim() : undefined;
 
   if (totalActiveCitizens === 0) {
     return {
@@ -108,6 +115,7 @@ export function aggregateSocialScores(
       earlyStopped: false,
       consistencyChecksPassed,
       batchesExecuted,
+      ...(impactBrief ? { impactBrief } : {}),
       entries: [],
     };
   }
@@ -175,6 +183,7 @@ export function aggregateSocialScores(
     earlyStopped,
     consistencyChecksPassed,
     batchesExecuted,
+    ...(impactBrief ? { impactBrief } : {}),
     entries,
   };
 }

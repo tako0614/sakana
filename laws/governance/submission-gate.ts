@@ -308,7 +308,14 @@ export async function evaluateAndFinalizeSandboxSubmission(
     };
     if (attemptsRemaining > 0) {
       const anonymizedOpposeReasons = (socialScore?.entries ?? [])
-        .filter((e) => e.relevant && e.approvalPct !== null && e.approvalPct < 50 && e.reason && !/^賛成 \d+% \/ 反対 \d+%/.test(e.reason))
+        .filter(
+          (e) =>
+            e.relevant &&
+            e.approvalPct !== null &&
+            e.approvalPct < 50 &&
+            e.reason &&
+            !/^(?:賛成 \d+% \/ 反対 \d+%|マイ方針との(?:関連度|関わりが薄い判定))/.test(e.reason),
+        )
         .slice(0, 5)
         .map((e) => e.reason.replace(/<@!?\d{15,22}>/g, '[member]').slice(0, 140));
       return {

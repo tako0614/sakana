@@ -101,7 +101,7 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
             type: 'string',
             description: 'arrestNeeded=true の場合、逮捕の必要性（進行中の実害・緊急性）の具体的理由（最大120文字）',
           },
-          reason: { type: 'string', description: '事実ベースの簡潔な起訴理由（最大200文字）' },
+          reason: { type: 'string', description: '一般メンバーが1秒で分かる平易な日本語1〜2文（最大120文字）。「精査した結果」「構成要件」等の法曹調前置き禁止。該当ルール名と事実のみを書く。' },
         },
         required: ['messageId', 'ruleId', 'severity', 'reason'],
       },
@@ -114,7 +114,7 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
       description: '巡回パトロールを終了する。通常の会話だけで問題がなければ、他のツールを呼ばず即座にこれを呼ぶ。',
       parameters: {
         type: 'object',
-        properties: { summary: { type: 'string' } },
+        properties: { summary: { type: 'string', description: '簡潔な結果要約（1文・80文字以内）' } },
         required: ['summary'],
       },
     },
@@ -308,7 +308,7 @@ export async function runPolicePatrol(
                 kind: 'role',
                 sanctionTier: 'arrest',
                 durationMs: TRIAL_DEFENSE_WINDOW_MS,
-                reason: `巡回起訴に伴う仮拘束（${formatSanctionMeasureJa({ tier: 'arrest', durationMs: TRIAL_DEFENSE_WINDOW_MS })}）: ${arrestReason ?? reasonText}`,
+                reason: (arrestReason || reasonText).slice(0, 200),
               });
             }
             casesFiled += 1;

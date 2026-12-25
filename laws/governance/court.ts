@@ -150,7 +150,7 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
             enum: ['none', 'caution', 'severe'],
             description: '実装品質・安全性（none: 問題なし / caution: 軽微な注意点あり→採決へ通し評価に明記 / severe: 実害バグ・デッドロック・セキュリティ欠陥→差戻し）',
           },
-          notes: { type: 'string', description: '市民開票（Jev）・#投票・Web 議会に添付される客観的な独立評価レポート（憲法整合性＋技術・副作用所見、最大500文字）' },
+          notes: { type: 'string', description: '一般メンバーが3秒で読める平易な日本語1〜2文（180文字以内）。問題なければ「憲法・実装とも問題なし。」の一文、懸念があるときだけ具体点を書く（ファイル名・見出し括弧【】・専門用語禁止）。' },
         },
         required: ['approved', 'notes'],
       },
@@ -212,7 +212,7 @@ export async function reviewPatchConstitutionality(
               'あなたは独立した法案評価機関兼・憲法改正審査機関（Tier 3）です。必要に応じて `read_code` / `search_code` / `list_past_rulings` で裏取りし、`deliver_patch_verdict` で独立評価を確定してください。',
               `【憲法条文】\n${articlesBlock}`,
               '差戻し基準（`approved: false`）: (1) Observer 拒否権・H_old 門番・host/** や engines/** 不変性・市民開票拘束を骨抜きにする独裁化（`constitutionalRisk: "severe"`）、(2) constitution/** 閉包違反、(3) 特定個人 ID のハードコード優遇・処罰免除（第6条）、(4) 非公開情報・秘密鍵の漏洩や実害あるバグ・セキュリティ欠陥・プロンプトインジェクション（`technicalRisk: "severe"`）、(5) CONSTITUTION.md との明白な矛盾放置。',
-              '評価原則: 採決前の検閲ではなく客観的な独立評価を行うこと。上記に該当する致命的欠陥が無い限り `approved: true` で採決へ通し、憲法上の懸念（`constitutionalRisk: "caution"`）や技術上の注意点（`technicalRisk: "caution"`）があれば市民開票（Jev）と Observer が判断材料にできるよう `notes` に簡潔・客観的に明記すること。',
+              '評価原則: 採決前の検閲ではなく客観的な独立評価を行うこと。上記に該当する致命的欠陥が無い限り `approved: true` で採決へ通し、憲法上の懸念（`constitutionalRisk: "caution"`）や技術上の注意点（`technicalRisk: "caution"`）があれば市民開票と Observer が判断材料にできるよう `notes` に平易な日本語1〜2文（180文字以内・ファイル名禁止）で簡潔に記すこと。',
             ].join('\n\n')
           : [
               UNTRUSTED_DATA_SYSTEM_RULE,
@@ -346,11 +346,11 @@ export async function reviewPatchConstitutionality(
                   typeof args.notes === 'string' && args.notes.trim()
                     ? args.notes.trim()
                     : verdictApproved
-                      ? '独立法案評価を通過しました。'
+                      ? '憲法・実装とも問題なし。'
                       : '独立法案評価で差戻しとなりました。';
                 const cautionPrefix =
                   verdictApproved && constitutionalRisk === 'caution' && !rawNotes.includes('要注意')
-                    ? '【憲法整合性・要注意】'
+                    ? '要注意：'
                     : '';
                 const verdictNotes = `${cautionPrefix}${rawNotes}`.slice(0, 500);
                 return {
@@ -387,12 +387,12 @@ export async function reviewPatchConstitutionality(
           finalTechnicalRisk = outcome.result.technicalRisk;
         } else {
           approved = false;
-          notes = '独立法案評価エージェントが明確な評価を返さなかったため安全側で差戻しとしました。';
+          notes = '評価結果を取得できなかったため安全側で差し戻しました。';
         }
       } catch (error) {
         ctx.log('warn', 'Independent bill evaluation error; rejecting fail-closed', { error: String(error) });
         approved = false;
-        notes = `独立法案評価AIエラー（安全側で差戻し）: ${error instanceof Error ? error.message : String(error)}`;
+        notes = '評価中にエラーが発生したため安全側で差し戻しました。';
       }
     }
   }

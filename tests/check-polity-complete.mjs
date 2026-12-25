@@ -517,7 +517,8 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.match(autoViewHtml, /Rustや型安全な技術雑談を好む傾向。/);
     assert.match(autoViewHtml, /name="autoUpdate" value="1" checked/);
     assert.match(autoViewHtml, /name="action" value="save" class="btn">保存する<\/button>/);
-    assert.match(autoViewHtml, /name="action" value="auto" class="btn btn-secondary">今すぐ公開発言を反映<\/button>/);
+    assert.match(autoViewHtml, /name="action" value="lock" class="btn btn-secondary">手動固定にする<\/button>/);
+    assert.match(autoViewHtml, /name="action" value="auto" class="btn btn-secondary">発言から反映<\/button>/);
     assert.equal(autoViewHtml.includes('重み 0.5'), false, 'Web UI must not show unequal 0.5 weight');
     // Hybrid Auto+Manual workflow: citizen edits manually (autoUpdateEnabled stays true by default),
     // and refreshing merges recent public speech WHILE preserving the human-written base!
@@ -558,7 +559,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(sanc.status, 'active');
     assert.equal(sanc.kind, 'role');
 
-    let dmReply = '';
+    let dmPromptPayload = null;
     await runtime.dispatchEvent({
       type: 'directMessage',
       messageId: 'dm-1',
@@ -566,9 +567,31 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       username: 'accused',
       content: 'OSSプロジェクトの開発用リンクを共有しただけです',
       createdAtMs: mockNow + 1000,
-      raw: { reply: async (txt) => { dmReply = txt; } },
+      raw: { reply: async (payload) => { dmPromptPayload = payload; } },
     });
-    assert.match(dmReply, /無罪判決|処分取消/);
+    assert.ok(dmPromptPayload && typeof dmPromptPayload === 'object', 'DM defense must show 2-button confirmation guard before consuming 1-shot defense');
+    assert.match(String(dmPromptPayload.content ?? ''), /提出確認/);
+    const confirmCustomId = dmPromptPayload.components?.[0]?.toJSON?.()?.components?.[0]?.custom_id ?? '';
+    assert.equal(confirmCustomId, `polity:police:dmconfirm:${kase.caseId}`);
+    // Before clicking confirm, sanction is STILL active (accidental DMs never burn defense!)
+    assert.equal(
+      storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId).status,
+      'active',
+    );
+    let dmVerdictText = '';
+    await runtime.dispatchEvent({
+      type: 'interaction',
+      kind: 'button',
+      nameOrId: confirmCustomId,
+      userId: 'u-accused',
+      raw: {
+        customId: confirmCustomId,
+        user: { id: 'u-accused' },
+        deferUpdate: async () => {},
+        editReply: async (p) => { dmVerdictText = typeof p === 'string' ? p : String(p?.content ?? ''); },
+      },
+    });
+    assert.match(dmVerdictText, /無罪判決|処分取消/);
     const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
     assert.equal(sancRow.status, 'revoked');
 

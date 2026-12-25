@@ -19,6 +19,7 @@ export interface WebPortalSyncApi {
       readonly userId: string;
       readonly relevant: boolean;
       readonly approvalPct: number | null;
+      readonly weight?: number;
       readonly reason: string;
     }[];
   }): Promise<boolean>;

@@ -4,6 +4,7 @@ import {
   auditEventLabel,
   docKindLabel,
   formatBytes,
+  highlightSearchSnippet,
   ICON_COMMIT,
   ICON_EXTERNAL,
   ICON_FILE,
@@ -14,6 +15,7 @@ import {
   ruleNameLabel,
   statusPill,
   tierPill,
+  tierShortLabel,
   wrapUnifiedWorkspace,
   type AuditRow,
   type ChronicleRow,
@@ -179,7 +181,7 @@ export function renderCodeTreeView(input: {
               <td class="tree-cell-name">
                 <a class="mono tree-entry-link" href="${href}">${e.isDir ? ICON_FOLDER : ICON_FILE}<span>${esc(e.name)}${e.isDir ? '/' : ''}</span></a>
               </td>
-              <td>${tierPill(e.tier)}</td>
+              <td class="faint">${esc(tierShortLabel(e.tier))}</td>
               <td class="tree-cell-commit">${commitCell}</td>
               <td class="tree-cell-meta">${timeCell}<span class="faint mono num ml-xs">${esc(e.sizeOrCount)}</span></td>
             </tr>`;
@@ -223,7 +225,7 @@ export function renderCodeTreeView(input: {
       ${latestBarHtml}
       <div class="table-wrap">
         <table class="data-table git-tree-table">
-          <thead><tr><th>名前</th><th>改正 Tier</th><th>最新コミット</th><th>更新・規模</th></tr></thead>
+          <thead><tr><th>名前</th><th>区分</th><th>最新コミット</th><th>更新・規模</th></tr></thead>
           <tbody>${parentRowHtml}${rowsHtml}</tbody>
         </table>
       </div>
@@ -275,9 +277,9 @@ export function renderCodeBlobView(input: {
   const hasDual = Boolean(input.pairedLawMd && !isMd);
   const dualTabsHtml = hasDual
     ? `<div class="dual-tabs" role="tablist">
-        <button type="button" class="dual-tab active" data-dual="code">コード</button>
-        <button type="button" class="dual-tab" data-dual="split">並列</button>
-        <button type="button" class="dual-tab" data-dual="md">解説</button>
+        <button type="button" role="tab" aria-selected="true" class="dual-tab active" data-dual="code">コード</button>
+        <button type="button" role="tab" aria-selected="false" class="dual-tab" data-dual="split">並列</button>
+        <button type="button" role="tab" aria-selected="false" class="dual-tab" data-dual="md">解説</button>
       </div>`
     : '';
 
@@ -320,7 +322,6 @@ export function renderCodeBlobView(input: {
     <div class="surface code-shell">
       <div class="code-bar">
         <div class="btn-row">
-          <span class="mono">${esc(f.path)}</span>
           <a class="quiet-link" href="${base}/commits?path=${encodeURIComponent(f.path)}">履歴</a>
           <a class="quiet-link" href="${base}/raw/${esc(f.path)}" target="_blank" rel="noopener noreferrer">Raw</a>
           <button type="button" class="text-btn" id="copy-blob-btn">コピー</button>
@@ -390,7 +391,7 @@ export function renderCodeSearchView(input: {
                     ? `<ul class="search-hit-lines mt-xs">
                         ${h.matches
                           .map(
-                            (m) => `<li><a class="mono search-line-link" href="${base}/blob/${esc(h.path)}#L${m.line}"><span class="search-ln num">L${m.line}</span><span>${esc(m.text)}</span></a></li>`,
+                            (m) => `<li><a class="mono search-line-link" href="${base}/blob/${esc(h.path)}#L${m.line}"><span class="search-ln num">L${m.line}</span><span>${highlightSearchSnippet(m.text, input.query)}</span></a></li>`,
                           )
                           .join('')}
                       </ul>`
@@ -403,7 +404,7 @@ export function renderCodeSearchView(input: {
 
   const mainHtml = `
     <div class="crumb-bar">
-      <div class="crumb-path"><a class="mono" href="${base}/code">sakana-evex</a><span>/</span><span class="crumb-current">検索${input.query ? `: ${esc(input.query)}` : ''}</span></div>
+      <div class="crumb-path"><a href="${base}/code">コード</a><span>/</span><span class="crumb-current">検索${input.query ? `: ${esc(input.query)}` : ''}</span></div>
       <span class="faint num">${input.hits.length} ファイル一致</span>
     </div>
     ${bodyHtml}
@@ -461,7 +462,7 @@ export function renderGitCommitsView(input: {
   const mainHtml = `
     <div class="crumb-bar">
       <div class="crumb-path">
-        <a class="mono" href="${base}/code">sakana-evex</a><span>/</span><span class="crumb-current">コミット履歴</span>
+        <a href="${base}/code">コード</a><span>/</span><span class="crumb-current">コミット履歴</span>
         ${input.pathFilter ? `<span>/</span><span class="mono">${esc(input.pathFilter)}</span><a class="quiet-link ml-xs" href="${base}/commits">絞り込み解除</a>` : ''}
       </div>
       <span class="faint num">${input.commits.length} コミット</span>
@@ -496,7 +497,7 @@ export function renderGitCommitDetailView(input: {
   const mainHtml = `
     <div class="crumb-bar">
       <div class="crumb-path">
-        <a class="mono" href="${base}/code">sakana-evex</a><span>/</span>
+        <a href="${base}/code">コード</a><span>/</span>
         <a href="${base}/commits">コミット</a><span>/</span>
         <span class="crumb-current mono">${esc(c.sha.slice(0, 7))}</span>
       </div>
@@ -556,11 +557,7 @@ export function renderChronicleWorkspaceView(input: {
       kernel: input.kernel,
       activeSubTab: 'chronicle',
       treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'chronicle', docKey: '' }),
-      mainHtml: `
-        <div class="surface empty-card">
-          <div class="empty-title">白書は現在準備中です</div>
-          <p class="empty-body">公開ログからの初回編纂が完了すると、ここに現況白書と時代史が掲載されます。</p>
-        </div>`,
+      mainHtml: '<div class="surface surface-pad-sm muted">白書は準備中です。</div>',
     });
   }
 
@@ -577,7 +574,7 @@ export function renderChronicleWorkspaceView(input: {
 
   const mainHtml = `
     <div class="crumb-bar">
-      <div class="crumb-path"><a class="mono" href="${base}/code">sakana-evex</a><span>/</span><span>白書・歴史</span><span>/</span><span class="crumb-current">${esc(doc.title)}</span></div>
+      <div class="crumb-path"><a href="${base}/chronicle">白書</a><span>/</span><span class="crumb-current">${esc(doc.title)}</span></div>
     </div>
     <article class="surface article-paper">
       <div class="article-meta"><span class="pill">${esc(docKindLabel(doc.kind))}</span><span class="faint mono">v${doc.version}</span><span class="faint">${formatJst(doc.updated_at_ms)}</span></div>
@@ -637,14 +634,14 @@ export function renderAuditWorkspaceView(input: {
               ? `<a class="mono quiet-link" href="${base}/commit/${esc(b.new_commit)}">commit ${esc(b.new_commit.slice(0, 7))}</a>`
               : '';
             return `<tr data-audit-seq="${b.seq}">
-              <td class="mono num">#${b.seq} <span class="audit-verified-mark hidden" title="SHA-256 検証済み">✓</span></td>
-              <td><span class="audit-ev">${esc(auditEventLabel(b.event_type))}</span><div class="faint mono audit-raw-type">${esc(b.event_type)}</div></td>
+              <td class="mono num">#${b.seq} <span class="audit-verified-mark hidden" title="検証済み">✓</span></td>
+              <td><span class="audit-ev">${esc(auditEventLabel(b.event_type))}</span></td>
               <td>
                 <div class="muted">${esc(summarizeAuditPayload(b))}</div>
                 <details class="audit-detail-fold mt-xs">
-                  <summary class="faint">詳細・ハッシュを見る</summary>
+                  <summary class="faint">詳細を見る</summary>
                   <div class="audit-detail-body mt-xs">
-                    <div class="mono faint">prev: ${esc(b.prev_hash.slice(0, 20))}… / hash: ${esc(b.entry_hash.slice(0, 20))}… ${commitLinkHtml}</div>
+                    <div class="mono faint">type: ${esc(b.event_type)} / prev: ${esc(b.prev_hash.slice(0, 16))}… / hash: ${esc(b.entry_hash.slice(0, 16))}… ${commitLinkHtml}</div>
                     <pre class="md-code mt-xs">${esc(prettyPayload)}</pre>
                   </div>
                 </details>
@@ -653,7 +650,7 @@ export function renderAuditWorkspaceView(input: {
             </tr>`;
           })
           .join('')
-      : '<tr><td colspan="4" class="muted">条件に一致する監査記録はありません。</td></tr>';
+      : '<tr><td colspan="4" class="muted">条件に一致する記録はありません。</td></tr>';
 
   const nextParams = new URLSearchParams();
   if (activeEvent) nextParams.set('event', activeEvent);
@@ -661,13 +658,10 @@ export function renderAuditWorkspaceView(input: {
   if (input.nextBeforeSeq) nextParams.set('beforeSeq', String(input.nextBeforeSeq));
 
   const mainHtml = `
-    <div class="crumb-bar">
-      <div class="crumb-path"><a class="mono" href="${base}/code">sakana-evex</a><span>/</span><span class="crumb-current">監査ログ</span></div>
-    </div>
     <div id="verify-banner" class="surface verify-card">
       <div>
-        <div id="verify-status-text" class="verify-title">SHA-256 監査ハッシュ連鎖をブラウザで検証できます</div>
-        <p class="muted mt-xs">Web Crypto API を使い、サーバーに依存せず全ブロックの整合性を再計算します。</p>
+        <div id="verify-status-text" class="verify-title">監査ログの改ざんがないかブラウザで検証できます</div>
+        <p class="muted mt-xs">全ブロックのハッシュ連鎖を再計算して整合性を確認します。</p>
       </div>
       <button type="button" id="verify-chain-btn" class="btn btn-sm">SHA-256 を検証</button>
     </div>
@@ -683,13 +677,13 @@ export function renderAuditWorkspaceView(input: {
       </div>
       <form method="GET" action="${base}/audit" class="audit-search-form">
         ${activeEvent ? `<input type="hidden" name="event" value="${esc(activeEvent)}">` : ''}
-        <input type="search" name="q" class="filter-search" value="${esc(activeQuery)}" placeholder="イベント・SHA・内容で検索…" aria-label="監査ログを検索">
+        <input type="search" name="q" class="filter-search" value="${esc(activeQuery)}" placeholder="ログを検索…" aria-label="監査ログを検索">
       </form>
     </div>
 
     <div class="surface table-wrap mt-sm">
       <table class="data-table">
-        <thead><tr><th>Seq</th><th>イベント</th><th>概要・詳細</th><th>日時</th></tr></thead>
+        <thead><tr><th>#</th><th>イベント</th><th>内容</th><th>日時</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
     </div>
@@ -704,7 +698,8 @@ export function renderAuditWorkspaceView(input: {
     guildId: input.guildId,
     kernel: input.kernel,
     activeSubTab: 'audit',
-    treeHtml: renderUnifiedTreeHtml(input.guildId, input.tree, { kind: 'audit' }),
+    hideSidebar: true,
+    treeHtml: '',
     mainHtml,
   });
 }

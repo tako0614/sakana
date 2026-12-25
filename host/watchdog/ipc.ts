@@ -467,16 +467,19 @@ export class WatchdogIpcDispatcher {
             this.signingKey,
           );
           this.appendPrivilegedAction(sealed);
-          const label =
-            kind === 'observer_vote_approve'
+          const allowedVoteLabels = new Set(['賛成', '反対', '維持', '戻す', 'このまま維持', '元に戻す要請']);
+          const requestedLabel = typeof payload.buttonLabel === 'string' ? payload.buttonLabel.trim() : '';
+          const label = allowedVoteLabels.has(requestedLabel)
+            ? requestedLabel
+            : kind === 'observer_vote_approve'
               ? '賛成'
               : kind === 'observer_rollback'
-                ? 'ロールバック要請'
+                ? '戻す'
                 : '反対';
           await this.interactionResponder(
             this.applicationId,
             interactionToken,
-            `「${label}」で投票を記録しました。集計へ反映されます。`,
+            `「${label}」で投票しました。`,
           );
           return { id, ok: true, result: sealed };
         }
@@ -640,10 +643,12 @@ export class WatchdogIpcDispatcher {
               return { id, ok: false, error: 'Dual-ban request not found' };
             }
             if (existing.status !== 'pending') {
+              const stJa =
+                existing.status === 'approved' ? '承認済み' : existing.status === 'rejected' ? '却下済み' : '期限切れ';
               await this.interactionResponder(
                 this.applicationId,
                 interactionToken,
-                `この申請（\`${requestId}\`）はすでに処理済みです（状態: ${existing.status}）。`,
+                `この申請はすでに処理済みです（${stJa}）。`,
               );
               return { id, ok: false, error: `Dual-ban request already ${existing.status}` };
             }
@@ -662,7 +667,7 @@ export class WatchdogIpcDispatcher {
               await this.interactionResponder(
                 this.applicationId,
                 interactionToken,
-                '申請者本人は承認できません。別の Observer 1名の承認が必要です（取り消す場合は「却下 / 取消」を押してください）。',
+                '申請者本人は承認できません。別の Observer 1名の承認が必要です（取り消す場合は「却下・取消」を押してください）。',
               );
               return { id, ok: false, error: 'Requester cannot self-approve dual-Observer BAN' };
             }
@@ -720,7 +725,7 @@ export class WatchdogIpcDispatcher {
             await this.interactionResponder(
               this.applicationId,
               interactionToken,
-              `✅ <@${existing.targetUserId}> の **Discord BAN** を確定・執行しました${delNote}。`,
+              `<@${existing.targetUserId}> を BAN しました${delNote}。`,
             );
             return { id, ok: true, result: { ...completed, expiredNow: false, sealedAction: sealed } };
           } finally {
@@ -769,10 +774,12 @@ export class WatchdogIpcDispatcher {
               return { id, ok: false, error: 'Dual-ban request not found' };
             }
             if (existing.status !== 'pending') {
+              const stJa =
+                existing.status === 'approved' ? '承認済み' : existing.status === 'rejected' ? '却下済み' : '期限切れ';
               await this.interactionResponder(
                 this.applicationId,
                 interactionToken,
-                `この申請（\`${requestId}\`）はすでに処理済みです（状態: ${existing.status}）。`,
+                `この申請はすでに処理済みです（${stJa}）。`,
               );
               return { id, ok: false, error: `Dual-ban request already ${existing.status}` };
             }

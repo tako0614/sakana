@@ -139,9 +139,9 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string' },
-          topicSummary: { type: 'string' },
-          questionsForCitizens: { type: 'array', items: { type: 'string' } },
+          title: { type: 'string', description: '一般メンバーが一目で分かる平易な題名（30文字以内。「〜の整備・策定について」等の官僚表現・コード名は禁止）' },
+          topicSummary: { type: 'string', description: '一般メンバー向けに論点を平易な日本語2〜3文（220文字以内）で書く' },
+          questionsForCitizens: { type: 'array', items: { type: 'string' }, description: '答えやすい自然な質問（各1文・最大3問）' },
           targetPaths: { type: 'array', items: { type: 'string' } },
           durationHours: { type: 'integer' },
         },
@@ -168,7 +168,10 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
       description: '公開議論を見送りで閉じる（法案化するときは閉じずに submit_proposal に deliberationId を渡す）。',
       parameters: {
         type: 'object',
-        properties: { deliberationId: { type: 'string' }, closingSummary: { type: 'string' } },
+        properties: {
+          deliberationId: { type: 'string' },
+          closingSummary: { type: 'string', description: '見送り理由を平易な日本語2〜3文（200文字以内）で書く' },
+        },
         required: ['deliberationId', 'closingSummary'],
       },
     },
@@ -212,7 +215,12 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
       description: '今サイクルの調査・法整備をすべて完了して終了する。',
       parameters: {
         type: 'object',
-        properties: { summary: { type: 'string' } },
+        properties: {
+          summary: {
+            type: 'string',
+            description: 'Web議会履歴に公開される簡潔な要約（平易な日本語1〜2文・120文字以内）。ツール名・ファイル名・C(u)・Tierなどの内部用語は禁止。',
+          },
+        },
         required: ['summary'],
       },
     },
@@ -721,30 +729,6 @@ export function createPlannerToolExecutor(input: {
         maxOutputChars: 10_000,
       });
       return `totalActive=${allActive.length} offset=${offset} returned=${page.length} hasMore=${offset + page.length < allActive.length}\n${filteredBlock}`;
-    }
-
-    if (name === 'browse_will_tree') {
-      const nodeId = typeof args.nodeId === 'string' ? args.nodeId : undefined;
-      const res = democracy ? await democracy.browseWillTree(guildId, nodeId) : null;
-      if (!res) return wrapUntrustedData('WILL_TREE', JSON.stringify({ totalCitizens: 0 }), 6000).block;
-      const rawItems =
-        res.entries.length > 0
-          ? res.entries.map((e) => ({ sourceId: e.userId, text: e.text }))
-          : res.children.flatMap((c) =>
-              c.sampleSnippets.map((s) => ({
-                sourceId: s.userId,
-                meta: `cluster:${c.nodeId}(${c.citizenCount}人/${c.sharePercent}%)`,
-                text: s.text,
-              })),
-            );
-      return await quarantineReadUntrustedItems({
-        ctx,
-        guildId,
-        label: 'WILL_TREE',
-        topicHint: nodeId ? `node:${nodeId}` : `root(${res.totalCitizens}名)`,
-        items: rawItems,
-        maxOutputChars: 6000,
-      });
     }
 
     if (name === 'search_will') {

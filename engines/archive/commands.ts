@@ -5,6 +5,7 @@ import {
   EmbedBuilder,
   InteractionContextType,
   MessageFlags,
+  PermissionFlagsBits,
   SlashCommandBuilder,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
@@ -72,8 +73,16 @@ const NO_MENTIONS: MessageMentionOptions = { parse: [] };
 const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土'];
 
 // 公開の返事に出せない結果 (このチャンネルの全員が見られるとは限らない発言) が混ざったときの断り
-const PRIVATE_NOTICE = '🔒 結果に、このチャンネルの全員が見られるとは限らないメッセージ (非公開の場所・削除済み) が含まれるため、実行した人にだけ表示しました。';
-const PRIVATE_NOTE = '🔒 このチャンネルの全員が見られるとは限らない結果が含まれるため、あなたにだけ表示しています。';
+const PRIVATE_NOTICE = '非公開チャンネルまたは削除済みの発言を含むため、実行した人にだけ表示しました。';
+const PRIVATE_NOTE = '非公開チャンネルまたは削除済みの発言を含むため、あなたにだけ表示しています。';
+
+const SORT_LABELS: Readonly<Record<string, string>> = {
+  new: '新しい順',
+  old: '古い順',
+  reactions: 'リアクション順',
+  long: '長い順',
+  random: 'ランダム',
+};
 
 type GuildCommand = ChatInputCommandInteraction<'cached'>;
 type GuildButton = ButtonInteraction<'cached'>;
@@ -224,13 +233,13 @@ function renderSearchPage({ options, page, total, label }: SearchPageInput): { e
 
   const embed = new EmbedBuilder()
     .setColor('#2b2d31')
-    .setTitle(`🔎 ${formatNumber(total)} 件ヒット`)
+    .setTitle(`${formatNumber(total)} 件ヒット`)
     .setDescription(
       rows.length === 0
         ? '該当するメッセージがありませんでした。'
         : rows.map((row, index) => formatResult(row, offset + index + 1, built.terms)).join('\n\n').slice(0, 4000)
     )
-    .setFooter({ text: `${page + 1} / ${pages} ページ ・ 並び順: ${built.sortKey} ・ ${label}`.slice(0, 2000) });
+    .setFooter({ text: `${page + 1} / ${pages} ページ ・ ${SORT_LABELS[built.sortKey] ?? built.sortKey} ・ ${label}`.slice(0, 2000) });
 
   return { embed, rows, pages };
 }
@@ -284,7 +293,7 @@ function runningJobMessage(guildId: string): string {
 }
 
 function queryErrorText(error: QueryError): string {
-  return `⚠️ ${error.message}`;
+  return error.message;
 }
 
 // ---------------------------------------------------------------- /index
@@ -293,9 +302,7 @@ const indexCommand = {
   data: new SlashCommandBuilder()
     .setName('index')
     .setDescription('サーバーの過去ログを検索インデックスに取り込みます (管理者用)')
-    // Discord の default_member_permissions で絞ると、ARCHIVE_ADMIN_USERS で
-    // 許可した人からもコマンド自体が見えなくなる (入力候補に出ない)。
-    // 可視性は開けて、実行可否は execute 側の canManageIndex で判定する。
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
     .setContexts(InteractionContextType.Guild)
     .addSubcommand((sub) => sub
       .setName('build')
@@ -332,7 +339,7 @@ const indexCommand = {
     const member = await commandMember(interaction);
     if (!canManageIndex(member)) {
       await interaction.reply({
-        content: 'このコマンドは Observer ロール保持者・「サーバー管理」権限を持つ人・`ARCHIVE_ADMIN_USERS` 登録者だけが使えます。',
+        content: 'このコマンドは管理者のみ使えます。',
         flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS
       });
@@ -384,7 +391,7 @@ function buildStatusEmbed(interaction: GuildCommand, state: GuildIndexStateRow):
 
   const embed = new EmbedBuilder()
     .setColor('#2b2d31')
-    .setTitle('📚 インデックスの状態')
+    .setTitle('インデックスの状態')
     .addFields(
       { name: '状態', value: job ? `実行中 (${job.mode})` : state.status, inline: true },
       // 全行を数えると100万件で分単位になる。取り込み終了時点のチャンネル別件数の合計。
@@ -414,16 +421,16 @@ function buildStatusEmbed(interaction: GuildCommand, state: GuildIndexStateRow):
       ? '穴なし (記録済みの区間が連続しています)'
       : [
         coverage.gapCount > 0
-          ? `⚠️ 穴 ${coverage.gapCount} 件 (合計 ${formatDuration(coverage.gapMs)})`
+          ? `穴 ${coverage.gapCount} 件 (合計 ${formatDuration(coverage.gapMs)})`
           : '',
         ...coverage.worst.map((entry) => `<#${entry.channelId}> ${entry.gaps}件 / ${formatDuration(entry.ms)}`),
         // 「半分だけ取り込んだ」は区間が1本に見えるので、隙間の数だけでは絶対に出ない
         coverage.headMissingCount > 0
-          ? `⚠️ 先頭まで遡れていない ${coverage.headMissingCount} チャンネル`
+          ? `先頭まで遡れていない ${coverage.headMissingCount} チャンネル`
           : '',
         ...coverage.headMissing.map((entry) => `<#${entry.channelId}> 冒頭 ${formatDuration(entry.ms)} 未取得`),
         coverage.unspanned.length > 0
-          ? `⚠️ 区間の記録が無い ${coverage.unspanned.length} チャンネル (次の起動時に区間を作って追いつきます)`
+          ? `区間の記録が無い ${coverage.unspanned.length} チャンネル (次の起動時に区間を作って追いつきます)`
           : '',
         '`/index verify` で埋められます (削除済みメッセージは復元できません)'
       ].filter(Boolean).join('\n')
@@ -439,7 +446,7 @@ function buildStatusEmbed(interaction: GuildCommand, state: GuildIndexStateRow):
         value: [
           `${formatNumber(vec.done)} / ${formatNumber(vec.total)} 会話 (${Math.round(vec.ratio * 100)}%)`,
           `${formatNumber(vec.messages)} 件の発言を含む`,
-          embedState.status === 'error' ? `⚠️ ${embedState.last_error ?? 'エラー'}` : ''
+          embedState.status === 'error' ? `エラー: ${embedState.last_error ?? '不明'}` : ''
         ].filter(Boolean).join('\n'),
         inline: true
       });
@@ -460,7 +467,7 @@ function buildStatusEmbed(interaction: GuildCommand, state: GuildIndexStateRow):
       name: `サーバーから消えたチャンネル (${orphaned.length})`,
       value: [
         `${formatNumber(messages)} 件のメッセージを保持しています。`,
-        '権限を判定できないので一般メンバーの検索には出ません (管理者と `ARCHIVE_ADMIN_USERS` の人には出ます)。'
+        '権限を判定できないため、管理者の検索にのみ表示されます。'
       ].join('')
     });
   }
@@ -515,7 +522,7 @@ async function repairFts(interaction: GuildCommand): Promise<void> {
     return;
   }
 
-  await interaction.editReply({ content: `⚠️ 索引が本体とずれています (${first.error})。作り直します…`, allowedMentions: NO_MENTIONS });
+  await interaction.editReply({ content: `索引が本体とずれています (${first.error})。作り直します…`, allowedMentions: NO_MENTIONS });
 
   try {
     rebuildFts();
@@ -557,8 +564,8 @@ async function startVerify(interaction: GuildCommand): Promise<void> {
 
   await interaction.reply({
     content: before.gapCount === 0
-      ? '🔍 記録済みの穴はありませんが、末尾の取りこぼしがないか確認します。'
-      : `🔍 穴 ${before.gapCount} 件 (合計 ${formatDuration(before.gapMs)}) を埋めます。`,
+      ? '記録済みの穴はありませんが、末尾の取りこぼしがないか確認します。'
+      : `穴 ${before.gapCount} 件 (合計 ${formatDuration(before.gapMs)}) を埋めます。`,
     allowedMentions: NO_MENTIONS
   });
 
@@ -586,7 +593,7 @@ async function startVerify(interaction: GuildCommand): Promise<void> {
 function verifyEmbed(job: CoverageJob | null, after: CoverageReport | null = null, done = false): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setColor(done ? '#3ba55d' : '#2b2d31')
-    .setTitle(done ? '✅ 取りこぼしの確認が終わりました' : '🔍 取りこぼしを確認中…');
+    .setTitle(done ? '取りこぼしの確認が終わりました' : '取りこぼしを確認中…');
 
   if (!job) {
     embed.setDescription('チャンネルを走査しています…');
@@ -601,7 +608,7 @@ function verifyEmbed(job: CoverageJob | null, after: CoverageReport | null = nul
     `チャンネル: **${job.channelsDone} / ${job.channelsTotal}**`,
     `取り込み: **${formatNumber(job.messagesIndexed)}** 件`,
     `埋めた穴: **${job.gapsClosed}**`,
-    job.cancelled ? '⏹️ 中止しました' : `現在: ${currentChannelLabel(job)}`
+    job.cancelled ? '中止しました' : `現在: ${currentChannelLabel(job)}`
   ].join('\n'));
 
   if (done && after) {
@@ -642,11 +649,7 @@ async function startEmbed(interaction: GuildCommand): Promise<void> {
     preflight = await embedPreflight(interaction.guildId);
   } catch (error) {
     await interaction.editReply({
-      content: [
-        '意味検索の準備に失敗しました。Python 側の依存が揃っていない可能性があります。',
-        `\`\`\`${errorMessage(error).slice(0, 500)}\`\`\``,
-        '`pip install -r requirements.txt` を確認してください。'
-      ].join('\n'),
+      content: `意味検索の準備に失敗しました: ${errorMessage(error).slice(0, 300)}`,
       allowedMentions: NO_MENTIONS
     });
     return;
@@ -656,10 +659,10 @@ async function startEmbed(interaction: GuildCommand): Promise<void> {
   const target = rebuild ? preflight.total : preflight.remaining;
   await interaction.editReply({
     content: [
-      `🧠 埋め込み対象 **${formatNumber(target)} 件**`,
+      `埋め込み対象 **${formatNumber(target)} 件**`,
       `推定 **${Math.max(1, Math.round(preflight.estimatedMs / 60_000))} 分** / 追加ディスク **${formatBytes(target * (preflight.dim + 76))}**`,
       `モデル: \`${preflight.dim}次元\` ・ 既に完了: ${formatNumber(preflight.done)} 件`,
-      rebuild ? '⚠️ rebuild:true なので既存のベクトルを捨てて作り直します。' : ''
+      rebuild ? '既存のベクトルを作り直します。' : ''
     ].filter(Boolean).join('\n'),
     allowedMentions: NO_MENTIONS
   });
@@ -686,10 +689,10 @@ async function startEmbed(interaction: GuildCommand): Promise<void> {
 function embedJobEmbed(job: EmbedJob | null, done = false): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setColor(done ? '#3ba55d' : '#2b2d31')
-    .setTitle(done ? '✅ 埋め込みが完了しました' : '🧠 埋め込み中…');
+    .setTitle(done ? '埋め込みが完了しました' : '埋め込み中…');
 
   if (!job) {
-    embed.setDescription('モデルを読み込んでいます (初回はダウンロードに時間がかかります)…');
+    embed.setDescription('モデルを読み込んでいます…');
     return embed;
   }
 
@@ -703,7 +706,7 @@ function embedJobEmbed(job: EmbedJob | null, done = false): EmbedBuilder {
     '',
     `埋め込み: **${formatNumber(job.embedded)}** 件 / 対象外: ${formatNumber(job.skipped)} 件`,
     job.rate > 0 ? `速度: **${job.rate} 件/秒**${eta !== null && !done ? ` (残り約 ${eta} 分)` : ''}` : '',
-    job.cancelled ? '⏹️ 中止しました' : ''
+    job.cancelled ? '中止しました' : ''
   ].filter(Boolean).join('\n'));
 
   return embed;
@@ -733,7 +736,7 @@ async function confirmReset(interaction: GuildCommand): Promise<void> {
   );
 
   await interaction.reply({
-    content: `⚠️ このサーバーのインデックス **${formatNumber(count)} 件** を削除します。取り込み直すには再度 \`/index build\` が必要です。`,
+    content: `このサーバーのインデックス **${formatNumber(count)} 件** を削除します。取り込み直すには再度 \`/index build\` が必要です。`,
     components: [row],
     flags: MessageFlags.Ephemeral,
     allowedMentions: NO_MENTIONS
@@ -752,8 +755,8 @@ async function startIndex(interaction: GuildCommand, mode: 'full' | 'update'): P
 
   await interaction.reply({
     content: mode === 'full'
-      ? '📚 全チャンネルの過去ログ取り込みを開始します。進捗はこのチャンネルに投稿します。'
-      : '🔄 差分の取り込みを開始します。',
+      ? '全チャンネルの過去ログ取り込みを開始します。進捗はこのチャンネルに投稿します。'
+      : '差分の取り込みを開始します。',
     allowedMentions: NO_MENTIONS
   });
 
@@ -795,8 +798,8 @@ function jobEmbed(job: IndexJob | null, mode: 'full' | 'update', done = false): 
   const embed = new EmbedBuilder()
     .setColor(done ? (job?.cancelled ? '#faa61a' : '#3ba55d') : '#2b2d31')
     .setTitle(done
-      ? (job?.cancelled ? '⏹️ インデックス作成を中止しました' : '✅ インデックス作成が完了しました')
-      : '📚 インデックス作成中…');
+      ? (job?.cancelled ? 'インデックス作成を中止しました' : 'インデックス作成が完了しました')
+      : 'インデックス作成中…');
 
   if (!job) {
     embed.setDescription('チャンネル一覧を取得しています…');
@@ -810,7 +813,7 @@ function jobEmbed(job: IndexJob | null, mode: 'full' | 'update', done = false): 
     '',
     `チャンネル: **${job.channelsDone} / ${job.channelsTotal}**`,
     `取り込み: **${formatNumber(job.messagesIndexed)}** 件`,
-    job.cancelled ? '⏹️ 中止しました' : `現在: ${currentChannelLabel(job)}`,
+    job.cancelled ? '中止しました' : `現在: ${currentChannelLabel(job)}`,
     `モード: ${mode === 'full' ? '全件' : '差分'}`
   ].join('\n'));
 
@@ -999,7 +1002,7 @@ const searchStatsCommand = {
 
       const embed = new EmbedBuilder()
         .setColor('#2b2d31')
-        .setTitle(`📊 集計: ${config.title}`)
+        .setTitle(`集計: ${config.title}`)
         .setDescription(`条件: \`${describeQuery(options.query, options.extra).slice(0, 200)}\``)
         .addFields(
           { name: 'ヒット数', value: formatNumber(summary.count), inline: true },
@@ -1044,7 +1047,7 @@ const CONTEXT_MAX_RANGE = 10;
 const contextCommand = {
   data: new SlashCommandBuilder()
     .setName('around')
-    .setDescription('【ログ検索】指定メッセージ前後の会話ログを並べて表示します')
+    .setDescription('指定したメッセージ前後の会話を表示します')
     .setContexts(InteractionContextType.Guild)
     .addStringOption((option) => option
       .setName('message')
@@ -1095,14 +1098,14 @@ const contextCommand = {
 
     const embed = new EmbedBuilder()
       .setColor('#2b2d31')
-      .setTitle('🧵 前後の文脈')
+      .setTitle('前後の文脈')
       .setDescription([
         ...result.older.map((row) => line(row, false)),
         line(result.target, true),
         ...result.newer.map((row) => line(row, false))
       ].join('\n\n').slice(0, 4000))
       .setFooter({ text: '➤ が指定したメッセージ' })
-      .addFields({ name: 'チャンネル', value: `<#${result.target.channel_id}> ・ [跳ぶ](${messageLink(result.target)})` });
+      .addFields({ name: 'チャンネル', value: `<#${result.target.channel_id}> ・ [元の発言](${messageLink(result.target)})` });
 
     // 前後の発言は全部同じチャンネル (getContext は削除済みを返さない)。
     // そのチャンネルをここにいる全員が見られるときだけ公開で返す
@@ -1155,10 +1158,11 @@ const archiveStatsCommand = {
     const emojis = topReactionEmojis(interaction.guildId, { limit: 10, since, channelIds: shared });
     const domains = topDomains(interaction.guildId, { limit: 10, since, channelIds: shared });
 
+    const periodLabel = period === '7d' ? '直近7日' : period === '30d' ? '直近30日' : '全期間';
     const embed = new EmbedBuilder()
       .setColor('#2b2d31')
-      .setTitle('📈 アーカイブの傾向')
-      .setFooter({ text: `${period === 'all' ? '全期間' : `直近${period}`} ・ このチャンネルの全員が見られる場所のみ` })
+      .setTitle('アーカイブの傾向')
+      .setFooter({ text: `${periodLabel} ・ 公開チャンネルのみ` })
       .addFields(
         {
           name: 'よく付くリアクション',
@@ -1184,61 +1188,28 @@ const searchHelpCommand = {
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
     const embed = new EmbedBuilder()
       .setColor('#2b2d31')
-      .setTitle('🔎 検索クエリの書き方')
-      .setDescription('Discord 標準の検索ではできない、OR / 除外 / 括弧 / 正規表現 / 数値条件が使えます。')
+      .setTitle('検索クエリの書き方')
       .addFields(
         {
           name: '基本',
           value: [
-            '`会議 場所` … 両方を含む',
-            '`"明日の会議"` … 空白込みでそのまま含む',
-            '`会議 OR ミーティング` … どちらか',
-            '`会議 -中止` … 中止を含まない',
+            '`会議 場所` … 両方含む / `"明日の会議"` … フレーズ',
+            '`会議 OR ミーティング` … どちらか / `会議 -中止` … 除外',
             '`(猫 OR 犬) かわいい` … 括弧でまとめる'
           ].join('\n')
         },
         {
-          name: '絞り込み',
+          name: '絞り込み・並び順',
           value: [
-            '`from:@user` `in:#channel` `mentions:@user` `replyto:@user`',
-            '`after:2024-05-01` `before:2024-06` `during:2024-05` `after:7d`',
-            '`has:link|image|video|audio|file|embed|sticker|reaction|reply|code|mention`',
-            '`is:bot|human|edited|pinned|reply|thread`'
-          ].join('\n')
-        },
-        {
-          name: 'Discord ではできない条件',
-          value: [
-            '`reactions:>5` … リアクションが5個より多い',
-            '`reaction:👍` … 特定のリアクションが付いている',
-            '`len:>200` `len:<10` … 文字数',
-            '`hour:22-4` … 深夜帯の発言だけ',
-            '`weekday:sat,sun` … 土日の発言だけ',
-            '`domain:github.com` … 特定サイトのURLが貼られたもの',
-            '`regex:/^\\d+$/` … 正規表現 (本文のみ。添付名や埋め込み文言は見ません)',
-            '`regex:"/a b/i"` … 空白や `)` 単体を含むパターンは引用符で囲む',
-            '`(a+)+` のような量指定子の入れ子は使えません。重い正規表現は数秒で打ち切ります'
-          ].join('\n')
-        },
-        {
-          name: '並び順',
-          value: '`sort:new` `sort:old` `sort:reactions` `sort:long` `sort:random`'
-        },
-        {
-          name: '組み合わせ例',
-          value: [
-            '`(バグ OR 不具合) in:#dev after:30d sort:reactions`',
-            '`from:@me has:link domain:github.com`',
-            '`regex:/^(?!.*http).{200,}/ hour:0-5`'
+            '`from:@user` `in:#ch` `after:7d` `before:2025-01-01`',
+            '`has:link|image|file|code|reaction` `reactions:>5` `len:>200`',
+            '`domain:github.com` `hour:22-4` `regex:/パターン/`',
+            '`sort:new|old|reactions|long|random`'
           ].join('\n')
         },
         {
           name: '関連コマンド',
-          value: [
-            '`/searchstats` … 同じ条件で「誰が/どこで/いつ」を集計',
-            '`/around` … ヒットしたメッセージの前後を表示',
-            '`/archivestats` … リアクション・ドメインの傾向'
-          ].join('\n')
+          value: '`/searchstats`（集計） / `/around`（前後の文脈） / `/archivestats`（傾向）'
         }
       );
 
@@ -1273,7 +1244,7 @@ export async function handleArchiveComponent(interaction: Interaction): Promise<
     // 確認を出した後で権限を外された人が押しても消せないよう、押した時点で確かめ直す
     if (!canManageIndex(interaction.member)) {
       await interaction.reply({
-        content: 'このサーバーのインデックスを削除する権限がありません (「サーバー管理」か `ARCHIVE_ADMIN_USERS`)。',
+        content: 'この操作は管理者のみ実行できます。',
         flags: MessageFlags.Ephemeral,
         allowedMentions: NO_MENTIONS
       });
@@ -1281,7 +1252,7 @@ export async function handleArchiveComponent(interaction: Interaction): Promise<
     }
 
     purgeGuild(interaction.guildId);
-    await interaction.update({ content: '🗑️ このサーバーのインデックスを削除しました。', components: [], allowedMentions: NO_MENTIONS });
+    await interaction.update({ content: 'このサーバーのインデックスを削除しました。', components: [], allowedMentions: NO_MENTIONS });
     return true;
   }
 
@@ -1320,7 +1291,7 @@ export async function handleArchiveComponent(interaction: Interaction): Promise<
 
       const embed = new EmbedBuilder()
         .setColor('#2b2d31')
-        .setTitle('🎲 ランダムに1件')
+        .setTitle('ランダムに1件')
         .setDescription(formatResult(row, 1, built.terms));
 
       // 引いた1件をこのチャンネルの全員が見られるときだけ公開で返す

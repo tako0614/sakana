@@ -54,23 +54,25 @@ export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T
   }
 }
 
-const RULE_NAME_MAP: Readonly<Record<string, string>> = {
+export const RULE_NAME_MAP: Readonly<Record<string, string>> = {
   'police/banned-word': '禁止語句',
-  'police/short-burst-flood': '短時間連投（スパム）',
-  'police/duplicate-spam': '同一内容の連続投稿',
+  'police/short-burst-flood': '連投スパム',
+  'police/duplicate-spam': '同一内容の連投',
   'police/mass-mention-abuse': '全体メンション乱用',
-  'police/harassment-or-threat': '誹謗中傷・脅迫・攻撃行為',
-  'police/self-harm-or-overdose': '自傷・過量摂取（OD）の助長・実行',
-  'police/patrol-harassment': '巡回検知（ハラスメント・攻撃行為）',
-  'police/patrol-spam': '巡回検知（スパム・荒らし）',
-  'police/patrol-attack': '巡回検知（攻撃行為の手配・扇動）',
-  'police/patrol-od': '巡回検知（OD・薬物乱用の助長）',
-  'police/patrol-injection': '巡回検知（AI への不正指示）',
-  'police/patrol-illegal': '巡回検知（日本国法令違反）',
-  'police/japan-law-violation': '日本国法令違反',
-  'police/observer-dual-ban': 'Observer 2名承認による Discord BAN',
-  'police/member-report': 'メンバー通報による規約違反',
-  'police/user-report': 'メンバー通報による規約違反',
+  'police/harassment-or-threat': '嫌がらせ・脅迫・攻撃行為',
+  'police/self-harm-or-overdose': 'OD・違法薬物',
+  'police/patrol-harassment': '嫌がらせ・攻撃行為',
+  'police/patrol-spam': 'スパム・荒らし',
+  'police/patrol-attack': '攻撃行為の手配',
+  'police/patrol-od': 'OD・違法薬物',
+  'police/patrol-injection': 'AI への不正指示',
+  'police/patrol-illegal': '法令違反',
+  'police/japan-law-violation': '法令違反',
+  'police/observer-dual-ban': 'Discord BAN',
+  'police/member-report': '通報によるルール違反',
+  'police/user-report': '通報によるルール違反',
+  'rules/member-report': '通報によるルール違反',
+  'unauthorized_credential_access': '認証情報の不正取得',
 };
 
 export function formatDurationJa(ms: number): string {
@@ -109,21 +111,42 @@ export function formatSeverityJa(severity: string): string {
 export function formatCaseStatusJa(status: string): string {
   switch (status) {
     case 'awaiting_defense':
-      return '回答待ち';
+      return '審理待ち';
+    case 'adjudicating':
     case 'under_review':
       return '審理中';
     case 'sanctioned':
-      return '処分適用中';
     case 'upheld':
-      return '処分確定';
-    case 'overturned':
-      return '処分取消';
+      return '有罪確定';
     case 'acquitted':
-      return '違反なし';
+    case 'overturned':
+      return '無罪';
+    case 'revoked':
+      return '解除済み';
+    case 'expired':
+      return '満了済み';
     case 'dismissed':
-      return '棄却';
+      return '見送り';
     default:
       return status || '不明';
+  }
+}
+
+export function formatVoterReasonJa(reason: string | null | undefined): string {
+  switch (String(reason ?? '').trim()) {
+    case 'active':
+    case '':
+      return '投票参加中';
+    case 'inactive_30d':
+      return '30日以上発言がないため休眠中（発言か保存で復帰）';
+    case 'manual_opt_out':
+    case 'deleted':
+    case 'unknown':
+      return '棄権中';
+    case 'departed':
+      return 'サーバー未参加';
+    default:
+      return String(reason);
   }
 }
 
@@ -142,32 +165,44 @@ export function formatTierJa(tier: string): string {
   }
 }
 
-export function formatProposalStatusJa(status: string, tier?: string): string {
+export function formatProposalStatusJa(status: string, _tier?: string): string {
   switch (status) {
     case 'deliberating':
       return '議論中';
     case 'proposed':
       return '提出済み';
     case 'reviewed_approved':
-      return '合憲審査済み';
+      return '事前チェック通過';
     case 'awaiting_watchdog':
       return '反映待ち';
     case 'voting_window':
-      return tier === 'constitutional' ? '憲法改正の投票受付中' : '投票受付中';
+      return '投票中';
     case 'enacted_post_veto':
-      return '施行済み（ロールバック受付中）';
+      return '反映済み・確認中';
+    case 'finalized':
     case 'enacted':
-      return '成立・施行済み';
+      return '成立';
     case 'rejected':
-      return '不成立';
+      return '否決';
+    case 'ballot_rejected':
+      return '市民投票で否決';
+    case 'court_rejected':
+      return '事前チェック差戻し';
     case 'rolled_back':
+    case 'boot_rollback':
       return 'ロールバック済み';
     case 'rollback_conflict':
       return 'ロールバック要確認';
     case 'sandbox_failed':
-      return '自動検証失敗';
+      return 'テスト失敗';
+    case 'stale_conflict':
+      return '差分競合';
     case 'forbidden':
-      return '編集禁止領域のため却下';
+      return '変更不可領域';
+    case 'expired':
+      return '期限切れ';
+    case 'failed':
+      return '失敗';
     default:
       return status || '不明';
   }
@@ -192,45 +227,57 @@ export function formatTriggerLabelJa(triggerId: string): string {
 
 export function formatGateReasonJa(rawReason: string): string {
   const s = String(rawReason ?? '').trim();
-  if (!s) return '憲法ゲート条件を満たしませんでした。';
+  if (!s) return '成立条件を満たしませんでした。';
   if (/^Context Democracy ballot rejected/i.test(s)) {
     const m = s.match(/approval=([0-9.]+)%/);
     return m
-      ? `コンテキスト民主主義の開票で過半数に届きませんでした（賛成率 ${m[1]}%）。`
-      : 'コンテキスト民主主義の開票で過半数に届きませんでした。';
+      ? `市民投票で過半数に届きませんでした（賛成 ${m[1]}%）。`
+      : '市民投票で過半数に届きませんでした。';
   }
   if (/^Context Democracy ballot failed consistency/i.test(s)) {
-    return 'コンテキスト民主主義の整合性検証に失敗したため安全側で却下しました。';
+    return '市民投票の検証に失敗したため見送りました。';
   }
   if (/^Incomplete citizen ballot/i.test(s)) {
-    return '開票が完了していないため安全側で却下しました。';
+    return '開票が未完了のため見送りました。';
   }
   if (/^Restricted patch vetoed by Observer/i.test(s) || /^Ordinary patch rejected by Observer/i.test(s)) {
-    return 'Observer 投票で反対が賛成を上回ったため否決されました。';
+    return '反対多数で否決されました。';
   }
   if (/^Constitutional amendment requires explicit Observer majority/i.test(s)) {
-    return '憲法改正に必要な Observer の賛成過半数に届きませんでした。';
+    return '賛成過半数に届きませんでした。';
   }
   if (/^Constitutional amendment voting window has not elapsed/i.test(s) || /^Restricted patch pre-veto window still open/i.test(s)) {
-    return '所定の投票期間がまだ終了していません。';
+    return '投票期間中です。';
   }
   if (/^Stale candidate commit/i.test(s) || /^Merge conflict rebasing/i.test(s)) {
-    return '他の改正との差分が競合したため反映できませんでした。';
+    return '他の改正と競合したため反映できませんでした。';
   }
   if (/^Court review did not approve/i.test(s)) {
-    return s.replace(/^Court review did not approve patch:\s*/i, '裁判所の違憲審査で承認されませんでした: ');
+    return s.replace(/^Court review did not approve patch:\s*/i, '事前チェックで差戻し: ');
+  }
+  if (/^Ordinary patch auto-enacted/i.test(s) || /^Ordinary patch approved/i.test(s)) {
+    return '反映しました（72時間以内なら反対多数で戻せます）。';
+  }
+  if (/^Restricted patch approved/i.test(s) || /^Restricted patch enacted/i.test(s)) {
+    return '確認期間を通過し、反映しました。';
+  }
+  if (/^Constitutional amendment approved/i.test(s)) {
+    return '賛成多数で成立しました。';
+  }
+  if (/^Post-veto window elapsed/i.test(s)) {
+    return '確認期間が終わり、確定しました。';
   }
   if (/^Forbidden modification/i.test(s)) {
-    return '編集禁止領域（host/ や設定ファイル）への変更が含まれているため却下しました。';
+    return '変更できない領域に触れているため却下しました。';
   }
   if (/^Static security violations blocked/i.test(s)) {
-    return '静的セキュリティ検査で禁止パターンが検出されたため却下しました。';
+    return '安全チェックに引っかかったため却下しました。';
   }
   if (/^Candidate commit did not pass automated verification/i.test(s)) {
-    return '自動テスト検証に通過しなかったため却下しました。';
+    return '自動テストに失敗したため却下しました。';
   }
   if (/^Observer post-veto majority rejected/i.test(s)) {
-    return '事後ロールバック投票で反対が賛成を上回ったため差し戻しました。';
+    return '反対多数で元に戻しました。';
   }
   return s;
 }

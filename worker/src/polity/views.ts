@@ -9,6 +9,7 @@
  */
 
 export * from './views/shared.ts';
+export * from './views/rules.ts';
 export * from './views/parliament.ts';
 export * from './views/court.ts';
 export * from './views/context.ts';

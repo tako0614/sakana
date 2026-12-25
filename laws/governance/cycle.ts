@@ -1,17 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { classifyAmendmentTier } from '../../constitution/amendment.js';
-import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import type { SandboxPatchResult, SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
+import type { SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import { safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
-import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord } from './brake.js';
-import { bindDeliberationThreadToProposal, syncProposalPublicChannels } from './channels.js';
+import { advanceAllOpenProposals } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
-import { reviewPatchConstitutionality } from './court.js';
 import { legislatePlanInSandbox } from './legislator.js';
 import { runGovernancePlanner } from './planner.js';
 
@@ -122,142 +118,6 @@ export function writePendingAmendmentPlans(
   plans: readonly AmendmentPlan[],
 ): void {
   storage.setLawKv('governance', `pending_amendment_plans:${guildId}`, plans.slice(0, MAX_PENDING_PLANS), ctx.now());
-}
-
-/** Step 3b -> 3c -> 3d: Serial Gate for one verified sandbox patch. */
-export async function finalizeVerifiedPatch(
-  ctx: LawExecutionContext,
-  storage: PolityStorage,
-  input: {
-    readonly proposalId: string;
-    readonly guildId: string;
-    readonly title: string;
-    readonly summary: string;
-    readonly baseCommit: string;
-    readonly sandbox: SandboxPatchResult;
-  },
-): Promise<ProposalRecord> {
-  const now = ctx.now();
-  const { sandbox } = input;
-  const tier = classifyAmendmentTier(sandbox.changedFiles, INITIAL_CONSTITUTION, sandbox.diffText);
-  let status = !sandbox.ok || !sandbox.candidateCommit ? 'sandbox_failed' : tier === 'forbidden' ? 'forbidden' : 'pending_review';
-  let courtApproved = false;
-  let courtNotes = '';
-  let ballotRejectionNote = '';
-  let socialScore: ProposalRecord['socialScore'];
-
-  if (status === 'pending_review' && sandbox.candidateCommit) {
-    // [3b] Independent Judicial Constitutional Review (違憲審査)
-    const courtVerdict = await reviewPatchConstitutionality(ctx, {
-      proposalId: input.proposalId,
-      guildId: input.guildId,
-      tier,
-      title: input.title,
-      summary: input.summary,
-      changedFiles: sandbox.changedFiles,
-      diffText: sandbox.diffText,
-      testPassed: sandbox.testPassed,
-      testSummary: sandbox.testSummary,
-    });
-    courtApproved = courtVerdict.approved;
-    courtNotes = courtVerdict.notes;
-
-    if (!courtApproved) {
-      status = 'court_rejected';
-    } else {
-      // [3c] Final-Approval-Only Full Citizen Ballot (1x only, approvalRatePct > 50%)
-      // Keep `courtNotes` strictly pure as the Court's constitutional opinion (never append ballot failure onto it).
-      const democracy = ctx.services.get<DemocracyLawApi>('democracy');
-      if (!democracy) {
-        status = 'ballot_rejected';
-        ballotRejectionNote = '民主主義モジュール未接続のため安全側で不成立としました。';
-      } else {
-        socialScore = await democracy.evaluateProposal(input.guildId, {
-          proposalId: input.proposalId,
-          title: input.title,
-          summary: input.summary,
-          diffText: sandbox.diffText,
-          independentEvaluation: courtNotes,
-        });
-        if (!socialScore.recommended) {
-          status = 'ballot_rejected';
-          ballotRejectionNote =
-            socialScore.consistencyChecksPassed === false
-              ? '開票の整合性検証でブレを検知したため安全側で不成立としました。'
-              : `市民最終開票で過半数に届きませんでした（賛成率 ${socialScore.approvalRatePct.toFixed(1)}%）。`;
-        } else {
-          status = 'reviewed_approved';
-        }
-      }
-    }
-  }
-
-  let effectiveCreatedAtMs = now;
-  if (status === 'reviewed_approved') {
-    const wd = ctx.host.watchdog as {
-      call?: (op: string, payload: Record<string, unknown>) => Promise<{ firstSeenAtMs?: number }>;
-    } | null | undefined;
-    if (sandbox.bundleBase64 && sandbox.candidateCommit && typeof wd?.call === 'function') {
-      const imported = await wd.call('import_proposal_bundle', {
-        proposalId: input.proposalId,
-        baseCommit: input.baseCommit,
-        candidateCommit: sandbox.candidateCommit,
-        bundleBase64: sandbox.bundleBase64,
-      });
-      if (typeof imported?.firstSeenAtMs === 'number' && Number.isFinite(imported.firstSeenAtMs)) {
-        effectiveCreatedAtMs = Math.max(now, imported.firstSeenAtMs);
-      }
-    }
-  }
-
-  const record: ProposalRecord = {
-    proposalId: input.proposalId,
-    guildId: input.guildId,
-    tier,
-    status,
-    title: input.title,
-    summary: input.summary,
-    baseCommit: input.baseCommit,
-    candidateCommit: sandbox.candidateCommit,
-    branchName: sandbox.branchName,
-    diffText: sandbox.diffText,
-    changedFiles: sandbox.changedFiles,
-    testPassed: sandbox.testPassed,
-    testSummary: sandbox.testSummary,
-    courtApproved,
-    courtNotes,
-    socialScore,
-    createdAtMs: effectiveCreatedAtMs,
-  };
-  persistProposalRecord(ctx, storage, record);
-
-  ctx.host.auditAppend?.({
-    eventType: 'proposal_created',
-    guildId: input.guildId,
-    oldCommit: input.baseCommit,
-    newCommit: sandbox.candidateCommit,
-    payload: {
-      proposalId: input.proposalId,
-      tier,
-      status,
-      changedFiles: sandbox.changedFiles,
-      testPassed: sandbox.testPassed,
-      courtApproved,
-      approvalRatePct: socialScore?.approvalRatePct ?? null,
-    },
-  });
-
-  if (status === 'reviewed_approved') {
-    const outcome = await advanceSingleProposal(ctx, storage, input.proposalId);
-    return { ...record, status: outcome.status };
-  }
-  const freshRow = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(input.proposalId) as Record<string, unknown> | undefined;
-  if (freshRow) {
-    await syncProposalPublicChannels(ctx, storage, freshRow, {
-      eventNote: status === 'court_rejected' ? courtNotes : status === 'ballot_rejected' ? ballotRejectionNote : sandbox.error,
-    });
-  }
-  return record;
 }
 
 export async function executeAmendmentPlan(

@@ -115,24 +115,24 @@ function buildCourtIntakePayload(guildId: string, webCourtUrl: string): {
   readonly components: ActionRowBuilder<ButtonBuilder>[];
 } {
   const content = [
-    '### 裁判所・申立て窓口',
-    'ルールや運用が憲法に反すると感じたら **「違憲審査を申し立てる」** から申し立てできます（申立て内容と判決はこのフォーラムに公開されます）。',
-    '処分への異議申し立て（7日以内）は **「処分の異議申し立て」** または **「自分の事件を確認」** から行えます。',
-    '-# タイムアウト中でサーバー内のボタンやコマンドを使えない場合でも、Bot への DM 返信または下の Web 裁判所からいつでも異議申し立てできます。',
+    '### 裁判所',
+    '- **違憲審査**：ルールや運用が憲法に反すると思うとき',
+    '- **弁明・異議**：自分の処分の説明や取り消しを求めるとき',
+    '-# 申立てと判決はここに公開されます。制限中でも Bot への DM か Web から送れます。',
   ].join('\n');
   const components = [
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
         .setCustomId(`polity:court:review:${guildId}`)
-        .setLabel('違憲審査を申し立てる')
+        .setLabel('違憲審査')
         .setStyle(ButtonStyle.Primary),
       new ButtonBuilder()
         .setCustomId(`polity:court:appeal:${guildId}`)
-        .setLabel('処分の異議申し立て')
+        .setLabel('弁明・異議')
         .setStyle(ButtonStyle.Danger),
       new ButtonBuilder()
         .setCustomId(`polity:court:mycases:${guildId}`)
-        .setLabel('自分の事件を確認')
+        .setLabel('自分の案件')
         .setStyle(ButtonStyle.Secondary),
       new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 裁判所').setURL(webCourtUrl),
     ),
@@ -324,8 +324,14 @@ export async function adjudicateCitizenConstitutionalPetition(
             type: 'object',
             properties: {
               verdict: { type: 'string', enum: ['constitutional', 'unconstitutional', 'dismissed', 'indeterminate'] },
-              summary: { type: 'string' },
-              notes: { type: 'string' },
+              summary: {
+                type: 'string',
+                description: '結論を平易な日本語1文（80文字以内）で簡潔に書く。「本件申立てについて精査した結果〜」等の法曹調前置きは禁止。',
+              },
+              notes: {
+                type: 'string',
+                description: '根拠と理由を平易な日本語2〜4文（400文字以内）で書く。summary の言い換え重複は禁止。',
+              },
               recommendedRemediationPaths: { type: 'array', items: { type: 'string' } },
             },
             required: ['verdict', 'summary', 'notes'],
@@ -468,16 +474,53 @@ export async function adjudicateCitizenConstitutionalPetition(
   }
 }
 
-function queryUserOpenAppealableCases(storage: PolityStorage, guildId: string, userId: string, nowMs: number) {
+function queryUserOpenAppealableCases(
+  storage: PolityStorage,
+  guildId: string,
+  userId: string,
+  nowMs: number,
+  explicitCaseId?: string | null,
+) {
+  const whereWindowOrIndefinite = `(
+    lc.status = 'awaiting_defense'
+    OR lc.created_at_ms >= ?
+    OR EXISTS (
+      SELECT 1 FROM law_sanctions ls
+      WHERE ls.case_id = lc.case_id AND ls.status = 'active' AND ls.expires_at_ms = 0
+    )
+  )`;
+  if (explicitCaseId) {
+    const row = storage.polityDb
+      .prepare(
+        `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.status, lc.created_at_ms
+         FROM law_cases lc
+         WHERE lc.case_id = ? AND lc.guild_id = ? AND lc.target_user_id = ?
+           AND lc.status IN ('sanctioned', 'awaiting_defense')
+           AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
+           AND ${whereWindowOrIndefinite}
+         LIMIT 1`,
+      )
+      .get(explicitCaseId, guildId, userId, nowMs - APPEAL_WINDOW_MS) as
+      | {
+          case_id: string;
+          rule_id: string;
+          severity: string;
+          evidence_summary: string;
+          status: string;
+          created_at_ms: number;
+        }
+      | undefined;
+    return row ? [row] : [];
+  }
   return storage.polityDb
     .prepare(
-      `SELECT case_id, rule_id, severity, evidence_summary, status, created_at_ms
-       FROM law_cases
-       WHERE guild_id = ? AND target_user_id = ?
-         AND status IN ('sanctioned', 'awaiting_defense')
-         AND (defense_text IS NULL OR TRIM(defense_text) = '')
-         AND created_at_ms >= ?
-       ORDER BY created_at_ms DESC LIMIT 5`,
+      `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.status, lc.created_at_ms
+       FROM law_cases lc
+       WHERE lc.guild_id = ? AND lc.target_user_id = ?
+         AND lc.status IN ('sanctioned', 'awaiting_defense')
+         AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
+         AND ${whereWindowOrIndefinite}
+       ORDER BY lc.created_at_ms DESC LIMIT 5`,
     )
     .all(guildId, userId, nowMs - APPEAL_WINDOW_MS) as Array<{
       case_id: string;
@@ -517,21 +560,21 @@ export async function handleCourtButtonInteraction(
     const lastAt = lastPetitionByUser.get(cdKey) ?? 0;
     if (now - lastAt < PETITION_COOLDOWN_MS) {
       const remain = Math.ceil((PETITION_COOLDOWN_MS - (now - lastAt)) / 1000);
-      await button.reply({ content: `違憲審査の申立ては 5 分間隔です（あと約 ${remain} 秒お待ちください）。`, flags: MessageFlags.Ephemeral });
+      await button.reply({ content: `続けて送れません。あと約 ${remain} 秒お待ちください。`, flags: MessageFlags.Ephemeral });
       return true;
     }
     const modal = new ModalBuilder()
       .setCustomId(`polity:court:modal:review:${guildId}`)
-      .setTitle('違憲審査の申立て');
+      .setTitle('違憲審査');
     const subjectInput = new TextInputBuilder()
       .setCustomId('petition_subject')
-      .setLabel('対象（ルール・処分・機能・コード名など）')
+      .setLabel('対象（ルールや機能など）')
       .setStyle(TextInputStyle.Short)
       .setMaxLength(120)
       .setRequired(true);
     const reasonInput = new TextInputBuilder()
       .setCustomId('petition_reason')
-      .setLabel('違憲と考える理由・根拠（公開されます）')
+      .setLabel('理由（公開されます）')
       .setStyle(TextInputStyle.Paragraph)
       .setMaxLength(1500)
       .setRequired(true);
@@ -544,17 +587,20 @@ export async function handleCourtButtonInteraction(
   }
 
   if (action === 'appeal') {
-    const openCases = queryUserOpenAppealableCases(storage, guildId, button.user.id, ctx.now());
+    const explicitCaseId = parts.length >= 5 ? parts.slice(4).join(':').trim() : null;
+    const openCases = queryUserOpenAppealableCases(storage, guildId, button.user.id, ctx.now(), explicitCaseId);
     if (openCases.length === 0) {
       const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
       const webCourtUrl =
         portal?.courtUrl?.(guildId) ??
         `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(guildId)}/court`;
       await button.reply({
-        content: '現在、異議申し立て可能な処分案件（7日以内・未申立）はありません。',
+        content: explicitCaseId
+          ? 'この案件は対象外です（審理済み・期限切れ・本人以外）。'
+          : 'いま手続きできる案件はありません。',
         components: [
           new ActionRowBuilder<ButtonBuilder>().addComponents(
-            new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 裁判所を開く').setURL(webCourtUrl),
+            new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web 裁判所').setURL(webCourtUrl),
           ),
         ],
         flags: MessageFlags.Ephemeral,
@@ -562,15 +608,16 @@ export async function handleCourtButtonInteraction(
       return true;
     }
     const latest = openCases[0]!;
+    const isPreTrial = latest.status === 'awaiting_defense';
     const ruleLabel = formatRuleNameJa(latest.rule_id);
     const modal = new ModalBuilder()
       .setCustomId(`polity:court:modal:appeal:${guildId}:${latest.case_id}`)
-      .setTitle('処分の異議申し立て');
+      .setTitle(isPreTrial ? '弁明を送る' : '異議申し立て');
     // Discord enforces a hard 45-character maximum on TextInput labels.
     const defenseInput = new TextInputBuilder()
       .setCustomId('appeal_defense')
-      .setLabel('異議申し立ての理由・当時の事情（公開されます）')
-      .setPlaceholder(`${ruleLabel} の処分について、誤検知の理由や当時の文脈を入力してください`)
+      .setLabel('当時の状況や理由（公開されます）')
+      .setPlaceholder(`${ruleLabel} について、前後の流れや誤検知と思う理由`)
       .setStyle(TextInputStyle.Paragraph)
       .setMaxLength(1500)
       .setRequired(true);
@@ -604,7 +651,7 @@ export async function handleCourtButtonInteraction(
     );
     if (rows.length === 0) {
       await button.reply({
-        content: 'あなたに関する処分・裁判案件は現在ありません。',
+        content: 'あなたの案件はありません。',
         components: [webBtn],
         flags: MessageFlags.Ephemeral,
       });
@@ -612,13 +659,19 @@ export async function handleCourtButtonInteraction(
     }
     const now = ctx.now();
     const lines = rows.map((r) => {
-      const canAppeal =
+      const hasIndef = Boolean(
+        storage.polityDb
+          .prepare(`SELECT 1 AS hit FROM law_sanctions WHERE case_id = ? AND status = 'active' AND expires_at_ms = 0 LIMIT 1`)
+          .get(r.case_id),
+      );
+      const canSubmit =
         (r.status === 'sanctioned' || r.status === 'awaiting_defense') &&
         !r.defense_text?.trim() &&
-        now - Number(r.created_at_ms) <= APPEAL_WINDOW_MS;
+        (r.status === 'awaiting_defense' || hasIndef || now - Number(r.created_at_ms) <= APPEAL_WINDOW_MS);
+      const actionTag = canSubmit ? (r.status === 'awaiting_defense' ? '・弁明受付中' : '・異議申立可') : '';
       const thRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${r.case_id}`);
       const thLink = thRef?.threadId ? ` — <#${thRef.threadId}>` : '';
-      return `- **${formatRuleNameJa(r.rule_id)}**（${formatCaseStatusJa(r.status)}${canAppeal ? '・異議申立可' : ''}）${thLink}`;
+      return `- **${formatRuleNameJa(r.rule_id)}**（${formatCaseStatusJa(r.status)}${actionTag}）${thLink}`;
     });
     await button.reply({
       content: `**あなたの案件一覧**\n${lines.join('\n')}`,
@@ -675,7 +728,7 @@ export async function submitAndAdjudicateCitizenPetition(
         name: `違憲審査: ${subject}`.slice(0, 96),
         ...(pendingTags.length > 0 ? { appliedTags: pendingTags } : {}),
         message: {
-          content: buildStarterBody('憲法条文に基づき審理しています…'),
+          content: buildStarterBody('審理中…'),
           allowedMentions: NO_MENTIONS,
         },
       })
@@ -756,16 +809,14 @@ export async function submitAndAdjudicateCitizenPetition(
     const starter = await createdThread.fetchStarterMessage().catch(() => null);
     if (starter && typeof starter.edit === 'function') {
       await starter
-        .edit({ content: buildStarterBody(`審理完了（判決: ${ruling.tagName}）`), allowedMentions: NO_MENTIONS })
+        .edit({ content: buildStarterBody(`判決: ${ruling.tagName}`), allowedMentions: NO_MENTIONS })
         .catch(() => {});
     }
     const remediationNote =
-      ruling.verdict === 'unconstitutional'
-        ? `\n\n**議会への是正通知**\n違憲判決として記録しました。次回の議会審議で是正改正が検討されます${ruling.recommendedRemediationPaths.length ? `（対象候補: ${ruling.recommendedRemediationPaths.map((p) => `\`${p}\``).join(', ')}）` : ''}。`
-        : '';
+      ruling.verdict === 'unconstitutional' ? '\n\n-# 次回の議会で修正を検討します。' : '';
     await createdThread
       .send({
-        content: `**判決: ${ruling.tagName}**\n${ruling.summary}\n\n**判決理由**\n${ruling.notes}${remediationNote}`.slice(0, 1980),
+        content: `**判決：${ruling.tagName}**\n${ruling.summary}\n\n${ruling.notes}${remediationNote}`.slice(0, 1980),
         allowedMentions: NO_MENTIONS,
       })
       .catch(() => {});
@@ -807,7 +858,7 @@ export async function handleCourtModalInteraction(
     lastPetitionByUser.set(`${guildId}:${modal.user.id}`, now);
     await modal.deferReply({ flags: MessageFlags.Ephemeral });
 
-    const { record } = await submitAndAdjudicateCitizenPetition(ctx, storage, {
+    const { record, threadUrl } = await submitAndAdjudicateCitizenPetition(ctx, storage, {
       guildId,
       petitionerUserId: modal.user.id,
       subject,
@@ -815,15 +866,14 @@ export async function handleCourtModalInteraction(
       source: 'discord',
     });
 
-    const threadLink = record.threadId ? `<#${record.threadId}>` : '';
+    const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+    const courtUrl = portal?.courtUrl?.(guildId);
+    const linkButtons: ButtonBuilder[] = [];
+    if (threadUrl) linkButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(threadUrl));
+    if (courtUrl) linkButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web裁判所').setURL(courtUrl));
     await modal.editReply({
-      content: [
-        '違憲審査の申立てを受理し、審理を完了しました。',
-        `判決: **${record.tagName}** — ${record.rulingSummary}`,
-        threadLink ? `公開スレッド: ${threadLink}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
+      content: `**判決：${record.tagName}**\n${record.rulingSummary}`,
+      ...(linkButtons.length > 0 ? { components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...linkButtons)] } : {}),
     });
     return true;
   }
@@ -832,23 +882,34 @@ export async function handleCourtModalInteraction(
     const caseId = parts.slice(5).join(':').trim();
     const defenseText = modal.fields.getTextInputValue('appeal_defense').trim().slice(0, 1500);
     if (!caseId || !defenseText) {
-      await modal.reply({ content: '異議申し立ての内容を入力してください。', flags: MessageFlags.Ephemeral });
+      await modal.reply({ content: '内容を入力してください。', flags: MessageFlags.Ephemeral });
       return true;
     }
     await modal.deferReply({ flags: MessageFlags.Ephemeral });
     const police = ctx.services.get<PoliceLawApi>('police');
     if (!police) {
-      await modal.editReply({ content: '警察・再審モジュールが利用できません。' });
+      await modal.editReply({ content: 'いま受付できません。少し待ってから試してください。' });
       return true;
     }
     const result = await police.submitPrivateDefense(caseId, modal.user.id, defenseText);
     if (!result) {
-      await modal.editReply({ content: '対象の案件が見つからないか、すでに再審済み・期限切れです。' });
+      await modal.editReply({ content: 'この案件は対象外です（審理済み・期限切れ）。' });
       return true;
     }
-    const verdictLabel = result.status === 'acquitted' ? '処分取消（制限を即時解除）' : '処分確定（異議棄却）';
+    const verdictLabel = result.status === 'acquitted' ? '無罪（解除）' : '有罪確定';
+    const thRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
+    const thUrl = thRef?.threadId ? `https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(thRef.threadId)}` : null;
     await modal.editReply({
-      content: `**再審結果: ${verdictLabel}**\n${result.verdictReason ?? '再審を完了しました。'}`,
+      content: `**判決：${verdictLabel}**\n${result.verdictReason ?? ''}`.trim(),
+      ...(thUrl
+        ? {
+            components: [
+              new ActionRowBuilder<ButtonBuilder>().addComponents(
+                new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(thUrl),
+              ),
+            ],
+          }
+        : {}),
     });
     return true;
   }
@@ -931,9 +992,14 @@ export async function handleDirectCourtForumPost(
 
   const openCases = queryUserOpenAppealableCases(storage, snap.guildId, snap.authorId, now);
   const explicitCase = content.match(/case-\d+-[a-z0-9]+/i)?.[0];
+  const looksLikeConstitutionalPetition = /違憲|憲法|第\d+条|条文|制度自体|ルール自体/.test(content);
   const matchedAppealCase =
     (explicitCase ? openCases.find((c) => c.case_id.toLowerCase() === explicitCase.toLowerCase()) : undefined) ??
-    (openCases.length > 0 && /異議|無罪|解除|誤検知|タイムアウト|処罰|処分|弁明/.test(content) ? openCases[0] : undefined);
+    (openCases.length > 0 &&
+    !looksLikeConstitutionalPetition &&
+    /異議|無罪|解除|誤検知|処罰|処分|弁明|逮捕|刑務所/.test(content)
+      ? openCases[0]
+      : undefined);
 
   const forumCh = await client.channels?.fetch?.(courtChId).catch(() => null);
   const forum = forumCh && forumCh.type === ChannelType.GuildForum ? (forumCh as ForumChannel) : null;
@@ -943,14 +1009,14 @@ export async function handleDirectCourtForumPost(
     if (police) {
       const result = await police.submitPrivateDefense(matchedAppealCase.case_id, snap.authorId, content);
       if (result) {
-        const verdictLabel = result.status === 'acquitted' ? '処分取消（制限を即時解除）' : '処分確定（異議棄却）';
+        const verdictLabel = result.status === 'acquitted' ? '違反なし（ロール解除・復元）' : '有罪確定';
         if (forum && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {
           const tags = resolveForumTagIds(forum, result.status === 'acquitted' ? ['責任なし', '取消'] : ['処分確定', '棄却']);
           if (tags.length > 0) await thread.setAppliedTags(tags).catch(() => {});
         }
         await thread
           .send({
-            content: `**再審判決: ${verdictLabel}**\n${result.verdictReason ?? '再審を完了しました。'}`,
+            content: `**裁判判決: ${verdictLabel}**\n${result.verdictReason ?? '審理を完了しました。'}`,
             allowedMentions: NO_MENTIONS,
           })
           .catch(() => {});
@@ -986,6 +1052,32 @@ export async function handleDirectCourtForumPost(
     remediationPending: ruling.verdict === 'unconstitutional',
     createdAtMs: now,
   });
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured() && typeof portal.syncCourtPetitions === 'function') {
+    const allPetitions = listCitizenCourtPetitions(storage, snap.guildId);
+    void portal
+      .syncCourtPetitions({
+        guildId: snap.guildId,
+        petitions: allPetitions.map((p) => ({
+          petitionId: p.petitionId,
+          petitionerUserId: p.petitionerUserId,
+          subject: p.subject,
+          reason: p.reason,
+          verdict: p.verdict,
+          tagName: p.tagName,
+          summary: p.rulingSummary,
+          notes: p.rulingNotes,
+          remediationPaths: [...p.recommendedRemediationPaths],
+          remediationPending: p.remediationPending,
+          threadUrl: p.threadId
+            ? `https://discord.com/channels/${encodeURIComponent(p.guildId)}/${encodeURIComponent(p.threadId)}`
+            : null,
+          createdAtMs: p.createdAtMs,
+          updatedAtMs: now,
+        })),
+      })
+      .catch(() => {});
+  }
   ctx.host.auditAppend?.({
     eventType: 'court_petition_adjudicated',
     guildId: snap.guildId,
@@ -997,12 +1089,10 @@ export async function handleDirectCourtForumPost(
     if (finalTags.length > 0) await thread.setAppliedTags(finalTags).catch(() => {});
   }
   const remediationNote =
-    ruling.verdict === 'unconstitutional'
-      ? `\n\n**議会への是正通知**\n違憲判決として記録しました。次回の議会審議で是正改正が検討されます${ruling.recommendedRemediationPaths.length ? `（対象候補: ${ruling.recommendedRemediationPaths.map((p) => `\`${p}\``).join(', ')}）` : ''}。`
-      : '';
+    ruling.verdict === 'unconstitutional' ? '\n\n-# 次回の議会で修正を検討します。' : '';
   await thread
     .send({
-      content: `**判決: ${ruling.tagName}**\n${ruling.summary}\n\n**判決理由**\n${ruling.notes}${remediationNote}`.slice(0, 1980),
+      content: `**判決：${ruling.tagName}**\n${ruling.summary}\n\n${ruling.notes}${remediationNote}`.slice(0, 1980),
       allowedMentions: NO_MENTIONS,
     })
     .catch(() => {});

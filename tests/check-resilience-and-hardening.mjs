@@ -75,6 +75,7 @@ function createSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0015_polity_court_cases.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0016_polity_web_craft.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0017_ux_transparency.sql'), 'utf8'));
   const bindStmt = (sql, params = []) => {
     const ordered = [];
     const normalizedSql = sql.replace(/\?(\d+)/g, (_m, n) => {
@@ -1115,7 +1116,7 @@ async function main() {
     assert.deepEqual(chanDeleted, ['cm-bad-1'], 'Offending message found via channel-wide @通報 with arrestNeeded=true must be deleted');
     assert.deepEqual(chanReactions, ['⚖️']);
     assert.equal(chanReplies.length, 1);
-    assert.match(chanReplies[0].content, /1件を裁判へ起訴しました/);
+    assert.match(chanReplies[0].content, /1件を裁判へ送りました/);
     assert.match(chanReplies[0].content, /<@666666666666666662>/);
     assert.deepEqual(chanReplies[0].allowedMentions, { parse: [], repliedUser: false });
 
@@ -1147,7 +1148,7 @@ async function main() {
     );
     assert.deepEqual(chanReactions, ['⚖️', '⚖️']);
     assert.equal(chanReplies.length, 2);
-    assert.match(chanReplies[1].content, /明確な違反は確認されませんでした（不起訴・不問）/);
+    assert.match(chanReplies[1].content, /明確なルール違反は見つかりませんでした/);
 
     // Cursor-preserving pruneOldProcessedWebActions
     storage.markWebActionProcessed('old-act-1', GUILD_ID, 1_000);
@@ -2097,7 +2098,7 @@ async function main() {
         env,
       )
     ).text();
-    assert.match(delPageHtml, /コンテキストを空にして自動更新を停止/);
+    assert.match(delPageHtml, /空にして棄権にしました/);
 
     // POST /context action=auto twice within 5 minutes -> 429!
     const autoForm1 = new FormData();
@@ -2451,7 +2452,7 @@ async function main() {
         finishedAtMs: Date.now(),
       });
       const parliamentHtml19 = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env)).text();
-      assert.match(parliamentHtml19, /定期審議の実行ログを見る/, '/parliament must tuck periodic cycle logs into quiet foldable <details>');
+      assert.match(parliamentHtml19, /定期審議の履歴/, '/parliament must tuck periodic cycle logs into quiet foldable <details>');
       assert.match(parliamentHtml19, /9件の操作を実施/, 'Cycle summary must remain accessible in foldable log');
       console.log('[PASS] 19. Police ref.content evidence + /appeal, Parliament separation + ENOTDIR sandbox guard, SQLite voice persistence, unified Observer auth & /parliament verified');
     }
@@ -2717,18 +2718,19 @@ async function main() {
       assert.equal(rulesEmbedStr.includes('10秒に 8'), false, '/rules must NOT expose exact detection thresholds');
       assert.equal(rulesEmbedStr.includes('30秒に 4'), false, '/rules must NOT expose exact duplicate thresholds');
       const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
-      assert.ok(lastField && /コンテキストの編集/.test(lastField.name), '/rules embed must end with context editing guidance');
+      assert.ok(lastField && /マイ方針の編集/.test(lastField.name), '/rules embed must end with policy editing guidance');
 
-      // 20f. Clean 4-tab Web UI (`議会` / `裁判所` / `コンテキスト` / `コード`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
+      // 20f. Clean 5-tab Web UI (`議会` / `ルール` / `裁判所` / `マイ方針` / `コード`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
       const rootWebRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
       assert.equal(rootWebRes.status, 200);
       const rootWebHtml = await rootWebRes.text();
       assert.equal(rootWebHtml.includes('自分の枠'), false, 'Web UI must not use "自分の枠"');
       assert.equal(rootWebHtml.includes(`href="/${GUILD_ID}/changes">改正`), false, 'Old "改正" nav tab must be removed');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}">議会`), '4-tab nav must put "議会" as landing tab');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/court">裁判所</a>`), '4-tab nav must include "裁判所"');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">コンテキスト</a>`), '4-tab nav must include "コンテキスト"');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/code">コード</a>`), '4-tab nav must include "コード"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}">議会`), 'Nav must put "議会" as landing tab');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/rules">ルール</a>`), 'Nav must include "ルール"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/court">裁判所</a>`), 'Nav must include "裁判所"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">マイ方針</a>`), 'Nav must include "マイ方針"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/code">コード</a>`), 'Nav must include "コード"');
       const ctxPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/context`), env);
       const ctxHtml = await ctxPageRes.text();
       assert.equal(ctxHtml.includes('自分の枠'), false, '/context page must not contain "自分の枠"');
@@ -2897,7 +2899,7 @@ async function main() {
         assert.equal(guideSent.length, 1);
         assert.deepEqual(guideSent[0].allowedMentions, { parse: [] });
         assert.ok(guideSent[0].content.includes('## かんたんルール'));
-        assert.ok(guideSent[0].content.includes('/context'), 'Rules channel guide must end with context editor CTA');
+        assert.ok(guideSent[0].content.includes('マイ方針を編集'), 'Rules channel guide must end with policy editor CTA');
         assert.equal(guideSent[0].content.includes('10秒に 8'), false, '#ルール guide must NOT expose exact detection thresholds');
         assert.equal(guideSent[0].content.includes('30秒に 4'), false, '#ルール guide must NOT expose exact duplicate thresholds');
         assert.equal(guideSent[0].components.length, 1, 'Rules channel guide must include link buttons');
@@ -3040,7 +3042,7 @@ async function main() {
           canonicalAi: async (req) => {
             aiCalls21.push(req);
             const userPrompt = String(req.messages[1]?.content ?? '');
-            const isDeep = userPrompt.includes('初回深掘り');
+            const isDeep = userPrompt.includes('初回・');
             return {
               provider: 'openai',
               model: 'gpt-6-luna',
@@ -3067,7 +3069,7 @@ async function main() {
       const count1 = await runOptionalAutoDraftBatch(ctx21, storage, p21Guild, 50);
       assert.equal(count1, 2, 'Initial batch must deep-generate u-deep AND one-time upgrade shallow u-shallow (skipping fresh u-human)');
       assert.equal(aiCalls21.length, 2);
-      assert.ok(aiCalls21.every((c) => c.maxOutputTokens === 2800 && String(c.messages[1].content).includes('初回深掘り')), 'Initial + shallow-upgrade must both use deep prompt & 2800 tokens');
+      assert.ok(aiCalls21.every((c) => c.maxOutputTokens === 2800 && String(c.messages[1].content).includes('初回・')), 'Initial + shallow-upgrade must both use deep prompt & 2800 tokens');
       assert.equal(storage.getLawKv('democracy', `deep_auto_context_v2:${p21Guild}`), true, 'One-time deep upgrade marker must be persisted after clean completion');
       assert.equal(getCitizenContext(storage, p21Guild, 'u-human').effectiveText, '手動で書いた短いポリシー', 'Human-edited context must NOT be clobbered by one-time shallow upgrade');
       assert.ok(getCitizenContext(storage, p21Guild, 'u-deep').effectiveText.length >= 260);
@@ -3098,7 +3100,7 @@ async function main() {
       aiCalls21.length = 0;
       const webUpgraded = await enableAutoContextAndRefresh(ctx21, storage, p21Guild, 'u-web-sh', { baseTextOverride: '浅い旧ドラフト' });
       assert.equal(aiCalls21.length, 1);
-      assert.ok(String(aiCalls21[0].messages[1].content).includes('初回深掘り'), 'Unedited shallow auto_draft must trigger deep regeneration on Web refresh');
+      assert.ok(String(aiCalls21[0].messages[1].content).includes('初回・'), 'Unedited shallow auto_draft must trigger deep regeneration on Web refresh');
       assert.equal(webUpgraded.humanText, '', 'Unedited auto_draft submitted via Web action=auto must NOT be copied into humanText');
       assert.ok(webUpgraded.effectiveText.length >= 260);
 
@@ -3266,7 +3268,7 @@ async function main() {
         assert.equal(sealedVote.kind, 'observer_vote_approve');
         assert.equal(sealedVote.source, 'discord');
         assert.deepEqual(sealedVote.actorRoleIds, [OBSERVER_ROLE]);
-        assert.match(p22Replies.at(-1) ?? '', /「賛成」で投票を記録/);
+        assert.match(p22Replies.at(-1) ?? '', /「賛成」で投票しました/);
       } finally {
         await p22Server.close();
       }
@@ -3422,8 +3424,11 @@ async function main() {
         assert.equal(createdThreads.filter((t) => t.forumId === 'ch-court-22').length, 0, '#裁判所 must stay free of pre-ballot legislative spam');
         const voteCards = sentByCh.get('ch-vote-22') ?? [];
         assert.equal(voteCards.length, 1, '#投票 must receive exactly 1 interactive voting card');
-        assert.match(voteCards[0].content, /独立評価:/, '#投票 card must surface the concise 1-line independent bill evaluation');
-        assert.equal(voteCards[0].content.includes('Git:'), false, '#投票 card must stay low-cognitive-load without raw Git hashes');
+        const voteEmbedJson = voteCards[0].embeds?.[0]?.toJSON?.() ?? voteCards[0].embeds?.[0];
+        assert.ok(voteEmbedJson, '#投票 card must render a color-coded Embed for 3-second scannability');
+        const voteEmbedText = `${voteEmbedJson.title ?? ''}\n${voteEmbedJson.description ?? ''}\n${(voteEmbedJson.fields ?? []).map((f) => `${f.name}:${f.value}`).join('\n')}`;
+        assert.match(voteEmbedText, /事前チェック/, '#投票 card Embed must surface the concise 1-line independent bill evaluation');
+        assert.equal(voteEmbedText.includes('Git:'), false, '#投票 card must stay low-cognitive-load without raw Git hashes');
         const btnJson = voteCards[0].components[0].toJSON().components;
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:approve:p-22-vote' && b.label === '賛成 (1)'), true, 'Vote card must include live interactive approve button reflecting Watchdog-verified vote');
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:reject:p-22-vote'), true, 'Vote card must include interactive reject button');
@@ -3861,7 +3866,7 @@ async function main() {
           env,
         )
       ).text();
-      assert.match(postVetoHtml, /事後ロールバックを要請/, 'enacted_post_veto proposal MUST show rollback button for Observers');
+      assert.match(postVetoHtml, /元に戻す要請/, 'enacted_post_veto proposal MUST show rollback button for Observers');
       console.log('[PASS] 23. De-slop & craft hardening regressions (modal <=45, scoped IPC/Discord, config.ts + dynamic import closure, fenced JSON, extended markdown, focused patrol & rollback gating) verified');
     }
 
@@ -4119,7 +4124,7 @@ async function main() {
       });
       const prAnonHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/p-24-git-pr`), env)).text();
       assert.equal(prAnonHtml.includes('style="'), false);
-      assert.match(prAnonHtml, /市民開票の判定理由を見る（匿名・全 3 件：有効 2 \/ 棄権 1）/);
+      assert.match(prAnonHtml, /市民開票の理由（匿名・3件：有効 2 \/ 棄権 1）/);
       assert.match(prAnonHtml, /自由な技術交流と晒し防止の方向性に合致するため賛成/);
       assert.match(prAnonHtml, /中立 50%/);
       assert.equal(prAnonHtml.includes('secret-uid-alpha-999'), false, 'Anonymous ballot breakdown MUST NEVER leak user IDs');
@@ -4264,7 +4269,7 @@ async function main() {
       });
       assert.equal(cautionEval.approved, true, 'Constitutional caution must pass to citizen ballot instead of pre-ballot judicial veto');
       assert.equal(cautionEval.constitutionalRisk, 'caution');
-      assert.match(cautionEval.notes, /^【憲法整合性・要注意】/);
+      assert.match(cautionEval.notes, /^要注意：/);
 
       let seenJevIndepEval = '';
       const evalGuild = 'g-eval-jev-25';
@@ -4305,7 +4310,7 @@ async function main() {
           independentEvaluation: cautionEval.notes,
         },
       });
-      assert.match(seenJevIndepEval, /【憲法整合性・要注意】/, 'Jev Citizen Ballot must receive independentEvaluation (including constitutionality risk)');
+      assert.match(seenJevIndepEval, /要注意：/, 'Jev Citizen Ballot must receive independentEvaluation (including constitutionality risk)');
 
       const petRuling25 = await adjudicateCitizenConstitutionalPetition(courtCtx, {
         guildId: GUILD_ID,
@@ -5101,7 +5106,7 @@ async function main() {
         const renderedGuide = buildRuleGuidePayload(GUILD_ID);
         assert.ok(renderedGuide.content.length <= 1980, 'Rule guide content must stay within Discord 1980-char limit');
         const combinedGuideText = [renderedGuide.content, ...renderedGuide.embeds.map((e) => e.data.description ?? '')].join('\n');
-        assert.ok(combinedGuideText.includes('日本国法令の遵守'), 'Rule guide must include 日本国法令の遵守');
+        assert.ok(combinedGuideText.includes('違法行為・攻撃の手助けは禁止'), 'Rule guide must include 違法行為・攻撃の手助けは禁止');
 
         // Planner `inspect_legal_landscape` + `read_japan_law_article` return live rules, scrubbed anonymized cases & society inventory
         storage.polityDb
@@ -5549,7 +5554,7 @@ async function main() {
           assert.equal(dmSentToUsers.length, 0, 'MUST NOT send any DM to target even after Discord BAN execution!');
           assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-target-27', banNow), false, 'Provisional sanction row cleared after BAN');
           assert.equal(internalEdits.length, 1);
-          assert.match(internalEdits[0].next.content, /承認・Discord BAN 執行済み/);
+          assert.match(internalEdits[0].next.content, /BAN 執行済み/);
           assert.equal(internalEdits[0].next.components[0].components[0].data.disabled, true);
 
           // Cancel / Reject flow -> Watchdog marks rejected + Police IMMEDIATELY removes `刑務所` AND restores stripped original roles!
@@ -6164,7 +6169,25 @@ async function main() {
             else process.env.POLITY_POLICE_DRY_RUN = prevDryEnv;
           }
 
-          console.log('[PASS] 27. Dual-Observer BAN + single-role-only + expiry/rejoin restore + arrest/court overwrites + appeal non-escalation + arrest-necessity/trial + dry-run mode verified');
+          // 27p. `/mycontext lock` (`setAutoUpdateEnabled(false)`) preserves auto-merged `effectiveText` (fixes P0 data-loss bug!)
+          {
+            const { setHumanContext, updateAutoDraftHelper, setAutoUpdateEnabled, getCitizenContext } = await import(
+              '../laws/democracy/store.ts'
+            );
+            setHumanContext(null, storage, GUILD_ID, 'u-lock-preserve', '古い手動メモ', { autoUpdateEnabled: true });
+            updateAutoDraftHelper(null, storage, GUILD_ID, 'u-lock-preserve', '古い手動メモ＋新しい自動マージ内容');
+            const beforeLock = getCitizenContext(storage, GUILD_ID, 'u-lock-preserve');
+            assert.equal(beforeLock.effectiveText, '古い手動メモ＋新しい自動マージ内容');
+            const afterLock = setAutoUpdateEnabled(null, storage, GUILD_ID, 'u-lock-preserve', false);
+            assert.equal(afterLock.autoUpdateEnabled, false);
+            assert.equal(
+              afterLock.effectiveText,
+              '古い手動メモ＋新しい自動マージ内容',
+              'Locking auto-update MUST preserve latest merged effectiveText instead of reverting to stale human_text',
+            );
+          }
+
+          console.log('[PASS] 27. Dual-Observer BAN + single-role-only + expiry/rejoin restore + arrest/court overwrites + appeal non-escalation + arrest-necessity/trial + dry-run mode + context lock preservation verified');
         } finally {
           if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
           else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;

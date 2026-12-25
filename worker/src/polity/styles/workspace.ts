@@ -352,7 +352,8 @@ export const WORKSPACE_CSS = `
 
 @media (max-width: 960px) {
   .review-grid, .workspace-grid, .workspace-grid-toc { grid-template-columns: 1fr; }
-  .review-aside, .workspace-tree { position: static; max-height: none; }
+  .review-aside { position: static; max-height: none; order: -1; }
+  .workspace-tree { position: static; max-height: none; }
   .reading-toc, .workspace-tree, .toc-tablet { display: none; }
   .toc-mobile { display: block; }
   .article-paper { padding: 26px 24px 36px; max-width: none; }
@@ -361,7 +362,17 @@ export const WORKSPACE_CSS = `
 }
 
 @media (max-width: 680px) {
-  .topbar-inner { padding: 0 16px; gap: 12px; }
+  .topbar-inner {
+    height: auto;
+    padding: 10px 14px;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+  }
+  .brand { order: 1; }
+  .top-right { order: 2; margin-left: auto; gap: 8px; }
+  .nav { order: 3; flex-basis: 100%; padding-bottom: 2px; gap: 4px; }
+  .nav a { min-height: 36px; padding: 6px 10px; font-size: 13px; }
+  .btn, .filter-pill { min-height: 38px; }
   .main-wrap { padding: 24px 16px 64px; }
   .surface-pad { padding: 20px; }
   .nav-ext:not(.nav-logout) { display: none; }

@@ -500,8 +500,8 @@ export async function handleMimicRequest(
 
     await message.reply({
       content: error instanceof MimicError && error.down
-        ? 'Evex の推論プロセスが起動していません。`/model` で DeepSeek に戻せます。'
-        : `Evex での生成に失敗しました: ${error instanceof Error ? error.message : '不明なエラー'}`,
+        ? 'このモデルは現在停止中です。`/model` で別のモデルに切り替えられます。'
+        : `生成に失敗しました: ${error instanceof Error ? error.message : '不明なエラー'}`,
       allowedMentions: NO_MENTIONS
     }).catch(() => {});
   } finally {

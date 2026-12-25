@@ -13,8 +13,8 @@ export const TOKENS_CSS = `
 
   --ink: #111827;
   --ink-2: #374151;
-  --muted: #525d6d;
-  --faint: #596370;
+  --muted: #4b5563;
+  --faint: #64748b;
 
   --border: #e5e7eb;
   --border-soft: #eef0f4;
@@ -73,8 +73,8 @@ export const TOKENS_CSS = `
 
   --ink: #f3f4f6;
   --ink-2: #c5ccd6;
-  --muted: #98a2b3;
-  --faint: #8d98a8;
+  --muted: #9ca3af;
+  --faint: #7c8798;
 
   --border: #232a35;
   --border-soft: #1b212b;
@@ -132,7 +132,6 @@ body {
   font-family: var(--sans);
   font-size: 14.5px;
   line-height: 1.75;
-  font-feature-settings: "palt" 1;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -156,6 +155,7 @@ h1, h2, h3, h4, h5 {
   letter-spacing: -0.02em;
   line-height: 1.35;
   color: var(--ink);
+  font-feature-settings: "palt" 1;
 }
 p { margin: 0.5rem 0; }
 

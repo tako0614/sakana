@@ -83,7 +83,7 @@ export async function runGovernancePlanner(
   const actions: GovernanceActionRecord[] = [];
   const amendmentPlans: AmendmentPlan[] = [];
   const proposals: ProposalRecord[] = [];
-  let summary = '定期審議の調査を完了し、現時点で新たな法改正は不要と判断しました。';
+  let summary = '今回は新しい改正案を出さず、現行ルールのままにしました。';
 
   const client = getReadyDiscordClient(ctx);
   const guild = client ? await client.guilds.fetch(guildId).catch(() => null) : null;
@@ -177,7 +177,7 @@ export async function runGovernancePlanner(
         '4. 高品質な実装・検証・提出:',
         '   - **システム内部の自己目的的デバッグ厳禁**: 市民からの具体的な不具合報告や `#裁判所` の是正判決が無い限り、統治システム内部の配管（`chronicle.ts`・`archive`・`ballot`・`court`・`planner` 等の集計メタデータ、同期リトライ、統計セル抑制、キャッシュ、テスト整理）だけの改正は禁止。',
         '   - **重複提出の禁止**: `voting_window` / `enacted_post_veto` で進行中の議案や、直近に却下された同一内容の焼き直しは出さない。',
-        '   - **投票者の認知負荷を最小化**: `submit_proposal` の `title`（32字以内）と `summary`（140字以内・1〜2文）は、一般メンバーが3秒で「何が変わるか・何が対象外か」を理解できる平易な日本語だけで書く（コード名・ファイル名・技術用語・テスト通過報告は書かない）。',
+        '   - **投票者の認知負荷を最小化**: `submit_proposal` の `title`（32字以内）と `summary`（140字以内・1〜2文）は、一般メンバーが3秒で「何が変わるか・何が対象外か」を理解できる平易な日本語だけで書く（コード名・ファイル名・技術用語・テスト通過報告や「〜の整備・強化について」「〜ガイドライン策定」「〜の最適化」等の官僚表現は書かない）。',
         '   - 変更後は `git_diff` と `run_verify` で完全検証してから `submit_proposal` を呼ぶ。独立法案評価や市民開票（Jev）で差し戻されたら、指摘内容・反対率・`search_will` の民意から原因を分析し、範囲を絞る・免責を明確化する等の改善をして再提出するか、`#議会` 公開議論に切り替える。',
         '   - 基礎法・社会機能とも十分に整っており、今回新たに手を入れるべき実質的課題が無い平常時のみ、無理に法案を作らず `finish_cycle` で現状維持する。',
       ].join('\n'),

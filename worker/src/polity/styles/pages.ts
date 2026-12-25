@@ -11,19 +11,51 @@ export const PAGES_CSS = `
 .card-stack { display: flex; flex-direction: column; gap: 12px; }
 .prop-card {
   display: block;
-  padding: 20px 24px;
+  padding: 18px 22px;
   background: var(--paper);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-md);
   color: inherit;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
-.prop-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); text-decoration: none; }
-.prop-card-active { border-left: 3px solid var(--accent); }
+.prop-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-sm); text-decoration: none; }
 .prop-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.prop-title { font-size: 15.5px; font-weight: 600; color: var(--ink); }
+.prop-title { font-size: 15.5px; font-weight: 600; color: var(--ink); font-feature-settings: "palt" 1; }
 .prop-summary { margin-top: 6px; font-size: 13.5px; color: var(--ink-2); line-height: 1.65; }
+.prop-summary-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.impact-brief-body { white-space: pre-wrap; font-size: 14px; line-height: 1.75; color: var(--ink-2); }
+
+/* ---------- Rules List ---------- */
+.rule-list-item {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.rule-list-item:last-child { border-bottom: 0; }
+.rule-list-item h2,
+.rule-list-item h3 { font-size: 14.5px; font-weight: 600; }
+.rule-list-item p { margin: 5px 0 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.7; }
+.tier-guide-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  line-height: 1.7;
+}
+.tier-guide-list strong { color: var(--ink); }
+
+.search-mark {
+  background: var(--warn-bg);
+  color: var(--ink);
+  border-radius: 3px;
+  padding: 0 2px;
+}
 .prop-meta {
   margin-top: 12px;
   display: flex;
@@ -321,17 +353,6 @@ a.git-ref-pill:hover { border-color: var(--border-strong); color: var(--ink); te
   gap: 10px;
   flex-wrap: wrap;
 }
-
-.login-preview { padding: 28px 30px; text-align: left; }
-.preview-list {
-  margin: 16px 0 22px;
-  padding: 0 0 0 18px;
-  display: grid;
-  gap: 10px;
-  font-size: 13.5px;
-  color: var(--ink-2);
-}
-.preview-list strong { color: var(--ink); font-weight: 600; display: block; margin-bottom: 2px; }
 
 /* ---------- Whitepaper Editorial Reader & Markdown Prose ---------- */
 .reading-toc {

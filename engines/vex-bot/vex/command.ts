@@ -6,6 +6,7 @@ import {
   ChannelType,
   InteractionContextType,
   MessageFlags,
+  PermissionFlagsBits,
   SlashCommandBuilder,
   type ChatInputCommandInteraction
 } from 'discord.js';
@@ -64,7 +65,7 @@ async function requireAdmin(interaction: ChatInputCommandInteraction): Promise<b
     : (await interaction.guild?.members.fetch(interaction.user.id).catch(() => null)) ?? null;
   if (canManageIndex(member)) return true;
   await interaction.reply({
-    content: 'vex の設定を変えられるのは Observer ロール保持者・「サーバー管理」権限を持つ人・`ARCHIVE_ADMIN_USERS` 登録者だけです。',
+    content: 'このコマンドは管理者のみ使えます。',
     allowedMentions: { parse: [] },
     flags: MessageFlags.Ephemeral
   });
@@ -76,6 +77,7 @@ export const vexCommands = [
     data: new SlashCommandBuilder()
       .setName('vex')
       .setDescription('vex (名前呼び・自発参加) の状態を見る / 切り替える (管理者用)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .setContexts(InteractionContextType.Guild)
       .addSubcommand((sub) => sub.setName('status').setDescription('いまの状態と、直近 24 時間の判定を表示します'))
       .addSubcommand((sub) => sub

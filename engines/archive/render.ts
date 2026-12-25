@@ -65,12 +65,12 @@ export function formatResult(row: ResultRow, index: number, terms: readonly stri
     relativeTime(row.created_at)
   ];
 
-  if (row.reaction_count > 0) meta.push(`⭐${row.reaction_count}`);
-  if (row.deleted) meta.push('🗑️削除済み');
-  if (row.edited_at) meta.push('✏️');
+  if (row.reaction_count > 0) meta.push(`リアクション ${row.reaction_count}`);
+  if (row.deleted) meta.push('削除済み');
+  if (row.edited_at) meta.push('編集済み');
 
   return [
-    `**${index}.** ${meta.join(' ・ ')} ・ [跳ぶ](${messageLink(row)})`,
+    `**${index}.** ${meta.join(' ・ ')} ・ [元の発言](${messageLink(row)})`,
     `> ${excerpt(row.content || row.extra, terms)}`
   ].join('\n');
 }

@@ -7,7 +7,6 @@ import { SANDBOX_DEV_CHECK_NAMES, type SandboxDevCheckName } from '../../host/wa
 import {
   ProposalSandboxSession,
   readFileAtCommit,
-  type SandboxPatchResult,
   type SandboxVerifyCommand,
 } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
@@ -166,10 +165,19 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'submit_proposal',
-      description: '検証済みの変更を正式提出する（内部で自動検証 → 独立司法の違憲審査 → Jev 市民開票が即座に実行される。却下された場合は指摘内容が返るため、同じ開発環境で修正して再提出できる）。',
+      description: '検証済みの変更を正式提出する（自動テスト → 独立法案評価 → 市民開票が即座に実行される）。',
       parameters: {
         type: 'object',
-        properties: { title: { type: 'string' }, summary: { type: 'string' } },
+        properties: {
+          title: {
+            type: 'string',
+            description: '一般メンバーが3秒で内容を理解できる平易な日本語タイトル（最大32文字。ファイル名・関数名・官僚表現は禁止）',
+          },
+          summary: {
+            type: 'string',
+            description: '一般メンバー向けに「何が変わるか・対象外」を平易な日本語1〜2文（最大140文字。内部実装やテスト報告は禁止）',
+          },
+        },
         required: ['title', 'summary'],
       },
     },
@@ -183,14 +191,6 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     },
   },
 ];
-
-export interface DraftedSandboxPatch {
-  readonly proposalId: string;
-  readonly title: string;
-  readonly summary: string;
-  readonly baseCommit: string;
-  readonly sandbox: SandboxPatchResult;
-}
 
 /**
  * Isolated Sandbox Coding & Live-Feedback Submission Agent (`laws/governance/legislator.ts`).
@@ -465,77 +465,6 @@ export async function legislatePlanInSandbox(
       payload: { proposalId, title: plan.title, reason: finalReason },
     });
     return null;
-  } finally {
-    session.close();
-  }
-}
-
-/**
- * Legacy helper returning raw `DraftedSandboxPatch` (kept for backward compatibility with direct callers).
- */
-export async function draftPatchInSandbox(
-  ctx: LawExecutionContext,
-  guildId: string,
-  plan: AmendmentPlan,
-  options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
-): Promise<DraftedSandboxPatch | null> {
-  const now = ctx.now();
-  const proposalId = `p-${now}-${randomUUID().slice(0, 6)}`;
-  const baseCommit = ctx.host.activeCommit;
-  const session = new ProposalSandboxSession({ repoDir: ctx.host.repoDir, baseCommit, proposalId });
-  const runVerificationGate = (): { ok: boolean; summary: string } =>
-    options.verifyCommand ? session.runVerify(options.verifyCommand) : session.runSmartVerify();
-
-  try {
-    let submittedMeta: { title: string; summary: string } | null = null;
-    const outcome = await runAgentLoop<{ title: string; summary: string }>({
-      ctx,
-      guildId,
-      domain: 'governance',
-      role: 'draft_code_patch',
-      tools: LEGISLATOR_TOOLS,
-      maxTurns: MAX_LEGISLATOR_TURNS,
-      maxOutputTokens: 8000,
-      systemPrompt: 'あなたは Sakana Polity OS の隔離開発環境内で動く立法起草機関です。編集・検証後に submit_proposal を呼んでください。',
-      userPrompt: `題名: ${plan.title}\n課題: ${plan.problemStatement}\n対象パス: ${plan.targetPaths.join(', ')}`,
-      executeTool: async (name, args) => {
-        switch (name) {
-          case 'list_files':
-            return { output: { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') } };
-          case 'read_file':
-            return { output: session.readFile(String(args.path ?? ''), typeof args.startLine === 'number' ? args.startLine : 1, typeof args.endLine === 'number' ? args.endLine : 300) };
-          case 'search_code':
-            return { output: session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.') };
-          case 'write_file':
-            return { output: session.writeFile(String(args.path ?? ''), String(args.content ?? '')) };
-          case 'edit_file':
-            return { output: session.editFile(String(args.path ?? ''), String(args.target ?? ''), String(args.replacement ?? ''), Boolean(args.replaceAll)) };
-          case 'delete_file':
-            return { output: session.deleteFile(String(args.path ?? '')) };
-          case 'git_diff':
-            return { output: session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined) };
-          case 'run_verify':
-            return { output: runVerificationGate() };
-          case 'submit_proposal': {
-            if (session.needsVerification()) {
-              const check = runVerificationGate();
-              if (!check.ok) return { output: { ok: false, error: 'Verification failed', summary: check.summary } };
-            }
-            submittedMeta = { title: String(args.title ?? plan.title).slice(0, 120), summary: String(args.summary ?? plan.problemStatement).slice(0, 600) };
-            return { output: { ok: true, submitted: true }, done: true, result: submittedMeta };
-          }
-          case 'abort_proposal':
-            return { output: { ok: true, aborted: true }, done: true, result: undefined };
-          default:
-            return { output: { ok: false, error: `Unknown tool: ${name}` } };
-        }
-      },
-    });
-    const meta = outcome.result ?? submittedMeta;
-    if (!meta) return null;
-    if (session.needsVerification()) runVerificationGate();
-    const sandbox = session.commitAndFinalize({ commitMessage: `law(${proposalId}): ${meta.title}`, verifyCommand: options.verifyCommand });
-    return { proposalId, title: meta.title, summary: meta.summary, baseCommit, sandbox };
   } finally {
     session.close();
   }

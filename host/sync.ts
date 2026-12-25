@@ -2,11 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { POLITY_CONFIG, resolveVoteChannelId } from '../config.js';
+import { POLITY_CONFIG, resolveArrestSanctionRoleId, resolveVoteChannelId } from '../config.js';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import type { ConstitutionalRuntime } from '../constitution/runtime.js';
+import { listPublicDeliberations } from '../laws/governance/channels.js';
+import { SERVER_RULE_GUIDE_ITEMS } from '../laws/governance/rule-guide.js';
 import type { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import type { DiscordPhysicsGateway } from './physics/discord.js';
 import { listAllowedPublicLawFiles, listPublicGitCommits, readPublicGitHeadInfo } from './physics/public-code.js';
@@ -263,6 +265,50 @@ export async function syncWebPortalMetadata(options: {
       updatedAtMs: now,
     })
     .catch(() => {});
+
+  // 2b. Living Server Rules Guide (`polity_meta('rules')`) for Web `/<guildId>/rules`
+  await options.cloudflare
+    .pushJson('/api/polity/meta', {
+      guildId: options.guildId,
+      key: 'rules',
+      value: {
+        activeCommit,
+        items: SERVER_RULE_GUIDE_ITEMS.map((item) => ({
+          id: item.id,
+          title: item.title,
+          lines: [...item.lines],
+        })),
+      },
+      updatedAtMs: now,
+    })
+    .catch(() => {});
+
+  // 2c. Open Public Deliberations (`#議会` pre-draft discussions) for Web `/<guildId>/parliament` & `/rules`
+  if (storage?.polityDb) {
+    const openDelibs = listPublicDeliberations(storage, options.guildId)
+      .filter((d) => d.status === 'open')
+      .slice(0, 12)
+      .map((d) => ({
+        deliberationId: d.deliberationId,
+        title: d.title,
+        topicSummary: d.topicSummary,
+        questionsForCitizens: [...d.questions],
+        targetPaths: [...d.targetPaths],
+        threadUrl: d.threadId
+          ? `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(d.threadId)}`
+          : null,
+        createdAtMs: d.openedAtMs,
+        closesAtMs: d.closesAtMs,
+      }));
+    await options.cloudflare
+      .pushJson('/api/polity/meta', {
+        guildId: options.guildId,
+        key: 'deliberations',
+        value: { open: openDelibs },
+        updatedAtMs: now,
+      })
+      .catch(() => {});
+  }
 
   // 3. Hash-Gated Public Codebase Snapshot (`constitution/**`, `laws/**`, `worker/src/polity/**`)
   try {
@@ -629,7 +675,7 @@ export async function syncWebPortalMetadata(options: {
         storage.setLawKv('host', `ctx_sync_watermark_v3:${options.guildId}`, maxCtxTs + 1, now);
       }
 
-      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark_v2:${options.guildId}`) ?? 0;
+      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark_v3:${options.guildId}`) ?? 0;
       const caseRows = storage.polityDb
         .prepare(
           `SELECT case_id, guild_id, rule_id, target_user_id, status, severity,
@@ -640,15 +686,20 @@ export async function syncWebPortalMetadata(options: {
            LIMIT 250`,
         )
         .all(options.guildId, lastCaseSyncMs) as Array<Record<string, unknown>>;
+      const arrestRoleId = resolveArrestSanctionRoleId();
       let caseAllOk = true;
       let maxCaseTs = lastCaseSyncMs;
       for (const lc of caseRows) {
         const caseId = String(lc.case_id);
         let verdictReason = '';
+        let defenseDeadlineMs: number | null = null;
         if (lc.verdict_json) {
           try {
-            const parsed = JSON.parse(String(lc.verdict_json)) as { reason?: unknown };
+            const parsed = JSON.parse(String(lc.verdict_json)) as { reason?: unknown; defenseDeadlineMs?: unknown };
             if (typeof parsed.reason === 'string') verdictReason = parsed.reason.slice(0, 500);
+            if (typeof parsed.defenseDeadlineMs === 'number' && Number.isFinite(parsed.defenseDeadlineMs)) {
+              defenseDeadlineMs = parsed.defenseDeadlineMs;
+            }
           } catch {
             // ignore malformed verdict json
           }
@@ -665,8 +716,15 @@ export async function syncWebPortalMetadata(options: {
           | { kind?: string; role_id?: string | null; reason?: string; expires_at_ms?: number }
           | undefined;
         const isIndefiniteSanction = activeSanction !== undefined && Number(activeSanction.expires_at_ms ?? 0) === 0;
+        const isArrestSanction = Boolean(activeSanction && arrestRoleId && String(activeSanction.role_id ?? '') === arrestRoleId);
         const activeSanctionSummary = activeSanction
-          ? `${isIndefiniteSanction ? '隔離ロール（終身刑・無期限）' : '制限ロール（刑務所）'}: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
+          ? `${
+              isIndefiniteSanction
+                ? '隔離ロール（終身刑・無期限）'
+                : isArrestSanction
+                  ? '仮拘束（逮捕ロール・裁判前）'
+                  : '制限ロール（刑務所）'
+            }: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
           : '';
         const activeSanctionExpiresAtMs =
           activeSanction !== undefined ? Number(activeSanction.expires_at_ms ?? 0) : null;
@@ -686,6 +744,7 @@ export async function syncWebPortalMetadata(options: {
             evidenceSummary: String(lc.evidence_summary ?? ''),
             defenseText: lc.defense_text != null ? String(lc.defense_text) : null,
             verdictReason,
+            defenseDeadlineMs,
             activeSanctionSummary,
             activeSanctionExpiresAtMs,
             courtThreadUrl,
@@ -697,7 +756,7 @@ export async function syncWebPortalMetadata(options: {
         else caseAllOk = false;
       }
       if (caseAllOk && caseRows.length > 0) {
-        storage.setLawKv('host', `police_cases_sync_watermark_v2:${options.guildId}`, maxCaseTs + 1, now);
+        storage.setLawKv('host', `police_cases_sync_watermark_v3:${options.guildId}`, maxCaseTs + 1, now);
       }
 
       if (typeof storage.pruneOldProcessedWebActions === 'function') {

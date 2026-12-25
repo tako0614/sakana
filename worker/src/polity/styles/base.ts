@@ -40,6 +40,7 @@ export const BASE_CSS = `
 }
 .nav::-webkit-scrollbar { display: none; }
 .nav a {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -57,8 +58,8 @@ export const BASE_CSS = `
   text-decoration: none;
 }
 .nav a.active {
-  background: var(--subtle);
-  color: var(--ink);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .nav-dot {
@@ -114,6 +115,12 @@ export const BASE_CSS = `
   color: var(--ink);
   font-size: 13px;
   font-weight: 500;
+  max-width: 170px;
+}
+.user-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .user-chip:hover {
   border-color: var(--border-strong);
@@ -170,11 +177,24 @@ export const BASE_CSS = `
 .surface {
   background: var(--paper);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-md);
 }
 .surface-pad { padding: 24px 28px; }
 .surface-pad-sm { padding: 18px 22px; }
+.card-divider {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-soft);
+}
+.auth-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+}
+.auth-strip p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
 
 .page-header { margin-bottom: 28px; }
 .page-header-top {
@@ -257,23 +277,24 @@ export const BASE_CSS = `
 .btn-danger:hover { background: var(--danger-bg); }
 .btn-sm { padding: 6px 12px; font-size: 12.5px; border-radius: 7px; }
 .btn-block { width: 100%; }
+.btn-chosen { box-shadow: 0 0 0 2px var(--accent-soft), 0 0 0 3.5px var(--accent); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 6px;
   font-size: 12px;
   font-weight: 500;
   background: var(--subtle);
   color: var(--ink-2);
-  border: 1px solid transparent;
   white-space: nowrap;
 }
-.pill-accent { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--accent-border); }
-.pill-ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
-.pill-warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
-.pill-danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }
+.pill-accent { background: var(--accent-soft); color: var(--accent-ink); }
+.pill-ok { background: var(--ok-bg); color: var(--ok); }
+.pill-warn { background: var(--warn-bg); color: var(--warn); }
+.pill-danger { background: var(--danger-bg); color: var(--danger); }
 
 /* ---------- Tables, Forms, Notices & Fold Cards ---------- */
 .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }

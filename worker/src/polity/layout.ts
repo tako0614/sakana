@@ -1,7 +1,7 @@
 import type { Session } from './auth.ts';
 import { esc } from './security.ts';
 
-export type ActiveTab = 'parliament' | 'court' | 'context' | 'code';
+export type ActiveTab = 'rules' | 'parliament' | 'court' | 'context' | 'code';
 
 export interface KernelMeta {
   readonly activeCommit: string;
@@ -30,8 +30,9 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
     { id: 'parliament', label: '議会', href: `${base}`, count: activeCount },
+    { id: 'rules', label: 'ルール', href: `${base}/rules` },
     { id: 'court', label: '裁判所', href: `${base}/court` },
-    { id: 'context', label: 'コンテキスト', href: `${base}/context` },
+    { id: 'context', label: 'マイ方針', href: `${base}/context` },
     { id: 'code', label: 'コード', href: `${base}/code` },
   ];
 
@@ -39,7 +40,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     .map((t) => {
       const cls = opts.activeTab === t.id ? 'active' : '';
       const dot = t.count && t.count > 0 ? `<span class="nav-dot">${t.count}</span>` : '';
-      return `<a class="${cls}" href="${t.href}">${esc(t.label)}${dot}</a>`;
+      return `<a class="${cls}"${opts.activeTab === t.id ? ' aria-current="page"' : ''} href="${t.href}">${esc(t.label)}${dot}</a>`;
     })
     .join('');
 
@@ -74,10 +75,10 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta name="color-scheme" content="light dark">
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <script src="/assets/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/assets/polity.css?v=15">
+  <script src="/assets/theme-init.js?v=2"></script>
+  <link rel="stylesheet" href="/assets/polity.css?v=17">
 </head>
-<body data-guild-id="${esc(opts.guildId)}">
+<body data-guild-id="${esc(opts.guildId)}" data-logged-in="${opts.session ? '1' : '0'}">
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="${base}">Sakana</a>
@@ -95,8 +96,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <footer class="footer">
     <div class="footer-inner">
       <div class="footer-links">
-        <a class="mono" href="${base}/commits" title="稼働中の Git コミット履歴">${esc(versionLabel)}</a>
-        <span class="mono faint">${esc(opts.kernel.canonicalModel)}</span>
+        <a class="mono" href="${base}/commits">${esc(versionLabel)}</a>
         <a href="${base}/chronicle">白書</a>
         <a href="${base}/audit">監査ログ</a>
         ${repoFootHtml}
@@ -120,7 +120,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   <div id="polity-toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/assets/polity.js?v=15" defer></script>
+  <script src="/assets/polity.js?v=17" defer></script>
 </body>
 </html>`;
 }

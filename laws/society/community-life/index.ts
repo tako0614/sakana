@@ -1,7 +1,11 @@
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   EmbedBuilder,
   MessageFlags,
   SlashCommandBuilder,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type Client,
   type GuildMember,
@@ -181,26 +185,97 @@ function randInt(min: number, max: number): number {
 
 const topCommandBuilder = new SlashCommandBuilder()
   .setName('top')
-  .setDescription('サーバーのスコアランキングを表示します。')
+  .setDescription('サーバーのスコアランキングを表示します')
   .addStringOption((o) =>
     o
       .setName('type')
-      .setDescription('確認したいランキングの種類 (text/voice)')
+      .setDescription('確認したいランキングの種類')
       .setRequired(false)
-      .addChoices({ name: 'text', value: 'text' }, { name: 'voice', value: 'voice' }, { name: 'all', value: 'all' }),
+      .addChoices({ name: 'テキスト', value: 'text' }, { name: '通話', value: 'voice' }, { name: 'すべて', value: 'all' }),
   )
   .addStringOption((o) =>
     o
       .setName('period')
-      .setDescription('確認したい期間 (day/week/month/all)')
+      .setDescription('確認したい集計期間')
       .setRequired(false)
       .addChoices(
-        { name: 'day (1日)', value: 'day' },
-        { name: 'week (1週間)', value: 'week' },
-        { name: 'month (1ヶ月)', value: 'month' },
-        { name: 'all (全期間)', value: 'all' },
+        { name: '過去24時間', value: 'day' },
+        { name: '過去7日', value: 'week' },
+        { name: '過去30日', value: 'month' },
+        { name: '全期間', value: 'all' },
       ),
   );
+
+function buildTopLeaderboardPayload(
+  storage: PolityStorage,
+  guildId: string,
+  userId: string,
+  type: 'all' | 'text' | 'voice',
+  period: 'day' | 'week' | 'month' | 'all',
+): { readonly embeds: EmbedBuilder[]; readonly components: ActionRowBuilder<ButtonBuilder>[] } {
+  const periodLabel =
+    period === 'day'
+      ? '（過去24時間）'
+      : period === 'week'
+        ? '（過去7日）'
+        : period === 'month'
+          ? '（過去30日）'
+          : '（全期間）';
+
+  const formatField = (list: XpLeaderboardEntry[], self: { rank: number | '-'; xp: number }): string => {
+    if (list.length === 0) return `該当なし\n**#${self.rank} | <@${userId}> XP:** \`${self.xp}\``;
+    const lines = list.map((u, idx) => {
+      const entry = `#${idx + 1} | <@${u.userId}> XP: \`${u.xp}\``;
+      return u.userId === userId ? `**${entry}**` : entry;
+    });
+    if (!list.some((u) => u.userId === userId)) {
+      lines.push(`**#${self.rank} | <@${userId}> XP:** \`${self.xp}\``);
+    }
+    return lines.join('\n');
+  };
+
+  const embed = new EmbedBuilder().setColor('#2b2d31').setTitle(`スコアランキング${periodLabel}`);
+  if (type === 'all' || type === 'text') {
+    const limit = type === 'text' ? 10 : 5;
+    embed.addFields({
+      name: 'テキスト',
+      value: formatField(
+        queryTopXp(storage, guildId, 'text', period, limit),
+        queryUserRank(storage, guildId, userId, 'text', period),
+      ),
+      inline: type === 'all',
+    });
+  }
+  if (type === 'all' || type === 'voice') {
+    const limit = type === 'voice' ? 10 : 5;
+    embed.addFields({
+      name: '通話',
+      value: formatField(
+        queryTopXp(storage, guildId, 'voice', period, limit),
+        queryUserRank(storage, guildId, userId, 'voice', period),
+      ),
+      inline: type === 'all',
+    });
+  }
+
+  const periodRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    (['day', 'week', 'month', 'all'] as const).map((p) =>
+      new ButtonBuilder()
+        .setCustomId(`polity:top:${userId}:${type}:${p}`)
+        .setLabel(p === 'day' ? '24時間' : p === 'week' ? '7日' : p === 'month' ? '30日' : '全期間')
+        .setStyle(period === p ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    ),
+  );
+  const typeRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    (['all', 'text', 'voice'] as const).map((t) =>
+      new ButtonBuilder()
+        .setCustomId(`polity:top:${userId}:${t}:${period}`)
+        .setLabel(t === 'all' ? 'すべて' : t === 'text' ? 'テキスト' : '通話')
+        .setStyle(type === t ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    ),
+  );
+  return { embeds: [embed], components: [periodRow, typeRow] };
+}
 
 export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
   const textCooldowns = new Map<string, number>();
@@ -218,9 +293,9 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
   return {
     manifest: {
       domain: 'society/community-life',
-      title: '社会生活法（XP・歓迎・日常応答）',
+      title: 'コミュニティ生活（XP・ランキング）',
       version: '1.1.0',
-      summary: 'Text/Voice XP（再起動耐性付き）、/topランキング、日次通知、新規歓迎、日常応答を定義。',
+      summary: 'テキスト・通話のスコア（XP）、/top ランキング、日次ランキング通知、日常の遊び応答を提供します。',
       capabilities: ['discord.read', 'discord.send', 'discord.commands', 'db.xp', 'ai.society'],
       schedules: [{ id: 'daily-leaderboard-check', intervalMs: 60_000, timeoutMs: 30_000 }],
       eventTimeoutMs: 45_000,
@@ -236,50 +311,16 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
           storageRef = storage;
           ensureXpTables(storage);
           if (!interaction.guildId) {
-            await interaction.reply({ content: 'このコマンドはサーバー内でのみ使用できます。', flags: MessageFlags.Ephemeral });
+            await interaction.reply({ content: 'サーバー内で使ってください。', flags: MessageFlags.Ephemeral });
             return;
           }
-          const type = interaction.options.getString('type') || 'all';
-          const period = interaction.options.getString('period') || 'all';
-          const periodLabel =
-            period === 'day' ? '(Past 24h)' : period === 'week' ? '(Past 7d)' : period === 'month' ? '(Past 30d)' : '';
-
-          const formatField = (list: XpLeaderboardEntry[], self: { rank: number | '-'; xp: number }): string => {
-            if (list.length === 0) return `該当なし\n**#${self.rank} | <@${interaction.user.id}> XP:** \`${self.xp}\``;
-            const lines = list.map((u, idx) => {
-              const entry = `#${idx + 1} | <@${u.userId}> XP: \`${u.xp}\``;
-              return u.userId === interaction.user.id ? `**${entry}**` : entry;
-            });
-            if (!list.some((u) => u.userId === interaction.user.id)) {
-              lines.push(`**#${self.rank} | <@${interaction.user.id}> XP:** \`${self.xp}\``);
-            }
-            return lines.join('\n');
-          };
-
-          const embed = new EmbedBuilder().setColor('#2b2d31').setTitle(`📋 Guild Score Leaderboards ${periodLabel}`.trim());
-          if (type === 'all' || type === 'text') {
-            const limit = type === 'text' ? 10 : 5;
-            embed.addFields({
-              name: 'TOP TEXT 💬',
-              value: formatField(
-                queryTopXp(storage, interaction.guildId, 'text', period, limit),
-                queryUserRank(storage, interaction.guildId, interaction.user.id, 'text', period),
-              ),
-              inline: type === 'all',
-            });
-          }
-          if (type === 'all' || type === 'voice') {
-            const limit = type === 'voice' ? 10 : 5;
-            embed.addFields({
-              name: 'TOP VOICE 🎙️',
-              value: formatField(
-                queryTopXp(storage, interaction.guildId, 'voice', period, limit),
-                queryUserRank(storage, interaction.guildId, interaction.user.id, 'voice', period),
-              ),
-              inline: type === 'all',
-            });
-          }
-          await interaction.reply({ embeds: [embed] });
+          const rawType = interaction.options.getString('type') || 'all';
+          const rawPeriod = interaction.options.getString('period') || 'all';
+          const type: 'all' | 'text' | 'voice' = rawType === 'text' || rawType === 'voice' ? rawType : 'all';
+          const period: 'day' | 'week' | 'month' | 'all' =
+            rawPeriod === 'day' || rawPeriod === 'week' || rawPeriod === 'month' ? rawPeriod : 'all';
+          const payload = buildTopLeaderboardPayload(storage, interaction.guildId, interaction.user.id, type, period);
+          await interaction.reply(payload);
         },
       },
     ],
@@ -292,6 +333,25 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
       if (storage) {
         storageRef = storage;
         ensureXpTables(storage);
+      }
+
+      if (event.type === 'interaction' && event.kind === 'button') {
+        const btn = event.raw as ButtonInteraction | undefined;
+        if (!btn || !btn.guildId || !btn.customId.startsWith('polity:top:') || !storage) return;
+        const parts = btn.customId.split(':');
+        const ownerId = parts[2] ?? '';
+        const rawType = parts[3] ?? 'all';
+        const rawPeriod = parts[4] ?? 'all';
+        if (ownerId && ownerId !== btn.user.id) {
+          await btn.reply({ content: 'このランキングは実行した本人だけ切り替えられます（`/top` で自分用を開けます）。', flags: MessageFlags.Ephemeral }).catch(() => {});
+          return;
+        }
+        const type: 'all' | 'text' | 'voice' = rawType === 'text' || rawType === 'voice' ? rawType : 'all';
+        const period: 'day' | 'week' | 'month' | 'all' =
+          rawPeriod === 'day' || rawPeriod === 'week' || rawPeriod === 'month' ? rawPeriod : 'all';
+        const payload = buildTopLeaderboardPayload(storage, btn.guildId, btn.user.id, type, period);
+        await btn.update(payload).catch(() => {});
+        return;
       }
 
       if (event.type === 'messageCreate') {
@@ -417,10 +477,10 @@ export function createCommunityLifeLaw(): LawModule<CommunityLifeLawApi> {
         list.length ? list.map((u, i) => `#${i + 1} | <@${u.userId}> XP: \`${u.xp}\``).join('\n') : '該当なし';
       const embed = new EmbedBuilder()
         .setColor('#2b2d31')
-        .setTitle('📋 Daily Guild Score Leaderboards (Past 24h)')
+        .setTitle('過去24時間のランキング')
         .addFields(
-          { name: 'TOP 5 TEXT 💬', value: fmt(topText), inline: true },
-          { name: 'TOP 5 VOICE 🎙️', value: fmt(topVoice), inline: true },
+          { name: 'テキスト TOP 5', value: fmt(topText), inline: true },
+          { name: '通話 TOP 5', value: fmt(topVoice), inline: true },
         );
       await ch.send({ embeds: [embed] }).catch(() => {});
     },

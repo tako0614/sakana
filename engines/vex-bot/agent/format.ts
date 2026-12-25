@@ -764,7 +764,7 @@ function fenceLeftOpen(text: string): boolean {
 }
 
 const OMISSION_NOTE = '\n\n*(長すぎるため以降を省略しました)*';
-export const CHAT_REPLY_CHARS = 300;
+export const CHAT_REPLY_CHARS = 650;
 
 /**
  * Discord の 2000 文字制限に合わせて切る。段落・行の境目を優先する。

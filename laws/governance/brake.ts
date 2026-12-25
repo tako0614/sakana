@@ -295,6 +295,9 @@ export async function advanceSingleProposal(
       postVetoEndsAtMs: postWindowMs > 0 ? now + postWindowMs : null,
       resolvedAtMs: recoveredStatus === 'finalized' ? now : null,
     });
+    await syncProposalChannelsFromDb(ctx, storage, proposalId, {
+      emitRecordLog: recoveredStatus === 'finalized',
+    });
     return { proposalId, status: recoveredStatus, enacted: true, rolledBack: false, reason: 'Recovered already-enacted activeCommit status' };
   }
 
@@ -336,7 +339,7 @@ export async function advanceSingleProposal(
       await syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
       await syncProposalChannelsFromDb(ctx, storage, proposalId, {
         tally: rb.verdict.tally,
-        eventNote: '72時間事後拒否権期間が満了し、改正案が正式確定しました。',
+        eventNote: '確認期間が終わり、確定しました。',
         emitRecordLog: true,
       });
       return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
@@ -353,7 +356,7 @@ export async function advanceSingleProposal(
       tier === 'constitutional' ? INITIAL_CONSTITUTION.constitutionalApprovalWindowMs : INITIAL_CONSTITUTION.restrictedPreVetoWindowMs;
     const targetEnd = Number(row.created_at_ms) + windowMs;
     await syncProposalStatus(ctx, storage, proposalId, { status: 'voting_window', windowEndsAtMs: targetEnd });
-    await syncProposalChannelsFromDb(ctx, storage, proposalId, { eventNote: 'Observer 投票受付を開始しました。' });
+    await syncProposalChannelsFromDb(ctx, storage, proposalId, { eventNote: '投票を始めました。' });
     if (now < targetEnd) {
       return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window opened' };
     }
@@ -388,7 +391,7 @@ export async function advanceSingleProposal(
     await syncProposalChannelsFromDb(ctx, storage, proposalId, {
       tally: activation.verdict.tally,
       eventNote: activation.verdict.reason,
-      emitRecordLog: true,
+      emitRecordLog: nextStatus === 'finalized',
     });
     ctx.host.auditAppend?.({
       eventType: 'proposal_enacted',

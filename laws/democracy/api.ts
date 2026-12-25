@@ -40,6 +40,8 @@ export interface DeterministicSocialScore {
   readonly earlyStopped?: boolean;
   readonly consistencyChecksPassed?: boolean;
   readonly batchesExecuted?: number;
+  /** Independent plain-Japanese neutral impact brief (4 sections) generated once per proposal for ballot transparency. */
+  readonly impactBrief?: string;
   readonly entries: readonly CitizenEvaluationEntry[];
 }
 

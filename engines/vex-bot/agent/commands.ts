@@ -11,6 +11,7 @@ import {
   EmbedBuilder,
   InteractionContextType,
   MessageFlags,
+  PermissionFlagsBits,
   SlashCommandBuilder,
   type ChatInputCommandInteraction
 } from 'discord.js';
@@ -55,9 +56,8 @@ function usageEmbed(userId: string): EmbedBuilder {
 
   const embed = new EmbedBuilder()
     .setColor('#2b2d31')
-    .setTitle('🧮 エージェントの使用量')
-    .setDescription((officialOpenAI ? 'OpenAI の使用額はトークン数と単価に基づく概算 (USD)。' : 'OpenRouter の使用額は実費 (USD)。')
-      + 'モデルは /model で選べます。' + Object.values(ENGINES).map(info => info.label).join(' / '))
+    .setTitle('エージェントの使用量')
+    .setDescription('モデルは `/model` で選べます: ' + Object.values(ENGINES).map(info => info.label).join(' / '))
     .addFields(
       { name: `あなた (${window})`, value: line(usage.userUsd, usage.userLimitUsd), inline: true },
       { name: `全体 (${window})`, value: line(usage.globalUsd, usage.globalLimitUsd), inline: true },
@@ -93,8 +93,7 @@ function usageEmbed(userId: string): EmbedBuilder {
   }
 
   embed.setFooter({
-    text: 'Observer ロール保持者・サーバー管理者・AGENT_EXEMPT_USERS は個人上限を通りません。'
-      + (officialOpenAI ? 'OpenAI の使用額は概算です。' : '実費の返らなかった古い記録は単価と重みで見積もっています。')
+    text: '管理者は個人上限の対象外です。'
   });
 
   return embed;
@@ -109,7 +108,7 @@ async function requireAdmin(interaction: ChatInputCommandInteraction, what = '�
   if (canManageIndex(member)) return true;
 
   await interaction.reply({
-    content: `${what}のは Observer ロール保持者・「サーバー管理」権限を持つ人・\`ARCHIVE_ADMIN_USERS\` 登録者だけです。`,
+    content: `${what}のは管理者のみです。`,
     allowedMentions: { parse: [] },
     flags: MessageFlags.Ephemeral
   });
@@ -120,9 +119,8 @@ export const agentCommands = [
   {
     data: new SlashCommandBuilder()
       .setName('agentlimit')
-      .setDescription('エージェントの使用量を見る / 上限を変える')
-      // /index と同じ理由で可視性は開けて、実行可否は execute 側で判定する
-      // (default_member_permissions で絞ると許可リストの人からも見えなくなる)。
+      .setDescription('エージェントの使用量を見る / 上限を変える (管理者用)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .setContexts(InteractionContextType.Guild)
       .addSubcommand((sub) => sub
         .setName('show')
@@ -238,7 +236,7 @@ export const agentCommands = [
     data: new SlashCommandBuilder()
       .setName('agentban')
       .setDescription('特定の人が AI エージェントを使えないようにする / 戻す (管理者用)')
-      // /agentlimit と同じ理由で可視性は開けて、実行可否は execute 側で判定する
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .setContexts(InteractionContextType.Guild)
       .addSubcommand((sub) => sub
         .setName('add')

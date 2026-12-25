@@ -8,7 +8,10 @@
 
 import { DEFAULT_AGENT_ENGINE, agentModelFor, isAgentEngine } from './engines.js';
 import {
+  ActionRowBuilder,
   AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   ChannelType,
   MessageReferenceType,
   type AnyThreadChannel,
@@ -234,26 +237,21 @@ function modelLabel(model: string = agentConfig.model): string {
 
 function limitMessage(reservation: Extract<Reservation, { ok: false }>): string {
   if (reservation.scope === 'busy') {
-    // 「他の人の質問」とは言わない。自分の2本目でもここに来る。
     return `${NOTICE_BUSY}。少し待ってからもう一度呼んでください。`;
   }
 
   const at = `<t:${Math.floor(reservation.retryAt / 1000)}:R>`;
-  const hours = Math.round(reservation.windowMs / 3_600_000);
-  const window = hours === 24 ? '1日' : `${hours}時間`;
-  const amount = `$${reservation.usedUsd.toFixed(3)} / $${reservation.limitUsd.toFixed(2)}`;
-
   return reservation.scope === 'user'
-    ? `${NOTICE_USER_LIMIT} (1人あたり${window} ${amount})。${at} に空きます。`
-    : `${NOTICE_GLOBAL_LIMIT} (${window} ${amount})。${at} に空きます。`;
+    ? `${NOTICE_USER_LIMIT}。${at} に再開できます。`
+    : `${NOTICE_GLOBAL_LIMIT}。${at} に再開できます。`;
 }
 
 function attemptLimitMessage(reservation: GovernanceReservation): string {
-  const at = reservation.retryAt ? ` <t:${Math.floor(reservation.retryAt / 1000)}:R>に空きます。` : '';
+  const at = reservation.retryAt ? ` <t:${Math.floor(reservation.retryAt / 1000)}:R>に再開できます。` : '';
   if (reservation.scope === 'sanction') {
-    return `${NOTICE_USER_LIMIT}。現在の判決でエージェント利用が制限されています。${at}`;
+    return `${NOTICE_USER_LIMIT}。現在の処分によりエージェント利用が制限されています。${at}`;
   }
-  return `${NOTICE_USER_LIMIT} (prompt injection対策の24時間回数枠 ${reservation.used}/${reservation.limit})。${at}`;
+  return `${NOTICE_USER_LIMIT}（24時間の上限 ${reservation.used}/${reservation.limit}回）。${at}`;
 }
 
 /**
@@ -677,9 +675,8 @@ export async function handleAgentRequest(
     const imageNotice = runContext.images.length > 0 && !runContext.canAttach
       ? '\n\n-# (画像は用意したけど、このチャンネルにファイルを添付する権限が無くて貼れなかった)'
       : '';
-    const label = modelLabel(model);
+    const label = model !== agentConfig.model ? modelLabel(model) : '';
     const body = softenUnverifiedQuotes(stripAddressNarration(dropRestartedAnswer(text), member.displayName), result.observed);
-    // 記事の参照は本文で記事名に置き換える。記事を開く操作と発言の出典は回答の下にまとめる。
     const renderReply = (content: string) => {
       const expanded = content ? expandCitationsDetailed(content, refs, {
         label, selfId: client.user.id,
@@ -688,8 +685,18 @@ export async function handleAgentRequest(
           message: (entry) => citedMessageLabel(guild, entry),
         }
       }) : null;
-      const rendered = expanded?.text ?? 'うまく答えをまとめられませんでした。条件を絞ってもう一度聞いてください。';
-      return { content: rendered + imageNotice };
+      const rendered = expanded?.text ?? 'うまくまとまらなかった。もう少し絞ってもう一回聞いて。';
+      const citeButtons = (expanded?.messages ?? [])
+        .filter((entry) => typeof entry.url === 'string' && entry.url.startsWith('https://discord.com/channels/'))
+        .slice(0, 5)
+        .map((entry) =>
+          new ButtonBuilder()
+            .setStyle(ButtonStyle.Link)
+            .setLabel(entry.label.slice(0, 76) || '元の発言')
+            .setURL(entry.url),
+        );
+      const components = citeButtons.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...citeButtons)] : [];
+      return { content: rendered + imageNotice, ...(components.length > 0 ? { components } : {}) };
     };
 
     // 送る直前にもう一度。調べている間に誰かが話し始めていたら割り込まない
@@ -715,7 +722,8 @@ export async function handleAgentRequest(
     const attachments = files.length ? { files } : {};
     const beforeSend = toolset.assertCurrent ? () => { toolset.assertCurrent!(); } : undefined;
     if (!long || ambient || !(await sendLongReply(message, me, { ...full, ...attachments }, onSent, beforeSend))) {
-      const reply = long ? renderReply(clipChatReply(body, `\n\n-# ${label}`.length + imageNotice.length)) : full;
+      const footerOverhead = label ? `\n\n-# ${label}`.length : 0;
+      const reply = long ? renderReply(clipChatReply(body, footerOverhead + imageNotice.length)) : full;
       const sent = await replyOrSend(message, { ...reply, ...attachments, allowedMentions: ambient ? NO_MENTIONS : PING_ASKER }, beforeSend);
       if (sent) onSent(sent);
     }

@@ -28,8 +28,10 @@ import {
   renderCourtView,
   renderGitCommitDetailView,
   renderGitCommitsView,
+  renderLawsDirectoryView,
   renderParliamentView,
   renderProposalDetailView,
+  renderRulesView,
   type AnonymousBallotEvalRow,
   type AuditRow,
   type CharterMeta,
@@ -40,11 +42,14 @@ import {
   type CodeFileSummary,
   type CodeSearchHit,
   type CourtPetitionRow,
+  type DeliberationMeta,
   type ExecutiveRunRow,
   type GitCommitRow,
+  type LawModuleMeta,
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,
+  type RuleGuideItemMeta,
   type TelemetryMeta,
   type WorkspaceTreeData,
 } from './views.ts';
@@ -203,8 +208,19 @@ export async function handlePolityNativeRequest(
   if (isRead && url.pathname === '/auth/callback') {
     const result = await finishLogin(request, env, undefined, ctx);
     if (result.ok) return result.response;
+    const defaultG = resolveDefaultGuildId(env);
+    const { kernel, activeProposalCount } = await loadKernel(env, defaultG);
     return htmlResponse(
-      `<!doctype html><html lang="ja"><meta charset="utf-8"><title>ログイン失敗 — Sakana</title><body><h1>ログインできませんでした</h1><p>${esc(result.reason)}</p></body></html>`,
+      renderPageShell({
+        guildId: defaultG,
+        title: 'ログイン失敗',
+        activeTab: 'parliament',
+        kernel,
+        session: null,
+        returnTo: `/${defaultG}`,
+        activeProposalCount,
+        bodyHtml: `<div class="wrap-home"><div class="surface surface-pad"><h1>ログインできませんでした</h1><p class="page-lead">${esc(result.reason)}</p><div class="btn-row mt-md"><a class="btn btn-sm" href="/${esc(defaultG)}/login">もう一度ログインする</a><a class="btn btn-secondary btn-sm" href="/${esc(defaultG)}">議会へ戻る</a></div></div></div>`,
+      }),
       result.status,
     );
   }
@@ -232,7 +248,6 @@ export async function handlePolityNativeRequest(
   const subPath = (match[2] || '/').replace(/\/+$/, '') || '/';
 
   if (isRead) {
-    if (subPath === '/rules') return redirectResponse(`/${guildId}`, 302);
     if (subPath === '/proposals' || subPath === '/changes') return redirectResponse(`/${guildId}/parliament`, 302);
     if (subPath === '/records') return redirectResponse(`/${guildId}/parliament#sessions`, 302);
     if (subPath.startsWith('/proposal/')) return redirectResponse(`/${guildId}/parliament/${subPath.slice(10)}`, 302);
@@ -250,8 +265,18 @@ export async function handlePolityNativeRequest(
       return redirectResponse(`${canonicalOrigin}${url.pathname}${url.search}`, 302);
     }
     if (!authConfigured(env)) {
+      const { kernel, activeProposalCount } = await loadKernel(env, guildId);
       return htmlResponse(
-        '<!doctype html><html lang="ja"><meta charset="utf-8"><title>ログイン未設定 — Sakana</title><body><h1>Discord ログイン設定が未完了です</h1><p>環境変数（DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / SESSION_SECRET）を確認してください。</p></body></html>',
+        renderPageShell({
+          guildId,
+          title: 'ログイン未設定',
+          activeTab: 'parliament',
+          kernel,
+          session: null,
+          returnTo: `/${guildId}`,
+          activeProposalCount,
+          bodyHtml: `<div class="wrap-home"><div class="surface surface-pad"><h1>Discord ログイン設定が未完了です</h1><p class="page-lead">環境変数（DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / SESSION_SECRET）を確認してください。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${esc(guildId)}">議会へ戻る</a></div></div></div>`,
+        }),
         503,
       );
     }
@@ -441,9 +466,45 @@ export async function handlePolityNativeRequest(
       status,
     );
 
+  // Tab: ルール (`/<guildId>/rules`)
+  if (subPath === '/rules') {
+    const [rulesMeta, delibMeta, telemetry] = await Promise.all([
+      loadPolityMeta<{ items?: RuleGuideItemMeta[] }>(env, guildId, 'rules'),
+      loadPolityMeta<{ open?: DeliberationMeta[] }>(env, guildId, 'deliberations'),
+      loadPolityMeta<TelemetryMeta>(env, guildId, 'telemetry'),
+    ]);
+    return page(
+      'ルール',
+      'rules',
+      renderRulesView({
+        guildId,
+        kernel,
+        rules: Array.isArray(rulesMeta?.items) ? rulesMeta.items : [],
+        activeProposalCount,
+        openDeliberations: Array.isArray(delibMeta?.open) ? delibMeta.open : [],
+        activeVoterCount: Number(telemetry?.contextStats?.activeVoterCount ?? 0),
+      }),
+    );
+  }
+
+  // Tab 4-alt: 稼働中の法律モジュール一覧 (`/<guildId>/laws`)
+  if (subPath === '/laws') {
+    const lawsMeta = await loadPolityMeta<{ modules?: LawModuleMeta[]; commandNames?: string[] }>(env, guildId, 'laws');
+    return page(
+      '法律一覧',
+      'code',
+      renderLawsDirectoryView({
+        guildId,
+        kernel,
+        modules: Array.isArray(lawsMeta?.modules) ? lawsMeta.modules : [],
+        commandNames: Array.isArray(lawsMeta?.commandNames) ? lawsMeta.commandNames : [],
+      }),
+    );
+  }
+
   // Tab 1 (Default Landing): 議会 (`/<guildId>` and `/<guildId>/parliament`)
   if (subPath === '/' || subPath === '/parliament') {
-    const [propRes, execRes] = await Promise.all([
+    const [propRes, execRes, delibMeta] = await Promise.all([
       env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 60`)
         .bind(guildId)
         .all<ProposalRow>(),
@@ -451,6 +512,7 @@ export async function handlePolityNativeRequest(
         .bind(guildId)
         .all<ExecutiveRunRow>()
         .catch(() => ({ results: [] as ExecutiveRunRow[] })),
+      loadPolityMeta<{ open?: DeliberationMeta[] }>(env, guildId, 'deliberations'),
     ]);
     return page(
       '議会',
@@ -460,6 +522,7 @@ export async function handlePolityNativeRequest(
         kernel,
         proposals: propRes.results ?? [],
         executiveRuns: execRes.results ?? [],
+        openDeliberations: Array.isArray(delibMeta?.open) ? delibMeta.open : [],
       }),
     );
   }
@@ -484,7 +547,7 @@ export async function handlePolityNativeRequest(
       loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
       session
         ? env.LAWS.prepare(
-            `SELECT proposal_id, score, reason, updated_at_ms
+            `SELECT proposal_id, score, weight, reason, updated_at_ms
              FROM polity_proposal_citizen_evals WHERE guild_id = ?1 AND proposal_id = ?2 AND user_id = ?3`,
           )
             .bind(guildId, proposalId, session.uid)
@@ -502,9 +565,9 @@ export async function handlePolityNativeRequest(
             .catch(() => null)
         : Promise.resolve(null),
       env.LAWS.prepare(
-        `SELECT score, reason FROM polity_proposal_citizen_evals
+        `SELECT score, weight, reason FROM polity_proposal_citizen_evals
          WHERE guild_id = ?1 AND proposal_id = ?2
-         ORDER BY CASE WHEN score >= 0 THEN 0 ELSE 1 END, score DESC
+         ORDER BY CASE WHEN score >= 0 THEN 0 ELSE 1 END, COALESCE(weight, 1.0) DESC, score DESC
          LIMIT 120`,
       )
         .bind(guildId, proposalId)
@@ -569,7 +632,7 @@ export async function handlePolityNativeRequest(
       session
         ? env.LAWS.prepare(
             `SELECT case_id, rule_id, status, severity, evidence_summary, defense_text, verdict_reason,
-                    active_sanction_summary, active_sanction_expires_at_ms, court_thread_url, created_at_ms, updated_at_ms
+                    defense_deadline_ms, active_sanction_summary, active_sanction_expires_at_ms, court_thread_url, created_at_ms, updated_at_ms
              FROM polity_police_cases
              WHERE guild_id = ?1 AND target_user_id = ?2
              ORDER BY created_at_ms DESC LIMIT 20`,
@@ -590,6 +653,7 @@ export async function handlePolityNativeRequest(
         courtRulings: rulingsRes.results ?? [],
         caseStats: statsRes.results ?? [],
         appealed: url.searchParams.get('appealed') === '1',
+        defended: url.searchParams.get('defended') === '1',
         petitioned: url.searchParams.get('petitioned') === '1',
         errorCode: url.searchParams.get('err') ?? undefined,
         returnTo: url.pathname,
@@ -621,7 +685,8 @@ export async function handlePolityNativeRequest(
         : Promise.resolve(null),
       session
         ? env.LAWS.prepare(`
-            SELECT e.proposal_id, e.score, e.reason, e.updated_at_ms, p.title AS proposal_title
+            SELECT e.proposal_id, e.score, e.weight, e.reason, e.updated_at_ms,
+                   p.title AS proposal_title, p.status AS proposal_status
             FROM polity_proposal_citizen_evals e
             LEFT JOIN polity_proposals p ON p.guild_id = e.guild_id AND p.proposal_id = e.proposal_id
             WHERE e.guild_id = ?1 AND e.user_id = ?2
@@ -632,7 +697,7 @@ export async function handlePolityNativeRequest(
         : Promise.resolve({ results: [] as CitizenEvalRow[] }),
     ]);
     return page(
-      'コンテキスト',
+      'マイ方針',
       'context',
       renderContextView({
         guildId,
@@ -640,8 +705,10 @@ export async function handlePolityNativeRequest(
         row: ctxRow,
         charterMaxChars,
         activeVoterCount: Number(telemetry?.contextStats?.activeVoterCount ?? 0),
+        contextStats: telemetry?.contextStats,
         myEvals: myEvalsRes.results ?? [],
         saved: url.searchParams.get('saved') === '1',
+        locked: url.searchParams.get('locked') === '1',
         deleted: url.searchParams.get('deleted') === '1',
         autoTriggered: url.searchParams.get('auto') === '1',
         errorCode: url.searchParams.get('err') ?? undefined,
@@ -801,7 +868,7 @@ export async function handlePolityNativeRequest(
     const pathFilter = (url.searchParams.get('path') ?? '').trim();
     const [tree, allCommits] = await Promise.all([
       loadWorkspaceTree(env, guildId),
-      loadRecentGitCommits(env, guildId, 50),
+      loadRecentGitCommits(env, guildId, pathFilter ? 150 : 50),
     ]);
     const commits = pathFilter
       ? allCommits.filter((c) => safeJsonParse<string[]>(c.files_json, []).some((f) => f === pathFilter || f.startsWith(`${pathFilter}/`)))
@@ -916,17 +983,14 @@ export async function handlePolityNativeRequest(
     params.push(PAGE_SIZE + 1);
     const limitIdx = params.length;
 
-    const [tree, auditRes] = await Promise.all([
-      loadWorkspaceTree(env, guildId),
-      env.LAWS.prepare(
-        `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
-         FROM polity_audit_chain
-         WHERE ${whereParts.join(' AND ')}
-         ORDER BY seq DESC LIMIT ?${limitIdx}`,
-      )
-        .bind(...params)
-        .all<AuditRow>(),
-    ]);
+    const auditRes = await env.LAWS.prepare(
+      `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
+       FROM polity_audit_chain
+       WHERE ${whereParts.join(' AND ')}
+       ORDER BY seq DESC LIMIT ?${limitIdx}`,
+    )
+      .bind(...params)
+      .all<AuditRow>();
     const fetched = auditRes.results ?? [];
     const hasMore = fetched.length > PAGE_SIZE;
     const auditBlocks = hasMore ? fetched.slice(0, PAGE_SIZE) : fetched;
@@ -938,7 +1002,7 @@ export async function handlePolityNativeRequest(
       renderAuditWorkspaceView({
         guildId,
         kernel,
-        tree,
+        tree: { files: [], docs: [] },
         auditBlocks,
         eventFilter,
         queryFilter,

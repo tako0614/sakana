@@ -89,6 +89,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         userId: string;
         relevant?: boolean;
         approvalPct?: number | null;
+        weight?: number | null;
         score?: number;
         reason: string;
         updatedAtMs?: number;
@@ -112,14 +113,18 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
             } else if (typeof e.score === 'number' && Number.isFinite(e.score)) {
               storedPct = e.score < 0 ? -1 : Math.round(Math.max(0, Math.min(100, e.score)) * 10) / 10;
             }
+            const storedWeight =
+              typeof e.weight === 'number' && Number.isFinite(e.weight)
+                ? Math.round(Math.max(0, Math.min(1, e.weight)) * 1000) / 1000
+                : null;
             return env.LAWS.prepare(`
-              INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, reason, overridden_by_human, updated_at_ms)
-              VALUES (?1,?2,?3,?4,?5,0,?6)
+              INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, weight, reason, overridden_by_human, updated_at_ms)
+              VALUES (?1,?2,?3,?4,?5,?6,0,?7)
               ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
-                score=excluded.score, reason=excluded.reason,
-                overridden_by_human=0, updated_at_ms=excluded.updated_at_ms
+                score=excluded.score, weight=COALESCE(excluded.weight, polity_proposal_citizen_evals.weight),
+                reason=excluded.reason, overridden_by_human=0, updated_at_ms=excluded.updated_at_ms
               WHERE excluded.updated_at_ms >= polity_proposal_citizen_evals.updated_at_ms
-            `).bind(guildId, proposalId, String(e.userId), storedPct, String(e.reason ?? '').slice(0, 300), entryTs);
+            `).bind(guildId, proposalId, String(e.userId), storedPct, storedWeight, String(e.reason ?? '').slice(0, 300), entryTs);
           }),
         );
       }
@@ -312,12 +317,16 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
       typeof body.courtThreadUrl === 'string' && body.courtThreadUrl.startsWith('https://discord.com/channels/')
         ? body.courtThreadUrl.slice(0, 260)
         : null;
+    const defenseDeadlineMs =
+      typeof body.defenseDeadlineMs === 'number' && Number.isFinite(body.defenseDeadlineMs) && body.defenseDeadlineMs > 0
+        ? Math.round(body.defenseDeadlineMs)
+        : null;
     await env.LAWS.prepare(`
       INSERT INTO polity_police_cases (
         guild_id, case_id, rule_id, target_user_id, status, severity,
-        evidence_summary, defense_text, verdict_reason,
+        evidence_summary, defense_text, verdict_reason, defense_deadline_ms,
         active_sanction_summary, active_sanction_expires_at_ms, court_thread_url, created_at_ms, updated_at_ms
-      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
       ON CONFLICT(guild_id, case_id) DO UPDATE SET
         rule_id=excluded.rule_id,
         status=excluded.status,
@@ -325,6 +334,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         evidence_summary=excluded.evidence_summary,
         defense_text=COALESCE(excluded.defense_text, polity_police_cases.defense_text),
         verdict_reason=excluded.verdict_reason,
+        defense_deadline_ms=COALESCE(excluded.defense_deadline_ms, polity_police_cases.defense_deadline_ms),
         active_sanction_summary=excluded.active_sanction_summary,
         active_sanction_expires_at_ms=excluded.active_sanction_expires_at_ms,
         court_thread_url=COALESCE(excluded.court_thread_url, polity_police_cases.court_thread_url),
@@ -341,6 +351,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         String(body.evidenceSummary ?? '').slice(0, 1000),
         body.defenseText != null ? String(body.defenseText).slice(0, 2000) : null,
         String(body.verdictReason ?? '').slice(0, 500),
+        defenseDeadlineMs,
         String(body.activeSanctionSummary ?? '').slice(0, 300),
         typeof body.activeSanctionExpiresAtMs === 'number' && Number.isFinite(body.activeSanctionExpiresAtMs)
           ? Number(body.activeSanctionExpiresAtMs)

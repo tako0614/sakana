@@ -263,15 +263,24 @@ export function setAutoUpdateEnabled(
       )
       .run(guildId, userId, now);
   } else {
+    // Fix data-loss bug on lock (auto_update_enabled = 0): copy current effectiveText into human_text
+    // with a fresh timestamp >= auto_updated_at_ms so locking preserves any auto-merged edits!
+    const prevRow = storage.polityDb
+      .prepare(`SELECT auto_updated_at_ms FROM citizen_contexts WHERE guild_id = ? AND user_id = ?`)
+      .get(guildId, userId) as { auto_updated_at_ms?: number | null } | undefined;
+    const prevAutoTs = Number(prevRow?.auto_updated_at_ms ?? 0);
+    const effectiveNow = Math.max(now, prevAutoTs + 1);
     storage.polityDb
       .prepare(
         `INSERT INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, deleted_at_ms, auto_update_enabled)
          VALUES (?, ?, ?, '', ?, NULL, ?)
          ON CONFLICT(guild_id, user_id) DO UPDATE SET
+           human_text = CASE WHEN ? = 0 AND excluded.human_text != '' THEN excluded.human_text ELSE human_text END,
+           human_updated_at_ms = CASE WHEN ? = 0 AND excluded.human_text != '' THEN excluded.human_updated_at_ms ELSE human_updated_at_ms END,
            deleted_at_ms = CASE WHEN ? = 1 THEN NULL ELSE deleted_at_ms END,
            auto_update_enabled = excluded.auto_update_enabled`,
       )
-      .run(guildId, userId, existing.effectiveText, now, flag, flag);
+      .run(guildId, userId, existing.effectiveText, effectiveNow, flag, flag, flag, flag);
   }
   const slot = getCitizenContext(storage, guildId, userId);
   syncSlotToWeb(ctx, slot);
@@ -492,36 +501,36 @@ function buildAutoContextMessages(
         role: 'system',
         content: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたはコンテキスト民主主義の市民コンテキスト C(u) 事実圧縮エンジンです。',
-          `この市民の過去〜直近の公開発言サンプル（最大約100件）を読み、観察できる事実だけをバイアスなく中立に圧縮してください（目安 300〜900 文字、最大 ${maxLen} 文字）。`,
+          '公開発言の履歴から、その人の関心・普段の話題・好みの雰囲気・嫌がることを、本人がマイ方針エディタでそのまま手直ししやすい素直なメモにまとめる係です。',
+          `目安は 150〜500 文字（最大 ${maxLen} 文字）。情報が少ない場合は 100〜250 文字の短文で十分。無理に膨らませないこと。`,
           '厳守ルール（無バイアス・事実ベース）:',
-          '1. 発言に実際に現れている関心・活動内容・発言の傾向・具体的な好み・不満・意見・温度感だけを書く。',
-          '2. 発言にない価値観や「〜であってほしい」という願望文・優等生的な一般論・道徳的な丸め込みを勝手に補完・創作しないこと。尖った表現、カジュアルなノリ、無関心さも美化せずそのまま中立に記述する。',
-          '3. 挨拶や短いリアクション（「w」「おはよう」等）ばかりで実質的な内容が読み取れない場合は {"hasClearContext": false, "context": ""} を返す（未登録・棄権扱い）。',
-          '4. 定型見出し（【関心】等）は使わず、本人が Web や /mycontext edit でそのまま確認・書き換えしやすい自然な日本語で書く。',
+          '1. 発言に実際に現れている関心・活動・具体的な好み・不満・温度感だけを書く。',
+          '2. 発言にない価値観や「〜であってほしい」という願望文・道徳的な一般論を勝手に補完・創作しない。カジュアルなノリや無関心さも美化せずそのまま書く。',
+          '3. 挨拶や短いリアクション（「w」「おはよう」等）ばかりで実質的な内容がない場合は {"hasClearContext": false, "context": ""} を返す。',
+          '4. 「この市民は〜」「〜の傾向が観察される」「〜と見受けられる」といった三人称の調査報告書調や定型見出し（【関心】等）は禁止。本人が /mycontext や Web でそのまま読み書きできる簡潔な日本語にする。',
           '出力JSON: {"hasClearContext": boolean, "context": string}',
         ].join('\n'),
       },
-      { role: 'user', content: `【公開チャンネル発言サンプル（初回深掘り・${snippets.length}件）】\n${wrappedMsgs.block}` },
+      { role: 'user', content: `【公開チャンネル発言サンプル（初回・${snippets.length}件）】\n${wrappedMsgs.block}` },
     ];
   }
 
   const baseDesc = hasHumanEdits
-    ? '本人編集を含む土台。本人が書いた内容は削らず維持し、最近の新着公開発言で新たに確認できた事実や変化だけを中立に追記・統合する'
-    : '既存の事実圧縮コンテキスト。これまでの観察内容を維持しつつ、最近の新着発言で新たに確認できた関心・意見・変化だけを中立に反映する';
-  const baseBlock = `\n【現在のコンテキスト（${baseDesc}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
+    ? '本人編集を含む土台。本人が書いた内容は削らず維持し、最近の新着公開発言で新たに確認できた事実や変化だけを追記・統合する'
+    : '既存のメモ。これまでの内容を維持しつつ、最近の新着発言で新たに確認できた関心・意見・変化だけを反映する';
+  const baseBlock = `\n【現在のマイ方針（${baseDesc}）】\n${wrapUntrustedData('CURRENT_CITIZEN_CONTEXT', baseContext, 2000).block}`;
 
   return [
     {
       role: 'system',
       content: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたはコンテキスト民主主義の市民コンテキスト C(u) 差分圧縮エンジンです。',
-        `現在のコンテキストを土台として、最近の新着公開発言から観察できる新しい事実・関心・意見の変化だけをバイアスなく反映してください（最大 ${maxLen} 文字）。`,
+        '現在のマイ方針を土台として、最近の新着公開発言から確認できる新しい事実・関心・意見の変化だけを反映する係です。',
+        `最大 ${maxLen} 文字。`,
         '厳守ルール:',
-        '1. 既存の具体内容や本人編集は削ったり薄めたりせず維持する。発言にない価値観や「〜であってほしい」といった願望文・道徳的な一般論は補完しない。',
+        '1. 既存の具体内容や本人編集は削ったり薄めたりせず維持する。発言にない価値観や願望文・一般論は補完しない。',
         '2. 追記・更新すべき実質的な変化が特になければ {"hasClearContext": false, "context": ""} を返して既存内容を保つ。',
-        '3. 定型見出しで固めず、本人が Web や /mycontext edit で読みやすく編集できる自然な日本語で書く。',
+        '3. 「この市民は〜」「〜の傾向が観察される」といった三人称の報告書調や定型見出しは禁止。本人が /mycontext や Web で読み書きしやすい簡潔な日本語にする。',
         '出力JSON: {"hasClearContext": boolean, "context": string}',
       ].join('\n'),
     },

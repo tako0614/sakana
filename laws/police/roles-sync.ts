@@ -113,14 +113,14 @@ export function formatSanctionMeasureJa(input: {
   readonly durationMs?: number;
 }): string {
   if (input.tier === 'arrest') {
-    const dur = typeof input.durationMs === 'number' && input.durationMs > 0 ? `（最大${formatDurationJa(input.durationMs)}・判決確定まで）` : '（裁判判決まで）';
-    return `逮捕ロール（仮拘束）${dur}`;
+    const dur = typeof input.durationMs === 'number' && input.durationMs > 0 ? `最大${formatDurationJa(input.durationMs)}` : '判決まで';
+    return `逮捕（${dur}）`;
   }
   if (input.indefinite || input.tier === 'ban') {
-    return '隔離ロール（終身刑・無期限）';
+    return '終身刑（無期限）';
   }
-  const dur = typeof input.durationMs === 'number' && input.durationMs > 0 ? ` ${formatDurationJa(input.durationMs)}` : '';
-  return `制限ロール（刑務所）${dur}`;
+  const dur = typeof input.durationMs === 'number' && input.durationMs > 0 ? `（${formatDurationJa(input.durationMs)}）` : '';
+  return `刑務所${dur}`;
 }
 
 function isEveryonePrivateChannel(ch: GuildChannel, guildId: string): boolean {

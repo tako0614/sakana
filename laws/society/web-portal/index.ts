@@ -26,7 +26,7 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     },
     parliamentUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/parliament` : null;
     },
     courtUrl: (guildId) => {
       const base = basePublicUrl();
@@ -46,7 +46,7 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     },
     rulesUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}/rules` : null;
     },
     codeUrl: (guildId, relPath) => {
       const base = basePublicUrl();
@@ -124,9 +124,9 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
   return {
     manifest: {
       domain: 'society/web-portal',
-      title: '公開Web同期法',
+      title: 'Web 公開ポータル同期',
       version: '3.2.0',
-      summary: 'sakana.takos.jp への現行コード・Git履歴・議案差分・裁判所判例・白書・監査の同期を提供。',
+      summary: 'sakana.takos.jp へルール・議案差分・裁判記録・マイ方針・白書・監査ログを同期します。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

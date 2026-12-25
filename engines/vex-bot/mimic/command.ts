@@ -5,10 +5,14 @@
 // 何が変わるかを毎回出す。
 
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   EmbedBuilder,
   InteractionContextType,
   MessageFlags,
-  SlashCommandBuilder
+  SlashCommandBuilder,
+  type ButtonInteraction
 } from 'discord.js';
 
 import type { Command } from '../../shared/commands.js';
@@ -42,12 +46,13 @@ const lossText = (value: unknown): string => (typeof value === 'number' ? value.
 /** エンジンの表示名。engineFor が返すものは必ず ENGINES にある。 */
 const labelOf = (engine: string): string => engineInfo(engine)?.label ?? engine;
 
-async function overview(userId: string, guildId: string | null): Promise<EmbedBuilder> {
+async function overviewPayload(userId: string, guildId: string | null): Promise<{
+  readonly embeds: EmbedBuilder[];
+  readonly components: ActionRowBuilder<ButtonBuilder>[];
+}> {
   const current = engineFor(userId, guildId);
   const counts = new Map(engineCounts(guildId).map((row) => [row.engine, row.users]));
 
-  // 自作モデルは世代ごとに別プロセス。立っていないものを選ばせないよう、
-  // それぞれの状態を見る
   const selfHosted = Object.keys(ENDPOINTS).filter((key) => engineInfo(key) !== null);
   const health = new Map(await Promise.all(
     selfHosted.map(async (key): Promise<[string, HealthStatus]> => [key, await status(key)])
@@ -55,48 +60,78 @@ async function overview(userId: string, guildId: string | null): Promise<EmbedBu
 
   const embed = new EmbedBuilder()
     .setColor('#2b2d31')
-    .setTitle('🧠 使うモデル')
-    .setDescription(`いまのあなた: **${labelOf(current)}**`);
+    .setTitle('使うモデル')
+    .setDescription(`現在の選択: **${labelOf(current)}**`);
 
-  // **1 エンジン 1 フィールドにまとめる。**説明と状態を別々に足していたら、
-  // 世代が増えたとき 2 倍の速さで埋め込みの上限 (25 フィールド) に当たって
-  // `/model` がまるごと落ちた。状態は説明の下に 1 行足すだけで足りる
   const selfHostedKeys = new Set(selfHosted);
+  const switchButtons: ButtonBuilder[] = [];
 
   for (const [key, info] of Object.entries(ENGINES)) {
     const marks: string[] = [];
-    if (key === current) marks.push('← あなた');
+    if (key === current) marks.push('選択中');
     if (key === DEFAULT_ENGINE) marks.push('既定');
 
     const users = counts.get(key) ?? 0;
-    if (users > 0) marks.push(`${users}人が選択`);
+    if (users > 0) marks.push(`${users}人`);
 
     const lines = [info.summary];
+    let isDown = false;
     if (selfHostedKeys.has(key)) {
       const state: HealthStatus = health.get(key) ?? { up: false };
-      lines.push(state.up
-        ? `起動中 (epoch ${epochText(state.epoch)} / val ${lossText(state.val_loss)})`
-        : `**停止中** (${publicUrl(endpointFor(key).url)})。選んでも答えられません`);
+      isDown = !state.up;
+      lines.push(state.up ? '稼働中' : '停止中（現在選べません）');
     }
 
-    embed.addFields({ name: `${info.label}${marks.length ? ` (${marks.join(' / ')})` : ''}`,
+    embed.addFields({ name: `${info.label}${marks.length ? `（${marks.join(' / ')}）` : ''}`,
                       value: lines.join('\n') });
+
+    if (switchButtons.length < 5) {
+      switchButtons.push(
+        new ButtonBuilder()
+          .setCustomId(`vex:model:${key}`)
+          .setLabel(info.label)
+          .setStyle(key === current ? ButtonStyle.Primary : ButtonStyle.Secondary)
+          .setDisabled(key === current || isDown),
+      );
+    }
   }
 
-  // **上限を超えたら落ちる。**Discord は 1 埋め込み 25 フィールドまでで、
-  // 超えると例外になって `/model` が「エラーが発生しました」で終わる
   const LIMIT = 25;
   if (embed.data.fields && embed.data.fields.length > LIMIT) {
     const dropped = embed.data.fields.length - (LIMIT - 1);
     embed.data.fields = embed.data.fields.slice(0, LIMIT - 1);
-    embed.addFields({ name: 'ほか', value: `${dropped} 個は表示しきれないので省いた` });
+    embed.addFields({ name: 'ほか', value: `${dropped} 件省略` });
   }
 
   embed.setFooter({
-    text: 'メンションすると会話の続きを1発言だけ返します。/as で誰として喋るかを選べます'
+    text: '自作モデルを選ぶと /as で口調を指定できます'
   });
 
-  return embed;
+  const components = switchButtons.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...switchButtons)] : [];
+  return { embeds: [embed], components };
+}
+
+export async function handleModelSwitchButton(interaction: ButtonInteraction): Promise<boolean> {
+  if (!interaction.customId.startsWith('vex:model:')) return false;
+  const engine = interaction.customId.slice('vex:model:'.length);
+  const chosen = engineInfo(engine);
+  if (!chosen) {
+    await interaction.reply({ content: 'そのモデルは選べません。', flags: MessageFlags.Ephemeral }).catch(() => {});
+    return true;
+  }
+  if (isSelfHosted(engine)) {
+    const health = await status(engine);
+    if (!health.up) {
+      await interaction.reply({ content: `**${chosen.label}** は現在停止中のため選べません。`, flags: MessageFlags.Ephemeral }).catch(() => {});
+      return true;
+    }
+  }
+  setEngine(interaction.user.id, engine, interaction.guildId);
+  const panel = await overviewPayload(interaction.user.id, interaction.guildId);
+  await interaction
+    .update({ content: `**${chosen.label}** に切り替えました。`, embeds: panel.embeds, components: panel.components })
+    .catch(() => {});
+  return true;
 }
 
 export const mimicCommands: Command[] = [
@@ -118,8 +153,10 @@ export const mimicCommands: Command[] = [
 
       // 省略なら表示だけ。誰でも叩けるので、確認と切り替えを同じ入口にしておく
       if (!engine) {
+        const panel = await overviewPayload(interaction.user.id, interaction.guildId);
         await interaction.reply({
-          embeds: [await overview(interaction.user.id, interaction.guildId)],
+          embeds: panel.embeds,
+          components: panel.components,
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -143,10 +180,7 @@ export const mimicCommands: Command[] = [
         const health = await status(engine);
         if (!health.up) {
           await interaction.reply({
-            content: [
-              `**${chosen.label}** はまだ動いていません (${publicUrl(endpointFor(engine).url)})。`,
-              '推論プロセスが立っていないので、選んでも答えられません。'
-            ].join('\n'),
+            content: `**${chosen.label}** は現在停止中のため選べません。`,
             flags: MessageFlags.Ephemeral
           });
           return;
@@ -155,9 +189,11 @@ export const mimicCommands: Command[] = [
 
       setEngine(interaction.user.id, engine, interaction.guildId);
 
+      const panel = await overviewPayload(interaction.user.id, interaction.guildId);
       await interaction.reply({
-        content: `あなたの分を **${chosen.label}** にしました。他の人には影響しません。`,
-        embeds: [await overview(interaction.user.id, interaction.guildId)],
+        content: `**${chosen.label}** に切り替えました。他の人には影響しません。`,
+        embeds: panel.embeds,
+        components: panel.components,
         flags: MessageFlags.Ephemeral
       });
     }

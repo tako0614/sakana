@@ -2,7 +2,7 @@
  * Synchronous tiny theme initializer (`/assets/theme-init.js`) loaded in `<head>`
  * under strict CSP (`script-src 'self'`, zero inline scripts) to prevent dark-mode FOUC.
  */
-export const POLITY_THEME_INIT_JS = `try{if(localStorage.getItem('polity-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch{}`;
+export const POLITY_THEME_INIT_JS = `try{var t=localStorage.getItem('polity-theme');if(t==='dark'||(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.setAttribute('data-theme','dark');}catch{}`;
 
 /**
  * CSP-strict interactive client script served at `/assets/polity.js`.
@@ -26,6 +26,25 @@ export const POLITY_CLIENT_JS = `(() => {
 
   const root = document.documentElement;
   const pageGuildId = document.body.getAttribute('data-guild-id') || '';
+  const isLoggedIn = document.body.getAttribute('data-logged-in') === '1';
+
+  // Auto-open <details> when hash targets a section containing or inside a <details> (e.g., #sessions)
+  const openHashDetails = () => {
+    const rawHash = ((window.location && window.location.hash) || '').replace(/^#/, '');
+    if (!rawHash) return;
+    const target = document.getElementById(rawHash);
+    if (!target) return;
+    if (target.tagName === 'DETAILS') target.open = true;
+    const innerDetails = typeof target.querySelector === 'function' ? target.querySelector('details') : null;
+    if (innerDetails) innerDetails.open = true;
+    let parent = target.parentElement;
+    while (parent) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+      parent = parent.parentElement;
+    }
+  };
+  openHashDetails();
+  if (typeof window.addEventListener === 'function') window.addEventListener('hashchange', openHashDetails);
 
   // Toast helper
   const toastEl = document.getElementById('polity-toast');
@@ -166,7 +185,11 @@ export const POLITY_CLIENT_JS = `(() => {
     propFilterBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         activeBucket = btn.getAttribute('data-prop-filter') || 'all';
-        propFilterBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        propFilterBtns.forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
         applyPropFilters();
       });
     });
@@ -180,7 +203,11 @@ export const POLITY_CLIENT_JS = `(() => {
     rulingFilterBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const target = btn.getAttribute('data-ruling-filter') || 'all';
-        rulingFilterBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        rulingFilterBtns.forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
         rulingItems.forEach((row) => {
           const v = row.getAttribute('data-ruling-item') || '';
           row.classList.toggle('hidden', target !== 'all' && v !== target);
@@ -265,6 +292,7 @@ export const POLITY_CLIENT_JS = `(() => {
 
   let inBlockComment = false;
   let inTemplate = false;
+  let templateExprDepth = 0;
   document.querySelectorAll('td.lc[data-lang="ts"]').forEach((cell) => {
     const raw = cell.textContent || '';
     cell.textContent = '';
@@ -277,6 +305,30 @@ export const POLITY_CLIENT_JS = `(() => {
       if (!lastNonWs) return true;
       if ('([{,;=!?:&|+-*%^~<>'.includes(lastNonWs)) return true;
       return REGEX_PRECEDING_KW.has(lastWord);
+    };
+
+    const scanTemplateBody = (startIdx) => {
+      let j = startIdx;
+      while (j < len) {
+        if (raw[j] === '\\\\') { j += 2; continue; }
+        if (raw[j] === '$' && raw[j + 1] === '{') {
+          appendTok(cell, 'tok-str', raw.slice(startIdx, j));
+          appendTok(cell, 'tok-kw', '\${');
+          inTemplate = false;
+          templateExprDepth += 1;
+          return j + 2;
+        }
+        if (raw[j] === '\`') {
+          j += 1;
+          inTemplate = false;
+          appendTok(cell, 'tok-str', raw.slice(startIdx, j));
+          return j;
+        }
+        j += 1;
+      }
+      appendTok(cell, 'tok-str', raw.slice(startIdx, len));
+      inTemplate = true;
+      return len;
     };
 
     while (i < len) {
@@ -292,20 +344,21 @@ export const POLITY_CLIENT_JS = `(() => {
         continue;
       }
       if (inTemplate) {
-        let j = i;
-        while (j < len) {
-          if (raw[j] === '\\\\') { j += 2; continue; }
-          if (raw[j] === '\`') { j += 1; inTemplate = false; break; }
-          j += 1;
-        }
-        appendTok(cell, 'tok-str', raw.slice(i, j));
-        i = j;
+        i = scanTemplateBody(i);
         lastNonWs = '\`';
         lastWord = '';
         continue;
       }
       const ch = raw[i];
       const next = raw[i + 1];
+      if (templateExprDepth > 0 && ch === '}') {
+        templateExprDepth -= 1;
+        appendTok(cell, 'tok-kw', '}');
+        i = scanTemplateBody(i + 1);
+        lastNonWs = '\`';
+        lastWord = '';
+        continue;
+      }
       if (ch === '/' && next === '/') {
         appendTok(cell, 'tok-com', raw.slice(i));
         break;
@@ -342,15 +395,20 @@ export const POLITY_CLIENT_JS = `(() => {
           continue;
         }
       }
-      if (ch === "'" || ch === '"' || ch === '\`') {
+      if (ch === '\`') {
+        appendTok(cell, 'tok-str', '\`');
+        i = scanTemplateBody(i + 1);
+        lastNonWs = '\`';
+        lastWord = '';
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
         let j = i + 1;
-        let closed = false;
         while (j < len) {
           if (raw[j] === '\\\\') { j += 2; continue; }
-          if (raw[j] === ch) { j += 1; closed = true; break; }
+          if (raw[j] === ch) { j += 1; break; }
           j += 1;
         }
-        if (ch === '\`' && !closed) inTemplate = true;
         appendTok(cell, 'tok-str', raw.slice(i, j));
         i = j;
         lastNonWs = ch;
@@ -380,7 +438,7 @@ export const POLITY_CLIENT_JS = `(() => {
       let j = i + 1;
       while (j < len) {
         const c = raw[j];
-        if (c === '/' || c === "'" || c === '"' || c === '\`' || /[A-Za-z0-9_$]/.test(c)) break;
+        if (c === '/' || c === "'" || c === '"' || c === '\`' || (templateExprDepth > 0 && c === '}') || /[A-Za-z0-9_$]/.test(c)) break;
         j += 1;
       }
       const chunk = raw.slice(i, j);
@@ -472,7 +530,11 @@ export const POLITY_CLIENT_JS = `(() => {
   const dualTabs = Array.from(document.querySelectorAll('.dual-tab'));
   if (dualPane && dualMd && dualCode && dualTabs.length > 0) {
     const setDualMode = (mode) => {
-      dualTabs.forEach((b) => b.classList.toggle('active', b.getAttribute('data-dual') === mode));
+      dualTabs.forEach((b) => {
+        const on = b.getAttribute('data-dual') === mode;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
       if (mode === 'split') {
         dualPane.classList.add('split');
         dualMd.classList.remove('hidden');
@@ -600,12 +662,14 @@ export const POLITY_CLIENT_JS = `(() => {
     }, 3000);
   }
 
-  // Auto-poll /api/my-cases when redirected to /court?appealed=1
+  // Auto-poll /api/my-cases when redirected to /court?appealed=1 or ?defended=1
   const courtPanel = document.getElementById('court-cases-panel');
+  const courtQuery = new URLSearchParams((window.location && window.location.search) || '');
   if (
     courtPanel &&
     pageGuildId &&
-    (new URLSearchParams(window.location.search).get('appealed') === '1' ||
+    (courtQuery.get('appealed') === '1' ||
+      courtQuery.get('defended') === '1' ||
       courtPanel.getAttribute('data-has-pending') === '1')
   ) {
     const initialCaseUpdated = Number(courtPanel.getAttribute('data-updated-at') || '0');
@@ -633,13 +697,13 @@ export const POLITY_CLIENT_JS = `(() => {
     }, 3000);
   }
 
-  // Auto-poll /api/court-petitions when a Web constitutional petition is pending (?petitioned=1)
+  // Auto-poll /api/court-petitions ONLY when user just submitted (?petitioned=1) or is logged in with a pending petition
   const petitionsPanel = document.getElementById('court-petitions-panel');
   if (
     petitionsPanel &&
     pageGuildId &&
-    (new URLSearchParams(window.location.search).get('petitioned') === '1' ||
-      petitionsPanel.getAttribute('data-has-pending') === '1')
+    (courtQuery.get('petitioned') === '1' ||
+      (isLoggedIn && petitionsPanel.getAttribute('data-has-pending') === '1'))
   ) {
     const initialPetUpdated = Number(petitionsPanel.getAttribute('data-updated-at') || '0');
     let petAttempts = 0;
@@ -705,6 +769,8 @@ export const POLITY_CLIENT_JS = `(() => {
 
   if (verifyBtn && verifyBanner && verifyStatusText && pageGuildId) {
     verifyBtn.addEventListener('click', async () => {
+      if (verifyBtn.disabled) return;
+      verifyBtn.disabled = true;
       verifyStatusText.textContent = 'SHA-256 を検証中...';
       verifyBanner.className = 'surface verify-card';
       try {
@@ -786,6 +852,8 @@ export const POLITY_CLIENT_JS = `(() => {
       } catch (err) {
         verifyBanner.className = 'surface verify-card fail';
         verifyStatusText.textContent = '検証エラー: ' + String(err);
+      } finally {
+        verifyBtn.disabled = false;
       }
     });
   }

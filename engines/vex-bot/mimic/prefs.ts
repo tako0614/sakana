@@ -47,47 +47,46 @@ const countStmt = db.prepare<[string]>('SELECT engine, COUNT(*) n FROM agent_eng
 const OPENAI_ENGINES: Record<string, EngineInfo> = {
   luna: {
     label: 'gpt-6-luna',
-    summary: 'OpenAI 公式 gpt-6-luna を使う、過去ログ検索・read・web・引用つきのエージェント'
+    summary: 'ログ検索・Web検索が使える標準AI（既定）'
   },
   'evex-3.5': {
     label: 'evex-3.5',
-    summary: 'evex-3 の語彙を3倍にして、公開のなりきり掲示板で会話の土台を作ってからこのサーバーで仕上げたもの。話者147人はこのサーバーのぶんだけで、外部データには使っていない'
+    summary: 'このサーバーの会話で学習した軽量モデル（/as 対応）'
   },
   'evex-6-luna': {
     label: 'evex-6-luna',
-    summary: '会話エピソードと返信先を学習した89Mの自作言語モデル。検索や道具は使わず、会話の本文を1件生成します'
+    summary: '会話の流れと返信を学習した自作モデル（/as 対応）'
   }
 };
 
 const LEGACY_ENGINES: Record<string, EngineInfo> = {
-  // 道具を持ったエージェント (過去ログ検索・read・web・引用)。モデルだけが違う
   glm: {
     label: AGENT_ENGINES.glm!,
-    summary: '過去ログ検索・read・web・引用つきのエージェント (既定)。日本語と道具の使い方が安定していて、日付や固有名に強い'
+    summary: 'ログ検索・Web検索が使える標準AI（既定）'
   },
   ling: {
     label: AGENT_ENGINES.ling!,
-    summary: '同じエージェントを ling-3.0-flash で。いちばん安いが、glm よりぶれやすい'
+    summary: '軽量・高速な検索対応AI'
   },
   qwen: {
     label: AGENT_ENGINES.qwen!,
-    summary: '同じエージェントを qwen3.8-flash で。ノリが良く道具も使えるが、考えるぶん答えが遅い (30秒前後)'
+    summary: 'じっくり考える検索対応AI'
   },
   deepseek: {
     label: AGENT_ENGINES.deepseek!,
-    summary: '同じエージェントを deepseek-v4.1-flash で。glm に近い出来でいじりも上手い。出典に無い URL を作ることがある'
+    summary: '自然な会話が得意な検索対応AI'
   },
   mimo: {
     label: AGENT_ENGINES.mimo!,
-    summary: '同じエージェントを mimo-v2.6-flash で。安くて言い回しが面白い。調べ物で検索を重ねがち'
+    summary: '軽快な検索対応AI'
   },
   'evex-3.5': {
     label: 'evex-3.5',
-    summary: 'evex-3 の語彙を3倍にして、公開のなりきり掲示板で会話の土台を作ってからこのサーバーで仕上げたもの。話者147人はこのサーバーのぶんだけで、外部データには使っていない'
+    summary: 'このサーバーの会話で学習した軽量モデル（/as 対応）'
   },
   'evex-6-luna': {
     label: 'evex-6-luna',
-    summary: '会話エピソードと返信先を学習した89Mの自作言語モデル。検索や道具は使わず、会話の本文を1件生成します'
+    summary: '会話の流れと返信を学習した自作モデル（/as 対応）'
   }
 };
 

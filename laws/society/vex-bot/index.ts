@@ -1,4 +1,4 @@
-import type { Client, Message } from 'discord.js';
+import type { ButtonInteraction, Client, Message } from 'discord.js';
 import type { AiMessage, AiModelSpec, AiToolCall, AiToolDefinition, LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import { agentCommands } from '../../../engines/vex-bot/agent/commands.js';
 import { agentEnabled } from '../../../engines/vex-bot/agent/config.js';
@@ -8,7 +8,7 @@ import { setUnifiedSocietyAiBridge } from '../../../engines/vex-bot/agent/llm.js
 import { setVexLawPolicyProvider } from '../../../engines/vex-bot/agent/prompt.js';
 import { isAgentBanned, pruneCalls } from '../../../engines/vex-bot/agent/ratelimit.js';
 import { canBotSpeak } from '../../../engines/archive/permissions.js';
-import { mimicCommands } from '../../../engines/vex-bot/mimic/command.js';
+import { handleModelSwitchButton, mimicCommands } from '../../../engines/vex-bot/mimic/command.js';
 import { AmbientJudge, type VexMessage } from '../../../engines/vex-bot/vex/ambient.js';
 import { vexCommands } from '../../../engines/vex-bot/vex/command.js';
 import type { VexBotLawApi, VexBotLawPolicy } from './api.js';
@@ -20,9 +20,9 @@ import type { VexBotLawApi, VexBotLawPolicy } from './api.js';
 export const VEX_BOT_LAW_POLICY: VexBotLawPolicy = {
   enabled: true,
   allowAmbientParticipation: true,
-  maxReplyChars: 300,
+  maxReplyChars: 650,
   allowedSocietyProviders: ['openai', 'deepseek', 'openrouter', 'local-mimic'],
-  personaAddendum: '根拠のない断定や優等生テンプレを避け、聞かれた本質や文脈を踏まえて的確に返す。相手の断言・言い訳・自慢に矛盾やダブスタの匂いがあれば、過去ログ（search）を積極的に掘り返して実際の証拠付きで容赦なくツッコむ。',
+  personaAddendum: '優等生テンプレや前置き・説教を避けて端的に返す。相手の断言・言い訳・自慢に矛盾やダブスタの匂いがあれば、過去ログ（search）を掘って実際の根拠付きで遠慮なくツッコむ。',
   reportMentionPrefixes: ['@通報', '通報:'],
 };
 
@@ -123,9 +123,9 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
   return {
     manifest: {
       domain: 'society/vex-bot',
-      title: 'VexちゃんAI対話法',
+      title: 'Vexちゃん（AI対話・口調モデル）',
       version: '1.0.0',
-      summary: 'Vexちゃん（AI対話・自発参加・ブラウザ/検索ツール・ローカルmimicモデル）を法モジュールとして定義。',
+      summary: 'メンションや会話へのAI応答、検索・Web参照、モデル切替（/model・/as・/mimic）を提供します。',
       capabilities: ['discord.read', 'discord.send', 'discord.commands', 'ai.society', 'db.archive.read', 'db.polity.read'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'prune-agent-calls', intervalMs: 6 * 60 * 60_000, timeoutMs: 30_000 }],
@@ -205,6 +205,14 @@ export function createVexBotLaw(): LawModule<VexBotLawApi> {
           ensureAmbient(client);
           ctx.log('info', agentEnabled ? 'Vexちゃん law module active' : 'Vexちゃん ready (no legacy OpenRouter key; physics AI available)');
           sweepStaleIndicators(client).catch(() => {});
+        }
+        return;
+      }
+
+      if (event.type === 'interaction' && event.kind === 'button') {
+        const btn = event.raw as ButtonInteraction | undefined;
+        if (btn && typeof btn.isButton === 'function' && btn.isButton()) {
+          await handleModelSwitchButton(btn);
         }
         return;
       }

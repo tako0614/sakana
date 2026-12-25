@@ -39,6 +39,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0015_polity_court_cases.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0016_polity_web_craft.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0017_ux_transparency.sql'), 'utf8'));
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];
@@ -353,7 +354,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(csp.includes('unsafe-inline'), false);
     const homeHtml = await homeRes.text();
     assert.equal(homeHtml.includes('style="'), false, 'HTML must contain zero inline style attributes');
-    assert.match(homeHtml, /現在、審議・投票中の議案はありません/);
+    assert.match(homeHtml, /現在、審議中の議案はありません/);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
     assert.equal(homeHtml.includes('verify-chain-btn'), false, 'Parliament view must not mix in audit verifier');
 
@@ -362,7 +363,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(parliamentRes.status, 200);
     const parliamentHtml = await parliamentRes.text();
     assert.equal(parliamentHtml.includes('style="'), false);
-    assert.match(parliamentHtml, /現在、審議・投票中の議案はありません/);
+    assert.match(parliamentHtml, /現在、審議中の議案はありません/);
 
     // Tab 4: Git-native Code Repository Root (`/<guildId>/code`) & Directory Browser (`/<guildId>/tree/constitution`)
     const codeRootRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code`), env);
@@ -680,8 +681,8 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(parliamentFullHtml.includes('style="'), false);
     assert.equal(parliamentFullHtml.includes('住民投票'), false, 'Community polls must be removed');
     assert.match(parliamentFullHtml, /成立済みの改正テスト/);
-    assert.match(parliamentFullHtml, /投票前の審査（自動テスト・独立評価・市民開票）で不成立となった議案を見る（2件）/);
-    assert.match(parliamentFullHtml, /定期審議の実行ログを見る/);
+    assert.match(parliamentFullHtml, /投票前に不成立となった議案（2件）/);
+    assert.match(parliamentFullHtml, /定期審議の履歴/);
     assert.match(parliamentFullHtml, /activity_surge/);
     assert.match(parliamentFullHtml, /\/parliament\/prop-enacted-1/);
     assert.match(parliamentFullHtml, /\/parliament\/prop-rejected-1/);
@@ -794,7 +795,142 @@ async function runSecurityAndMinimalConsoleTests() {
     const courtWithPetHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env)).text();
     assert.match(courtWithPetHtml, /連投規制の範囲確認/);
     assert.equal(courtWithPetHtml.includes('style="'), false);
-    console.log('[PASS] 5. 4-tab Git-Native Worker Console (議会 / 裁判所 / コンテキスト / コード, search/raw/commits, Web petitions, strict CSP & anti-IDOR)');
+
+    // 6. UX & Transparency Overhaul Regressions (`/rules`, `/laws`, `impactBrief`, `w < 0.20` 関連薄, indefinite >7d appeal, empty-save non-deletion, full-width `/audit`)
+    const rulesRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/rules`), env);
+    assert.equal(rulesRes.status, 200);
+    const rulesHtml = await rulesRes.text();
+    assert.equal(rulesHtml.includes('style="'), false);
+    assert.match(rulesHtml, /<h1>ルール<\/h1>/);
+    assert.match(rulesHtml, /参加・通報・裁判/);
+    assert.equal(rulesHtml.includes('<#1269637837041565769>'), false, '/rules must convert Discord channel mentions instead of leaking raw IDs');
+    assert.equal(rulesHtml.includes('steps-grid'), false, '/rules must not use bloated 3-step SaaS grid');
+
+    const lawsRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/laws`), env);
+    assert.equal(lawsRes.status, 200);
+    const lawsHtml = await lawsRes.text();
+    assert.equal(lawsHtml.includes('style="'), false);
+    assert.match(lawsHtml, /<h1>法律一覧<\/h1>/);
+    assert.match(lawsHtml, /CONSTITUTION\.md/);
+
+    // `/audit` must render full-width WITHOUT the 252px TypeScript code tree sidebar!
+    assert.equal(auditHtml.includes('workspace-tree'), false, '/audit must not render irrelevant code tree sidebar');
+
+    // Empty `action=save` on `/context` must NEVER silently delete existing context!
+    const emptySaveForm = new FormData();
+    emptySaveForm.set('action', 'save');
+    emptySaveForm.set('humanText', '   ');
+    const emptySaveRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/context`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: emptySaveForm,
+      }),
+      env,
+    );
+    assert.equal(emptySaveRes.status, 400, 'Empty save on /context must return 400 instead of silently deleting');
+    const ctxAfterEmptySave = d1.db
+      .prepare(`SELECT effective_text FROM polity_citizen_contexts WHERE guild_id = ? AND user_id = ?`)
+      .get(GUILD_ID, 'u-web-1');
+    assert.match(String(ctxAfterEmptySave?.effective_text ?? ''), /穏やかな技術コミュニティ/);
+
+    // 1-click `action=lock` on `/context` preserves existing text & sets auto_update_enabled = 0!
+    const lockForm = new FormData();
+    lockForm.set('action', 'lock');
+    lockForm.set('humanText', '');
+    const lockRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/context`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: lockForm,
+      }),
+      env,
+    );
+    assert.equal(lockRes.status, 303);
+    assert.equal(lockRes.headers.get('location'), `/${GUILD_ID}/context?locked=1`);
+    const ctxAfterLock = d1.db
+      .prepare(`SELECT effective_text, auto_update_enabled FROM polity_citizen_contexts WHERE guild_id = ? AND user_id = ?`)
+      .get(GUILD_ID, 'u-web-1');
+    assert.equal(Number(ctxAfterLock?.auto_update_enabled), 0);
+    assert.match(String(ctxAfterLock?.effective_text ?? ''), /穏やかな技術コミュニティ/);
+
+    // `impactBrief` + Jev low-relevance `w < 0.20` pill (`関連薄`, NOT green `賛成`) on `/parliament/:id`!
+    await localBridge.pushJson('/api/polity/proposal', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-ux-brief',
+      tier: 'ordinary',
+      status: 'enacted_post_veto',
+      title: 'UX透明性テスト案',
+      summary: '中立影響サマリーと関連薄票の表示確認',
+      baseCommit: 'aaaaaaa',
+      candidateCommit: 'ccccccc',
+      diffText: '+export const ux = true;',
+      changedFiles: ['laws/society/demo/index.ts'],
+      testPassed: true,
+      testSummary: 'ok',
+      courtApproved: true,
+      courtNotes: '問題なし',
+      socialScore: {
+        approvalRatePct: 80,
+        supportCount: 2,
+        opposeCount: 0,
+        abstainCount: 1,
+        impactBrief: 'この改正により雑談チャンネルの通知頻度が半分になります。',
+      },
+      createdAtMs: Date.now(),
+    });
+    await localBridge.pushJson('/api/polity/proposal-evals', {
+      guildId: GUILD_ID,
+      proposalId: 'prop-ux-brief',
+      entries: [
+        { userId: 'u-web-1', relevant: true, approvalPct: 85, weight: 0.08, reason: '関連度が低い微弱賛成' },
+        { userId: 'u-web-2', relevant: true, approvalPct: 90, weight: 0.85, reason: '強く賛成' },
+      ],
+    });
+    const briefHtml = await (
+      await workerEntry.fetch(
+        new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/prop-ux-brief`, {
+          headers: { cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        }),
+        env,
+      )
+    ).text();
+    assert.match(briefHtml, /この改正で変わること/);
+    assert.match(briefHtml, /通知頻度が半分になります/);
+    assert.match(briefHtml, /関連薄 \(85%\)/, 'Low-weight eval (w < 0.20) must render as 関連薄 instead of green 賛成');
+    assert.match(briefHtml, /賛成 90%/);
+    assert.equal(briefHtml.includes('style="'), false);
+
+    // Indefinite `終身刑` (`active_sanction_expires_at_ms = 0`) MUST remain appealable even > 7 days after creation!
+    const oldMs = Date.now() - 20 * 24 * 60 * 60 * 1000;
+    await localBridge.pushJson('/api/polity/police-case', {
+      guildId: GUILD_ID,
+      caseId: 'case-indef-old',
+      ruleId: 'police/japan-law-violation',
+      targetUserId: 'u-web-1',
+      status: 'sanctioned',
+      severity: 'high',
+      evidenceSummary: '20日前の無期限隔離ケース',
+      verdictReason: '終身刑適用',
+      activeSanctionSummary: '隔離ロール（終身刑・無期限）: 重大違反',
+      activeSanctionExpiresAtMs: 0,
+      createdAtMs: oldMs,
+      updatedAtMs: Date.now(),
+    });
+    const indefForm = new FormData();
+    indefForm.set('defense', '20日経過後でも無期限隔離への再審を申し立てます。');
+    const indefRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/court/cases/case-indef-old/defense`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: indefForm,
+      }),
+      env,
+    );
+    assert.equal(indefRes.status, 303, 'Indefinite 終身刑 must allow 1-shot Web appeal even after >7 days');
+    assert.equal(indefRes.headers.get('location'), `/${GUILD_ID}/court?appealed=1`);
+
+    console.log('[PASS] 5. 5-tab Git-Native Worker Console (ルール / 議会 / 裁判所 / コンテキスト / コード + 法律一覧, UX transparency, strict CSP & anti-IDOR)');
 
     await runtime.shutdown();
     storage.close();

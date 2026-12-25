@@ -1,13 +1,24 @@
 import type { Session } from '../auth.ts';
 import { esc, formatJst } from '../security.ts';
-import { approvalPill, flashErrorMessage, type CitizenEvalRow } from './shared.ts';
+import { approvalPill, flashErrorMessage, statusPill, type CitizenEvalRow, type TelemetryMeta } from './shared.ts';
 
 /**
  * Tab 3 View (`worker/src/polity/views/context.ts`):
- * Citizen Sovereign Context Slot Editor (`/<guildId>/context`).
- * Equal ballot weight 1.0 (1 person = 1 vote), active-voter eligibility badge,
- * unsaved guard, and confirmation dialog before clearing.
+ * Citizen Sovereign Policy Editor (`/<guildId>/context`).
  */
+
+function formatVoterReasonTooltip(reason: string): string {
+  switch (reason) {
+    case 'active':
+      return '直近30日の公開発言または90日以内の保存があるため投票対象です';
+    case 'inactive_30d':
+      return '直近30日の公開発言がないため休眠中です。保存または発言で参加に戻ります';
+    case 'unregistered':
+      return '未登録または空のため棄権扱いです';
+    default:
+      return '直近30日の公開発言または90日以内の保存で投票対象になります';
+  }
+}
 
 export function renderContextView(input: {
   readonly guildId: string;
@@ -24,8 +35,10 @@ export function renderContextView(input: {
   } | null;
   readonly charterMaxChars?: number;
   readonly activeVoterCount?: number;
+  readonly contextStats?: TelemetryMeta['contextStats'];
   readonly myEvals: readonly CitizenEvalRow[];
   readonly saved: boolean;
+  readonly locked?: boolean;
   readonly deleted?: boolean;
   readonly autoTriggered?: boolean;
   readonly errorCode?: string;
@@ -36,27 +49,18 @@ export function renderContextView(input: {
   const liveMaxChars = input.charterMaxChars ?? input.row?.max_chars ?? 2000;
   const formattedLimit = liveMaxChars.toLocaleString('en-US');
   const errMsg = flashErrorMessage(input.errorCode);
-  const activeCountChip =
-    typeof input.activeVoterCount === 'number' && input.activeVoterCount > 0
-      ? `<span class="pill num">現在の採決対象: ${input.activeVoterCount}名</span>`
-      : '';
 
   if (!input.session) {
     return `
       <div class="wrap-writing">
         <div class="page-header">
-          <div class="page-header-top"><h1>コンテキスト</h1>${activeCountChip}</div>
-          <p class="page-lead">このサーバーでの関心・考え・好みや条件を、あなたの言葉で置いておける場所です。</p>
+          <h1>マイ方針</h1>
+          <p class="page-lead">このサーバーでの考えや好みを書いておくと、議会の採決に 1人1票 で反映されます。</p>
         </div>
 
-        <div class="surface login-preview">
-          <div class="empty-title">メンバー1人あたり ${formattedLimit} 文字・等しい 1人1票 でコンテキストを残せます</div>
-          <ul class="preview-list">
-            <li><strong>中立影響分析 × Jev 3択連続確率で採決（1人1票）</strong>各改正案は、独立した中立影響ブリーフとアクティブメンバー全員のコンテキストから Jev が 3 択確率（賛成／反対／無関係）を算出し、連続確率比 Σp_sup / Σ(p_sup + p_opp) が 50% を超えた場合のみ可決されます。</li>
-            <li><strong>バイアスを入れない自動圧縮と手動編集の両立</strong>普段の公開発言から事実ベースでコンテキストが自動圧縮・更新されます。自分で書き換えて保存しても、自動更新をオンにしたままなら書いた内容を土台に保ちつつ変化を反映できます。</li>
-            <li><strong>手動固定も停止（棄権）も自由</strong>自動更新をオフにして完全に手動固定にしたり、空にして停止（棄権扱い）にしたりも選べます。休眠・脱退アカウントは自動で棄権扱いになります。</li>
-          </ul>
-          <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認・編集する</a>
+        <div class="surface auth-strip">
+          <p>ログインするとマイ方針の編集（最大 ${formattedLimit} 文字・普段の発言から自動生成も可）と議案ごとの評価を確認できます。</p>
+          <a class="btn btn-sm" href="${esc(loginUrl)}">Discord でログイン</a>
         </div>
       </div>
     `;
@@ -87,31 +91,38 @@ export function renderContextView(input: {
     humanText.trim() !== editorValue.trim();
 
   const voterEligibilityHtml = !hasContent
-    ? '<span class="pill">投票権: 棄権扱い（未登録・停止中）</span>'
+    ? '<span class="pill">投票権: 棄権</span>'
     : isActiveVoter
-      ? '<span class="pill pill-ok">投票権: 有効（アクティブ・1人1票）</span>'
-      : `<span class="pill pill-warn" title="${esc(voterReason || '直近30日の公開活動または90日以内の手動保存で自動有効化')}">投票権: 休眠中（保存または発言で有効化）</span>`;
+      ? '<span class="pill pill-ok">投票権: 参加中</span>'
+      : `<span class="pill pill-warn" title="${esc(formatVoterReasonTooltip(voterReason))}">投票権: 休眠中</span>`;
 
   const modeBadgeHtml = !hasContent
     ? input.autoTriggered
-      ? '<span class="pill pill-accent">公開発言から生成中</span>'
+      ? '<span class="pill pill-accent">作成中…</span>'
       : ''
     : !autoUpdateEnabled
-      ? '<span class="pill">手動固定（自動更新 OFF）</span>'
+      ? '<span class="pill">手動固定</span>'
       : hasHuman
-        ? '<span class="pill pill-accent">本人編集＋自動更新 ON</span>'
+        ? '<span class="pill pill-accent">自動更新 ON</span>'
         : '<span class="pill pill-accent">公開発言から自動更新 ON</span>';
 
   const evalsHtml =
     input.myEvals.length > 0
       ? `<section class="block">
-          <div class="block-head"><h2>改正案ごとの自分の評価</h2><span class="muted num">${input.myEvals.length}件</span></div>
+          <div class="block-head"><h2>改正案ごとの評価</h2><span class="muted num">${input.myEvals.length}件</span></div>
           <div class="surface list-surface">
             ${input.myEvals
               .map(
                 (e) => `<a class="list-row" href="${base}/parliament/${esc(e.proposal_id)}">
-                  <div class="prop-top"><span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>${approvalPill(e.score)}</div>
+                  <div class="prop-top">
+                    <span class="prop-title">${esc(e.proposal_title || e.proposal_id)}</span>
+                    <div class="repo-meta">
+                      ${e.proposal_status ? statusPill(e.proposal_status) : ''}
+                      ${approvalPill(e.score, e.weight)}
+                    </div>
+                  </div>
                   <div class="prop-summary">${esc(e.reason)}</div>
+                  <div class="prop-meta"><span>${formatJst(e.updated_at_ms)}</span></div>
                 </a>`,
               )
               .join('')}
@@ -122,18 +133,15 @@ export function renderContextView(input: {
   return `
     <div class="wrap-writing">
       <div class="page-header">
-        <div class="page-header-top"><h1>コンテキスト</h1>${activeCountChip}</div>
-        <p class="page-lead">アクティブメンバー全員のコンテキストと議案の中立影響ブリーフから、Jev が 3 択連続確率（賛成／反対／無関係）を算出し、賛成確率比が 50% 超で可決されます。自動更新でも手動編集でも基礎重みは全員等しく 1人1票 です。</p>
+        <h1>マイ方針</h1>
+        <p class="page-lead">このサーバーでの考えや好みを書いておくと、議会の採決に 1人1票 で反映されます。</p>
       </div>
 
       ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
-      ${input.autoTriggered ? '<div class="notice ok" id="context-poll-status">現在の内容を土台に、最近の公開発言を反映するリクエストを送信しました。まもなく自動で更新されます。</div>' : ''}
-      ${
-        input.saved
-          ? `<div class="notice ok">保存しました（自動更新: ${autoUpdateEnabled ? 'ON — あなたの内容を保ちつつ今後の公開発言も反映します' : 'OFF — 手動固定で自動更新しません'}）。</div>`
-          : ''
-      }
-      ${input.deleted ? '<div class="notice ok">コンテキストを空にして自動更新を停止（棄権扱い）しました。いつでも編集や「今すぐ公開発言を反映」で再開できます。</div>' : ''}
+      ${input.autoTriggered ? '<div class="notice ok" id="context-poll-status">発言から作成しています。まもなく自動で更新されます。</div>' : ''}
+      ${input.saved ? '<div class="notice ok">保存しました。</div>' : ''}
+      ${input.locked ? '<div class="notice ok">手動固定にしました。</div>' : ''}
+      ${input.deleted ? '<div class="notice ok">空にして棄権にしました。</div>' : ''}
 
       <form method="POST" action="${base}/context" class="surface editor-card" id="citizen-context-form" data-updated-at="${Number(input.row?.updated_at_ms ?? 0)}">
         <div class="editor-top">
@@ -141,10 +149,10 @@ export function renderContextView(input: {
             <strong>${esc(input.session.name)}</strong>
             ${voterEligibilityHtml}
             ${modeBadgeHtml}
-            <span id="unsaved-indicator" class="pill pill-warn hidden">未保存の変更あり</span>
+            <span id="unsaved-indicator" class="pill pill-warn hidden">未保存</span>
           </div>
           <div class="repo-meta">
-            <span class="faint">最終更新 ${formatJst(input.row?.updated_at_ms)}</span>
+            <span class="faint">${formatJst(input.row?.updated_at_ms)}</span>
             <span id="citizen-context-counter" class="muted mono num">${editorValue.length} / ${maxChars}</span>
           </div>
         </div>
@@ -155,50 +163,53 @@ export function renderContextView(input: {
           id="citizen-context-input"
           class="editor-textarea"
           name="humanText"
-          rows="11"
+          rows="10"
           maxlength="${maxChars}"
-          placeholder="このサーバーでの関心・活動・大事にしたいこと・避けたいことや条件があれば、あなたの言葉で自由に書いてください。"
+          placeholder="このサーバーで重視したいこと・望む雰囲気・ルールへの考えなどを自由に書いてください。"
         >${esc(editorValue)}</textarea>
 
         <div class="editor-toggle">
           <input type="hidden" name="autoUpdatePresent" value="1">
           <label class="toggle-check">
             <input type="checkbox" name="autoUpdate" value="1"${autoUpdateEnabled ? ' checked' : ''}>
-            <span>公開発言から自動で更新も続ける（自分で書いた内容を保ちつつ変化を反映）</span>
+            <span>普段の発言から自動で更新する</span>
           </label>
         </div>
 
         <div class="editor-foot">
           <div class="editor-foot-main">
             <button type="submit" name="action" value="save" class="btn">保存する</button>
-            <button type="submit" name="action" value="auto" class="btn btn-secondary">今すぐ公開発言を反映</button>
+            ${
+              hasContent && autoUpdateEnabled
+                ? '<button type="submit" name="action" value="lock" class="btn btn-secondary">手動固定にする</button>'
+                : ''
+            }
+            <button type="submit" name="action" value="auto" class="btn btn-secondary">発言から反映</button>
           </div>
           <button
             type="submit"
             name="action"
             value="delete"
             class="btn btn-ghost"
-            data-confirm="コンテキストの内容をすべて消去して自動更新を停止（棄権扱い）しますか？この操作で現在の文章は空になります。"
-          >空にして停止（棄権）</button>
+            data-confirm="内容を消去して棄権にしますか？"
+          >消して棄権</button>
         </div>
       </form>
 
       ${
         isAutoMerged
           ? `<details class="surface fold-card mt-md">
-              <summary>直前の手動編集テキストを参照・復元する</summary>
+              <summary>直前の手動編集テキストを見る</summary>
               <div class="fold-body">
-                <p class="muted">現在のコンテキストは直前の手動編集に最近の公開発言を統合した内容です。必要ならエディタへ戻せます。</p>
-                <pre id="auto-draft-raw" class="md-code mt-sm">${esc(humanText)}</pre>
+                <pre id="auto-draft-raw" class="md-code">${esc(humanText)}</pre>
                 <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ戻す</button>
               </div>
             </details>`
           : !autoUpdateEnabled && autoDraft && autoDraft.trim() !== editorValue.trim()
             ? `<details class="surface fold-card mt-md">
-                <summary>以前の自動更新テキストを参照・取り込む</summary>
+                <summary>以前の自動生成テキストを見る</summary>
                 <div class="fold-body">
-                  <p class="muted">現在は自動更新オフ（手動固定）です。必要ならエディタへ取り込めます。</p>
-                  <pre id="auto-draft-raw" class="md-code mt-sm">${esc(autoDraft)}</pre>
+                  <pre id="auto-draft-raw" class="md-code">${esc(autoDraft)}</pre>
                   <button type="button" id="adopt-auto-draft" class="btn btn-secondary btn-sm mt-sm">エディタへ取り込む</button>
                 </div>
               </details>`

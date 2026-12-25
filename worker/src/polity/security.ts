@@ -371,5 +371,5 @@ export function formatJst(ms: number | null | undefined): string {
   const dd = String(d.getUTCDate()).padStart(2, '0');
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mi = String(d.getUTCMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${mi} JST`;
+  return `${yyyy}/${mm}/${dd} ${hh}:${mi}`;
 }

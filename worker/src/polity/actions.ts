@@ -21,7 +21,7 @@ import type { CharterMeta } from './views.ts';
 const POST_RATE_LIMIT_WINDOW_MS = 60_000;
 const POST_RATE_LIMIT_MAX = 10;
 const AUTO_CONTEXT_COOLDOWN_MS = 5 * 60_000;
-const COURT_PETITION_COOLDOWN_MS = 10 * 60_000;
+const COURT_PETITION_COOLDOWN_MS = 5 * 60_000;
 
 export function safeDecodeUriComponent(raw: string): string | null {
   try {
@@ -125,8 +125,41 @@ export async function handleHumanPostAction(input: {
     const action = String(form.get('action') ?? 'save');
     const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
     const isAuto = action === 'auto';
-    const isDelete = !isAuto && (action === 'delete' || text.length === 0);
-    const autoUpdateEnabled = isDelete
+    const isDelete = action === 'delete';
+    const isLock = action === 'lock';
+    if (!isAuto && !isDelete && !isLock && text.length === 0) {
+      return formErrorResponse(
+        request,
+        `/${guildId}/context`,
+        'empty_context',
+        '本文が空です。内容を消去して棄権扱いにする場合は「棄権にする（空にする）」ボタンを使ってください。',
+        400,
+      );
+    }
+    let effectiveSaveText = text;
+    if (isLock && effectiveSaveText.length === 0) {
+      const existingCtx = await env.LAWS.prepare(
+        `SELECT effective_text, human_text, auto_draft FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
+      )
+        .bind(guildId, session.uid)
+        .first<{ effective_text?: string; human_text?: string; auto_draft?: string }>();
+      effectiveSaveText = (
+        existingCtx?.effective_text?.trim() ||
+        existingCtx?.human_text?.trim() ||
+        existingCtx?.auto_draft?.trim() ||
+        ''
+      ).slice(0, maxChars);
+      if (!effectiveSaveText) {
+        return formErrorResponse(
+          request,
+          `/${guildId}/context`,
+          'empty_context',
+          '手動固定する内容がまだありません。文章を入力してから保存してください。',
+          400,
+        );
+      }
+    }
+    const autoUpdateEnabled = isDelete || isLock
       ? false
       : isAuto
         ? true
@@ -154,7 +187,7 @@ export async function handleHumanPostAction(input: {
         targetId: session.uid,
         source: 'web_oauth',
         timestampMs: now,
-        data: isDelete ? {} : isAuto ? (text ? { text } : {}) : { text, autoUpdateEnabled },
+        data: isDelete ? {} : isAuto ? (text ? { text } : {}) : { text: effectiveSaveText, autoUpdateEnabled },
       },
       signingKey,
     );
@@ -192,9 +225,9 @@ export async function handleHumanPostAction(input: {
                 auto_update_enabled=excluded.auto_update_enabled,
                 max_chars=excluded.max_chars,
                 updated_at_ms=excluded.updated_at_ms
-            `).bind(guildId, session.uid, text, autoUpdateEnabled ? 1 : 0, maxChars, now),
+            `).bind(guildId, session.uid, effectiveSaveText, autoUpdateEnabled ? 1 : 0, maxChars, now),
     ]);
-    return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : isDelete ? 'deleted=1' : 'saved=1'}`, 303);
+    return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : isDelete ? 'deleted=1' : isLock ? 'locked=1' : 'saved=1'}`, 303);
   }
 
   const voteMatch = subPath.match(/^\/(?:parliament|changes|proposal)\/([^/]+)\/vote$/);
@@ -262,21 +295,24 @@ export async function handleHumanPostAction(input: {
 
     // Strictly verify ownership (`target_user_id = session.uid`) so zero IDOR is possible.
     const existingCase = await env.LAWS.prepare(
-      `SELECT status, defense_text, created_at_ms FROM polity_police_cases WHERE guild_id = ?1 AND case_id = ?2 AND target_user_id = ?3`,
+      `SELECT status, defense_text, created_at_ms, active_sanction_expires_at_ms
+       FROM polity_police_cases WHERE guild_id = ?1 AND case_id = ?2 AND target_user_id = ?3`,
     )
       .bind(guildId, caseId, session.uid)
-      .first<{ status: string; defense_text: string | null; created_at_ms: number }>();
+      .first<{ status: string; defense_text: string | null; created_at_ms: number; active_sanction_expires_at_ms: number | null }>();
     if (!existingCase) return jsonResponse({ error: 'case not found' }, 404);
     const alreadyAppealed = Boolean(existingCase.defense_text && existingCase.defense_text.trim().length > 0);
-    const appealableStatus = existingCase.status === 'sanctioned' || existingCase.status === 'awaiting_defense';
+    const isPreTrial = existingCase.status === 'awaiting_defense';
+    const appealableStatus = existingCase.status === 'sanctioned' || isPreTrial;
+    const isIndefiniteActive = existingCase.active_sanction_expires_at_ms === 0;
     const now = Date.now();
     const withinWindow = now - Number(existingCase.created_at_ms || 0) <= 7 * 24 * 60 * 60 * 1000;
-    if (!appealableStatus || alreadyAppealed || !withinWindow) {
+    if (!appealableStatus || alreadyAppealed || (!withinWindow && !isIndefiniteActive && !isPreTrial)) {
       return formErrorResponse(
         request,
         `/${guildId}/court`,
         'appeal_closed',
-        'この案件はすでに再審済み・確定済み、または異議申し立て期限（7日）を過ぎています。',
+        'この案件はすでに審理済み・確定済み、または提出期限（7日）を過ぎています。',
         409,
       );
     }
@@ -316,7 +352,7 @@ export async function handleHumanPostAction(input: {
           AND (defense_text IS NULL OR TRIM(defense_text) = '')
       `).bind(defense, now, guildId, caseId, session.uid),
     ]);
-    return redirectResponse(`/${guildId}/court?appealed=1`, 303);
+    return redirectResponse(`/${guildId}/court?${isPreTrial ? 'defended=1' : 'appealed=1'}`, 303);
   }
 
   if (subPath === '/court/petitions') {
@@ -334,7 +370,7 @@ export async function handleHumanPostAction(input: {
         request,
         `/${guildId}/court`,
         'petition_cooldown',
-        '違憲審査の申立ては10分に1回までです。少し待ってから再度お試しください。',
+        '違憲審査の申立ては5分に1回までです。少し待ってから再度お試しください。',
         429,
       );
     }

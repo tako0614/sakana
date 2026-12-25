@@ -7,6 +7,7 @@ import {
   SlashCommandBuilder,
   TextInputBuilder,
   TextInputStyle,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type ModalSubmitInteraction,
 } from 'discord.js';
@@ -58,17 +59,17 @@ export {
 
 const contextCommandBuilder = new SlashCommandBuilder()
   .setName('mycontext')
-  .setDescription('あなたのコンテキスト（意見・方針）を確認・編集・自動更新・手動固定・停止します')
-  .addSubcommand((sc) => sc.setName('view').setDescription('現在のコンテキストと自動更新設定を確認します'))
-  .addSubcommand((sc) => sc.setName('edit').setDescription('コンテキストを手動で編集します'))
-  .addSubcommand((sc) => sc.setName('auto').setDescription('現在の内容を土台に、最近の公開発言を反映して自動更新を ON にします'))
-  .addSubcommand((sc) => sc.setName('lock').setDescription('自動更新を OFF にして現在の内容を手動固定します'))
-  .addSubcommand((sc) => sc.setName('delete').setDescription('コンテキストを空（棄権扱い・自動更新停止）にします'));
+  .setDescription('マイ方針を見る・編集する');
 
-function formatSafeCodePreview(text: string, maxChars = 1600): string {
-  const safe = text.replace(/```/g, "'''");
-  if (safe.length <= maxChars) return `\`\`\`\n${safe}\n\`\`\``;
-  return `\`\`\`\n${safe.slice(0, maxChars)}\n\`\`\`\n-# 長文のため一部のみ表示しています（全文は下のボタンから Web で確認・編集できます）。`;
+function formatQuotePreview(text: string, maxChars = 1150): string {
+  const clean = text.trim();
+  const sliced = clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 1)}…`;
+  const quoted = sliced
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n');
+  if (clean.length <= maxChars) return quoted;
+  return `${quoted}\n-# 続きは「Webで開く」で確認・編集できます。`;
 }
 
 /**
@@ -222,12 +223,66 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
     },
   };
 
+  const buildMyContextPanel = (guildId: string, userId: string, banner?: string) => {
+    const slot = api.getCitizenContext(guildId, userId);
+    const activeSlots = getActiveSlots(guildId, 2000);
+    const isActiveVoter =
+      slot.effectiveText.trim().length > 0 && (activeSlots.length === 0 || activeSlots.some((s) => s.userId === userId));
+    const statusOneLiner = !slot.effectiveText
+      ? '未設定・投票なし'
+      : !isActiveVoter
+        ? `休眠中・発言か保存で参加 / ${slot.effectiveText.length}字`
+        : `投票参加中・自動更新${slot.autoUpdateEnabled ? 'ON' : 'OFF'} / ${slot.effectiveText.length}字`;
+
+    const lines = [
+      ...(banner ? [banner] : []),
+      `**マイ方針**（${statusOneLiner}）`,
+      slot.effectiveText
+        ? formatQuotePreview(slot.effectiveText)
+        : '> まだ書かれていません。書くとルール改正の市民投票に反映されます。',
+    ];
+
+    const portal = ctxRef?.services.get<WebPortalSyncApi>('society/web-portal');
+    const webUrl = portal?.contextUrl(guildId);
+    const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`polity:context:btn:edit:${guildId}`)
+        .setLabel('編集')
+        .setStyle(ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId(`polity:context:btn:toggle:${guildId}`)
+        .setLabel(slot.autoUpdateEnabled ? '自動更新をOFF' : '自動更新をON')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(!slot.effectiveText && !slot.autoUpdateEnabled),
+      new ButtonBuilder()
+        .setCustomId(`polity:context:btn:refresh:${guildId}`)
+        .setLabel('発言から作成')
+        .setStyle(ButtonStyle.Secondary),
+    );
+    const row2Buttons: ButtonBuilder[] = [
+      new ButtonBuilder()
+        .setCustomId(`polity:context:btn:evals:${guildId}`)
+        .setLabel('最近の判定')
+        .setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId(`polity:context:btn:delete:${guildId}`)
+        .setLabel('消して棄権')
+        .setStyle(ButtonStyle.Danger)
+        .setDisabled(!slot.effectiveText),
+    ];
+    if (webUrl) {
+      row2Buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Webで開く').setURL(webUrl));
+    }
+    const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(...row2Buttons);
+    return { content: lines.join('\n').slice(0, 1980), components: [row1, row2] };
+  };
+
   return {
     manifest: {
       domain: 'democracy',
-      title: 'コンテキスト民主主義（3層民意・最終開票）',
+      title: 'マイ方針・市民投票',
       version: '4.1.0',
-      summary: 'アクティブ市民限定の1人1枠C(u)（Layer 1）・話題インデックス（Layer 2）・最終賛否開票（Layer 3）を提供。',
+      summary: 'メンバーの「マイ方針」（手動編集・発言からの自動作成・棄権）と、1人1票の市民開票を提供します。',
       capabilities: ['discord.read', 'db.polity.read', 'db.polity.write', 'db.archive.read', 'discord.commands', 'discord.send', 'ai.canonical', 'web.sync', 'audit.append'],
       dependsOn: ['society/archive'],
       schedules: [{ id: 'auto-context-sweep', intervalMs: 5 * 60_000, timeoutMs: 1_800_000 }],
@@ -245,86 +300,8 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             await interaction.reply({ content: 'サーバー内で実行してください。', flags: MessageFlags.Ephemeral });
             return;
           }
-          const sub = interaction.options.getSubcommand();
-          const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-          const webUrl = portal?.contextUrl(interaction.guildId);
-          const webComponents = webUrl
-            ? [
-                new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web で確認・編集').setURL(webUrl),
-                ),
-              ]
-            : undefined;
-
-          if (sub === 'view') {
-            const slot = api.getCitizenContext(interaction.guildId, interaction.user.id);
-            const hasHuman = slot.humanText.trim().length > 0;
-            const sourceLabel = !slot.effectiveText
-              ? '未登録（棄権扱い）'
-              : !slot.autoUpdateEnabled
-                ? '手動固定・自動更新 OFF（1人1票）'
-                : hasHuman
-                  ? '本人編集＋自動更新 ON（1人1票）'
-                  : '公開発言から自動更新 ON（1人1票）';
-            const body = slot.effectiveText
-              ? `あなたのコンテキスト（${sourceLabel} / ${slot.effectiveText.length}/${slot.maxChars}文字）\n${formatSafeCodePreview(slot.effectiveText)}`
-              : `あなたのコンテキストは現在 **${sourceLabel}** です（上限 ${slot.maxChars} 文字）。\`/mycontext edit\` または下のボタンから登録できます。`;
-            await interaction.reply({ content: body, ...(webComponents ? { components: webComponents } : {}), flags: MessageFlags.Ephemeral });
-            return;
-          }
-
-          if (sub === 'lock') {
-            const slot = api.setAutoUpdateEnabled!(interaction.guildId, interaction.user.id, false);
-            const msg = slot.effectiveText
-              ? `自動更新を OFF（手動固定）にしました。現在の内容（${slot.effectiveText.length}/${slot.maxChars}文字）がそのまま維持されます。再開するには \`/mycontext auto\` を実行してください。`
-              : '自動更新を OFF にしました（現在は未登録・棄権扱いです）。内容を登録するには `/mycontext edit` を使ってください。';
-            await interaction.reply({ content: msg, ...(webComponents ? { components: webComponents } : {}), flags: MessageFlags.Ephemeral });
-            return;
-          }
-
-          if (sub === 'auto') {
-            const nowMs = ctx.now();
-            const cdKey = `${interaction.guildId}:${interaction.user.id}`;
-            const lastAt = lastManualAutoRefreshByUser.get(cdKey) ?? 0;
-            if (nowMs - lastAt < MANUAL_AUTO_REFRESH_COOLDOWN_MS) {
-              const remainSec = Math.ceil((MANUAL_AUTO_REFRESH_COOLDOWN_MS - (nowMs - lastAt)) / 1000);
-              await interaction.reply({
-                content: `公開発言の反映は 5 分間隔です（あと約 ${remainSec} 秒お待ちください）。`,
-                flags: MessageFlags.Ephemeral,
-              });
-              return;
-            }
-            lastManualAutoRefreshByUser.set(cdKey, nowMs);
-            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-            const slot = await api.enableAutoContextAndRefresh(interaction.guildId, interaction.user.id);
-            const body = slot.effectiveText
-              ? `自動更新を ON にし、最近の公開発言を反映しました（${slot.effectiveText.length}/${slot.maxChars}文字）\n${formatSafeCodePreview(slot.effectiveText)}`
-              : '自動更新を ON にしました（まだ十分な公開発言がないため現在は未登録・棄権扱いです。発言が溜まると自動で生成されます）。';
-            await interaction.editReply({ content: body, ...(webComponents ? { components: webComponents } : {}) });
-            return;
-          }
-
-          if (sub === 'delete') {
-            api.deleteHumanContext(interaction.guildId, interaction.user.id);
-            await interaction.reply({ content: 'あなたのコンテキストを空（棄権扱い・自動更新停止）にしました。', flags: MessageFlags.Ephemeral });
-            return;
-          }
-
-          if (sub === 'edit') {
-            const current = api.getCitizenContext(interaction.guildId, interaction.user.id);
-            const modal = new ModalBuilder()
-              .setCustomId(`polity:context:modal:${interaction.guildId}`)
-              .setTitle('コンテキストを編集');
-            const input = new TextInputBuilder()
-              .setCustomId('context_text')
-              .setLabel(`サーバーへの考え・関心・好み・条件（上限 ${current.maxChars} 文字）`)
-              .setStyle(TextInputStyle.Paragraph)
-              .setMaxLength(Math.min(4000, current.maxChars))
-              .setRequired(false)
-              .setValue(current.effectiveText.slice(0, current.maxChars));
-            modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
-            await interaction.showModal(modal);
-          }
+          const panel = buildMyContextPanel(interaction.guildId, interaction.user.id);
+          await interaction.reply({ content: panel.content, components: panel.components, flags: MessageFlags.Ephemeral });
         },
       },
     ],
@@ -446,6 +423,125 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         }
         return;
       }
+      if (event.type === 'interaction' && event.kind === 'button') {
+        const btn = event.raw as ButtonInteraction | undefined;
+        if (!btn || !btn.guildId || !btn.customId.startsWith('polity:context:btn:')) return;
+        const parts = btn.customId.split(':');
+        const btnAction = parts[3] ?? '';
+        const targetGuildId = parts[4] ?? '';
+        if (targetGuildId !== btn.guildId) {
+          await btn.reply({ content: '対象サーバーが一致しないため操作を拒否しました。', flags: MessageFlags.Ephemeral }).catch(() => {});
+          return;
+        }
+        if (btnAction === 'edit') {
+          const current = api.getCitizenContext(btn.guildId, btn.user.id);
+          const modal = new ModalBuilder()
+            .setCustomId(`polity:context:modal:${btn.guildId}`)
+            .setTitle('マイ方針を編集');
+          const input = new TextInputBuilder()
+            .setCustomId('context_text')
+            .setLabel('サーバーに望むこと・考え方（空にすると棄権）')
+            .setStyle(TextInputStyle.Paragraph)
+            .setMaxLength(Math.min(4000, current.maxChars))
+            .setRequired(false)
+            .setValue(current.effectiveText.slice(0, current.maxChars));
+          modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
+          await btn.showModal(modal).catch(() => {});
+          return;
+        }
+        if (btnAction === 'toggle') {
+          const current = api.getCitizenContext(btn.guildId, btn.user.id);
+          const nextEnabled = !current.autoUpdateEnabled;
+          api.setAutoUpdateEnabled!(btn.guildId, btn.user.id, nextEnabled);
+          const panel = buildMyContextPanel(
+            btn.guildId,
+            btn.user.id,
+            nextEnabled ? '自動更新を ON にしました。' : '自動更新を OFF にしました。',
+          );
+          await btn.update({ content: panel.content, components: panel.components }).catch(() => {});
+          return;
+        }
+        if (btnAction === 'refresh') {
+          const nowMs = ctx.now();
+          const cdKey = `${btn.guildId}:${btn.user.id}`;
+          const lastAt = lastManualAutoRefreshByUser.get(cdKey) ?? 0;
+          if (nowMs - lastAt < MANUAL_AUTO_REFRESH_COOLDOWN_MS) {
+            const remainSec = Math.ceil((MANUAL_AUTO_REFRESH_COOLDOWN_MS - (nowMs - lastAt)) / 1000);
+            await btn
+              .reply({ content: `少し待ってから試してください（あと約 ${remainSec} 秒）。`, flags: MessageFlags.Ephemeral })
+              .catch(() => {});
+            return;
+          }
+          lastManualAutoRefreshByUser.set(cdKey, nowMs);
+          await btn.update({ content: '最近の発言からマイ方針を作成しています…', components: [] }).catch(async () => {
+            await btn.deferUpdate().catch(() => {});
+          });
+          const slot = await api.enableAutoContextAndRefresh(btn.guildId, btn.user.id);
+          const panel = buildMyContextPanel(
+            btn.guildId,
+            btn.user.id,
+            slot.effectiveText ? '最近の発言から作り直しました。' : '自動更新を ON にしました（発言が溜まると作成されます）。',
+          );
+          await btn.editReply({ content: panel.content, components: panel.components }).catch(() => {});
+          return;
+        }
+        if (btnAction === 'evals') {
+          const rows = getStorage()
+            .polityDb.prepare(
+              `SELECT p.title, c.score, c.reason
+               FROM citizen_eval_cache c
+               LEFT JOIN proposals p ON p.guild_id = c.guild_id AND p.proposal_id = SUBSTR(c.proposal_key, 1, INSTR(c.proposal_key || ':', ':') - 1)
+               WHERE c.guild_id = ? AND c.user_id = ?
+               ORDER BY c.evaluated_at_ms DESC LIMIT 5`,
+            )
+            .all(btn.guildId, btn.user.id) as Array<{ title?: string | null; score: number; reason: string }>;
+          const evalLines =
+            rows.length > 0
+              ? [
+                  '**最近の議案に対するあなたの判定**',
+                  ...rows.map((r) => {
+                    const label =
+                      r.score < 0 ? '棄権' : r.score > 50 ? `賛成 ${Math.round(r.score)}%` : r.score < 50 ? `反対寄り ${Math.round(r.score)}%` : '中立 50%';
+                    return `- **${r.title || '議案'}**（${label}）: ${String(r.reason ?? '').slice(0, 90)}`;
+                  }),
+                ]
+              : ['まだ議案の判定履歴はありません。'];
+          await btn.reply({ content: evalLines.join('\n').slice(0, 1950), flags: MessageFlags.Ephemeral }).catch(() => {});
+          return;
+        }
+        if (btnAction === 'delete') {
+          const confirmRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder()
+              .setCustomId(`polity:context:btn:deleteconfirm:${btn.guildId}`)
+              .setLabel('本当に消して棄権する')
+              .setStyle(ButtonStyle.Danger),
+            new ButtonBuilder()
+              .setCustomId(`polity:context:btn:deletecancel:${btn.guildId}`)
+              .setLabel('やめる')
+              .setStyle(ButtonStyle.Secondary),
+          );
+          await btn
+            .update({
+              content: '**マイ方針を消して棄権しますか？**\n現在の文章は空になり、自動更新も止まります。',
+              components: [confirmRow],
+            })
+            .catch(() => {});
+          return;
+        }
+        if (btnAction === 'deleteconfirm') {
+          api.deleteHumanContext(btn.guildId, btn.user.id);
+          const panel = buildMyContextPanel(btn.guildId, btn.user.id, '消して棄権にしました。');
+          await btn.update({ content: panel.content, components: panel.components }).catch(() => {});
+          return;
+        }
+        if (btnAction === 'deletecancel') {
+          const panel = buildMyContextPanel(btn.guildId, btn.user.id, '取り消しました。');
+          await btn.update({ content: panel.content, components: panel.components }).catch(() => {});
+          return;
+        }
+        return;
+      }
+
       if (event.type === 'interaction' && event.kind === 'modal') {
         const modal = event.raw as ModalSubmitInteraction | undefined;
         if (!modal || !modal.guildId || !modal.customId.startsWith('polity:context:modal:')) return;
@@ -460,12 +556,22 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         const slot = text.trim()
           ? api.setHumanContext(modal.guildId, modal.user.id, text, { autoUpdateEnabled: keepAutoUpdate })
           : api.deleteHumanContext(modal.guildId, modal.user.id);
-        await modal.reply({
-          content: slot.effectiveText
-            ? `コンテキストを保存しました（${slot.effectiveText.length}/${slot.maxChars}文字 / 自動更新: ${slot.autoUpdateEnabled ? 'ON' : 'OFF'}）。`
-            : 'コンテキストを空（棄権扱い・自動更新停止）にしました。',
-          flags: MessageFlags.Ephemeral,
-        });
+        const panel = buildMyContextPanel(
+          modal.guildId,
+          modal.user.id,
+          slot.effectiveText ? '保存しました。' : '消して棄権にしました。',
+        );
+        const isEphemeralPanel =
+          typeof modal.isFromMessage === 'function' &&
+          modal.isFromMessage() &&
+          Boolean(modal.message?.flags?.has?.(MessageFlags.Ephemeral));
+        if (isEphemeralPanel && typeof modal.update === 'function') {
+          await modal.update({ content: panel.content, components: panel.components }).catch(async () => {
+            await modal.reply({ content: panel.content, components: panel.components, flags: MessageFlags.Ephemeral }).catch(() => {});
+          });
+        } else {
+          await modal.reply({ content: panel.content, components: panel.components, flags: MessageFlags.Ephemeral });
+        }
         return;
       }
 

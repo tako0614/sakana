@@ -395,7 +395,7 @@ export class DiscordPhysicsGateway {
       if (interaction.isChatInputCommand() && interaction.commandName === 'ban' && interaction.guildId) {
         if (!this.ipcClient) {
           await interaction
-            .reply({ content: 'Watchdog IPC 未接続のため `/ban` を実行できません。', flags: 64 })
+            .reply({ content: '現在 `/ban` は利用できません。少し時間を置いてお試しください。', flags: 64 })
             .catch(() => {});
           return;
         }
@@ -440,9 +440,13 @@ export class DiscordPhysicsGateway {
             reason: registered.reason,
             deleteHours: registered.deleteHours,
             expiresAtMs: registered.expiresAtMs,
-            replyEdit: async (content: string) => {
+            replyEdit: async (content: string, components?: unknown[]) => {
               await interaction.webhook
-                .editMessage('@original', { content: content.slice(0, 1950), allowedMentions: { parse: [] } })
+                .editMessage('@original', {
+                  content: content.slice(0, 1950),
+                  ...(components && components.length > 0 ? { components: components as never } : {}),
+                  allowedMentions: { parse: [] },
+                })
                 .catch(() => {});
             },
           });
@@ -465,7 +469,7 @@ export class DiscordPhysicsGateway {
         if ((action === 'approve' || action === 'reject') && targetGuild === interaction.guildId && requestId) {
           if (!this.ipcClient) {
             await interaction
-              .reply({ content: 'Watchdog IPC 未接続のため承認操作を実行できません。', flags: 64 })
+              .reply({ content: '現在この操作は利用できません。少し時間を置いてお試しください。', flags: 64 })
               .catch(() => {});
             return;
           }
@@ -572,16 +576,21 @@ export class DiscordPhysicsGateway {
                 : null;
         if (voteKind && proposalId) {
           if (!this.ipcClient) {
-            await interaction.reply({ content: 'Watchdog IPC 未接続のため投票を受け付けられません。Web 画面から投票してください。', flags: 64 }).catch(() => {});
+            await interaction.reply({ content: '現在ボタン投票は利用できません。Web 画面から投票してください。', flags: 64 }).catch(() => {});
             return;
           }
           try {
+            const rawBtnLabel =
+              'component' in interaction && interaction.component && 'label' in interaction.component && typeof interaction.component.label === 'string'
+                ? interaction.component.label.replace(/\s*\(\d+\)\s*$/, '').trim()
+                : '';
             const sealed = await this.ipcClient.call<SignedHumanAction>('verify_discord_observer_vote', {
               interactionId: interaction.id,
               interactionToken: interaction.token,
               guildId: interaction.guildId,
               proposalId,
               kind: voteKind,
+              ...(rawBtnLabel ? { buttonLabel: rawBtnLabel } : {}),
             });
             try {
               this.storage.appendSignedHumanAction(sealed);

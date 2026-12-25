@@ -135,15 +135,48 @@ export interface CitizenEvalRow {
   readonly proposal_id: string;
   /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). */
   readonly score: number;
+  readonly weight?: number | null;
   readonly reason: string;
   readonly updated_at_ms: number;
   readonly proposal_title?: string;
+  readonly proposal_status?: string;
 }
 
 export interface AnonymousBallotEvalRow {
   /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). Strictly anonymous (no userId). */
   readonly score: number;
+  readonly weight?: number | null;
   readonly reason: string;
+}
+
+export interface RuleGuideItemMeta {
+  readonly id: string;
+  readonly title: string;
+  readonly lines: readonly string[];
+}
+
+export interface LawModuleMeta {
+  readonly domain: string;
+  readonly title: string;
+  readonly version: string;
+  readonly tier: string;
+  readonly summary: string;
+  readonly capabilities: readonly string[];
+  readonly dependsOn?: readonly string[];
+  readonly schedules?: readonly { readonly id: string; readonly intervalMs: number }[];
+  readonly health: 'healthy' | 'tripped';
+  readonly lawMd?: string;
+}
+
+export interface DeliberationMeta {
+  readonly deliberationId: string;
+  readonly title: string;
+  readonly topicSummary: string;
+  readonly questionsForCitizens: readonly string[];
+  readonly targetPaths: readonly string[];
+  readonly threadUrl: string | null;
+  readonly createdAtMs: number;
+  readonly closesAtMs: number;
 }
 
 export interface ExecutiveRunRow {
@@ -166,6 +199,7 @@ export interface PoliceCaseRow {
   readonly evidence_summary: string;
   readonly defense_text: string | null;
   readonly verdict_reason: string;
+  readonly defense_deadline_ms?: number | null;
   readonly active_sanction_summary: string;
   readonly active_sanction_expires_at_ms: number | null;
   readonly court_thread_url?: string | null;
@@ -201,18 +235,47 @@ export const ICON_EXTERNAL =
 const RULE_NAME_MAP: Readonly<Record<string, string>> = {
   'police/banned-word': '禁止語句',
   'police/short-burst-flood': '短時間連投（スパム）',
-  'police/duplicate-spam': '同一内容の連続投稿',
+  'police/duplicate-spam': '同一内容の連投',
   'police/mass-mention-abuse': '全体メンション乱用',
   'police/harassment-or-threat': '誹謗中傷・脅迫・攻撃行為',
-  'police/self-harm-or-overdose': '自傷・過量摂取（OD）の助長・実行',
-  'police/patrol-harassment': '巡回検知（ハラスメント・攻撃行為）',
-  'police/patrol-spam': '巡回検知（スパム・荒らし）',
-  'police/patrol-attack': '巡回検知（攻撃行為の手配・扇動）',
-  'police/patrol-od': '巡回検知（OD・薬物乱用の助長）',
-  'police/patrol-injection': '巡回検知（AI への不正指示）',
-  'police/member-report': 'メンバー通報による規約違反',
-  'police/user-report': 'メンバー通報による規約違反',
+  'police/self-harm-or-overdose': '自傷・ODの助長',
+  'police/patrol-harassment': '誹謗中傷・嫌がらせ',
+  'police/patrol-spam': 'スパム・荒らし',
+  'police/patrol-attack': '攻撃行為の手配・扇動',
+  'police/patrol-od': '自傷・ODの助長',
+  'police/patrol-injection': 'AIへの不正指示',
+  'police/patrol-illegal': '違法行為',
+  'police/japan-law-violation': '違法行為',
+  'police/observer-dual-ban': 'Observer 2名承認BAN',
+  'police/rule-violation': 'ルール違反',
+  'police/member-report': '通報案件',
+  'police/user-report': '通報案件',
+  'rules/member-report': '通報案件',
+  unauthorized_credential_access: '認証情報の不正取得',
 };
+
+const KNOWN_CHANNEL_LABELS: Readonly<Record<string, string>> = {
+  '1269637837041565769': '#宣伝',
+};
+
+/**
+ * Safely renders a plain rule line synced from Discord into clean HTML:
+ * resolves Discord channel mentions (`<#id>` -> `#宣伝`) and inline `**bold**` / `` `code` ``.
+ */
+export function renderRuleLineHtml(line: string): string {
+  const withChannels = String(line ?? '').replace(/<#(\d{16,22})>/g, (_m, id: string) => {
+    return KNOWN_CHANNEL_LABELS[id] ?? '#指定チャンネル';
+  });
+  const codeSpans: string[] = [];
+  let s = esc(withChannels.replaceAll('\u0000', ''));
+  s = s.replace(/`([^`]+)`/g, (_m, code) => {
+    const idx = codeSpans.push(`<code>${code}</code>`) - 1;
+    return `\u0000RC${idx}\u0000`;
+  });
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/\u0000RC(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] ?? '');
+  return s;
+}
 
 export function ruleNameLabel(ruleId: string): string {
   const key = String(ruleId ?? '').trim();
@@ -226,16 +289,21 @@ const AUDIT_EVENT_MAP: Readonly<Record<string, string>> = {
   proposal_rolled_back: '改正案をロールバック',
   proposal_rollback_conflict: 'ロールバック競合',
   proposal_draft_aborted: '起草を中止',
-  court_patch_review: '違憲審査を実施',
+  court_patch_review: '独立法案評価を実施',
   court_petition_adjudicated: '市民の違憲申立てに判決',
   governance_cycle_completed: '定期審議を完了',
   rule_case_filed: 'ルール違反を案件化',
-  rule_case_adjudicated: '異議申し立てを再審',
+  rule_case_adjudicated: '裁判・再審の判決を確定',
   sanction_applied: '処分を適用',
   sanction_apply_failed: '処分の適用に失敗',
   sanction_revoked: '処分を解除',
   police_patrol_completed: '巡回パトロールで対処',
   police_severe_escalation: '重大違反を Observer へ通知',
+  police_default_trial_executed: '期限経過による自動審理を実施',
+  observer_ban_requested: 'Observer BAN を申請',
+  observer_ban_executed: 'Observer 2名承認で BAN を執行',
+  observer_ban_rejected: 'Observer BAN 申請を却下・取消',
+  observer_ban_expired: 'Observer BAN 申請が期限切れ',
   prompt_injection_flagged: '不正指示パターンを検知',
   prompt_injection_quarantined: '不正指示コンテキストを隔離評価',
   law_circuit_tripped: '法モジュールの安全遮断が作動',
@@ -272,7 +340,7 @@ export function flashErrorMessage(code: string | undefined): string | null {
     case 'auto_cooldown':
       return '公開発言の反映は 5 分に 1 回までです。少し待ってから再度お試しください。';
     case 'petition_cooldown':
-      return '違憲審査の申立ては 10 分に 1 回までです。少し待ってから再度お試しください。';
+      return '違憲審査の申立ては 5 分に 1 回までです。少し待ってから再度お試しください。';
     case 'empty_petition':
       return '違憲審査の対象と理由を両方入力してください。';
     case 'closed':
@@ -280,9 +348,11 @@ export function flashErrorMessage(code: string | undefined): string | null {
     case 'invalid_choice':
       return '現在の議案状態では選択できない操作です。';
     case 'appeal_closed':
-      return 'この案件はすでに再審済み・確定済み、または異議申し立て期限（7日）を過ぎています。';
+      return 'この案件はすでに審理済み・確定済み、または提出期限（7日）を過ぎています。';
     case 'empty_defense':
-      return '異議申し立ての内容を入力してください。';
+      return '弁明・異議申し立ての内容を入力してください。';
+    case 'empty_context':
+      return '本文が空です。内容を消去して棄権扱いにする場合は「消して棄権」ボタンを使ってください。';
     default:
       return null;
   }
@@ -309,39 +379,46 @@ export function formatRemainingShort(deadlineMs: number | null | undefined, nowM
 }
 
 export function tierLabel(tier: string): string {
-  if (tier === 'constitutional') return 'Tier 3 · 憲法（24時間投票・過半数承認）';
-  if (tier === 'restricted') return 'Tier 2 · 重要改正（24時間事前投票）';
-  if (tier === 'forbidden') return '編集禁止領域';
-  return 'Tier 1 · 通常改正（72時間ロールバック受付）';
+  if (tier === 'constitutional') return '憲法改正（24時間投票・過半数承認）';
+  if (tier === 'restricted') return '重要改正（24時間投票）';
+  if (tier === 'forbidden') return '編集禁止';
+  return '通常改正（72時間ロールバック受付）';
+}
+
+export function tierShortLabel(tier: string): string {
+  if (tier === 'constitutional') return '憲法';
+  if (tier === 'restricted') return '重要';
+  if (tier === 'forbidden') return '物理層';
+  return '通常';
 }
 
 export function tierPill(tier: string): string {
-  if (tier === 'constitutional') return '<span class="pill pill-accent">Tier 3 憲法</span>';
-  if (tier === 'restricted') return '<span class="pill pill-warn">Tier 2 重要</span>';
+  if (tier === 'constitutional') return '<span class="pill pill-accent">憲法</span>';
+  if (tier === 'restricted') return '<span class="pill pill-warn">重要</span>';
   if (tier === 'forbidden') return '<span class="pill pill-danger">物理層</span>';
-  return '<span class="pill">Tier 1 通常</span>';
+  return '<span class="pill">通常</span>';
 }
 
 export function statusPill(status: string, tier?: string): string {
   const s = String(status || '').toLowerCase();
-  if (s === 'finalized' || s === 'enacted') return '<span class="pill pill-ok">成立・確定</span>';
-  if (s === 'enacted_post_veto' || s === 'objection_window') return '<span class="pill pill-ok">施行済み（ロールバック受付中）</span>';
+  if (s === 'finalized' || s === 'enacted') return '<span class="pill pill-ok">成立</span>';
+  if (s === 'enacted_post_veto' || s === 'objection_window') return '<span class="pill pill-ok">施行中</span>';
   if (s === 'voting_window' || s === 'voting' || s === 'awaiting_observer') {
     return tier === 'constitutional'
-      ? '<span class="pill pill-accent">憲法改正投票中</span>'
-      : '<span class="pill pill-accent">投票受付中</span>';
+      ? '<span class="pill pill-accent">憲法投票中</span>'
+      : '<span class="pill pill-accent">投票中</span>';
   }
   if (s === 'proposed' || s === 'reviewed_approved' || s === 'awaiting_watchdog') {
-    return '<span class="pill pill-accent">反映準備中</span>';
+    return '<span class="pill pill-accent">準備中</span>';
   }
-  if (s === 'ballot_rejected') return '<span class="pill pill-danger">開票否決</span>';
-  if (s === 'court_rejected') return '<span class="pill pill-danger">独立評価差戻し</span>';
-  if (s === 'sandbox_failed') return '<span class="pill pill-danger">自動検証失敗</span>';
-  if (s === 'stale_conflict') return '<span class="pill pill-warn">差分競合</span>';
-  if (s === 'forbidden') return '<span class="pill pill-danger">編集禁止領域</span>';
+  if (s === 'ballot_rejected') return '<span class="pill pill-danger">否決</span>';
+  if (s === 'court_rejected') return '<span class="pill pill-danger">差戻し</span>';
+  if (s === 'sandbox_failed') return '<span class="pill pill-danger">検証失敗</span>';
+  if (s === 'stale_conflict') return '<span class="pill pill-warn">競合</span>';
+  if (s === 'forbidden') return '<span class="pill pill-danger">編集禁止</span>';
   if (s === 'rejected' || s === 'failed') return '<span class="pill pill-danger">否決</span>';
-  if (s === 'rolled_back' || s === 'boot_rollback') return '<span class="pill pill-warn">ロールバック</span>';
-  if (s === 'rollback_conflict') return '<span class="pill pill-danger">ロールバック要確認</span>';
+  if (s === 'rolled_back' || s === 'boot_rollback') return '<span class="pill pill-warn">差戻し</span>';
+  if (s === 'rollback_conflict') return '<span class="pill pill-danger">要確認</span>';
   if (s === 'expired') return '<span class="pill">期限終了</span>';
   return `<span class="pill pill-accent">${esc(status || '審査中')}</span>`;
 }
@@ -379,26 +456,49 @@ export function petitionVerdictPill(verdict: string, tagName?: string): string {
   return `<span class="pill pill-warn">${esc(tagName || '判断不能')}</span>`;
 }
 
-export function approvalPill(approvalPct: number | null): string {
+export function approvalPill(approvalPct: number | null, weight?: number | null): string {
   if (approvalPct === null || !Number.isFinite(approvalPct) || approvalPct < 0) {
-    return '<span class="pill">無関係（棄権）</span>';
+    return '<span class="pill">棄権</span>';
   }
   const pct = Math.round(Math.max(0, Math.min(100, approvalPct)) * 10) / 10;
+  if (typeof weight === 'number' && Number.isFinite(weight) && weight < 0.2) {
+    return `<span class="pill num" title="影響度 ${Math.round(weight * 100)}%">関連薄 (${pct}%)</span>`;
+  }
   if (pct > 50) return `<span class="pill pill-ok num">賛成 ${pct}%</span>`;
-  if (pct < 50) return `<span class="pill pill-danger num">賛成 ${pct}%</span>`;
+  if (pct < 50) return `<span class="pill pill-danger num">反対寄り ${pct}%</span>`;
   return '<span class="pill num">中立 50%</span>';
+}
+
+export function highlightSearchSnippet(text: string, query: string): string {
+  const q = query.trim();
+  if (!q) return esc(text);
+  const lower = text.toLowerCase();
+  const qLower = q.toLowerCase();
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = lower.indexOf(qLower, cursor);
+    if (idx === -1) {
+      parts.push(esc(text.slice(cursor)));
+      break;
+    }
+    if (idx > cursor) parts.push(esc(text.slice(cursor, idx)));
+    parts.push(`<mark class="search-mark">${esc(text.slice(idx, idx + q.length))}</mark>`);
+    cursor = idx + q.length;
+  }
+  return parts.join('');
 }
 
 export function caseStatusPill(status: string, hasDefense = false): string {
   const s = String(status || '').toLowerCase();
-  if (s === 'acquitted') return '<span class="pill pill-ok">無罪（釈放・不問）</span>';
+  if (s === 'acquitted') return '<span class="pill pill-ok">無罪</span>';
   if (s === 'sanctioned') {
     return hasDefense
       ? '<span class="pill pill-danger">有罪確定</span>'
-      : '<span class="pill pill-danger">有罪判決</span>';
+      : '<span class="pill pill-danger">有罪</span>';
   }
   if (s === 'adjudicating') return '<span class="pill pill-warn">審理中</span>';
-  if (s === 'awaiting_defense') return '<span class="pill pill-accent">裁判待ち（弁明受付中）</span>';
+  if (s === 'awaiting_defense') return '<span class="pill pill-accent">裁判待ち</span>';
   if (s === 'revoked') return '<span class="pill">解除済み</span>';
   return `<span class="pill">${esc(status)}</span>`;
 }
@@ -468,13 +568,15 @@ export function computeDiffTotals(diffText: string): { readonly files: number; r
 export function renderDiffBlocks(
   base: string,
   diffText: string,
-  options: { readonly showFileIndex?: boolean } = {},
+  options: { readonly showFileIndex?: boolean; readonly defaultCollapseOver?: number } = {},
 ): string {
   const files = parseUnifiedDiff(diffText);
   if (files.length === 0) return '<div class="surface surface-pad-sm muted">差分はまだありません。</div>';
 
   const totalAdd = files.reduce((acc, f) => acc + f.additions, 0);
   const totalDel = files.reduce((acc, f) => acc + f.deletions, 0);
+  const openByDefault =
+    typeof options.defaultCollapseOver === 'number' ? files.length <= options.defaultCollapseOver : true;
 
   const indexHtml =
     options.showFileIndex && files.length > 1
@@ -515,7 +617,7 @@ export function renderDiffBlocks(
           return `<div class="${cls}">${esc(line)}</div>`;
         })
         .join('');
-      return `<details class="diff-card" id="${esc(f.id)}" open>
+      return `<details class="diff-card" id="${esc(f.id)}"${openByDefault ? ' open' : ''}>
         <summary class="diff-head">
           <span class="diff-file-title mono">${esc(f.path)}</span>
           <div class="diff-head-right">
@@ -534,10 +636,10 @@ export function renderDiffBlocks(
 export function renderClickableBreadcrumbs(base: string, relPath: string, isFile: boolean): string {
   const clean = relPath.replace(/^\/+|\/+$/g, '');
   if (!clean) {
-    return `<div class="crumb-path"><span class="crumb-current mono">sakana-evex</span></div>`;
+    return `<div class="crumb-path"><span class="crumb-current">コード</span></div>`;
   }
   const segs = clean.split('/');
-  const parts: string[] = [`<a class="mono" href="${base}/code">sakana-evex</a>`];
+  const parts: string[] = [`<a href="${base}/code">コード</a>`];
   for (let i = 0; i < segs.length; i += 1) {
     const seg = segs[i]!;
     const isLast = i === segs.length - 1;
@@ -554,7 +656,7 @@ export function renderClickableBreadcrumbs(base: string, relPath: string, isFile
   return `<div class="crumb-path">${parts.join('')}</div>`;
 }
 
-export type RepoSubTab = 'files' | 'commits' | 'chronicle' | 'audit' | 'search';
+export type RepoSubTab = 'files' | 'laws' | 'commits' | 'chronicle' | 'audit' | 'search';
 
 export function renderRepoHeaderBar(
   guildId: string,
@@ -563,9 +665,8 @@ export function renderRepoHeaderBar(
   searchQuery = '',
 ): string {
   const base = `/${esc(guildId)}`;
-  const branch = kernel.gitBranch || 'polity-active';
   const shortSha = (kernel.activeCommit || 'genesis').slice(0, 7);
-  const tagText = kernel.activeVersion ? ` · ${kernel.activeVersion}` : '';
+  const refLabel = kernel.activeVersion ? `${kernel.activeVersion} · ${shortSha}` : shortSha;
   const commitCountText = typeof kernel.gitCommitCount === 'number' && kernel.gitCommitCount > 0 ? ` (${kernel.gitCommitCount})` : '';
   const repoUrl =
     kernel.publicRepoUrl && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(kernel.publicRepoUrl)
@@ -575,7 +676,7 @@ export function renderRepoHeaderBar(
   const subTabs: Array<{ id: RepoSubTab; label: string; href: string }> = [
     { id: 'files', label: 'ファイル', href: `${base}/code` },
     { id: 'commits', label: `コミット${commitCountText}`, href: `${base}/commits` },
-    { id: 'chronicle', label: '白書・歴史', href: `${base}/chronicle` },
+    { id: 'chronicle', label: '白書', href: `${base}/chronicle` },
     { id: 'audit', label: '監査ログ', href: `${base}/audit` },
   ];
 
@@ -583,7 +684,7 @@ export function renderRepoHeaderBar(
     <div class="repo-header surface">
       <div class="repo-header-top">
         <div class="repo-ident">
-          <span class="git-ref-pill mono" title="稼働中の Git ブランチ・バージョン・HEAD">${ICON_BRANCH}<span>${esc(branch)}${esc(tagText)}</span><span class="faint">${esc(shortSha)}</span></span>
+          <a class="git-ref-pill mono" href="${base}/commits">${ICON_COMMIT}<span>${esc(refLabel)}</span></a>
           ${
             repoUrl
               ? `<a class="quiet-link repo-ext-link" href="${esc(kernel.activeVersion ? `${repoUrl}/tree/${encodeURIComponent(kernel.activeVersion)}` : repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub ${ICON_EXTERNAL}</a>`
@@ -597,12 +698,12 @@ export function renderRepoHeaderBar(
             name="q"
             class="repo-search-input"
             value="${esc(searchQuery)}"
-            placeholder="ファイル・コードを検索（/）"
-            aria-label="ファイル・コードを検索"
+            placeholder="コードを検索（/）"
+            aria-label="コードを検索"
           >
         </form>
       </div>
-      <div class="repo-subtabs" role="navigation" aria-label="コードリポジトリメニュー">
+      <div class="repo-subtabs" role="navigation" aria-label="コードメニュー">
         ${subTabs
           .map(
             (t) =>
@@ -753,8 +854,8 @@ export function renderUnifiedTreeHtml(
     <div class="tree-filter-wrap">
       <input type="search" class="tree-filter-input" placeholder="ファイル絞り込み…" aria-label="ツリー内のファイルを絞り込む">
     </div>
-    <a class="tree-repo-root mono${active.kind === 'tree' && active.dirPath === '' ? ' active' : ''}" href="${base}/code">
-      <span>sakana-evex/</span>
+    <a class="tree-repo-root${active.kind === 'tree' && active.dirPath === '' ? ' active' : ''}" href="${base}/code">
+      <span>すべて</span>
       <span class="faint num">${tree.files.length}</span>
     </a>
     <div class="tree-root-body">${treeContent}</div>
@@ -769,17 +870,31 @@ export function wrapUnifiedWorkspace(input: {
   readonly treeHtml: string;
   readonly mainHtml: string;
   readonly tocHtml?: string;
+  readonly hideSidebar?: boolean;
+  readonly hideRepoHeader?: boolean;
 }): string {
   const hasToc = Boolean(input.tocHtml);
+  const headerHtml = input.hideRepoHeader
+    ? ''
+    : renderRepoHeaderBar(input.guildId, input.kernel, input.activeSubTab, input.searchQuery);
+  if (input.hideSidebar) {
+    return `
+      <div class="wrap-wide">
+        ${headerHtml}
+        <div class="${input.hideRepoHeader ? '' : 'mt-md'}">${input.mainHtml}</div>
+      </div>
+    `;
+  }
+  const mobileLabel = input.activeSubTab === 'chronicle' ? '白書・時代史・目次を開く' : 'ファイルツリーを開く';
   return `
     <div class="wrap-code">
-      ${renderRepoHeaderBar(input.guildId, input.kernel, input.activeSubTab, input.searchQuery)}
+      ${headerHtml}
       <details class="surface toc-mobile mt-sm">
-        <summary>ファイル・白書・監査ツリーを開く</summary>
+        <summary>${mobileLabel}</summary>
         <div class="toc-mobile-body">${input.treeHtml}${input.tocHtml ?? ''}</div>
       </details>
-      <div class="workspace-grid mt-md${hasToc ? ' workspace-grid-toc' : ''}">
-        <aside class="surface workspace-tree" aria-label="稼働コードツリー">${input.treeHtml}</aside>
+      <div class="workspace-grid${input.hideRepoHeader ? '' : ' mt-md'}${hasToc ? ' workspace-grid-toc' : ''}">
+        <aside class="surface workspace-tree" aria-label="${input.activeSubTab === 'chronicle' ? '白書・歴史一覧' : '稼働コードツリー'}">${input.treeHtml}</aside>
         <div class="workspace-main">
           ${hasToc ? `<details class="surface toc-tablet"><summary>目次</summary><div class="toc-mobile-body">${input.tocHtml}</div></details>` : ''}
           ${input.mainHtml}

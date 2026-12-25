@@ -198,13 +198,25 @@ process.on('SIGTERM', () => process.exit(0));
             isTextBased: () => true,
             isDMBased: () => false,
             send: async (payload) => {
-              editedDiscordCards.push({ op: 'send', content: payload.content });
+              const embedText = (payload.embeds ?? [])
+                .map((e) => {
+                  const j = typeof e?.toJSON === 'function' ? e.toJSON() : e;
+                  return `${j?.title ?? ''}\n${j?.description ?? ''}\n${(j?.fields ?? []).map((f) => `${f.name}:${f.value}`).join('\n')}`;
+                })
+                .join('\n');
+              editedDiscordCards.push({ op: 'send', content: `${payload.content ?? ''}\n${embedText}`.trim() });
               return { id: 'msg-card-1' };
             },
             messages: {
               fetch: async () => ({
                 edit: async (payload) => {
-                  editedDiscordCards.push({ op: 'edit', content: payload.content });
+                  const embedText = (payload.embeds ?? [])
+                    .map((e) => {
+                      const j = typeof e?.toJSON === 'function' ? e.toJSON() : e;
+                      return `${j?.title ?? ''}\n${j?.description ?? ''}\n${(j?.fields ?? []).map((f) => `${f.name}:${f.value}`).join('\n')}`;
+                    })
+                    .join('\n');
+                  editedDiscordCards.push({ op: 'edit', content: `${payload.content ?? ''}\n${embedText}`.trim() });
                 },
               }),
             },
@@ -443,7 +455,10 @@ process.on('SIGTERM', () => process.exit(0));
     assert.match(goodProp.title, /friendly-good/);
     assert.equal(watchdog.readState().activeSlot, 'slot-b');
     assert.equal(watchdog.readState().activeCommit, goodProp.candidateCommit);
-    assert.ok(editedDiscordCards.some((c) => c.op === 'send' && c.content.includes('ルール反映')));
+    assert.ok(
+      editedDiscordCards.some((c) => c.op === 'send' && /反映済み|適用済み|施行済み|ルール反映/.test(c.content)),
+      'Enacted proposal must post a clear decision card to #投票',
+    );
     console.log('[PASS] Gap 2 + Gap 4 (reflection notice): 25-citizen batched/cached eval, final ballot gating & concise rule-reflection notice');
 
     // Gap 4: Unified AI Bridge in src/agent/llm.ts (OpenAI + DeepSeek routed through host/physics/ai.ts) + maxReplyChars prompt injection
