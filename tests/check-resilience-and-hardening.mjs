@@ -5772,7 +5772,130 @@ async function main() {
           assert.equal(upgMember.roles.cache.has('1582005026132463786'), false, '終身刑 stays removed');
           assert.equal(upgMember.roles.cache.has('role-member-upg'), true, 'Original role restored after all sanctions clear');
 
-          console.log('[PASS] 27. Watchdog dual-Observer native BAN + single-sanction-role-only + expiry/rejoin role restore + full ViewChannel:false isolation verified');
+          // 27m. Prohibition of reformatio in peius (不利益変更の禁止) + genuine appeal reduction
+          const ripMember = makeLiveMember('u-appeal-cap', [
+            { id: GUILD_ID, managed: false, position: 0 },
+            { id: 'role-member-rip', managed: false, position: 10 },
+          ]);
+          fakeMembers.set('u-appeal-cap', ripMember);
+          const ripCase1 = await filePoliceCase(banCtx, storage, {
+            guildId: GUILD_ID,
+            ruleId: 'police/patrol-attack',
+            targetUserId: 'u-appeal-cap',
+            severity: 'high',
+            evidenceSummary: '攻撃助長テスト1',
+            plannedDurationMs: 24 * 60 * 60_000,
+            suppressDm: true,
+          });
+          const ripOrigSanc = await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: ripCase1.caseId,
+            targetUserId: 'u-appeal-cap',
+            kind: 'role',
+            sanctionTier: 'mute',
+            durationMs: 24 * 60 * 60_000,
+            reason: '初動24時間',
+          });
+          const origDeadlineMs = ripOrigSanc.expiresAtMs;
+          // Appeal 2 hours later where AI tries to escalate to 終身刑 / 4320m -> MUST be capped to finite <= origDeadlineMs!
+          banNow += 2 * 60 * 60_000;
+          const ripAppealCtx = {
+            ...banCtx,
+            host: {
+              ...banCtx.host,
+              canonicalAi: async () => ({
+                provider: 'openai',
+                model: 'gpt-6-luna',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'rip-1',
+                    type: 'function',
+                    function: {
+                      name: 'issue_case_verdict',
+                      arguments: JSON.stringify({
+                        guilty: true,
+                        durationMinutes: 4320,
+                        indefiniteBanRole: true,
+                        reason: '再犯なので3日/終身刑に加重',
+                      }),
+                    },
+                  },
+                ],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+              }),
+            },
+          };
+          const ripVerdict1 = await adjudicatePrivateDefense(ripAppealCtx, storage, ripCase1.caseId, 'u-appeal-cap', '冗談でした');
+          assert.equal(ripVerdict1?.status, 'sanctioned');
+          const ripActive1 = storage.polityDb
+            .prepare(`SELECT role_id, expires_at_ms FROM law_sanctions WHERE case_id = ? AND status = 'active' LIMIT 1`)
+            .get(ripCase1.caseId);
+          assert.equal(ripActive1.role_id, '1582005020121899129', 'Appeal MUST NOT upgrade finite 刑務所 to 終身刑');
+          assert.ok(
+            Number(ripActive1.expires_at_ms) > 0 && Number(ripActive1.expires_at_ms) <= origDeadlineMs,
+            `Appeal MUST NOT extend expiry beyond original deadline (got ${ripActive1.expires_at_ms}, orig ${origDeadlineMs})`,
+          );
+
+          // Appeal reduction: AI chooses 120m (< original 1440m) -> genuinely reduces sentence to 120m (not clamped back up)
+          const ripCase2 = await filePoliceCase(banCtx, storage, {
+            guildId: GUILD_ID,
+            ruleId: 'police/patrol-attack',
+            targetUserId: 'u-appeal-cap',
+            severity: 'high',
+            evidenceSummary: '攻撃助長テスト2',
+            plannedDurationMs: 24 * 60 * 60_000,
+            suppressDm: true,
+          });
+          await applyPoliceSanction(banCtx, storage, {
+            guildId: GUILD_ID,
+            caseId: ripCase2.caseId,
+            targetUserId: 'u-appeal-cap',
+            kind: 'role',
+            sanctionTier: 'mute',
+            durationMs: 24 * 60 * 60_000,
+            reason: '初動24時間',
+          });
+          const ripReduceCtx = {
+            ...banCtx,
+            host: {
+              ...banCtx.host,
+              canonicalAi: async () => ({
+                provider: 'openai',
+                model: 'gpt-6-luna',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'rip-2',
+                    type: 'function',
+                    function: {
+                      name: 'issue_case_verdict',
+                      arguments: JSON.stringify({
+                        guilty: true,
+                        durationMinutes: 120,
+                        indefiniteBanRole: false,
+                        reason: '実害が無いため120分に減軽',
+                      }),
+                    },
+                  },
+                ],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+              }),
+            },
+          };
+          await adjudicatePrivateDefense(ripReduceCtx, storage, ripCase2.caseId, 'u-appeal-cap', '減軽してください');
+          const ripActive2 = storage.polityDb
+            .prepare(`SELECT expires_at_ms, created_at_ms FROM law_sanctions WHERE case_id = ? AND status = 'active' LIMIT 1`)
+            .get(ripCase2.caseId);
+          assert.equal(
+            Math.round((Number(ripActive2.expires_at_ms) - Number(ripActive2.created_at_ms)) / 60_000),
+            120,
+            'Appeal MUST allow genuine sentence reduction below original 1440m',
+          );
+
+          console.log('[PASS] 27. Watchdog dual-Observer native BAN + single-sanction-role-only + expiry/rejoin role restore + full ViewChannel:false isolation + appeal non-escalation verified');
         } finally {
           if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
           else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;

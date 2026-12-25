@@ -32,7 +32,9 @@ const STALE_ADJUDICATING_RECOVERY_MS = 5 * 60 * 1000;
 const PRIOR_OFFENSE_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const NULLA_POENA_SINE_LEGE_RULE =
-  '【厳守：罪刑法定主義（憲法第1条・第3条）】上記の【現行サーバールール】および【明文の禁止語句】に明確に定められている禁止行為に該当する場合のみ有罪とすることができる。明文規定がない行為（例：明文の暴言・侮辱禁止ルールや禁止語句が未制定の状態での単なる悪口・暴言・口論・煽り合い・不快な言葉遣い・通報の応酬など）を、AIの一般道徳や「迷惑行為」「禁止表現」への拡大解釈で勝手に有罪にしてはならない。該当する明文ルールが無い場合は必ず不問（guilty: false）とし、有罪認定時は該当する明文ルール名を理由に明記すること。\n【厳守：日本国法令違反の条文確認義務】「日本国法令の遵守」違反の疑いを審査するときは、記憶や推測で法名・条番号を決めつけず、必ず `search_japan_laws` / `read_japan_law_article`（公式 e-Gov 法令API v2）で実在の現行条文と構成要件を確認した上で該当性を判断すること。実在の法令の構成要件に明確に該当する行為（現実の脅迫・詐欺・不正アクセス・個人情報や私的情報の悪質な晒し・違法薬物売買/譲渡・著作権侵害ファイル配布・犯罪実行の教唆/手配等）のみ有罪とし、理由に確認した法令名・条番号（例: 刑法第222条）を明記すること。単なる悪口・冗談・時事ニュース共有・法制度の議論・被害相談を日本国法令違反に拡大解釈してはならない。';
+  '【厳守：罪刑法定主義（憲法第1条・第3条）】上記の【現行サーバールール】および【明文の禁止語句】に明確に定められている禁止行為に該当する場合のみ有罪とすることができる。明文規定がない行為（例：明文の暴言・侮辱禁止ルールや禁止語句が未制定の状態での単なる悪口・暴言・口論・煽り合い・不快な言葉遣い・通報の応酬など）を、AIの一般道徳や「迷惑行為」「禁止表現」への拡大解釈で勝手に有罪にしてはならない。該当する明文ルールが無い場合は必ず不問（guilty: false）とし、有罪認定時は該当する明文ルール名を理由に明記すること。\n' +
+  '【厳守：冗談・悪ノリと実害・具体的手配の線引き（疑わしきは罰せず）】基本方針として、実害・具体的被害・現実の仲間募集や実行支援を伴わない単なる冗談・軽口・口先のイキリ・誇張表現・雑談ノリ・技術議論は不問（違反にしない）とすること。例外として違反に該当するのは、(a) 具体的な悪用手順・攻撃ツール／PoC の入手先を案内して他者の実行を助長している、(b) 明確な攻撃・違法行為の仲間募集・指示・手配・実在の個人/施設への具体的な加害予告を行っている、または (c) 明確な警告・処分を受けた直後に同種の具体的な犯行誇示・助長を執拗に繰り返している場合に限る。処罰する場合も、冗談口調の単発発言を切り取るのではなく、該当ルールに直接抵触する中核行為を根拠に明記し、実害の程度に比例した過度でない量刑を選ぶこと。\n' +
+  '【厳守：日本国法令違反の条文確認義務】「日本国法令の遵守」違反の疑いを審査するときは、記憶や推測で法名・条番号を決めつけず、必ず `search_japan_laws` / `read_japan_law_article`（公式 e-Gov 法令API v2）で実在の現行条文と構成要件を確認した上で該当性を判断すること。実在の法令の構成要件に明確に該当する行為（現実の脅迫・詐欺・不正アクセス・個人情報や私的情報の悪質な晒し・違法薬物売買/譲渡・著作権侵害ファイル配布・犯罪実行の教唆/手配等）のみ有罪とし、理由に確認した法令名・条番号（例: 刑法第222条）を明記すること。単なる悪口・冗談・時事ニュース共有・法制度の議論・被害相談を日本国法令違反に拡大解釈してはならない。';
 
 export function formatLiveServerRulesForPrompt(): string {
   const guideLines = SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`);
@@ -1504,6 +1506,30 @@ export async function adjudicatePrivateDefense(
       .get(String(row.guild_id), userId, caseId, ctx.now() - PRIOR_OFFENSE_LOOKBACK_MS) as { c?: number } | undefined
   )?.c ?? 0;
 
+  // Prohibition of reformatio in peius (不利益変更の禁止):
+  // Record the original sanction for this case so an appeal can ONLY acquit, reduce, or uphold — NEVER worsen it.
+  const existingCaseSanctions = storage.polityDb
+    .prepare(
+      `SELECT sanction_id, role_id, expires_at_ms, created_at_ms, status
+       FROM law_sanctions
+       WHERE case_id = ? AND status IN ('active', 'expired')
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, created_at_ms DESC`,
+    )
+    .all(caseId) as Array<{
+    sanction_id: string;
+    role_id: string | null;
+    expires_at_ms: number;
+    created_at_ms: number;
+    status: string;
+  }>;
+  const origSanction = existingCaseSanctions[0] ?? null;
+  const origWasIndefinite = origSanction ? Number(origSanction.expires_at_ms) === 0 : false;
+  const origDurationMinutes =
+    origSanction && !origWasIndefinite && Number(origSanction.expires_at_ms) > Number(origSanction.created_at_ms)
+      ? Math.max(1, Math.round((Number(origSanction.expires_at_ms) - Number(origSanction.created_at_ms)) / 60_000))
+      : null;
+  const origExpiresAtMs = origSanction && !origWasIndefinite ? Number(origSanction.expires_at_ms) : null;
+
   if (typeof ctx.host.canonicalAi === 'function') {
     try {
       const wrappedEvidence = wrapUntrustedData('REPORT_EVIDENCE', String(row.evidence_summary ?? ''), 1000);
@@ -1523,10 +1549,17 @@ export async function adjudicatePrivateDefense(
         });
       }
       const floorPlan = computeEscalatedSanction(String(row.severity) as 'low' | 'medium' | 'high', priorSanctionedCount);
-      const floorMinutes = Math.max(
+      const rawFloorMinutes = Math.max(
         POLICE_SANCTION_LADDER.minGuiltyDurationMinutes,
         Math.round((floorPlan.durationMs || POLICE_SANCTION_LADDER.thirdOffenseMs) / 60_000),
       );
+      const floorMinutes = origDurationMinutes !== null ? Math.min(rawFloorMinutes, origDurationMinutes) : rawFloorMinutes;
+
+      const originalCapGuidance = origSanction
+        ? origWasIndefinite
+          ? '【不利益変更の禁止】原処分は「終身刑（無期限隔離ロール）」です。再審では「無罪（guilty: false で即時解除）」「有期の刑務所ロールへの減軽」「原処分（終身刑）の維持」のいずれかを判断してください。'
+          : `【不利益変更の禁止】原処分は「刑務所 ${origDurationMinutes}分」です。異議申し立てを理由に原処分より重くすることは禁止されています。再審では「無罪（guilty: false で即時解除）」「原処分より短い時間への減軽（例: 30〜${origDurationMinutes}分）」「原処分（${origDurationMinutes}分）の維持」のいずれかのみ選択してください（${origDurationMinutes}分超の延長や終身刑への格上げは不可）。`
+        : `この案件の有罪時参考目安: ${floorPlan.indefinite ? '終身刑（無期限隔離ロール）' : `${floorMinutes}分`} / 軽微初犯: 刑務所 30〜180分 / 明確な違反: 刑務所 360〜1440分 / 悪質・再犯: 刑務所 1440〜4320分 / 極めて重大: indefiniteBanRole: true で無期限の終身刑隔離ロール。`;
 
       const guildIdStr = String(row.guild_id);
       const caseChannelId = row.channel_id ? String(row.channel_id) : null;
@@ -1546,11 +1579,11 @@ export async function adjudicatePrivateDefense(
           'あなたは独立司法の再審エージェントです。ルール違反の事案・直近30日の違反前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、`issue_case_verdict` で判決を確定してください。',
           `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
           NULLA_POENA_SINE_LEGE_RULE,
-          '捜査・判断原則：当事者の弁明に文脈・誤検知の主張がある場合は、必要に応じて `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。明文ルールに該当しない拡大解釈の処分・誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false として制裁ロールを即時解除します。明文ルールへの明確な違反・再犯には抑止力のあるロール制裁を科してください（この案件の有罪時下限目安: ' +
-            `${floorPlan.indefinite ? '終身刑（無期限隔離ロール）' : `${floorMinutes}分`} / 軽微初犯: 刑務所 30〜180分 / 明確な違反: 刑務所 360〜1440分 / 悪質・再犯: 刑務所 4320〜20160分 / 極めて重大: indefiniteBanRole: true で無期限の終身刑隔離ロール）。本物の Discord BAN やタイムアウトは使用しません。`,
+          '捜査・判断原則：当事者の弁明に文脈・冗談・誤検知の主張がある場合は、必要に応じて `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。明文ルールに該当しない拡大解釈の処分・実害や具体的手配のない冗談/悪ノリ・誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false として制裁ロールを即時解除します。違反は認められるが初動処分が重すぎる場合は、原処分より短い時間へ減軽できます。本物の Discord BAN やタイムアウトは使用しません。',
+          originalCapGuidance,
           'reason は #裁判所 にそのまま公開されるため、簡潔で事実ベースな日本語にしてください。',
         ].join('\n\n'),
-        userPrompt: `ルール: ${formatRuleNameJa(String(row.rule_id))}\n重大度: ${String(row.severity)}\n直近30日の違反認定歴: ${priorSanctionedCount}件${caseChannelId ? `\nチャンネルID: ${caseChannelId}` : ''}${caseMessageId ? `\n対象メッセージID: ${caseMessageId}` : ''}\n事案概要:\n${wrappedEvidence.block}\n当事者の異議申し立て:\n${wrappedDefense.block}`,
+        userPrompt: `ルール: ${formatRuleNameJa(String(row.rule_id))}\n重大度: ${String(row.severity)}\n直近30日の違反認定歴: ${priorSanctionedCount}件${origSanction ? `\n原処分: ${origWasIndefinite ? '終身刑（無期限）' : `刑務所 ${origDurationMinutes}分`}` : ''}${caseChannelId ? `\nチャンネルID: ${caseChannelId}` : ''}${caseMessageId ? `\n対象メッセージID: ${caseMessageId}` : ''}\n事案概要:\n${wrappedEvidence.block}\n当事者の異議申し立て:\n${wrappedDefense.block}`,
         executeTool: async (name, args) => {
           switch (name) {
             case 'read_message_context':
@@ -1614,11 +1647,25 @@ export async function adjudicatePrivateDefense(
       const parsed = outcome.result;
       if (!parsed) throw new Error('Invalid verdict from adjudication agent');
       status = parsed.guilty === true ? 'sanctioned' : 'acquitted';
-      indefiniteBanRole = status === 'sanctioned' && (extractIndefiniteFlag(parsed) || (floorPlan.indefinite && extractDurationMinutes(parsed) === 0));
-      if (status === 'sanctioned' && !indefiniteBanRole) {
-        recommendedDurationMinutes = extractDurationMinutes(parsed);
-        if (recommendedDurationMinutes < floorMinutes) {
-          recommendedDurationMinutes = Math.min(POLICE_SANCTION_LADDER.maxFiniteDurationMinutes, floorMinutes);
+      if (status === 'sanctioned') {
+        if (origSanction && !origWasIndefinite && origDurationMinutes !== null) {
+          // Strict reformatio-in-peius cap: finite original sanction can NEVER become 終身刑 or longer than original.
+          indefiniteBanRole = false;
+          const requestedMin = extractDurationMinutes(parsed);
+          const minAllowed = Math.min(POLICE_SANCTION_LADDER.minGuiltyDurationMinutes, origDurationMinutes);
+          recommendedDurationMinutes =
+            requestedMin > 0
+              ? Math.max(minAllowed, Math.min(requestedMin, origDurationMinutes))
+              : origDurationMinutes;
+        } else {
+          indefiniteBanRole = extractIndefiniteFlag(parsed) || (floorPlan.indefinite && extractDurationMinutes(parsed) === 0);
+          if (!indefiniteBanRole) {
+            recommendedDurationMinutes = extractDurationMinutes(parsed);
+            const minFloor = origWasIndefinite ? POLICE_SANCTION_LADDER.minGuiltyDurationMinutes : floorMinutes;
+            if (recommendedDurationMinutes < minFloor) {
+              recommendedDurationMinutes = Math.min(POLICE_SANCTION_LADDER.maxFiniteDurationMinutes, minFloor);
+            }
+          }
         }
       }
       if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
@@ -1667,42 +1714,71 @@ export async function adjudicatePrivateDefense(
       .prepare(`UPDATE law_sanctions SET status = 'expired', updated_at_ms = ? WHERE case_id = ? AND status = 'active'`)
       .run(now, caseId);
 
-    const appliedSanction = await applyPoliceSanction(ctx, storage, {
-      guildId: String(row.guild_id),
-      caseId,
-      targetUserId: userId,
-      kind: 'role',
-      sanctionTier: indefiniteBanRole ? 'ban' : 'mute',
-      indefinite: indefiniteBanRole,
-      durationMs: indefiniteBanRole ? 0 : recommendedDurationMinutes * 60_000,
-      reason,
-    });
+    // Reformatio-in-peius clock guard: never push expiry later than the original finite deadline.
+    const requestedDurationMs = indefiniteBanRole ? 0 : recommendedDurationMinutes * 60_000;
+    const cappedDurationMs =
+      !indefiniteBanRole && origExpiresAtMs !== null
+        ? origExpiresAtMs <= now
+          ? 0
+          : Math.min(requestedDurationMs, Math.max(60_000, origExpiresAtMs - now))
+        : requestedDurationMs;
 
-    // If tier switched (e.g. 終身刑 -> 有期刑務所, or 刑務所 -> 終身刑), clean up the old role if no other case holds it
-    const client = getReadyDiscordClient(ctx);
-    if (client) {
-      for (const old of priorForCase) {
-        if (old.role_id && old.role_id !== appliedSanction.roleId) {
-          await reconcileDiscordSanctionOnClear(
-            client,
-            storage,
-            String(row.guild_id),
-            userId,
-            old.role_id,
-            now,
-            'Superseded by appeal verdict sanction tier',
-          );
-        }
-      }
-    }
-
-    if (indefiniteBanRole) {
-      await notifySevereSanctionToObservers(ctx, String(row.guild_id), {
+    if (indefiniteBanRole || cappedDurationMs > 0) {
+      const appliedSanction = await applyPoliceSanction(ctx, storage, {
+        guildId: String(row.guild_id),
         caseId,
         targetUserId: userId,
-        ruleId: String(row.rule_id),
+        kind: 'role',
+        sanctionTier: indefiniteBanRole ? 'ban' : 'mute',
+        indefinite: indefiniteBanRole,
+        durationMs: cappedDurationMs,
         reason,
       });
+
+      // If tier switched (e.g. 終身刑 -> 有期刑務所, or 刑務所 -> 終身刑), clean up the old role if no other case holds it
+      const client = getReadyDiscordClient(ctx);
+      if (client) {
+        for (const old of priorForCase) {
+          if (old.role_id && old.role_id !== appliedSanction.roleId) {
+            await reconcileDiscordSanctionOnClear(
+              client,
+              storage,
+              String(row.guild_id),
+              userId,
+              old.role_id,
+              now,
+              'Superseded by appeal verdict sanction tier',
+            );
+          }
+        }
+      }
+
+      if (indefiniteBanRole) {
+        await notifySevereSanctionToObservers(ctx, String(row.guild_id), {
+          caseId,
+          targetUserId: userId,
+          ruleId: String(row.rule_id),
+          reason,
+        });
+      }
+    } else if (priorForCase.length > 0) {
+      // Original finite sentence already expired before appeal completed: reconcile Discord roles cleanly.
+      const client = getReadyDiscordClient(ctx);
+      if (client) {
+        for (const old of priorForCase) {
+          if (old.role_id) {
+            await reconcileDiscordSanctionOnClear(
+              client,
+              storage,
+              String(row.guild_id),
+              userId,
+              old.role_id,
+              now,
+              'Original finite sentence already expired during appeal',
+            );
+          }
+        }
+      }
     }
   }
 
