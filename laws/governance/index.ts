@@ -26,7 +26,7 @@ import { formatJstShort, formatProposalStatusJa, formatTriggerLabelJa } from '..
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { GovernanceCycleRecord, GovernanceLawApi } from './api.js';
 import { advanceAllOpenProposals, advanceSingleProposal, observerRoleIdFor } from './brake.js';
-import { compileGovernanceChronicle, listChronicleDocs } from './chronicle.js';
+import { compileGovernanceChronicle, listChronicleDocs, upgradeLegacyChronicleArtifacts } from './chronicle.js';
 import {
   handleCourtButtonInteraction,
   handleCourtModalInteraction,
@@ -423,27 +423,36 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
           void api.advanceOpenProposals(guildId).catch((err) => {
             ctx.log('warn', 'Post-boot open proposal notice sync failed', { error: String(err) });
           });
-          // One-time upgrade of legacy degraded whitepaper to rich editorial v2 on live boot
+          // One-time upgrade of legacy degraded whitepaper / dossiers / epochs to rich editorial v2 on live boot
           const storage = getStorage();
           const hasLegacyWhitepaper = Boolean(
             storage.polityDb.prepare(`SELECT 1 FROM chronicle_docs WHERE doc_key = ?`).get(`whitepaper:${guildId}`),
           );
           const alreadyEditorialV2 = storage.getLawKv<boolean>('governance', `chronicle_editorial_v2:${guildId}`) === true;
-          if (hasLegacyWhitepaper && !alreadyEditorialV2 && getReadyDiscordClient(ctx) && typeof ctx.host.canonicalAi === 'function') {
+          const alreadyCleanedV2 = storage.getLawKv<boolean>('governance', `chronicle_v2_cleanup:${guildId}`) === true;
+          if (hasLegacyWhitepaper && (!alreadyEditorialV2 || !alreadyCleanedV2) && getReadyDiscordClient(ctx) && typeof ctx.host.canonicalAi === 'function') {
             const upgradeTimer = setTimeout(() => {
               if (isGovernanceLoopBusy()) return;
-              void compileGovernanceChronicle(ctx, storage, guildId, { force: true })
-                .then((res) => {
+              void (async () => {
+                if (!alreadyEditorialV2) {
+                  const res = await compileGovernanceChronicle(ctx, storage, guildId, { force: true, recompileEpochs: true });
+                  storage.setLawKv('governance', `chronicle_v2_cleanup:${guildId}`, true, ctx.now());
                   ctx.log('info', 'Upgraded legacy whitepaper to editorial v2', {
                     guildId,
                     version: res.whitepaper.version,
                     chars: res.whitepaper.contentMd.length,
                     dossiers: res.dossiers.length,
                   });
-                })
-                .catch((err) => {
-                  ctx.log('warn', 'Post-boot editorial v2 whitepaper upgrade failed', { error: String(err) });
-                });
+                } else if (!alreadyCleanedV2) {
+                  const cleaned = await upgradeLegacyChronicleArtifacts(ctx, storage, guildId);
+                  ctx.log('info', 'Cleaned legacy dossiers and upgraded historical epochs to v2', {
+                    guildId,
+                    ...cleaned,
+                  });
+                }
+              })().catch((err) => {
+                ctx.log('warn', 'Post-boot editorial v2 whitepaper upgrade failed', { error: String(err) });
+              });
             }, 5_000);
             upgradeTimer.unref?.();
           }

@@ -98,7 +98,9 @@ async function loadWorkspaceTree(env: PolityEnv, guildId: string): Promise<Works
       .all<CodeFileSummary>(),
     env.LAWS.prepare(
       `SELECT doc_key, kind, title FROM polity_chronicles WHERE guild_id = ?1
-       ORDER BY CASE WHEN kind = 'whitepaper' THEN 0 ELSE 1 END, updated_at_ms DESC LIMIT 40`,
+       ORDER BY CASE WHEN kind = 'whitepaper' THEN 0 WHEN kind = 'dossier' THEN 1 ELSE 2 END,
+                CASE WHEN kind = 'epoch' THEN doc_key ELSE '' END ASC,
+                updated_at_ms DESC LIMIT 30`,
     )
       .bind(guildId)
       .all<ChronicleSummary>(),

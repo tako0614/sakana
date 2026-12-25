@@ -23,6 +23,11 @@ export interface WebPortalSyncApi {
     }[];
   }): Promise<boolean>;
   syncChronicle(payload: Record<string, unknown>): Promise<boolean>;
+  pruneChronicles?(payload: {
+    readonly guildId: string;
+    readonly kind: string;
+    readonly keepDocKeys: readonly string[];
+  }): Promise<boolean>;
   syncAuditBlock(payload: Record<string, unknown>): Promise<boolean>;
   syncCitizenContext(payload: Record<string, unknown>): Promise<boolean>;
   syncPoliceCase(payload: Record<string, unknown>): Promise<boolean>;

@@ -661,21 +661,34 @@ export function renderUnifiedTreeHtml(
   const base = `/${esc(guildId)}`;
 
   if (active.kind === 'chronicle') {
-    const docsHtml =
-      tree.docs.length > 0
-        ? tree.docs
-            .map((d) => {
-              const isActive = active.docKey === d.doc_key;
-              return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/chronicle/${encodeURIComponent(d.doc_key)}">${esc(d.title)}</a>`;
-            })
-            .join('')
-        : '<span class="faint">白書は準備中です</span>';
-    return `
-      <div class="tree-section">
-        <div class="side-label">白書・歴史</div>
-        ${docsHtml}
-      </div>
-    `;
+    const whitepapers = tree.docs.filter((d) => d.kind === 'whitepaper');
+    const dossiers = tree.docs.filter((d) => d.kind === 'dossier');
+    const epochs = [...tree.docs.filter((d) => d.kind === 'epoch')].sort((a, b) => a.doc_key.localeCompare(b.doc_key));
+    const others = tree.docs.filter((d) => d.kind !== 'whitepaper' && d.kind !== 'dossier' && d.kind !== 'epoch');
+
+    const renderGroup = (label: string, items: readonly ChronicleSummary[], stripPrefix?: string): string => {
+      if (items.length === 0) return '';
+      const links = items
+        .map((d) => {
+          const isActive = active.docKey === d.doc_key;
+          const displayTitle =
+            stripPrefix && d.title.startsWith(stripPrefix) ? d.title.slice(stripPrefix.length) : d.title;
+          return `<a class="tree-link${isActive ? ' active' : ''}" href="${base}/chronicle/${encodeURIComponent(d.doc_key)}" title="${esc(d.title)}">${esc(displayTitle)}</a>`;
+        })
+        .join('');
+      return `<div class="tree-section"><div class="side-label">${esc(label)}</div>${links}</div>`;
+    };
+
+    const groupedHtml = [
+      renderGroup('現況白書', whitepapers),
+      renderGroup('トピック資料', dossiers, 'トピック資料：'),
+      renderGroup('時代史', epochs),
+      renderGroup('その他', others),
+    ]
+      .filter(Boolean)
+      .join('');
+
+    return groupedHtml || '<div class="tree-section"><div class="side-label">白書・歴史</div><span class="faint">白書は準備中です</span></div>';
   }
 
   const rootNode = buildRepoTree(tree.files);

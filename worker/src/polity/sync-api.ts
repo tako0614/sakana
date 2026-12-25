@@ -189,6 +189,29 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     return jsonResponse({ ok: true });
   }
 
+  if (request.method === 'PUT' && url.pathname === '/api/polity/chronicle-prune') {
+    const body = (await request.json()) as {
+      guildId?: unknown;
+      kind?: unknown;
+      keepDocKeys?: unknown;
+    };
+    const guildId = String(body.guildId ?? '').trim();
+    const kind = String(body.kind ?? 'dossier').trim();
+    const keepDocKeys = Array.isArray(body.keepDocKeys)
+      ? body.keepDocKeys.map((k) => String(k ?? '').trim()).filter(Boolean).slice(0, 50)
+      : [];
+    if (!guildId || !kind || keepDocKeys.length === 0) {
+      return jsonResponse({ error: 'missing guildId, kind, or non-empty keepDocKeys' }, 400);
+    }
+    const placeholders = keepDocKeys.map((_, i) => `?${i + 3}`).join(',');
+    const res = await env.LAWS.prepare(
+      `DELETE FROM polity_chronicles WHERE guild_id = ?1 AND kind = ?2 AND doc_key NOT IN (${placeholders})`,
+    )
+      .bind(guildId, kind, ...keepDocKeys)
+      .run();
+    return jsonResponse({ ok: true, kept: keepDocKeys.length, pruned: Number(res.meta?.changes ?? 0) });
+  }
+
   if (request.method === 'PUT' && url.pathname === '/api/polity/audit') {
     const body = (await request.json()) as Record<string, unknown>;
     await env.LAWS.prepare(`

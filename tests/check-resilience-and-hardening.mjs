@@ -3665,6 +3665,59 @@ async function main() {
       assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/worker`), env)).status, 200, 'Ancestor /tree/worker must be navigable via breadcrumbs');
       assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/worker/src`), env)).status, 200, 'Ancestor /tree/worker/src must be navigable via breadcrumbs');
 
+      // 24b3. Chronicle dossier pruning & grouped sidebar (現況白書 / トピック資料 / 時代史)
+      await pushApi('/api/polity/chronicle', {
+        guildId: GUILD_ID,
+        docKey: `whitepaper:${GUILD_ID}`,
+        kind: 'whitepaper',
+        title: 'コミュニティ歴史・現況白書',
+        contentMd: '## 1. 全体像\n充実した一次データ白書。',
+        version: 182,
+        updatedAtMs: Date.now(),
+      });
+      await pushApi('/api/polity/chronicle', {
+        guildId: GUILD_ID,
+        docKey: `dossier:${GUILD_ID}:fresh-topic`,
+        kind: 'dossier',
+        title: 'トピック資料：技術と日常の併存',
+        contentMd: '新トピック資料',
+        version: 2,
+        updatedAtMs: Date.now(),
+      });
+      await pushApi('/api/polity/chronicle', {
+        guildId: GUILD_ID,
+        docKey: `dossier:${GUILD_ID}:stale-slop`,
+        kind: 'dossier',
+        title: 'トピック資料：アトラス最新値（旧slop）',
+        contentMd: '古いゴミ資料',
+        version: 1,
+        updatedAtMs: Date.now() - 86_400_000,
+      });
+      await pushApi('/api/polity/chronicle', {
+        guildId: GUILD_ID,
+        docKey: `epoch:${GUILD_ID}:0`,
+        kind: 'epoch',
+        title: '時代史 1/8（2024-06-26〜2024-10-01）',
+        contentMd: '初期記録',
+        version: 2,
+        updatedAtMs: Date.now(),
+      });
+      const pruneRes = await pushApi('/api/polity/chronicle-prune', {
+        guildId: GUILD_ID,
+        kind: 'dossier',
+        keepDocKeys: [`dossier:${GUILD_ID}:fresh-topic`],
+      });
+      assert.equal(pruneRes.ok, true);
+      const chronRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/chronicle`), env);
+      assert.equal(chronRes.status, 200);
+      const chronHtml = await chronRes.text();
+      assert.equal(chronHtml.includes('style="'), false);
+      assert.match(chronHtml, /<div class="side-label">現況白書<\/div>/);
+      assert.match(chronHtml, /<div class="side-label">トピック資料<\/div>/);
+      assert.match(chronHtml, /<div class="side-label">時代史<\/div>/);
+      assert.match(chronHtml, />技術と日常の併存</, 'Dossier sidebar label should strip redundant トピック資料： prefix');
+      assert.equal(chronHtml.includes('アトラス最新値（旧slop）'), false, 'Pruned stale dossiers must not remain in D1');
+
       // 24c. Proposal countdown, Discord links, test_summary, collapsible diff index, Git commits API & zero inline styles
       const futureDeadline = Date.now() + 12 * 3600 * 1000;
       await pushApi('/api/polity/proposal', {

@@ -95,6 +95,10 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/chronicle', payload)).ok;
     },
+    async pruneChronicles(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/chronicle-prune', payload)).ok;
+    },
     async syncAuditBlock(payload) {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/audit', payload)).ok;

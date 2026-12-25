@@ -136,20 +136,83 @@ export function listChronicleDocs(
 }
 
 const EPOCH_REFRESH_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_CHRONICLE_DOSSIERS = 10;
+const MAX_CHRONICLE_DOSSIERS = 6;
+const V2_CLEANUP_KV_PREFIX = 'chronicle_v2_cleanup:';
 
-function pruneExcessDossiers(storage: PolityStorage, guildId: string): void {
-  const excess = storage.polityDb
+function pruneExcessDossiers(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId: string,
+  keepOnlyKeys?: readonly string[],
+): number {
+  let keptKeys: string[];
+  let deletedCount = 0;
+
+  if (keepOnlyKeys && keepOnlyKeys.length > 0) {
+    keptKeys = [...new Set(keepOnlyKeys.slice(0, MAX_CHRONICLE_DOSSIERS))];
+    const keepSet = new Set(keptKeys);
+    const existing = storage.polityDb
+      .prepare(`SELECT doc_key FROM chronicle_docs WHERE guild_id = ? AND kind = 'dossier'`)
+      .all(guildId) as Array<{ doc_key: string }>;
+    const del = storage.polityDb.prepare(`DELETE FROM chronicle_docs WHERE doc_key = ?`);
+    for (const row of existing) {
+      if (!keepSet.has(row.doc_key)) {
+        del.run(row.doc_key);
+        deletedCount += 1;
+      }
+    }
+  } else {
+    const allDossiers = storage.polityDb
+      .prepare(
+        `SELECT doc_key FROM chronicle_docs
+         WHERE guild_id = ? AND kind = 'dossier'
+         ORDER BY updated_at_ms DESC`,
+      )
+      .all(guildId) as Array<{ doc_key: string }>;
+    keptKeys = allDossiers.slice(0, MAX_CHRONICLE_DOSSIERS).map((r) => r.doc_key);
+    const excess = allDossiers.slice(MAX_CHRONICLE_DOSSIERS);
+    const del = storage.polityDb.prepare(`DELETE FROM chronicle_docs WHERE doc_key = ?`);
+    for (const row of excess) {
+      del.run(row.doc_key);
+      deletedCount += 1;
+    }
+  }
+
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured() && typeof portal.pruneChronicles === 'function' && keptKeys.length > 0) {
+    void portal.pruneChronicles({ guildId, kind: 'dossier', keepDocKeys: keptKeys }).catch(() => {});
+  }
+  return deletedCount;
+}
+
+/**
+ * One-time cleanup & historical epoch upgrade for live guilds migrating from legacy v1 chronicles:
+ * - Prunes all stale pre-v2 dossiers from both local SQLite and Cloudflare D1 (keeping only the latest 3 curated v2 dossiers).
+ * - Recompiles the 8 historical epochs with the upgraded concrete primary-data editorial prompt.
+ */
+export async function upgradeLegacyChronicleArtifacts(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId: string,
+): Promise<{ readonly prunedLocal: number; readonly keptDossiers: number; readonly recompiledEpochs: number }> {
+  const freshDossiers = storage.polityDb
     .prepare(
       `SELECT doc_key FROM chronicle_docs
        WHERE guild_id = ? AND kind = 'dossier'
-       ORDER BY updated_at_ms DESC
-       LIMIT -1 OFFSET ?`,
+       ORDER BY updated_at_ms DESC LIMIT 3`,
     )
-    .all(guildId, MAX_CHRONICLE_DOSSIERS) as Array<{ doc_key: string }>;
-  if (excess.length === 0) return;
-  const del = storage.polityDb.prepare(`DELETE FROM chronicle_docs WHERE doc_key = ?`);
-  for (const row of excess) del.run(row.doc_key);
+    .all(guildId) as Array<{ doc_key: string }>;
+  const keepKeys = freshDossiers.map((r) => r.doc_key);
+  const prunedLocal = keepKeys.length > 0 ? pruneExcessDossiers(ctx, storage, guildId, keepKeys) : 0;
+
+  const channelNames = resolveChannelNameMap(ctx, storage, guildId);
+  const recompiled = await compileRemainingHistoricalEpochs(ctx, storage, guildId, channelNames, true).catch(() => []);
+  storage.setLawKv('governance', `${V2_CLEANUP_KV_PREFIX}${guildId}`, true, ctx.now());
+  return {
+    prunedLocal,
+    keptDossiers: keepKeys.length,
+    recompiledEpochs: recompiled.length,
+  };
 }
 
 async function compileRemainingHistoricalEpochs(
@@ -568,7 +631,12 @@ export async function compileGovernanceChronicle(
             }),
           );
         }
-        pruneExcessDossiers(storage, guildId);
+        pruneExcessDossiers(
+          ctx,
+          storage,
+          guildId,
+          !editorialUpgraded && updatedDossiers.length > 0 ? updatedDossiers.map((d) => d.docKey) : undefined,
+        );
       }
     } catch (error) {
       ctx.log('warn', 'Failed to parse chronicle AI output', { error: String(error) });
