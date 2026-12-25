@@ -84,7 +84,7 @@ export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = [
     title: '荒らし・スパム行為',
     lines: [
       '連投・同一内容の繰り返し・無意味な全体メンション・禁止表現などの迷惑行為は禁止です。',
-      '違反は自動削除・制限の対象となり、悪質な行為や繰り返し違反には段階的に重い処分（長期タイムアウトや追放・BAN 対応）が行われます。',
+      '違反は自動削除・制限ロール（刑務所）の対象となり、悪質な行為や繰り返し違反には無期限の隔離ロール（終身刑）が適用されます（本物の Discord BAN やタイムアウトは使用せず、すべて可逆的なロールで執行します）。',
     ],
   },
 ];
@@ -123,7 +123,7 @@ export function buildRuleGuidePayload(
   const helpBlock = [
     '### 困ったとき',
     '- **違反を通報する**：該当メッセージに返信して `@通報`',
-    `- **処分への異議申し立て**：タイムアウト中でも Bot への DM 返信や [Web 裁判所](<${courtUrl}>) からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら即時解除されます）。`,
+    `- **処分への異議申し立て**：制限・隔離ロール適用中でも Bot への DM 返信や [Web 裁判所](<${courtUrl}>) からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら制裁ロールは即時解除されます）。`,
   ].join('\n');
 
   const refSuffix = gitRefLabel ? `（Git: \`${gitRefLabel}\`）` : '';

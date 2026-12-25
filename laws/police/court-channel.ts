@@ -10,9 +10,10 @@ import { POLITY_CONFIG, resolveCourtChannelId } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
-import { formatDurationJa, formatRuleNameJa, formatSeverityJa, sha256Short } from '../shared/polity-utils.js';
+import { formatRuleNameJa, formatSeverityJa, sha256Short } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceCase } from './api.js';
+import { formatSanctionMeasureJa } from './roles-sync.js';
 
 /**
  * Public Court Forum Integration (`laws/police/court-channel.ts`).
@@ -20,7 +21,7 @@ import type { PoliceCase } from './api.js';
  * Publishes enforced police cases and appeal verdicts transparently into `#裁判所` (Forum Channel)
  * using native status tags (`処分中` / `処分確定` / `責任なし` / `取消`), with zero `@` pings
  * (`allowedMentions: { parse: [] }`), while keeping Bot DM and Web `/court` always available
- * during active timeouts.
+ * during active role sanctions (`刑務所` / `終身刑`).
  */
 
 export function policeCourtChannelIdFor(): string | null {
@@ -51,7 +52,14 @@ export async function syncPoliceCaseCourtThread(
   policeCase: PoliceCase,
   options: {
     readonly appealed?: boolean;
+    readonly liftedByObserver?: boolean;
+    readonly recommendedDurationMinutes?: number;
+    readonly recommendedIndefinite?: boolean;
+    readonly plannedDurationMs?: number;
+    readonly plannedIndefinite?: boolean;
+    /** Legacy alias */
     readonly recommendedTimeoutMinutes?: number;
+    /** Legacy alias */
     readonly plannedTimeoutMs?: number;
   } = {},
 ): Promise<string | null> {
@@ -82,30 +90,38 @@ export async function syncPoliceCaseCourtThread(
   const statusLabel =
     policeCase.status === 'acquitted'
       ? '処分取消（違反なし）'
-      : appealed
-        ? '処分確定（異議棄却）'
-        : '処分適用中（異議申し立て受付）';
+      : policeCase.status === 'revoked'
+        ? '処分解除（Observer 恩赦・取消）'
+        : appealed
+          ? '処分確定（異議棄却）'
+          : '処分適用中（異議申し立て受付）';
 
   const preferredTags =
-    policeCase.status === 'acquitted'
+    policeCase.status === 'acquitted' || policeCase.status === 'revoked'
       ? ['責任なし', '取消']
       : appealed
         ? ['処分確定', '棄却']
         : ['処分中', '回答待ち'];
   const tagIds = resolveForumTagIds(forum, preferredTags);
 
-  const timeoutMs =
-    typeof options.recommendedTimeoutMinutes === 'number' && options.recommendedTimeoutMinutes > 0
-      ? options.recommendedTimeoutMinutes * 60_000
-      : typeof options.plannedTimeoutMs === 'number' && options.plannedTimeoutMs > 0
-        ? options.plannedTimeoutMs
+  const isIndefinite = Boolean(options.recommendedIndefinite || options.plannedIndefinite);
+  const recMins = options.recommendedDurationMinutes ?? options.recommendedTimeoutMinutes;
+  const planMs = options.plannedDurationMs ?? options.plannedTimeoutMs;
+  const durationMs =
+    typeof recMins === 'number' && recMins > 0
+      ? recMins * 60_000
+      : typeof planMs === 'number' && planMs > 0
+        ? planMs
         : 0;
+
   const sanctionLine =
-    policeCase.status === 'acquitted'
-      ? '措置: 適用中の処分を解除済み'
-      : timeoutMs > 0
-        ? `措置: タイムアウト ${formatDurationJa(timeoutMs)}`
-        : '';
+    policeCase.status === 'acquitted' || policeCase.status === 'revoked'
+      ? '措置: 適用中の制裁ロールを解除済み'
+      : isIndefinite
+        ? `措置: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
+        : durationMs > 0
+          ? `措置: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
+          : '';
 
   const lines = [
     `### ${ruleLabel}`,
@@ -115,7 +131,7 @@ export async function syncPoliceCaseCourtThread(
     policeCase.verdictReason ? `\n**判断理由**\n${policeCase.verdictReason.slice(0, 400)}` : '',
     policeCase.defenseText ? `\n**当事者からの異議申し立て**\n${policeCase.defenseText.slice(0, 450)}` : '',
     !appealed && policeCase.status === 'sanctioned'
-      ? '\n-# 異議申し立て（7日以内）：タイムアウト中はサーバー内で発言できないため、Bot への DM 返信または下の Web 裁判所から提出してください。通常時はこのスレッドへの本人返信でも受け付けます。'
+      ? '\n-# 異議申し立て：制限ロール適用中でも、Bot への DM 返信または下の Web 裁判所からいつでも申し立てできます。通常時はこのスレッドへの本人返信でも受け付けます（誤検知なら即時解除）。'
       : '',
   ].filter(Boolean);
   const content = lines.join('\n').slice(0, 1980);
@@ -174,16 +190,21 @@ export async function syncPoliceCaseCourtThread(
       if (starter && typeof starter.edit === 'function') {
         await starter.edit({ content, components, allowedMentions: NO_MENTIONS }).catch(() => {});
       }
-      if (appealed && existing.lastStatus !== statusLabel) {
-        const timeoutNote =
-          policeCase.status === 'sanctioned' && options.recommendedTimeoutMinutes && options.recommendedTimeoutMinutes > 0
-            ? `\n措置: タイムアウト ${formatDurationJa(options.recommendedTimeoutMinutes * 60_000)}`
-            : policeCase.status === 'acquitted'
-              ? '\n措置: 適用中だった処分を即時解除しました。'
+      if ((appealed || options.liftedByObserver) && existing.lastStatus !== statusLabel) {
+        const measureNote =
+          policeCase.status === 'sanctioned'
+            ? isIndefinite
+              ? `\n措置: ${formatSanctionMeasureJa({ tier: 'ban', indefinite: true })}`
+              : durationMs > 0
+                ? `\n措置: ${formatSanctionMeasureJa({ tier: 'mute', durationMs })}`
+                : ''
+            : policeCase.status === 'acquitted' || policeCase.status === 'revoked'
+              ? '\n措置: 適用中だった制裁ロールを即時解除しました。'
               : '';
+        const heading = options.liftedByObserver ? `**${statusLabel}**` : `**再審判決: ${statusLabel}**`;
         await thread
           .send({
-            content: `**再審判決: ${statusLabel}**\n${policeCase.verdictReason ?? '再審を完了しました。'}${timeoutNote}`,
+            content: `${heading}\n${policeCase.verdictReason ?? '処理が完了しました。'}${measureNote}`,
             allowedMentions: NO_MENTIONS,
           })
           .catch(() => {});

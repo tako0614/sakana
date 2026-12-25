@@ -154,10 +154,10 @@ export function renderCourtView(input: {
     ? `<section class="block">
         <div class="block-head"><h2>自分の案件・異議申し立て</h2><span class="muted">ログインが必要</span></div>
         <div class="surface login-preview">
-          <div class="empty-title">タイムアウト中でも、ここから自分の処分を確認して異議申し立てできます</div>
+          <div class="empty-title">制限・隔離ロール適用中でも、ここから自分の処分を確認して異議申し立てできます</div>
           <ul class="preview-list">
-            <li><strong>本人専用の手続き窓口</strong>Discord でログインすると、自分宛の処分案件と異議申し立てフォームが開きます（7日以内）。</li>
-            <li><strong>公開裁判による透明な再審</strong>提出した異議申し立てと再審判決はサーバー内の <code>#裁判所</code> に公開され、誤検知と認められれば処分は即時解除されます。</li>
+            <li><strong>本人専用の手続き窓口</strong>Discord でログインすると、自分宛の処分案件と異議申し立てフォームが開きます（有期処分は7日以内・無期限隔離は1回までいつでも提出可能）。</li>
+            <li><strong>公開裁判による透明な再審</strong>提出した異議申し立てと再審判決はサーバー内の <code>#裁判所</code> に公開され、誤検知と認められれば制裁ロールは即時解除されます。</li>
           </ul>
           <a class="btn" href="${esc(loginUrl)}">Discord でログインして確認する</a>
         </div>
@@ -168,25 +168,34 @@ export function renderCourtView(input: {
           input.myCases.length === 0
             ? `<div class="surface empty-card">
                 <div class="empty-title">現在、あなた宛の処分案件はありません</div>
-                <p class="empty-body">ルール違反により処分を受けた場合は、Bot からの DM 通知と同時にここにも表示され、タイムアウト中でも 7 日以内に異議申し立てができます。</p>
+                <p class="empty-body">ルール違反により制裁ロール処分を受けた場合は、Bot からの DM 通知と同時にここにも表示され、制限・隔離ロール適用中でも異議申し立てができます。</p>
               </div>`
             : `<div class="card-stack">
                 ${input.myCases
                   .map((c) => {
                     const hasDefense = Boolean(c.defense_text && c.defense_text.trim().length > 0);
                     const isAdjudicating = c.status === 'adjudicating';
+                    const isIndefiniteActive = Boolean(
+                      c.active_sanction_summary && c.active_sanction_expires_at_ms === 0,
+                    );
                     const withinWindow = now - Number(c.created_at_ms || 0) <= APPEAL_WINDOW_MS;
                     const canAppeal =
-                      (c.status === 'sanctioned' || c.status === 'awaiting_defense') && !hasDefense && withinWindow;
+                      (c.status === 'sanctioned' || c.status === 'awaiting_defense') &&
+                      !hasDefense &&
+                      (withinWindow || isIndefiniteActive);
                     const hasActiveSanction = Boolean(
                       c.active_sanction_summary &&
-                        (!c.active_sanction_expires_at_ms || c.active_sanction_expires_at_ms > now),
+                        (c.active_sanction_expires_at_ms === 0 ||
+                          c.active_sanction_expires_at_ms === null ||
+                          c.active_sanction_expires_at_ms > now),
                     );
                     const sanctionLine = hasActiveSanction
                       ? `<div class="case-section"><span class="case-meta-label">適用中の処分</span><p>${esc(c.active_sanction_summary)}${
-                          c.active_sanction_expires_at_ms
-                            ? ` <span class="faint">（期限: ${formatJst(c.active_sanction_expires_at_ms)}）</span>`
-                            : ''
+                          c.active_sanction_expires_at_ms === 0
+                            ? ' <span class="faint">（期限: 無期限 — 再審無罪または Observer 解除まで）</span>'
+                            : c.active_sanction_expires_at_ms
+                              ? ` <span class="faint">（期限: ${formatJst(c.active_sanction_expires_at_ms)}）</span>`
+                              : ''
                         }</p></div>`
                       : '';
                     const verdictLine =
@@ -196,7 +205,7 @@ export function renderCourtView(input: {
                     const defenseBlock = canAppeal
                       ? `<form method="POST" action="${base}/court/cases/${esc(c.case_id)}/defense" class="case-section">
                           <div class="prop-top">
-                            <label class="court-label" for="def-${esc(c.case_id)}">異議申し立て（7日以内・1回限り・内容と再審判決は #裁判所 に公開されます）</label>
+                            <label class="court-label" for="def-${esc(c.case_id)}">異議申し立て（${isIndefiniteActive ? '無期限隔離・1回限り' : '7日以内・1回限り'}・内容と再審判決は #裁判所 に公開されます）</label>
                             <span class="faint mono num" data-char-count-for="def-${esc(c.case_id)}">0 / 1800</span>
                           </div>
                           <textarea
@@ -206,11 +215,11 @@ export function renderCourtView(input: {
                             rows="4"
                             maxlength="1800"
                             required
-                            placeholder="誤検知の理由や当時の状況・事情を具体的に書いてください。誤検知と認められた場合、適用中の処分は即時解除されます。"
+                            placeholder="誤検知の理由や当時の状況・事情を具体的に書いてください。誤検知と認められた場合、適用中の制裁ロールは即時解除されます。"
                           ></textarea>
                           <div class="btn-row mt-xs">
                             <button type="submit" class="btn btn-sm" data-confirm="この内容で異議申し立てを提出しますか？提出は1案件につき1回限りで、内容と再審判決は #裁判所 に公開されます。">異議申し立てを提出する</button>
-                            <span class="faint">タイムアウト中でも Bot への DM 返信から提出できます</span>
+                            <span class="faint">制限・隔離ロール適用中でも Bot への DM 返信から提出できます</span>
                           </div>
                         </form>`
                       : isAdjudicating

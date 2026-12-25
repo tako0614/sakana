@@ -28,20 +28,31 @@ const FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES: ReadonlyArray<{
   { method: 'DELETE', pattern: /^\/guilds\/[^/]+$/, label: 'Guild DELETE' },
 ];
 
+const GUILD_MEMBER_PATCH_ROUTE_RE = /^\/guilds\/[^/]+\/members\/[^/]+$/;
+
 /**
  * Physical Host Layer Guard (AIパッチによる改変永久禁止):
- * Blocks irreversible Discord member expulsion (BAN / BULK BAN / KICK / PRUNE)
- * and guild deletion directly at the REST transport boundary.
- * Reversible sanctions (`PATCH /guilds/:id/members/:user` timeout,
- * `PUT|DELETE /guilds/:id/members/:user/roles/:role` sanction roles) remain permitted.
+ * Blocks Discord-native member expulsion (BAN / BULK BAN / KICK / PRUNE),
+ * guild deletion, AND Discord-native member timeout (`communication_disabled_until`)
+ * directly at the REST transport boundary.
+ * Only reversible role sanctions (`PUT|DELETE /guilds/:id/members/:user/roles/:role`),
+ * message deletion, and VC disconnect are permitted.
  */
-export function assertAllowedPhysicalDiscordRequest(method: string, fullRoute: string): void {
+export function assertAllowedPhysicalDiscordRequest(method: string, fullRoute: string, body?: unknown): void {
   const normMethod = String(method ?? '').trim().toUpperCase();
   const cleanRoute = String(fullRoute ?? '').split('?')[0]!.replace(/\/+$/, '');
   for (const rule of FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES) {
     if (normMethod === rule.method && rule.pattern.test(cleanRoute)) {
       throw new Error(
-        `Physical host guard blocked destructive Discord API call (${rule.label}: ${normMethod} ${cleanRoute}). Only reversible timeout/role sanctions are permitted.`,
+        `Physical host guard blocked destructive Discord API call (${rule.label}: ${normMethod} ${cleanRoute}). Only reversible sanction roles are permitted.`,
+      );
+    }
+  }
+  if (normMethod === 'PATCH' && GUILD_MEMBER_PATCH_ROUTE_RE.test(cleanRoute) && body && typeof body === 'object') {
+    const until = (body as Record<string, unknown>).communication_disabled_until;
+    if (until !== undefined && until !== null && String(until).trim() !== '') {
+      throw new Error(
+        `Physical host guard blocked Discord native timeout (${normMethod} ${cleanRoute}). Use reversible sanction roles (刑務所/終身刑) instead.`,
       );
     }
   }
@@ -156,12 +167,12 @@ export class DiscordPhysicsGateway {
 
   private installPhysicalRestGuards(): void {
     const rest = this.client.rest as unknown as {
-      queueRequest: (req: { method?: string; fullRoute?: string }) => Promise<unknown>;
+      queueRequest: (req: { method?: string; fullRoute?: string; body?: unknown }) => Promise<unknown>;
     };
     const originalQueueRequest = rest.queueRequest.bind(rest);
     Object.defineProperty(rest, 'queueRequest', {
-      value: async (req: { method?: string; fullRoute?: string }) => {
-        assertAllowedPhysicalDiscordRequest(String(req?.method ?? ''), String(req?.fullRoute ?? ''));
+      value: async (req: { method?: string; fullRoute?: string; body?: unknown }) => {
+        assertAllowedPhysicalDiscordRequest(String(req?.method ?? ''), String(req?.fullRoute ?? ''), req?.body);
         return originalQueueRequest(req);
       },
       writable: false,

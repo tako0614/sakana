@@ -1103,8 +1103,11 @@ async function main() {
               fetch: async () => ({
                 members: {
                   fetch: async () => ({
-                    timeout: async () => {
-                      throw new Error('Missing Permissions (403)');
+                    roles: {
+                      add: async () => {
+                        throw new Error('Missing Permissions (403)');
+                      },
+                      remove: async () => {},
                     },
                   }),
                 },
@@ -1137,11 +1140,12 @@ async function main() {
       guildId: GUILD_ID,
       caseId: pCase.caseId,
       targetUserId: 'u-race-1',
-      kind: 'timeout',
+      kind: 'role',
+      sanctionTier: 'mute',
       durationMs: 300_000,
-      reason: 'late provisional timeout',
+      reason: 'late provisional role sanction',
     });
-    assert.equal(acquittedGuard.status, 'revoked', 'Already-acquitted case MUST block racing provisional timeout');
+    assert.equal(acquittedGuard.status, 'revoked', 'Already-acquitted case MUST block racing provisional role sanction');
 
     const pCase403 = await filePoliceCase(policeTestCtx, storage, {
       guildId: GUILD_ID,
@@ -1154,11 +1158,12 @@ async function main() {
       guildId: GUILD_ID,
       caseId: pCase403.caseId,
       targetUserId: 'u-admin-403',
-      kind: 'timeout',
+      kind: 'role',
+      sanctionTier: 'mute',
       durationMs: 300_000,
       reason: 'test 403',
     });
-    assert.equal(failedSanc.status, 'failed', 'Discord 403 timeout failure MUST record status=failed, not phantom active');
+    assert.equal(failedSanc.status, 'failed', 'Discord 403 role sanction failure MUST record status=failed, not phantom active');
 
     // Worker preserves existing tally_json on partial proposal updates!
     await pushApi('/api/polity/proposal', {
@@ -1779,13 +1784,14 @@ async function main() {
       .get();
     assert.ok(bypassCase, '@通報 prefix MUST NOT bypass deterministic police rules');
 
-    // Overlapping sanctions: expiring a shorter 5m provisional timeout preserves a longer active 60m timeout!
-    const timeoutCalls = [];
+    // Overlapping role sanctions: expiring a shorter 5m `刑務所` role preserves the role while a longer 60m `刑務所` sanction is still active!
+    const roleAdds = [];
+    const roleRemovals = [];
     let capturedJudgePrompt = '';
     let overlapNow = 2_000_000_000;
     const overlapCtx = {
       domain: 'police',
-      capabilities: new Set(['ai.canonical', 'db.polity.read', 'db.polity.write', 'discord.moderate']),
+      capabilities: new Set(['ai.canonical', 'db.polity.read', 'db.polity.write', 'discord.moderate', 'discord.roles']),
       services: { get: () => undefined, listDomains: () => [] },
       host: {
         repoDir,
@@ -1795,7 +1801,7 @@ async function main() {
           return {
             provider: 'openai',
             model: 'gpt-6-luna',
-            text: JSON.stringify({ guilty: true, timeoutMinutes: 60, reason: '悪質なスパム' }),
+            text: JSON.stringify({ guilty: true, durationMinutes: 60, reason: '悪質なスパム' }),
             toolCalls: [],
             finishReason: 'stop',
             usage: { promptTokens: 5, completionTokens: 5, cachedTokens: 0, estimatedUsd: 0 },
@@ -1810,8 +1816,13 @@ async function main() {
               fetch: async () => ({
                 members: {
                   fetch: async () => ({
-                    timeout: async (ms) => {
-                      timeoutCalls.push(ms);
+                    roles: {
+                      add: async (roleId) => {
+                        roleAdds.push(roleId);
+                      },
+                      remove: async (roleId) => {
+                        roleRemovals.push(roleId);
+                      },
                     },
                   }),
                 },
@@ -1843,19 +1854,24 @@ async function main() {
       guildId: GUILD_ID,
       caseId: overlapCase2.caseId,
       targetUserId: 'u-overlap',
-      kind: 'timeout',
+      kind: 'role',
+      sanctionTier: 'mute',
       durationMs: 5 * 60_000,
-      reason: 'short provisional timeout',
+      reason: 'short provisional role sanction',
     });
     await adjudicatePrivateDefense(overlapCtx, storage, overlapCase1.caseId, 'u-overlap', '弁明します');
     assert.match(capturedJudgePrompt, /<UNTRUSTED_REPORT_EVIDENCE_[a-f0-9]+>/, 'Report evidence MUST be wrapped in nonce-fenced untrusted XML tags');
-    // Advance 6 minutes: short 5m timeout expires while 60m adjudicated timeout still has ~54m left!
+    // Advance 6 minutes: short 5m role sanction expires while 60m adjudicated role sanction is still active -> MUST NOT remove role!
     overlapNow += 6 * 60_000;
-    timeoutCalls.length = 0;
+    roleRemovals.length = 0;
     await expireDuePoliceSanctions(overlapCtx, storage);
-    assert.ok(timeoutCalls.length === 1 && typeof timeoutCalls[0] === 'number' && timeoutCalls[0] > 50 * 60_000, 'Expiring short timeout MUST preserve remaining longer active timeout instead of clearing timeout(null)');
+    assert.equal(roleRemovals.length, 0, 'Expiring short role sanction MUST preserve remaining longer active role sanction');
+    // Advance 25 more hours (exceeding 24h repeat floor): both expired -> MUST remove role cleanly!
+    overlapNow += 25 * 60 * 60_000;
+    await expireDuePoliceSanctions(overlapCtx, storage);
+    assert.equal(roleRemovals.length, 1, 'Role must be removed cleanly once all active sanctions for that role expire');
     await policeRuntime.shutdown();
-    console.log('[PASS] 17. Police mass-ping accuracy, @通報 bypass block, overlapping timeout preservation & report fence verified');
+    console.log('[PASS] 17. Police mass-ping accuracy, @通報 bypass block, overlapping role sanction preservation & report fence verified');
 
     // 18. Worker Delete Flash, Auto Cooldown, Closed Proposal 409, Malformed URI 400, Sync Guards, Safe Markdown & Client TS Highlighter
     // Safe markdown rejects protocol-relative `//evil.example`
@@ -2696,13 +2712,16 @@ async function main() {
         assert.equal(guideSent[0].content.includes('自分の枠'), false);
         assert.ok(buildRuleGuidePayload(GUILD_ID).content.length <= 1980);
 
-        // 20i. Graduated police sanction ladder (30m -> 6h high -> 24h -> 7d -> 28d + Observer kick/ban escalation)
+        // 20i. Graduated role-only police sanction ladder (刑務所 30m / 6h -> 24h -> 7d -> 終身刑 indefinite + Observer notice)
         assert.equal(computeEscalatedTimeout('medium', 0).durationMs, 30 * 60_000);
+        assert.equal(computeEscalatedTimeout('medium', 0).tier, 'mute');
         assert.equal(computeEscalatedTimeout('high', 0).durationMs, 6 * 60 * 60_000);
         assert.equal(computeEscalatedTimeout('medium', 1).durationMs, 24 * 60 * 60_000);
         assert.equal(computeEscalatedTimeout('medium', 2).durationMs, 7 * 24 * 60 * 60_000);
         const strike4 = computeEscalatedTimeout('medium', 3);
-        assert.equal(strike4.durationMs, 28 * 24 * 60 * 60_000);
+        assert.equal(strike4.tier, 'ban');
+        assert.equal(strike4.indefinite, true);
+        assert.equal(strike4.durationMs, 0);
         assert.equal(strike4.escalateToObservers, true);
 
         const r2 = await syncRulesChannelGuide(guideCtx, storage, GUILD_ID);
@@ -4305,37 +4324,40 @@ async function main() {
       assert.match(qrOut, /"uniqueContributors":1/, 'Duplicate messages from 1 spammer must deduplicate to 1 unique contributor');
       assert.match(qrOut, /"blockedInjectionItems":1/, 'Blocked injection attempts must be counted transparently');
 
-      // 25f. Three-Layer Ban/Kick/Prune Prohibition:
+      // 25f. Three-Layer Ban/Kick/Prune/Timeout Prohibition + Role-Only Enforcement (`刑務所` / `終身刑`)
       //      Layer 1 (Physical host/physics/discord.ts), Layer 2 (Tier 3 constitution/runtime.ts proxy + WeakMap no-escape),
       //      Layer 3 (Tier 3 constitution/security-scan.ts static diff gate)
       const { assertAllowedPhysicalDiscordRequest, DiscordPhysicsGateway } = await import('../host/physics/discord.ts');
       const { scanUnifiedDiffForSecurity } = await import('../constitution/security-scan.ts');
       const { ConstitutionalRuntime } = await import('../constitution/runtime.ts');
+      const { liftPoliceCaseSanctions, hasActivePoliceSanction, restorePoliceSanctionsOnJoin } = await import('../laws/police/cases.ts');
 
-      // Layer 1a: Pure REST route guard
-      for (const [method, route] of [
-        ['PUT', '/guilds/123/bans/456'],
-        ['POST', '/guilds/123/bulk-ban'],
-        ['DELETE', '/guilds/123/members/456'],
-        ['POST', '/guilds/123/prune'],
-        ['DELETE', '/guilds/123'],
+      // Layer 1a: Pure REST route guard (blocks BAN, BULK BAN, KICK, PRUNE, GUILD DELETE, AND native TIMEOUT!)
+      for (const [method, route, body] of [
+        ['PUT', '/guilds/123/bans/456', undefined],
+        ['POST', '/guilds/123/bulk-ban', undefined],
+        ['DELETE', '/guilds/123/members/456', undefined],
+        ['POST', '/guilds/123/prune', undefined],
+        ['DELETE', '/guilds/123', undefined],
+        ['PATCH', '/guilds/123/members/456', { communication_disabled_until: '2026-12-26T00:00:00.000Z' }],
       ]) {
         assert.throws(
-          () => assertAllowedPhysicalDiscordRequest(method, route),
+          () => assertAllowedPhysicalDiscordRequest(method, route, body),
           /Physical host guard blocked/,
           `Physical guard must block ${method} ${route}`,
         );
       }
-      for (const [method, route] of [
-        ['PATCH', '/guilds/123/members/456'],
-        ['PUT', '/guilds/123/members/456/roles/789'],
-        ['DELETE', '/guilds/123/members/456/roles/789'],
-        ['DELETE', '/channels/123/messages/456'],
-        ['DELETE', '/users/@me/guilds/123'],
+      for (const [method, route, body] of [
+        ['PATCH', '/guilds/123/members/456', { communication_disabled_until: null }],
+        ['PATCH', '/guilds/123/members/456', { nick: 'test' }],
+        ['PUT', '/guilds/123/members/456/roles/789', undefined],
+        ['DELETE', '/guilds/123/members/456/roles/789', undefined],
+        ['DELETE', '/channels/123/messages/456', undefined],
+        ['DELETE', '/users/@me/guilds/123', undefined],
       ]) {
         assert.doesNotThrow(
-          () => assertAllowedPhysicalDiscordRequest(method, route),
-          `Physical guard must allow reversible moderation/host route ${method} ${route}`,
+          () => assertAllowedPhysicalDiscordRequest(method, route, body),
+          `Physical guard must allow reversible role sanction / host route ${method} ${route}`,
         );
       }
 
@@ -4355,19 +4377,28 @@ async function main() {
         /Physical host guard blocked/,
         'Live DiscordPhysicsGateway.client.rest.delete kick MUST throw before HTTP dispatch',
       );
+      await assert.rejects(
+        () => gw.client.rest.patch('/guilds/123/members/456', { body: { communication_disabled_until: '2026-12-26T00:00:00.000Z' } }),
+        /Physical host guard blocked/,
+        'Live DiscordPhysicsGateway.client.rest.patch timeout MUST throw before HTTP dispatch',
+      );
       await gw.client.destroy().catch(() => {});
 
-      // Layer 2: Constitutional runtime proxy blocks ban/kick/bulkBan/prune/bans even WITH discord.moderate,
-      //          AND closes .client/.guild and deep-hop proxy escapes!
-      let timeoutSucceeded = false;
+      // Layer 2: Constitutional runtime proxy blocks ban/kick/bulkBan/prune/timeout/disableCommunicationUntil/bans
+      //          even WITH discord.moderate, AND closes .client/.guild and deep-hop proxy escapes!
       let roleAddSucceeded = false;
+      let roleRemoveSucceeded = false;
       const fakeGuild = {};
       const fakeMember = {
         guild: fakeGuild,
-        timeout: async () => { timeoutSucceeded = true; },
+        timeout: async () => { throw new Error('RAW TIMEOUT SHOULD NEVER BE CALLED'); },
+        disableCommunicationUntil: async () => { throw new Error('RAW TIMEOUT SHOULD NEVER BE CALLED'); },
         ban: async () => { throw new Error('RAW BAN SHOULD NEVER BE CALLED'); },
         kick: async () => { throw new Error('RAW KICK SHOULD NEVER BE CALLED'); },
-        roles: { add: async () => { roleAddSucceeded = true; } },
+        roles: {
+          add: async () => { roleAddSucceeded = true; },
+          remove: async () => { roleRemoveSucceeded = true; },
+        },
       };
       const fakeClient = {
         token: 'SECRET_TOKEN',
@@ -4396,15 +4427,17 @@ async function main() {
             manifest: {
               domain: 'police',
               version: '1.0.0',
-              description: 'test police ban guard',
+              description: 'test police role-only sanction guard',
               capabilities: ['discord.read', 'discord.moderate', 'discord.roles'],
             },
             async onReconcile(ctx) {
               const cli = ctx.host.discord.client;
               const g = await cli.guilds.fetch('123');
               const m = await g.members.fetch('456');
-              await m.timeout(60_000);
-              await m.roles.add('role-quarantine');
+              await m.roles.add('1582005020121899129');
+              await m.roles.remove('1582005020121899129');
+              assert.throws(() => m.timeout(60_000), /permanently prohibited/);
+              assert.throws(() => m.disableCommunicationUntil(Date.now() + 60_000), /permanently prohibited/);
               assert.throws(() => m.ban(), /permanently prohibited/);
               assert.throws(() => m.kick(), /permanently prohibited/);
               assert.throws(() => g.members.ban('456'), /permanently prohibited/);
@@ -4436,30 +4469,115 @@ async function main() {
         },
       });
       await banGuardRuntime.reconcileAll();
-      assert.equal(timeoutSucceeded, true, 'Police with discord.moderate must still be able to apply reversible timeout');
-      assert.equal(roleAddSucceeded, true, 'Police with discord.roles must still be able to apply reversible sanction role');
+      assert.equal(roleAddSucceeded, true, 'Police with discord.roles must apply reversible sanction roles');
+      assert.equal(roleRemoveSucceeded, true, 'Police with discord.roles must remove reversible sanction roles');
       assert.equal(banGuardRuntime.getStatus().trippedDomains.length, 0);
 
-      // Layer 3: Static Security Scanner rejects any laws/** diff adding .ban()/.kick()/.bans.create()
-      const badBanDiff = [
+      // Layer 3: Static Security Scanner rejects any laws/** diff adding .ban()/.kick()/.timeout()/.bans.create()
+      const badSanctionDiff = [
         '+++ b/laws/police/cases.ts',
-        '@@ -500,0 +501,2 @@',
+        '@@ -500,0 +501,3 @@',
         '+await member.ban({ reason: "auto" });',
         '+await guild.bans.create(userId);',
+        '+await member.timeout(60_000, "native timeout");',
       ].join('\n');
-      const banScan = scanUnifiedDiffForSecurity(badBanDiff);
-      assert.equal(banScan.ok, false, 'Static security gate MUST reject laws/** diff introducing .ban() / .bans.create()');
-      assert.ok(banScan.findings.some((f) => f.ruleId === 'destructive_discord_expulsion'));
+      const banScan = scanUnifiedDiffForSecurity(badSanctionDiff);
+      assert.equal(banScan.ok, false, 'Static security gate MUST reject laws/** diff introducing .ban()/.bans.create()/.timeout()');
+      assert.equal(banScan.findings.filter((f) => f.ruleId === 'destructive_discord_expulsion').length, 3);
 
       const goodRoleDiff = [
         '+++ b/laws/police/cases.ts',
-        '@@ -500,0 +501,2 @@',
-        '+await member.timeout(60_000, "reversible");',
+        '@@ -500,0 +501,3 @@',
         '+await member.roles.add(quarantineRoleId, "reversible");',
+        '+await member.roles.remove(quarantineRoleId, "lifted");',
+        '+const sig = AbortSignal.timeout(5_000);',
       ].join('\n');
-      assert.equal(scanUnifiedDiffForSecurity(goodRoleDiff).ok, true, 'Static security gate MUST allow reversible timeout & role sanctions');
+      assert.equal(scanUnifiedDiffForSecurity(goodRoleDiff).ok, true, 'Static security gate MUST allow reversible role sanctions and AbortSignal.timeout');
 
-      console.log('[PASS] 25. Pure Agent Loops + Zero-Loss Hygiene + Universal <UNTRUSTED_*> + 3-Layer Ban/Kick Prohibition verified');
+      // Indefinite `終身刑` role sanction lifecycle: never auto-expires, restores on rejoin, cleanly lifts via Observer `/appeal lift`!
+      const addedRolesLife = [];
+      const removedRolesLife = [];
+      let lifeNow = 3_000_000_000;
+      const lifeCtx = {
+        domain: 'police',
+        capabilities: new Set(['db.polity.read', 'db.polity.write', 'discord.moderate', 'discord.roles', 'audit.append']),
+        services: { get: () => undefined, listDomains: () => [] },
+        host: {
+          repoDir,
+          activeCommit: genesisCommit,
+          canonicalAi: async () => { throw new Error('unused'); },
+          storage,
+          discord: {
+            client: {
+              isReady: () => true,
+              users: { fetch: async () => null },
+              guilds: {
+                fetch: async () => ({
+                  roles: { cache: new Map() },
+                  members: {
+                    fetch: async () => ({
+                      voice: { channelId: null },
+                      roles: {
+                        add: async (rid) => { addedRolesLife.push(rid); },
+                        remove: async (rid) => { removedRolesLife.push(rid); },
+                      },
+                    }),
+                  },
+                }),
+              },
+            },
+          },
+          cloudflare: null,
+          watchdog: null,
+        },
+        now: () => lifeNow,
+        log: () => {},
+      };
+      const lifeCase = await filePoliceCase(lifeCtx, storage, {
+        guildId: GUILD_ID,
+        ruleId: 'police/patrol-attack',
+        targetUserId: 'u-life-role',
+        severity: 'high',
+        evidenceSummary: '攻撃手配の重大違反',
+        plannedIndefinite: true,
+      });
+      const lifeSanc = await applyPoliceSanction(lifeCtx, storage, {
+        guildId: GUILD_ID,
+        caseId: lifeCase.caseId,
+        targetUserId: 'u-life-role',
+        kind: 'role',
+        sanctionTier: 'ban',
+        indefinite: true,
+        reason: '無期限隔離ロール（終身刑）テスト',
+      });
+      assert.equal(lifeSanc.status, 'active');
+      assert.equal(lifeSanc.sanctionTier, 'ban');
+      assert.equal(lifeSanc.expiresAtMs, 0, 'Indefinite 終身刑 sanction must store expiresAtMs = 0');
+      assert.equal(lifeSanc.roleId, '1582005026132463786', 'Must resolve configured 終身刑 role ID');
+      assert.deepEqual(addedRolesLife, ['1582005026132463786']);
+
+      // Even 10 years later, indefinite 終身刑 NEVER auto-expires and STILL restores on rejoin!
+      lifeNow += 10 * 365 * 24 * 60 * 60_000;
+      await expireDuePoliceSanctions(lifeCtx, storage);
+      assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-life-role', lifeNow), true, 'Indefinite 終身刑 must NOT auto-expire');
+      addedRolesLife.length = 0;
+      const restoredCount = await restorePoliceSanctionsOnJoin(lifeCtx, storage, GUILD_ID, 'u-life-role');
+      assert.equal(restoredCount, 1);
+      assert.deepEqual(addedRolesLife, ['1582005026132463786'], 'Rejoin must re-apply active 終身刑 role');
+
+      // Observer `/appeal lift` cleanly revokes DB row and removes Discord role!
+      const lifted = await liftPoliceCaseSanctions(lifeCtx, storage, {
+        guildId: GUILD_ID,
+        caseId: lifeCase.caseId,
+        actorUserId: 'obs-1',
+        reason: '恩赦により解除',
+      });
+      assert.equal(lifted.lifted, true);
+      assert.equal(lifted.revokedCount, 1);
+      assert.deepEqual(removedRolesLife, ['1582005026132463786']);
+      assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-life-role', lifeNow), false);
+
+      console.log('[PASS] 25. Pure Agent Loops + Zero-Loss Hygiene + Universal <UNTRUSTED_*> + 3-Layer Ban/Kick/Timeout Prohibition & Role-Only Sanctions verified');
     }
 
     d1.db.close();

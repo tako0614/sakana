@@ -24,42 +24,80 @@ export const POLICE_THRESHOLDS = {
 } as const;
 
 /**
- * Graduated Sanction Ladder (`POLICE_SANCTION_LADDER`).
- * First offense already deters raiders immediately (while innocent false positives can clear instantly via DM / `/appeal`);
- * repeat offenses escalate rapidly up to Discord's 28-day maximum timeout + Observer kick/ban escalation.
+ * Graduated Role-Only Sanction Ladder (`POLICE_SANCTION_LADDER`).
+ *
+ * Every sanction is enforced exclusively via reversible Discord roles — NEVER native Discord
+ * timeout, kick, or ban:
+ *  - Strike 1–3: timed `刑務所` role (30m / 6h -> 24h -> 7d), auto-expires on schedule.
+ *  - Strike 4+ or extreme violation (`indefiniteBanRole`): indefinite `終身刑` isolation role
+ *    (BAN-equivalent isolation, 100% reversible via appeal acquittal or Observer `/appeal lift`).
  */
 export const POLICE_SANCTION_LADDER = {
-  firstMediumMs: 30 * 60_000, // 30 min
-  firstHighMs: 6 * 60 * 60_000, // 6 hours
-  secondOffenseMs: 24 * 60 * 60_000, // 24 hours
-  thirdOffenseMs: 7 * 24 * 60 * 60_000, // 7 days
-  fourthPlusOffenseMs: 28 * 24 * 60 * 60_000, // 28 days (Discord max)
-  maxAdjudicatedTimeoutMinutes: 28 * 24 * 60, // 40,320 min (28 days)
-  minGuiltyTimeoutMinutes: 30,
-  observerEscalationOffenseCount: 3, // >= 3 prior recent offenses (4th strike) alerts Observers for kick/ban
+  firstMediumMs: 30 * 60_000, // 30 min (刑務所)
+  firstHighMs: 6 * 60 * 60_000, // 6 hours (刑務所)
+  secondOffenseMs: 24 * 60 * 60_000, // 24 hours (刑務所)
+  thirdOffenseMs: 7 * 24 * 60 * 60_000, // 7 days (刑務所)
+  fourthPlusOffenseMs: 0, // 0 = indefinite 終身刑 (BAN-equivalent isolation role)
+  maxFiniteDurationMinutes: 90 * 24 * 60, // 90 days max finite 刑務所
+  maxAdjudicatedTimeoutMinutes: 90 * 24 * 60, // Legacy alias
+  minGuiltyDurationMinutes: 30,
+  minGuiltyTimeoutMinutes: 30, // Legacy alias
+  observerEscalationOffenseCount: 3, // >= 3 prior recent offenses (4th strike) applies 終身刑 + notifies Observers
 } as const;
 
-export function computeEscalatedTimeout(
+export interface EscalatedSanctionPlan {
+  readonly tier: 'mute' | 'ban';
+  /** Finite duration in ms, or `0` when `indefinite === true` (`終身刑`). */
+  readonly durationMs: number;
+  readonly indefinite: boolean;
+  readonly escalateToObservers: boolean;
+  readonly strike: number;
+}
+
+export function computeEscalatedSanction(
   severity: 'low' | 'medium' | 'high',
   priorRecentOffenseCount: number,
-): { readonly durationMs: number; readonly escalateToObservers: boolean; readonly strike: number } {
+): EscalatedSanctionPlan {
   const prior = Math.max(0, Math.floor(priorRecentOffenseCount));
   const strike = prior + 1;
   if (prior >= POLICE_SANCTION_LADDER.observerEscalationOffenseCount) {
-    return { durationMs: POLICE_SANCTION_LADDER.fourthPlusOffenseMs, escalateToObservers: true, strike };
+    return {
+      tier: 'ban',
+      durationMs: 0,
+      indefinite: true,
+      escalateToObservers: true,
+      strike,
+    };
   }
   if (prior === 2) {
-    return { durationMs: POLICE_SANCTION_LADDER.thirdOffenseMs, escalateToObservers: false, strike };
+    return {
+      tier: 'mute',
+      durationMs: POLICE_SANCTION_LADDER.thirdOffenseMs,
+      indefinite: false,
+      escalateToObservers: false,
+      strike,
+    };
   }
   if (prior === 1) {
-    return { durationMs: POLICE_SANCTION_LADDER.secondOffenseMs, escalateToObservers: false, strike };
+    return {
+      tier: 'mute',
+      durationMs: POLICE_SANCTION_LADDER.secondOffenseMs,
+      indefinite: false,
+      escalateToObservers: false,
+      strike,
+    };
   }
   return {
+    tier: 'mute',
     durationMs: severity === 'high' ? POLICE_SANCTION_LADDER.firstHighMs : POLICE_SANCTION_LADDER.firstMediumMs,
+    indefinite: false,
     escalateToObservers: false,
     strike,
   };
 }
+
+/** Legacy alias for `computeEscalatedSanction`. */
+export const computeEscalatedTimeout = computeEscalatedSanction;
 
 /**
  * Banned words / prohibited phrases (empty at Genesis — amendable by periodic governance).

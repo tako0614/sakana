@@ -655,15 +655,21 @@ export async function syncWebPortalMetadata(options: {
         }
         const activeSanction = storage.polityDb
           .prepare(
-            `SELECT kind, reason, expires_at_ms FROM law_sanctions
-             WHERE guild_id = ? AND case_id = ? AND status = 'active' AND expires_at_ms > ?
-             ORDER BY expires_at_ms DESC LIMIT 1`,
+            `SELECT kind, role_id, reason, expires_at_ms FROM law_sanctions
+             WHERE guild_id = ? AND case_id = ? AND status = 'active'
+               AND (expires_at_ms = 0 OR expires_at_ms > ?)
+             ORDER BY CASE WHEN expires_at_ms = 0 THEN 1 ELSE 0 END DESC, expires_at_ms DESC
+             LIMIT 1`,
           )
-          .get(options.guildId, caseId, now) as { kind?: string; reason?: string; expires_at_ms?: number } | undefined;
+          .get(options.guildId, caseId, now) as
+          | { kind?: string; role_id?: string | null; reason?: string; expires_at_ms?: number }
+          | undefined;
+        const isIndefiniteSanction = activeSanction !== undefined && Number(activeSanction.expires_at_ms ?? 0) === 0;
         const activeSanctionSummary = activeSanction
-          ? `${activeSanction.kind === 'role' ? 'ロール制限' : 'タイムアウト'}: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
+          ? `${isIndefiniteSanction ? '隔離ロール（終身刑・無期限）' : '制限ロール（刑務所）'}: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
           : '';
-        const activeSanctionExpiresAtMs = activeSanction?.expires_at_ms ? Number(activeSanction.expires_at_ms) : null;
+        const activeSanctionExpiresAtMs =
+          activeSanction !== undefined ? Number(activeSanction.expires_at_ms ?? 0) : null;
         const courtThreadRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
         const courtThreadUrl = courtThreadRef?.threadId
           ? `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(courtThreadRef.threadId)}`

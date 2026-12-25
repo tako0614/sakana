@@ -1,11 +1,11 @@
-import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type Message } from 'discord.js';
-import { POLITY_CONFIG, resolvePrimaryGuildId } from '../../config.js';
+import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type GuildMember, type Message, type VoiceState } from 'discord.js';
+import { POLITY_CONFIG, resolveObserverRoleId, resolvePrimaryGuildId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
 import { getReadyDiscordClient } from '../shared/discord.js';
-import { formatDurationJa, formatRuleNameJa, formatSeverityJa } from '../shared/polity-utils.js';
+import { formatRuleNameJa, formatSeverityJa } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceLawApi } from './api.js';
 import {
@@ -13,20 +13,23 @@ import {
   adjudicatePrivateDefense,
   APPEAL_WINDOW_MS,
   applyPoliceSanction,
-  escalateSevereCaseToNoticeChannel,
   expireDuePoliceSanctions,
   filePoliceCase,
   getPoliceCaseStats,
+  hasActivePoliceSanction,
+  liftPoliceCaseSanctions,
+  notifySevereSanctionToObservers,
   restorePoliceSanctionsOnJoin,
   revokePoliceSanction,
 } from './cases.js';
 import { findCourtThreadCase } from './court-channel.js';
 import { runPolicePatrol } from './patrol.js';
-import { computeEscalatedTimeout, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
+import { formatSanctionMeasureJa, syncSanctionRoleOverwrites } from './roles-sync.js';
+import { computeEscalatedSanction, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
 
 const appealCommand = new SlashCommandBuilder()
   .setName('appeal')
-  .setDescription('処分案件の確認と異議申し立てを行います（異議内容と判決は #裁判所 に公開されます）')
+  .setDescription('処分案件の確認・異議申し立て、および Observer による制裁ロール解除を行います')
   .addSubcommand((sc) => sc.setName('status').setDescription('異議申し立て可能な自分宛の処分案件を確認します'))
   .addSubcommand((sc) =>
     sc
@@ -38,12 +41,22 @@ const appealCommand = new SlashCommandBuilder()
       .addStringOption((o) =>
         o.setName('case_id').setDescription('対象の案件ID（省略すると最新の異議申し立て可能案件に紐付きます）').setRequired(false),
       ),
+  )
+  .addSubcommand((sc) =>
+    sc
+      .setName('lift')
+      .setDescription('（Observer 専用）案件に紐付く制限・隔離ロール（刑務所・終身刑）を恩赦・解除します')
+      .addStringOption((o) => o.setName('case_id').setDescription('解除対象の案件ID').setRequired(true))
+      .addStringOption((o) => o.setName('reason').setDescription('解除・恩赦の理由（省略可）').setMaxLength(300).setRequired(false)),
   );
 
 /**
- * Real-Time Police, Quiet Patrol & Public-Court Appeals Module (`laws/police`).
+ * Real-Time Police, Quiet Patrol & Role-Only Sanction Enforcement Module (`laws/police`).
  *
  * - Runs $0 deterministic rules from `rules.ts` on `messageCreate` (banned words, flood, mass-ping).
+ * - Enforces all sanctions exclusively via reversible Discord roles (`刑務所` timed / `終身刑` indefinite),
+ *   NEVER Discord native timeout, kick, or ban.
+ * - Includes real-time message-delete & VC-disconnect enforcement backstop for actively sanctioned users.
  * - Runs quiet periodic patrol (`patrol.ts`) strictly focused on violation enforcement (zero chat spam).
  * - Adjudicates `@通報` reports immediately and handles appeals via Bot DM, `#裁判所`, `/appeal`, and Web `/court`.
  */
@@ -51,6 +64,83 @@ const REPORT_COOLDOWN_MS = 60_000;
 const REPORT_DEDUP_WINDOW_MS = 10 * 60_000;
 const MAX_REPORT_COOLDOWN_ENTRIES = 2_000;
 const DM_EMPTY_HELP_COOLDOWN_MS = 60_000;
+
+function isObserverMember(interaction: ChatInputCommandInteraction): boolean {
+  const observerRoleId = resolveObserverRoleId();
+  if (!observerRoleId) return false;
+  const member = interaction.member as GuildMember | { roles?: { cache?: { has: (id: string) => boolean } } | readonly string[] } | null;
+  if (!member || !('roles' in member) || !member.roles) return false;
+  if (Array.isArray(member.roles)) return member.roles.includes(observerRoleId);
+  return Boolean('cache' in member.roles && member.roles.cache?.has(observerRoleId));
+}
+
+function findAppealableCasesForUser(
+  storage: PolityStorage,
+  userId: string,
+  guildId: string | null,
+  appealSinceMs: number,
+  explicitCaseId?: string | null,
+): Array<{ case_id: string; rule_id: string; severity: string; evidence_summary: string; created_at_ms: number }> {
+  const whereIndefiniteOrRecent = `(
+    lc.created_at_ms >= ?
+    OR EXISTS (
+      SELECT 1 FROM law_sanctions ls
+      WHERE ls.case_id = lc.case_id AND ls.status = 'active' AND ls.expires_at_ms = 0
+    )
+  )`;
+  if (explicitCaseId) {
+    const row = storage.polityDb
+      .prepare(
+        `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.created_at_ms
+         FROM law_cases lc
+         WHERE lc.case_id = ? AND lc.target_user_id = ?
+           AND lc.status IN ('sanctioned', 'awaiting_defense')
+           AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
+           AND ${whereIndefiniteOrRecent}
+         LIMIT 1`,
+      )
+      .get(explicitCaseId, userId, appealSinceMs) as
+      | { case_id: string; rule_id: string; severity: string; evidence_summary: string; created_at_ms: number }
+      | undefined;
+    return row ? [row] : [];
+  }
+  if (guildId) {
+    return storage.polityDb
+      .prepare(
+        `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.created_at_ms
+         FROM law_cases lc
+         WHERE lc.guild_id = ? AND lc.target_user_id = ?
+           AND lc.status IN ('sanctioned', 'awaiting_defense')
+           AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
+           AND ${whereIndefiniteOrRecent}
+         ORDER BY lc.created_at_ms DESC LIMIT 5`,
+      )
+      .all(guildId, userId, appealSinceMs) as Array<{
+      case_id: string;
+      rule_id: string;
+      severity: string;
+      evidence_summary: string;
+      created_at_ms: number;
+    }>;
+  }
+  return storage.polityDb
+    .prepare(
+      `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.created_at_ms
+       FROM law_cases lc
+       WHERE lc.target_user_id = ?
+         AND lc.status IN ('sanctioned', 'awaiting_defense')
+         AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
+         AND ${whereIndefiniteOrRecent}
+       ORDER BY lc.created_at_ms DESC LIMIT 5`,
+    )
+    .all(userId, appealSinceMs) as Array<{
+    case_id: string;
+    rule_id: string;
+    severity: string;
+    evidence_summary: string;
+    created_at_ms: number;
+  }>;
+}
 
 export function createPoliceLaw(): LawModule<PoliceLawApi> {
   let ctxRef: LawExecutionContext | null = null;
@@ -79,6 +169,11 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       return applyPoliceSanction(ctxRef, getStorage(), input);
     },
     revokeSanction: (sanctionId, reason) => revokePoliceSanction(ctxRef, getStorage(), sanctionId, reason),
+    liftCaseSanctions: (input) => {
+      if (!ctxRef) throw new Error('Police not initialized');
+      return liftPoliceCaseSanctions(ctxRef, getStorage(), input);
+    },
+    hasActiveSanction: (guildId, userId) => hasActivePoliceSanction(getStorage(), guildId, userId, ctxRef?.now() ?? Date.now()),
     expireDueSanctions: () => expireDuePoliceSanctions(ctxRef, getStorage()),
     restoreSanctionsOnJoin: (guildId, userId) => restorePoliceSanctionsOnJoin(ctxRef, getStorage(), guildId, userId),
     getCaseStats: (guildId) => getPoliceCaseStats(getStorage(), guildId),
@@ -91,9 +186,9 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
   return {
     manifest: {
       domain: 'police',
-      title: 'リアルタイム警察・静かな巡回パトロール・異議申し立て執行機関',
-      version: '4.3.0',
-      summary: '決定論的コード条件によるリアルタイム保護、30分ごとの静かな巡回パトロール、#裁判所での公開審理と DM / Web 異議申し立てを担う。',
+      title: 'リアルタイム警察・静かな巡回パトロール・ロール制裁執行機関',
+      version: '4.4.0',
+      summary: '決定論的コード条件によるリアルタイム保護、30分ごとの静かな巡回パトロール、可逆的制裁ロール（刑務所・終身刑）の執行、#裁判所での公開審理と DM / Web 異議申し立てを担う。',
       capabilities: [
         'discord.read',
         'discord.send',
@@ -126,36 +221,35 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           const storage = getStorage();
           const sub = interaction.options.getSubcommand(true);
 
+          if (sub === 'lift') {
+            if (!guildId || !isObserverMember(interaction)) {
+              await interaction.reply({ content: 'このコマンドはサーバー内の Observer ロール保持者のみ実行できます。', flags: MessageFlags.Ephemeral });
+              return;
+            }
+            const caseId = interaction.options.getString('case_id', true).trim().toLowerCase();
+            const liftReason = interaction.options.getString('reason')?.trim();
+            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+            const res = await api.liftCaseSanctions({
+              guildId,
+              caseId,
+              actorUserId: userId,
+              reason: liftReason,
+            });
+            if (!res.lifted) {
+              await interaction.editReply({ content: `案件（\`${caseId}\`）が見つかりませんでした。` });
+              return;
+            }
+            await interaction.editReply({
+              content: `案件 \`${caseId}\` の制裁ロールを解除しました（解除件数: ${res.revokedCount}件）。`,
+            });
+            return;
+          }
+
           const appealSinceMs = ctx.now() - APPEAL_WINDOW_MS;
           if (sub === 'status') {
-            const rows = (
-              guildId
-                ? storage.polityDb
-                    .prepare(
-                      `SELECT case_id, rule_id, severity, evidence_summary, created_at_ms
-                       FROM law_cases
-                       WHERE guild_id = ? AND target_user_id = ?
-                         AND status IN ('sanctioned', 'awaiting_defense')
-                         AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                         AND created_at_ms >= ?
-                       ORDER BY created_at_ms DESC LIMIT 5`,
-                    )
-                    .all(guildId, userId, appealSinceMs)
-                : storage.polityDb
-                    .prepare(
-                      `SELECT case_id, rule_id, severity, evidence_summary, created_at_ms
-                       FROM law_cases
-                       WHERE target_user_id = ?
-                         AND status IN ('sanctioned', 'awaiting_defense')
-                         AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                         AND created_at_ms >= ?
-                       ORDER BY created_at_ms DESC LIMIT 5`,
-                    )
-                    .all(userId, appealSinceMs)
-            ) as Array<{ case_id: string; rule_id: string; severity: string; evidence_summary: string; created_at_ms: number }>;
-
+            const rows = findAppealableCasesForUser(storage, userId, guildId, appealSinceMs);
             if (rows.length === 0) {
-              await interaction.reply({ content: '現在、異議申し立て可能な処分案件（7日以内・未申立）はありません。', flags: MessageFlags.Ephemeral });
+              await interaction.reply({ content: '現在、異議申し立て可能な処分案件はありません。', flags: MessageFlags.Ephemeral });
               return;
             }
             const lines = [
@@ -164,7 +258,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
                 (r) =>
                   `- **${formatRuleNameJa(r.rule_id)}**（${formatSeverityJa(r.severity)} / \`${r.case_id}\`）: ${String(r.evidence_summary ?? '').replace(/\s+/g, ' ').slice(0, 120)}`,
               ),
-              '-# 異議申し立ては `/appeal submit`、Bot への DM 返信、または Web 裁判所から提出できます（タイムアウト中でも DM と Web 裁判所は利用可能）。提出内容と再審判決は `#裁判所` に公開されます。',
+              '-# 異議申し立ては `/appeal submit`、Bot への DM 返信、または Web 裁判所から提出できます（制限・隔離ロール適用中でも利用可能）。提出内容と再審判決は `#裁判所` に公開されます。',
             ];
             await interaction.reply({ content: lines.join('\n'), flags: MessageFlags.Ephemeral });
             return;
@@ -176,43 +270,13 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             await interaction.reply({ content: '異議申し立ての内容を入力してください。', flags: MessageFlags.Ephemeral });
             return;
           }
-          const targetRow = explicitCaseId
-            ? (storage.polityDb
-                .prepare(
-                  `SELECT case_id FROM law_cases
-                   WHERE case_id = ? AND target_user_id = ?
-                     AND status IN ('sanctioned', 'awaiting_defense')
-                     AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                     AND created_at_ms >= ?`,
-                )
-                .get(explicitCaseId, userId, appealSinceMs) as { case_id?: string } | undefined)
-            : ((guildId
-                ? storage.polityDb
-                    .prepare(
-                      `SELECT case_id FROM law_cases
-                       WHERE guild_id = ? AND target_user_id = ?
-                         AND status IN ('sanctioned', 'awaiting_defense')
-                         AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                         AND created_at_ms >= ?
-                       ORDER BY created_at_ms DESC LIMIT 1`,
-                    )
-                    .get(guildId, userId, appealSinceMs)
-                : storage.polityDb
-                    .prepare(
-                      `SELECT case_id FROM law_cases
-                       WHERE target_user_id = ?
-                         AND status IN ('sanctioned', 'awaiting_defense')
-                         AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                         AND created_at_ms >= ?
-                       ORDER BY created_at_ms DESC LIMIT 1`,
-                    )
-                    .get(userId, appealSinceMs)) as { case_id?: string } | undefined);
-
+          const matches = findAppealableCasesForUser(storage, userId, guildId, appealSinceMs, explicitCaseId);
+          const targetRow = matches[0];
           if (!targetRow?.case_id) {
             await interaction.reply({
               content: explicitCaseId
-                ? `指定された案件（\`${explicitCaseId}\`）は見つからないか、すでに再審済み・期限切れ（7日）です。`
-                : '現在、異議申し立て可能な処分案件（7日以内・未申立）はありません。',
+                ? `指定された案件（\`${explicitCaseId}\`）は見つからないか、すでに再審済み・期限切れです。`
+                : '現在、異議申し立て可能な処分案件はありません。',
               flags: MessageFlags.Ephemeral,
             });
             return;
@@ -224,7 +288,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             await interaction.editReply({ content: 'この案件はすでに再審中または確定しています。' });
             return;
           }
-          const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制限を即時解除）' : '処分確定（異議棄却）';
+          const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制裁ロールを即時解除）' : '処分確定（異議棄却）';
           await interaction.editReply({
             content: `**再審判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\n${verdict.verdictReason ?? ''}`,
           });
@@ -240,6 +304,30 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     async onEvent(event: RuntimeEvent, ctx: LawExecutionContext) {
       ctxRef = ctx;
 
+      if (event.type === 'ready') {
+        const guildIds = Array.isArray(event.guildIds) ? (event.guildIds as string[]) : [];
+        for (const gid of guildIds) {
+          void syncSanctionRoleOverwrites(ctx, gid).catch((err) => {
+            ctx.log('warn', 'Background sanction role overwrite sync failed', { guildId: gid, error: String(err) });
+          });
+        }
+        return;
+      }
+
+      if (event.type === 'voiceStateUpdate') {
+        const guildId = String(event.guildId ?? '');
+        const userId = String(event.userId ?? '');
+        const newChannelId = event.newChannelId ? String(event.newChannelId) : null;
+        if (!guildId || !userId || !newChannelId || Boolean(event.isBot)) return;
+        if (hasActivePoliceSanction(getStorage(), guildId, userId, ctx.now())) {
+          const raw = event.raw as { newState?: VoiceState } | undefined;
+          if (raw?.newState && typeof raw.newState.disconnect === 'function') {
+            await raw.newState.disconnect('Polity OS: 制裁ロール適用中のため通話に参加できません').catch(() => {});
+          }
+        }
+        return;
+      }
+
       if (event.type === 'directMessage') {
         const userId = String(event.userId ?? '');
         const content = String(event.content ?? '').trim();
@@ -249,26 +337,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         const appealSinceMs = now - APPEAL_WINDOW_MS;
         const explicitMatch = content.match(/\b(case-\d+-[a-z0-9]+)\b/i);
         const normalizedExplicitCaseId = explicitMatch ? explicitMatch[1]!.toLowerCase() : null;
-        const targetRow = normalizedExplicitCaseId
-          ? (storage.polityDb
-              .prepare(
-                `SELECT case_id FROM law_cases
-                 WHERE case_id = ? AND target_user_id = ?
-                   AND status IN ('sanctioned', 'awaiting_defense')
-                   AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                   AND created_at_ms >= ?`,
-              )
-              .get(normalizedExplicitCaseId, userId, appealSinceMs) as { case_id?: string } | undefined)
-          : (storage.polityDb
-              .prepare(
-                `SELECT case_id FROM law_cases
-                 WHERE target_user_id = ?
-                   AND status IN ('sanctioned', 'awaiting_defense')
-                   AND (defense_text IS NULL OR TRIM(defense_text) = '')
-                   AND created_at_ms >= ?
-                 ORDER BY created_at_ms DESC LIMIT 1`,
-              )
-              .get(userId, appealSinceMs) as { case_id?: string } | undefined);
+        const targetRow = findAppealableCasesForUser(storage, userId, null, appealSinceMs, normalizedExplicitCaseId)[0];
 
         const rawMsg = event.raw as Message | undefined;
         if (!targetRow?.case_id) {
@@ -286,7 +355,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               `${POLITY_CONFIG.web.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(resolvePrimaryGuildId())}/court`;
             await rawMsg
               .reply(
-                `現在、異議申し立て可能な処分案件（7日以内・未申立）は見つかりませんでした。\n過去の案件確認や手続きは Web 裁判所（${courtUrl}）またはサーバー内の \`#裁判所\` から行えます。`,
+                `現在、異議申し立て可能な処分案件は見つかりませんでした。\n過去の案件確認や手続きは Web 裁判所（${courtUrl}）またはサーバー内の \`#裁判所\` から行えます。`,
               )
               .catch(() => {});
           }
@@ -295,7 +364,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
 
         const verdict = await api.submitPrivateDefense(targetRow.case_id, userId, content);
         if (verdict && rawMsg && typeof rawMsg.reply === 'function') {
-          const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制限を即時解除）' : '処分確定（異議棄却）';
+          const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制裁ロールを即時解除）' : '処分確定（異議棄却）';
           await rawMsg
             .reply(`**再審判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\n${verdict.verdictReason ?? ''}`)
             .catch(() => {});
@@ -310,22 +379,14 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         const defense = String(action.data?.defense ?? '').trim();
         if (!caseId || !defense) return;
         const storage = getStorage();
-        const ownsCase = storage.polityDb
-          .prepare(
-            `SELECT case_id FROM law_cases
-             WHERE guild_id = ? AND case_id = ? AND target_user_id = ?
-               AND status IN ('sanctioned', 'awaiting_defense')
-               AND (defense_text IS NULL OR TRIM(defense_text) = '')
-               AND created_at_ms >= ?`,
-          )
-          .get(action.guildId, caseId, action.actorUserId, ctx.now() - APPEAL_WINDOW_MS) as { case_id?: string } | undefined;
-        if (!ownsCase?.case_id) return;
+        const eligible = findAppealableCasesForUser(storage, action.actorUserId, action.guildId, ctx.now() - APPEAL_WINDOW_MS, caseId);
+        if (eligible.length === 0) return;
         const verdict = await api.submitPrivateDefense(caseId, action.actorUserId, defense);
         if (verdict) {
           const client = getReadyDiscordClient(ctx);
           if (client && client.users?.fetch) {
             const user = await client.users.fetch(action.actorUserId).catch(() => null);
-            const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制限を即時解除）' : '処分確定（異議棄却）';
+            const verdictLabel = verdict.status === 'acquitted' ? '処分取消（制裁ロールを即時解除）' : '処分確定（異議棄却）';
             await user
               ?.send(
                 `**再審判決: ${verdictLabel}**（${formatRuleNameJa(verdict.ruleId)}）\nWeb 裁判所から提出された異議申し立ての審理が完了しました。\n${verdict.verdictReason ?? ''}`,
@@ -357,6 +418,28 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         } | undefined;
         if (!snap?.guildId || !snap.channelId || !snap.authorId || snap.authorIsBot) return;
         const content = String(snap.content ?? '');
+        const storage = getStorage();
+
+        // 0. Direct appeal reply inside an open `#裁判所` case thread by the accused citizen
+        const courtBinding = findCourtThreadCase(storage, snap.channelId);
+        if (courtBinding && courtBinding.guildId === snap.guildId && courtBinding.targetUserId === snap.authorId && content.trim().length >= 2) {
+          const adjudicated = await adjudicatePrivateDefense(ctx, storage, courtBinding.caseId, snap.authorId, content.trim());
+          if (adjudicated) return;
+        }
+
+        // 0b. Real-time role-sanction backstop: if a member holds an active `刑務所` / `終身刑` sanction
+        //     and posts outside their own `#裁判所` appeal thread (e.g. on a channel with legacy role ALLOW),
+        //     immediately remove the message without opening duplicate cases.
+        if (
+          !(courtBinding && courtBinding.targetUserId === snap.authorId) &&
+          hasActivePoliceSanction(storage, snap.guildId, snap.authorId, ctx.now())
+        ) {
+          const rawBypassMsg = snap.raw as Message | undefined;
+          if (rawBypassMsg && typeof rawBypassMsg.delete === 'function') {
+            await rawBypassMsg.delete().catch(() => {});
+          }
+          return;
+        }
 
         // 1. Deterministic real-time police rules ($0)
         const match = engine.evaluate({
@@ -373,7 +456,6 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             await offendingRawMsg.delete().catch(() => {});
           }
 
-          const storage = getStorage();
           const priorRecentCount = (
             storage.polityDb
               .prepare(
@@ -383,43 +465,39 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               .get(snap.guildId, snap.authorId, ctx.now() - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
           )?.c ?? 0;
 
-          const escalated = computeEscalatedTimeout(match.severity, priorRecentCount);
+          const escalated = computeEscalatedSanction(match.severity, priorRecentCount);
           const filed = await api.fileCase({
             guildId: snap.guildId,
             ruleId: match.ruleId,
             targetUserId: snap.authorId,
             channelId: snap.channelId,
             messageId: String(snap.id ?? ''),
-            severity: match.severity,
+            severity: escalated.indefinite ? 'high' : match.severity,
             evidenceSummary: match.evidenceSummary,
-            plannedTimeoutMs: escalated.durationMs,
+            plannedDurationMs: escalated.durationMs,
+            plannedIndefinite: escalated.indefinite,
           });
 
           await api.applySanction({
             guildId: snap.guildId,
             caseId: filed.caseId,
             targetUserId: snap.authorId,
-            kind: 'timeout',
+            kind: 'role',
+            sanctionTier: escalated.tier,
+            indefinite: escalated.indefinite,
             durationMs: escalated.durationMs,
-            reason: `${formatRuleNameJa(match.ruleId)} 第${escalated.strike}段階（${formatDurationJa(escalated.durationMs)}）`,
+            reason: `${formatRuleNameJa(match.ruleId)} 第${escalated.strike}段階（${formatSanctionMeasureJa({ tier: escalated.tier, indefinite: escalated.indefinite, durationMs: escalated.durationMs })}）`,
           });
 
           if (escalated.escalateToObservers) {
-            await escalateSevereCaseToNoticeChannel(ctx, snap.guildId, {
+            await notifySevereSanctionToObservers(ctx, snap.guildId, {
               caseId: filed.caseId,
               targetUserId: snap.authorId,
               ruleId: match.ruleId,
-              reason: `7日以内の繰り返し違反（第${escalated.strike}回目・${match.evidenceSummary}）のため 28 日間タイムアウトを適用しました。`,
+              reason: `7日以内の繰り返し違反（第${escalated.strike}回目・${match.evidenceSummary}）のため無期限隔離ロール（終身刑）を適用しました。`,
             });
           }
           return;
-        }
-
-        // 1b. Direct appeal reply inside an open `#裁判所` case thread by the accused citizen
-        const courtBinding = findCourtThreadCase(getStorage(), snap.channelId);
-        if (courtBinding && courtBinding.guildId === snap.guildId && courtBinding.targetUserId === snap.authorId && content.trim().length >= 2) {
-          const adjudicated = await adjudicatePrivateDefense(ctx, getStorage(), courtBinding.caseId, snap.authorId, content.trim());
-          if (adjudicated) return;
         }
 
         // 2. Citizen report (`@通報` / report role)
@@ -488,7 +566,6 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
           return;
         }
-        const storage = getStorage();
         const targetMsgId = reportedMessageId ?? snap.id ?? null;
         const dupMsg = targetMsgId
           ? (storage.polityDb
@@ -533,9 +610,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           messageId: snap.referenceMessageId ?? snap.id,
         });
 
-        // Fail-safe on AI outage (`initial.guilty === null`): only sanction repeat offenders with recent confirmed violations;
-        // otherwise default to `acquitted` under benefit-of-the-doubt instead of falsely sanctioning an innocent citizen.
-        let fallbackRepeatEsc: ReturnType<typeof computeEscalatedTimeout> | null = null;
+        let fallbackRepeatEsc: ReturnType<typeof computeEscalatedSanction> | null = null;
         if (initial.guilty === null) {
           const priorConfirmed = (
             storage.polityDb
@@ -546,15 +621,19 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               .get(snap.guildId, targetUserId, nowMs - POLICE_THRESHOLDS.repeatEscalationWindowMs) as { c?: number } | undefined
           )?.c ?? 0;
           if (priorConfirmed > 0) {
-            fallbackRepeatEsc = computeEscalatedTimeout('medium', priorConfirmed);
+            fallbackRepeatEsc = computeEscalatedSanction('medium', priorConfirmed);
           }
         }
 
         const initialStatus: 'sanctioned' | 'acquitted' =
           initial.guilty === true || fallbackRepeatEsc !== null ? 'sanctioned' : 'acquitted';
-        const plannedTimeoutMs =
-          initial.guilty === true && initial.timeoutMinutes > 0
-            ? initial.timeoutMinutes * 60_000
+        const plannedIndefinite =
+          initial.guilty === true ? initial.indefiniteBanRole : Boolean(fallbackRepeatEsc?.indefinite);
+        const plannedDurationMs =
+          initial.guilty === true
+            ? initial.indefiniteBanRole
+              ? 0
+              : initial.durationMinutes * 60_000
             : fallbackRepeatEsc?.durationMs;
 
         if (initial.guilty === true && reportedRawMsg && typeof reportedRawMsg.delete === 'function') {
@@ -566,26 +645,31 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           targetUserId,
           channelId: snap.channelId,
           messageId: targetMsgId,
-          severity: initial.recommendBanOrKick ? 'high' : 'medium',
+          severity: plannedIndefinite ? 'high' : 'medium',
           evidenceSummary,
           initialStatus,
           initialVerdictReason:
             initial.guilty === null && initialStatus === 'acquitted'
               ? '一次審査 AI が応答しなかったため、疑わしきは罰せずの原則により今回は不問としました。'
               : initial.reason,
-          plannedTimeoutMs,
+          plannedDurationMs,
+          plannedIndefinite,
         });
-        if (initial.guilty === true && initial.timeoutMinutes > 0) {
+        if (initial.guilty === true && (initial.indefiniteBanRole || initial.durationMinutes > 0)) {
+          const tier = initial.indefiniteBanRole ? 'ban' : 'mute';
+          const durMs = initial.indefiniteBanRole ? 0 : initial.durationMinutes * 60_000;
           await api.applySanction({
             guildId: snap.guildId,
             caseId: filedReport.caseId,
             targetUserId,
-            kind: 'timeout',
-            durationMs: initial.timeoutMinutes * 60_000,
-            reason: `通報一次審査（${formatDurationJa(initial.timeoutMinutes * 60_000)}）: ${initial.reason.slice(0, 140)}`,
+            kind: 'role',
+            sanctionTier: tier,
+            indefinite: initial.indefiniteBanRole,
+            durationMs: durMs,
+            reason: `通報一次審査（${formatSanctionMeasureJa({ tier, indefinite: initial.indefiniteBanRole, durationMs: durMs })}）: ${initial.reason.slice(0, 140)}`,
           });
-          if (initial.recommendBanOrKick) {
-            await escalateSevereCaseToNoticeChannel(ctx, snap.guildId, {
+          if (initial.indefiniteBanRole) {
+            await notifySevereSanctionToObservers(ctx, snap.guildId, {
               caseId: filedReport.caseId,
               targetUserId,
               ruleId: 'police/member-report',
@@ -597,10 +681,20 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             guildId: snap.guildId,
             caseId: filedReport.caseId,
             targetUserId,
-            kind: 'timeout',
+            kind: 'role',
+            sanctionTier: fallbackRepeatEsc.tier,
+            indefinite: fallbackRepeatEsc.indefinite,
             durationMs: fallbackRepeatEsc.durationMs,
-            reason: `再犯通報による暫定制限（${formatDurationJa(fallbackRepeatEsc.durationMs)}）`,
+            reason: `再犯通報による暫定制裁（${formatSanctionMeasureJa({ tier: fallbackRepeatEsc.tier, indefinite: fallbackRepeatEsc.indefinite, durationMs: fallbackRepeatEsc.durationMs })}）`,
           });
+          if (fallbackRepeatEsc.indefinite) {
+            await notifySevereSanctionToObservers(ctx, snap.guildId, {
+              caseId: filedReport.caseId,
+              targetUserId,
+              ruleId: 'police/member-report',
+              reason: '再犯通報により無期限隔離ロール（終身刑）を適用しました。',
+            });
+          }
         }
         if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
       }

@@ -550,11 +550,13 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       guildId: GUILD_ID,
       caseId: kase.caseId,
       targetUserId: 'u-accused',
-      kind: 'timeout',
+      kind: 'role',
+      sanctionTier: 'mute',
       durationMs: 10 * 60_000,
       reason: '仮制裁',
     });
     assert.equal(sanc.status, 'active');
+    assert.equal(sanc.kind, 'role');
 
     let dmReply = '';
     await runtime.dispatchEvent({

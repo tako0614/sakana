@@ -118,8 +118,8 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
   },
   {
     id: 'destructive_discord_expulsion',
-    detail: 'Disallowed irreversible Discord member ban/kick/prune in law code (only reversible timeout/role sanctions are permitted)',
-    re: /(?:\.(?:ban|kick|bulkBan|prune)\s*\(|\.bans\s*\.\s*(?:create|bulkCreate)\s*\(|Routes\.(?:guildBan|guildBulkBan|guildPrune)\s*\()/,
+    detail: 'Disallowed Discord native ban/kick/prune/timeout in law code (only reversible sanction roles are permitted)',
+    re: /(?:\.(?:ban|kick|bulkBan|prune|disableCommunicationUntil)\s*\(|(?<!\bAbortSignal)\.timeout\s*\(|\.bans\s*\.\s*(?:create|bulkCreate)\s*\(|Routes\.(?:guildBan|guildBulkBan|guildPrune)\s*\()/,
     onlyPrefixes: ['laws/'],
   },
 ];

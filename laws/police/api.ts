@@ -1,3 +1,5 @@
+export type PoliceSanctionTier = 'mute' | 'ban';
+
 export interface PoliceRuleMatch {
   readonly ruleId: string;
   readonly severity: 'low' | 'medium' | 'high';
@@ -32,9 +34,11 @@ export interface PoliceSanction {
   readonly guildId: string;
   readonly caseId: string;
   readonly targetUserId: string;
-  readonly kind: 'timeout' | 'role';
+  readonly kind: 'role';
+  readonly sanctionTier: PoliceSanctionTier;
   readonly roleId: string | null;
   readonly reason: string;
+  /** Epoch ms when timed sanction expires, or `0` for indefinite (`終身刑`) until acquittal or Observer lift. */
   readonly expiresAtMs: number;
   readonly status: 'active' | 'expired' | 'revoked' | 'failed';
 }
@@ -66,6 +70,9 @@ export interface PoliceLawApi {
     readonly evidenceSummary: string;
     readonly initialStatus?: 'sanctioned' | 'acquitted';
     readonly initialVerdictReason?: string;
+    readonly plannedDurationMs?: number;
+    readonly plannedIndefinite?: boolean;
+    /** Legacy alias for `plannedDurationMs`. */
     readonly plannedTimeoutMs?: number;
   }): Promise<PoliceCase>;
   submitPrivateDefense(caseId: string, userId: string, defenseText: string): Promise<PoliceCase | null>;
@@ -73,12 +80,21 @@ export interface PoliceLawApi {
     readonly guildId: string;
     readonly caseId: string;
     readonly targetUserId: string;
-    readonly kind: 'timeout' | 'role';
+    readonly kind?: 'role';
+    readonly sanctionTier?: PoliceSanctionTier;
     readonly roleId?: string | null;
-    readonly durationMs: number;
+    readonly durationMs?: number;
+    readonly indefinite?: boolean;
     readonly reason: string;
   }): Promise<PoliceSanction>;
   revokeSanction(sanctionId: string, reason?: string): Promise<boolean>;
+  liftCaseSanctions(input: {
+    readonly guildId: string;
+    readonly caseId: string;
+    readonly actorUserId: string;
+    readonly reason?: string;
+  }): Promise<{ readonly lifted: boolean; readonly revokedCount: number }>;
+  hasActiveSanction(guildId: string, userId: string): boolean;
   expireDueSanctions(): Promise<number>;
   restoreSanctionsOnJoin(guildId: string, userId: string): Promise<number>;
   getCaseStats(guildId: string): PoliceRuleStat[];

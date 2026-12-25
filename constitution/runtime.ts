@@ -60,7 +60,16 @@ const HOST_ONLY_STORAGE_PROPS = new Set([
 ]);
 const HOST_ONLY_DISCORD_PROPS = new Set(['connect', 'disconnect', 'onEvent']);
 const HOST_ONLY_CLIENT_PROPS = new Set(['destroy', 'login', 'rest']);
-const FORBIDDEN_DESTRUCTIVE_DISCORD_PROPS = new Set(['ban', 'kick', 'bulkBan', 'prune', 'leave', 'setOwner']);
+const FORBIDDEN_DESTRUCTIVE_DISCORD_PROPS = new Set([
+  'ban',
+  'kick',
+  'bulkBan',
+  'prune',
+  'timeout',
+  'disableCommunicationUntil',
+  'leave',
+  'setOwner',
+]);
 const HOST_ONLY_WATCHDOG_PROPS = new Set([
   'initializeGenesis',
   'startActiveProcess',
@@ -202,7 +211,7 @@ function createScopedDiscordObject(
       if (typeof prop === 'string' && FORBIDDEN_DESTRUCTIVE_DISCORD_PROPS.has(prop)) {
         return () => {
           throw new Error(
-            `Constitutional capability prohibition for "${domain}": "${prop}()" is permanently prohibited from law modules (use reversible timeout/role sanctions)`,
+            `Constitutional capability prohibition for "${domain}": "${prop}()" is permanently prohibited from law modules (use reversible sanction roles via discord.roles)`,
           );
         };
       }
@@ -219,13 +228,6 @@ function createScopedDiscordObject(
             },
           },
         );
-      }
-      if (prop === 'timeout' || prop === 'disableCommunicationUntil') {
-        if (!caps.has('discord.moderate')) {
-          return () => {
-            throw new Error(`Capability denied for "${domain}": missing "discord.moderate" for ${String(prop)}()`);
-          };
-        }
       }
       if (prop === 'send' || prop === 'reply') {
         if (!caps.has('discord.send')) {
