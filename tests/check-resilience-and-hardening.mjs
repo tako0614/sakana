@@ -5597,7 +5597,69 @@ async function main() {
           assert.ok(banCmdSpec, 'Police law module must export /ban slash command');
           assert.ok(banCmdSpec.dataJson.options.some((o) => o.name === 'delete_hours'));
 
-          console.log('[PASS] 27. Watchdog dual-Observer native BAN (instant 刑務所 + strip other roles + zero DM + #internal 2nd-Observer approval + delete_message_seconds + cancel restore) verified');
+          // 27k. Full-isolation ViewChannel:false sync for BOTH 刑務所 & 終身刑 across ALL public channels & categories (incl. upgrading silence-only channels & channelCreate)
+          const { syncSanctionRoleOverwrites, syncSingleChannelSanctionOverwrites } = await import('../laws/police/roles-sync.ts');
+          const { ChannelType, PermissionFlagsBits } = await import('discord.js');
+          const overwriteEdits = [];
+          const makeSyncChannel = ({ id, type, everyoneDeny = 0n, muteDeny = 0n, banDeny = 0n }) => ({
+            id,
+            type,
+            permissionsFor: () => ({ has: () => true }),
+            permissionOverwrites: {
+              cache: new Map([
+                ...(everyoneDeny ? [[GUILD_ID, { deny: { bitfield: everyoneDeny } }]] : []),
+                ...(muteDeny ? [['1582005020121899129', { deny: { bitfield: muteDeny } }]] : []),
+                ...(banDeny ? [['1582005026132463786', { deny: { bitfield: banDeny } }]] : []),
+              ]),
+              edit: async (roleId, permsObj) => {
+                overwriteEdits.push({ chId: id, roleId, permsObj });
+              },
+            },
+          });
+          const syncChs = new Map([
+            // Public text channel where 終身刑 previously ONLY had SendMessages denied (missing ViewChannel) -> MUST upgrade!
+            ['ch-pub-1', makeSyncChannel({ id: 'ch-pub-1', type: ChannelType.GuildText, banDeny: PermissionFlagsBits.SendMessages })],
+            // Category channel -> MUST also get ViewChannel:false for both roles!
+            ['cat-pub-1', makeSyncChannel({ id: 'cat-pub-1', type: ChannelType.GuildCategory })],
+            // @everyone private channel -> MUST be skipped!
+            ['ch-priv-1', makeSyncChannel({ id: 'ch-priv-1', type: ChannelType.GuildText, everyoneDeny: PermissionFlagsBits.ViewChannel })],
+          ]);
+          const fakeSyncGuild = {
+            id: GUILD_ID,
+            roles: { fetch: async () => {}, cache: new Map([['1582005020121899129', { id: '1582005020121899129', name: '刑務所' }], ['1582005026132463786', { id: '1582005026132463786', name: '終身刑' }]]) },
+            channels: { fetch: async () => {}, cache: syncChs },
+            members: { me: { id: 'bot-self-27' } },
+          };
+          const syncCtx = {
+            ...banCtx,
+            host: {
+              ...banCtx.host,
+              discord: {
+                client: {
+                  isReady: () => true,
+                  user: { id: 'bot-self-27' },
+                  guilds: { fetch: async () => fakeSyncGuild },
+                },
+              },
+            },
+          };
+          const syncRes = await syncSanctionRoleOverwrites(syncCtx, GUILD_ID, { force: true });
+          assert.equal(syncRes.updated, 4, 'Both 刑務所 and 終身刑 must sync ViewChannel:false onto ch-pub-1 and cat-pub-1');
+          assert.equal(overwriteEdits.some((e) => e.chId === 'ch-priv-1'), false, '@everyone-private channels must be skipped');
+          assert.equal(
+            overwriteEdits.filter((e) => e.permsObj.ViewChannel === false).length,
+            4,
+            'All 4 edits (刑務所 & 終身刑 on public text + category) must deny ViewChannel',
+          );
+
+          // New channel created via channelCreate immediately gets ViewChannel:false for both roles
+          overwriteEdits.length = 0;
+          const brandNewCh = { ...makeSyncChannel({ id: 'ch-brand-new', type: ChannelType.GuildText }), guild: fakeSyncGuild };
+          const singleRes = await syncSingleChannelSanctionOverwrites(syncCtx, GUILD_ID, brandNewCh);
+          assert.equal(singleRes.updated, 2);
+          assert.equal(overwriteEdits.every((e) => e.permsObj.ViewChannel === false), true);
+
+          console.log('[PASS] 27. Watchdog dual-Observer native BAN + instant 刑務所/strip-roles + full ViewChannel:false isolation + channelCreate sync verified');
         } finally {
           if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
           else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;

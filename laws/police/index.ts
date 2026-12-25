@@ -40,7 +40,7 @@ import {
   observerBanCommand,
 } from './observer-ban.js';
 import { runPolicePatrol } from './patrol.js';
-import { formatSanctionMeasureJa, syncSanctionRoleOverwrites } from './roles-sync.js';
+import { formatSanctionMeasureJa, syncSanctionRoleOverwrites, syncSingleChannelSanctionOverwrites } from './roles-sync.js';
 import { computeEscalatedSanction, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
 
 const appealCommand = new SlashCommandBuilder()
@@ -335,6 +335,13 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             ctx.log('warn', 'Background sanction role overwrite sync failed', { guildId: gid, error: String(err) });
           });
         }
+        return;
+      }
+
+      if (event.type === 'channelCreate') {
+        const guildId = String(event.guildId ?? '');
+        if (!guildId) return;
+        await syncSingleChannelSanctionOverwrites(ctx, guildId, event.raw).catch(() => {});
         return;
       }
 

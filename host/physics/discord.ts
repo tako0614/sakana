@@ -340,6 +340,16 @@ export class DiscordPhysicsGateway {
       });
     });
 
+    this.client.on(Events.ChannelCreate, (ch) => {
+      if (!('guildId' in ch) || !ch.guildId || !this.isAllowedGuild(ch.guildId)) return;
+      this.emit({
+        type: 'channelCreate',
+        guildId: ch.guildId,
+        channelId: ch.id,
+        raw: ch,
+      });
+    });
+
     this.client.on(Events.ChannelUpdate, (_oldCh, newCh) => {
       if (!('guildId' in newCh) || !newCh.guildId || !this.isAllowedGuild(newCh.guildId)) return;
       this.emit({

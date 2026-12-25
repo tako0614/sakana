@@ -1,9 +1,7 @@
 import { ChannelType, PermissionFlagsBits, type Guild, type GuildChannel } from 'discord.js';
 import {
   resolveBanSanctionRoleId,
-  resolveCourtChannelId,
   resolveMuteSanctionRoleId,
-  resolveRulesChannelId,
 } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import { getReadyDiscordClient } from '../shared/discord.js';
@@ -13,17 +11,18 @@ import type { PoliceSanctionTier } from './api.js';
 /**
  * Reversible Sanction Role Resolver & Channel Permission Sync (`laws/police/roles-sync.ts`).
  *
- * All enforcement in Sakana Polity OS uses reversible Discord roles instead of native
- * Discord timeout, kick, or ban:
- *  - `mute` tier (`刑務所`): timed silence across channels & VC (view-only, auto-expires).
- *  - `ban`  tier (`終身刑`): indefinite isolation across normal channels (rules & `#裁判所` stay viewable,
- *    100% reversible via appeal acquittal or Observer `/appeal lift`).
+ * Both `刑務所` (`mute`, timed) and `終身刑` (`ban`, indefinite) apply FULL channel-hiding
+ * isolation (`ViewChannel: false` + invite/chat/VC deny) across ALL public channels and
+ * categories — combined with stripping all other removable roles on sanction — so sanctioned
+ * users cannot browse channel member lists to spam unsolicited DMs or friend requests.
+ * Appeals remain 100% accessible anytime via Bot DM or Web Court (`/court`).
  */
 
 export const MUTE_ROLE_FALLBACK_NAME = '刑務所';
 export const BAN_ROLE_FALLBACK_NAME = '終身刑';
 
-const MUTE_PERM_ENTRIES = [
+const SILENCE_PERM_ENTRIES = [
+  ['CreateInstantInvite', PermissionFlagsBits.CreateInstantInvite],
   ['SendMessages', PermissionFlagsBits.SendMessages],
   ['SendMessagesInThreads', PermissionFlagsBits.SendMessagesInThreads],
   ['CreatePublicThreads', PermissionFlagsBits.CreatePublicThreads],
@@ -35,17 +34,13 @@ const MUTE_PERM_ENTRIES = [
   ['SendVoiceMessages', PermissionFlagsBits.SendVoiceMessages],
 ] as const;
 
-const BAN_SILENCE_PERM_ENTRIES = [
-  ['CreateInstantInvite', PermissionFlagsBits.CreateInstantInvite],
-  ...MUTE_PERM_ENTRIES,
-] as const;
-
-const BAN_FULL_PERM_ENTRIES = [
+const FULL_ISOLATION_PERM_ENTRIES = [
   ['ViewChannel', PermissionFlagsBits.ViewChannel],
-  ...BAN_SILENCE_PERM_ENTRIES,
+  ...SILENCE_PERM_ENTRIES,
 ] as const;
 
 const SYNCABLE_CHANNEL_TYPES = new Set<ChannelType>([
+  ChannelType.GuildCategory,
   ChannelType.GuildText,
   ChannelType.GuildAnnouncement,
   ChannelType.GuildForum,
@@ -112,15 +107,98 @@ function buildApplicableDeny(
   return { mask, obj };
 }
 
+async function syncRoleOverwriteOnChannel(
+  gch: GuildChannel,
+  roleId: string,
+  roleLabel: string,
+  mePerms: { has: (bit: bigint) => boolean } | null,
+): Promise<'updated' | 'unchanged' | 'skipped'> {
+  const fullTarget = buildApplicableDeny(FULL_ISOLATION_PERM_ENTRIES, mePerms);
+  const silenceTarget = buildApplicableDeny(SILENCE_PERM_ENTRIES, mePerms);
+  const existingDeny = gch.permissionOverwrites.cache?.get(roleId)?.deny.bitfield ?? 0n;
+
+  if (fullTarget.mask !== 0n && (existingDeny & fullTarget.mask) === fullTarget.mask) {
+    return 'unchanged';
+  }
+
+  if (fullTarget.mask !== 0n) {
+    try {
+      await gch.permissionOverwrites.edit(roleId, fullTarget.obj, {
+        reason: `Polity OS: sync ${roleLabel} full-isolation overwrites (ViewChannel hidden)`,
+      });
+      return 'updated';
+    } catch {
+      // Non-Administrator bots may hit 50013 on a few restricted channels when denying ViewChannel;
+      // fall back cleanly to full silence + invite deny if not already present.
+    }
+  }
+
+  if (silenceTarget.mask !== 0n && (existingDeny & silenceTarget.mask) !== silenceTarget.mask) {
+    try {
+      await gch.permissionOverwrites.edit(roleId, silenceTarget.obj, {
+        reason: `Polity OS: sync ${roleLabel} silence overwrites`,
+      });
+      return 'updated';
+    } catch {
+      return 'skipped';
+    }
+  }
+
+  return 'skipped';
+}
+
 const syncedGuilds = new Set<string>();
 
 /**
- * Idempotently ensures `刑務所` (mute) and `終身刑` (ban-equivalent isolation) have
- * proper channel permission overwrites on every public channel in the guild.
- * - Filters deny bits to permissions the bot holds in each channel so read-only channels still sync cleanly.
- * - Tries `ViewChannel: false` for `終身刑` on non-court/non-rule channels, and gracefully falls back to
- *   full silence + invite deny when Discord 50013 restricts non-Admin `ViewChannel` denial.
- * - Makes ZERO Discord writes on channels that already carry the required deny bitmask.
+ * Syncs `刑務所` and `終身刑` full-isolation (`ViewChannel: false`) overwrites onto a
+ * single channel (used on `channelCreate` so brand-new channels stay hidden immediately).
+ */
+export async function syncSingleChannelSanctionOverwrites(
+  ctx: LawExecutionContext,
+  guildId: string,
+  rawChannel: unknown,
+): Promise<{ readonly updated: number; readonly skipped: number }> {
+  if (!rawChannel || typeof rawChannel !== 'object') return { updated: 0, skipped: 0 };
+  const gch = rawChannel as GuildChannel;
+  if (!SYNCABLE_CHANNEL_TYPES.has(gch.type)) return { updated: 0, skipped: 0 };
+  if (!gch.permissionOverwrites || typeof gch.permissionOverwrites.edit !== 'function') {
+    return { updated: 0, skipped: 0 };
+  }
+  if (isEveryonePrivateChannel(gch, guildId)) return { updated: 0, skipped: 1 };
+
+  const client = getReadyDiscordClient(ctx);
+  if (!client) return { updated: 0, skipped: 0 };
+  const guild = gch.guild ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) return { updated: 0, skipped: 0 };
+
+  const muteRoleId = resolveSanctionRoleIdForGuild(guild, 'mute');
+  const banRoleId = resolveSanctionRoleIdForGuild(guild, 'ban');
+  if (!muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
+
+  const me = guild.members?.me ?? (client.user?.id ? await guild.members.fetch(client.user.id).catch(() => null) : null);
+  const mePerms = me && typeof gch.permissionsFor === 'function' ? gch.permissionsFor(me) : null;
+  if (mePerms && !mePerms.has(PermissionFlagsBits.ManageRoles)) {
+    return { updated: 0, skipped: 1 };
+  }
+
+  let updated = 0;
+  let skipped = 0;
+  for (const [roleId, label] of [
+    [muteRoleId, '刑務所'],
+    [banRoleId, '終身刑'],
+  ] as const) {
+    if (!roleId) continue;
+    const res = await syncRoleOverwriteOnChannel(gch, roleId, label, mePerms);
+    if (res === 'updated') updated += 1;
+    else if (res === 'skipped') skipped += 1;
+  }
+  return { updated, skipped };
+}
+
+/**
+ * Idempotently ensures BOTH `刑務所` (mute) and `終身刑` (ban-equivalent isolation) deny
+ * `ViewChannel` + invite + send + VC across EVERY public channel & category in the guild,
+ * preventing sanctioned users from seeing member lists to spam DMs or friend requests.
  */
 export async function syncSanctionRoleOverwrites(
   ctx: LawExecutionContext,
@@ -143,8 +221,6 @@ export async function syncSanctionRoleOverwrites(
   if (!muteRoleId && !banRoleId) return { updated: 0, skipped: 0 };
 
   const me = guild.members?.me ?? (client.user?.id ? await guild.members.fetch(client.user.id).catch(() => null) : null);
-  const courtChannelId = resolveCourtChannelId();
-  const rulesChannelId = resolveRulesChannelId();
   let updated = 0;
   let skipped = 0;
 
@@ -162,61 +238,25 @@ export async function syncSanctionRoleOverwrites(
       skipped += 1;
       continue;
     }
-    const isDueProcessChannel = gch.id === courtChannelId || gch.id === rulesChannelId;
 
-    if (muteRoleId) {
-      const target = buildApplicableDeny(MUTE_PERM_ENTRIES, mePerms);
-      const existingDeny = gch.permissionOverwrites.cache?.get(muteRoleId)?.deny.bitfield ?? 0n;
-      if (target.mask !== 0n && (existingDeny & target.mask) !== target.mask) {
-        try {
-          await gch.permissionOverwrites.edit(muteRoleId, target.obj, {
-            reason: 'Polity OS: sync 刑務所 sanction role overwrites',
-          });
-          updated += 1;
-          await new Promise((r) => setTimeout(r, 150));
-        } catch {
-          skipped += 1;
-        }
-      }
-    }
-
-    if (banRoleId) {
-      const silenceTarget = buildApplicableDeny(isDueProcessChannel ? MUTE_PERM_ENTRIES : BAN_SILENCE_PERM_ENTRIES, mePerms);
-      const fullTarget = isDueProcessChannel ? silenceTarget : buildApplicableDeny(BAN_FULL_PERM_ENTRIES, mePerms);
-      const existingDeny = gch.permissionOverwrites.cache?.get(banRoleId)?.deny.bitfield ?? 0n;
-      // Already meets at least full silence + invite deny -> no redundant API call on reboot.
-      if (silenceTarget.mask !== 0n && (existingDeny & silenceTarget.mask) !== silenceTarget.mask) {
-        let applied = false;
-        if (fullTarget.mask !== silenceTarget.mask) {
-          try {
-            await gch.permissionOverwrites.edit(banRoleId, fullTarget.obj, {
-              reason: 'Polity OS: sync 終身刑 sanction role overwrites',
-            });
-            updated += 1;
-            applied = true;
-            await new Promise((r) => setTimeout(r, 150));
-          } catch {
-            // Non-Administrator bots cannot always set ViewChannel: false (Discord 50013); fall back to full silence + invite deny.
-          }
-        }
-        if (!applied) {
-          try {
-            await gch.permissionOverwrites.edit(banRoleId, silenceTarget.obj, {
-              reason: 'Polity OS: sync 終身刑 sanction role overwrites',
-            });
-            updated += 1;
-            await new Promise((r) => setTimeout(r, 150));
-          } catch {
-            skipped += 1;
-          }
-        }
+    for (const [roleId, label] of [
+      [muteRoleId, '刑務所'],
+      [banRoleId, '終身刑'],
+    ] as const) {
+      if (!roleId) continue;
+      const res = await syncRoleOverwriteOnChannel(gch, roleId, label, mePerms);
+      if (res === 'updated') {
+        updated += 1;
+        await new Promise((r) => setTimeout(r, 120));
+      } else if (res === 'skipped') {
+        skipped += 1;
       }
     }
   }
 
   syncedGuilds.add(guildId);
   if (updated > 0) {
-    ctx.log('info', 'Synced sanction role channel overwrites', { guildId, updated, skipped });
+    ctx.log('info', 'Synced full-isolation sanction role channel overwrites', { guildId, updated, skipped });
   }
   return { updated, skipped };
 }
