@@ -16,6 +16,37 @@ import type { WatchdogIpcTransport } from '../watchdog/ipc.js';
 import type { PolityStorage } from './storage.js';
 import type { HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
 
+const FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES: ReadonlyArray<{
+  readonly method: string;
+  readonly pattern: RegExp;
+  readonly label: string;
+}> = [
+  { method: 'PUT', pattern: /^\/guilds\/[^/]+\/bans\/[^/]+$/, label: 'Guild member BAN' },
+  { method: 'POST', pattern: /^\/guilds\/[^/]+\/bulk-ban$/, label: 'Guild member BULK BAN' },
+  { method: 'DELETE', pattern: /^\/guilds\/[^/]+\/members\/[^/]+$/, label: 'Guild member KICK' },
+  { method: 'POST', pattern: /^\/guilds\/[^/]+\/prune$/, label: 'Guild member PRUNE' },
+  { method: 'DELETE', pattern: /^\/guilds\/[^/]+$/, label: 'Guild DELETE' },
+];
+
+/**
+ * Physical Host Layer Guard (AIパッチによる改変永久禁止):
+ * Blocks irreversible Discord member expulsion (BAN / BULK BAN / KICK / PRUNE)
+ * and guild deletion directly at the REST transport boundary.
+ * Reversible sanctions (`PATCH /guilds/:id/members/:user` timeout,
+ * `PUT|DELETE /guilds/:id/members/:user/roles/:role` sanction roles) remain permitted.
+ */
+export function assertAllowedPhysicalDiscordRequest(method: string, fullRoute: string): void {
+  const normMethod = String(method ?? '').trim().toUpperCase();
+  const cleanRoute = String(fullRoute ?? '').split('?')[0]!.replace(/\/+$/, '');
+  for (const rule of FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES) {
+    if (normMethod === rule.method && rule.pattern.test(cleanRoute)) {
+      throw new Error(
+        `Physical host guard blocked destructive Discord API call (${rule.label}: ${normMethod} ${cleanRoute}). Only reversible timeout/role sanctions are permitted.`,
+      );
+    }
+  }
+}
+
 export type PhysicalEventListener = (event: PhysicalEvent) => Promise<void> | void;
 
 export interface DiscordPhysicsOptions {
@@ -119,7 +150,24 @@ export class DiscordPhysicsGateway {
       allowedMentions: { parse: [], repliedUser: false },
     });
 
+    this.installPhysicalRestGuards();
     this.bindRawEvents();
+  }
+
+  private installPhysicalRestGuards(): void {
+    const rest = this.client.rest as unknown as {
+      queueRequest: (req: { method?: string; fullRoute?: string }) => Promise<unknown>;
+    };
+    const originalQueueRequest = rest.queueRequest.bind(rest);
+    Object.defineProperty(rest, 'queueRequest', {
+      value: async (req: { method?: string; fullRoute?: string }) => {
+        assertAllowedPhysicalDiscordRequest(String(req?.method ?? ''), String(req?.fullRoute ?? ''));
+        return originalQueueRequest(req);
+      },
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
   }
 
   isAllowedGuild(guildId: string | null | undefined): boolean {

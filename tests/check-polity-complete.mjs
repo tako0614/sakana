@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import { createHostPolityStack, pollAndDispatchWebActions, syncWebPortalMetadata } from '../host/boot.ts';
-import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
+import { setPhysicsAiRequesterForTests, setPhysicsDecisionRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
@@ -423,6 +423,26 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     // Equal-weight approval rate MUST be (1.0*100 + 1.0*0) / 2.0 = 50% (exact tie -> recommended === false),
     // and dormant accounts must NOT appear in evaluated entries!
     let lastAutoDraftUserPrompt = '';
+    setPhysicsDecisionRequesterForTests(async (req) => {
+      const citizens = req.state?.citizens ?? {};
+      return {
+        provider: req.spec.provider,
+        model: req.spec.model,
+        answers: Object.fromEntries(
+          Object.keys(req.questions).map((k) => {
+            const text = String(citizens[k] ?? '');
+            const isAuto = text.includes('Rust') || text.includes('型安全');
+            return [
+              k,
+              isAuto
+                ? { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } }
+                : { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } },
+            ];
+          }),
+        ),
+        usage: { promptTokens: 60, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+      };
+    });
     const prevRequester = setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'citizen_slot_eval') {
         return {
@@ -888,6 +908,17 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
       };
     });
+    setPhysicsDecisionRequesterForTests(async (req) => ({
+      provider: req.spec.provider,
+      model: req.spec.model,
+      answers: Object.fromEntries(
+        Object.keys(req.questions).map((k) => [
+          k,
+          { type: 'choice', choice: 'support', probabilities: { support: 0.9, oppose: 0.1, irrelevant: 0 } },
+        ]),
+      ),
+      usage: { promptTokens: 80, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+    }));
 
     const govApi8 = runtime8.getService('governance');
     const uniformRun = await govApi8.runGovernanceCycle(GUILD_ID, {
@@ -918,6 +949,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     console.log('[PASS] 8. Uniform 1-loop multi-amendment execution & same-cycle Slot B continuation verified');
 
     setPhysicsAiRequesterForTests(null);
+    setPhysicsDecisionRequesterForTests(null);
     await runtime.shutdown();
     storage.close();
   } finally {

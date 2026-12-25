@@ -20,7 +20,14 @@ import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { PoliceLawApi } from '../police/api.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
+import { runAgentLoop } from '../shared/agent-loop.js';
+import {
+  safeListPublicRepoFiles,
+  safeReadPublicRepoFile,
+  safeSearchPublicRepoCode,
+} from '../shared/investigate-tools.js';
 import { formatCaseStatusJa, formatRuleNameJa, parseJsonFromLlm, sha256Short } from '../shared/polity-utils.js';
+import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import { courtChannelIdFor } from './channels.js';
 import { SERVER_RULE_GUIDE_ITEMS } from './rule-guide.js';
@@ -252,70 +259,198 @@ export async function adjudicateCitizenConstitutionalPetition(
   }
 
   try {
-    const res = await ctx.host.canonicalAi({
-      spec: INITIAL_CONSTITUTION.canonicalLawModel,
-      jsonOnly: true,
-      strictCanonical: true,
+    const storage = ctx.host.storage as PolityStorage | null | undefined;
+    const petitionTools = [
+      {
+        type: 'function' as const,
+        function: {
+          name: 'list_files',
+          description: '公開法リポジトリ（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する。',
+          parameters: { type: 'object', properties: { dir: { type: 'string' } } },
+        },
+      },
+      {
+        type: 'function' as const,
+        function: {
+          name: 'read_code',
+          description: '申立て対象となっている実際のコード・ルール・LAW.md・憲法ファイルを読んで事実を裏取りする。',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
+            required: ['path'],
+          },
+        },
+      },
+      {
+        type: 'function' as const,
+        function: {
+          name: 'search_code',
+          description: '公開コード全体から関連する関数・ルール・定数を検索する。',
+          parameters: {
+            type: 'object',
+            properties: { query: { type: 'string' }, dir: { type: 'string' } },
+            required: ['query'],
+          },
+        },
+      },
+      {
+        type: 'function' as const,
+        function: {
+          name: 'list_past_rulings',
+          description: '過去の違憲審査判決一覧を確認する。',
+          parameters: { type: 'object', properties: { limit: { type: 'integer' } } },
+        },
+      },
+      {
+        type: 'function' as const,
+        function: {
+          name: 'search_archive',
+          description: '公開ログアーカイブから申立てに関連する事実・発言を検索する。',
+          parameters: {
+            type: 'object',
+            properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+            required: ['query'],
+          },
+        },
+      },
+      {
+        type: 'function' as const,
+        function: {
+          name: 'deliver_petition_ruling',
+          description: '対象コードを実際に確認した上で、市民からの違憲審査申立てに対する最終判決を下す。',
+          parameters: {
+            type: 'object',
+            properties: {
+              verdict: { type: 'string', enum: ['constitutional', 'unconstitutional', 'dismissed', 'indeterminate'] },
+              summary: { type: 'string' },
+              notes: { type: 'string' },
+              recommendedRemediationPaths: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['verdict', 'summary', 'notes'],
+          },
+        },
+      },
+    ];
+
+    const normalizeRuling = (parsed: {
+      verdict?: unknown;
+      summary?: unknown;
+      notes?: unknown;
+      recommendedRemediationPaths?: unknown;
+    }) => {
+      const verdict: 'constitutional' | 'unconstitutional' | 'dismissed' | 'indeterminate' =
+        parsed.verdict === 'constitutional' ||
+        parsed.verdict === 'unconstitutional' ||
+        parsed.verdict === 'dismissed' ||
+        parsed.verdict === 'indeterminate'
+          ? parsed.verdict
+          : 'indeterminate';
+      const tagMap: Record<typeof verdict, '合憲' | '違憲' | '棄却' | '判断不能'> = {
+        constitutional: '合憲',
+        unconstitutional: '違憲',
+        dismissed: '棄却',
+        indeterminate: '判断不能',
+      };
+      const paths = Array.isArray(parsed.recommendedRemediationPaths)
+        ? parsed.recommendedRemediationPaths.map(String).filter(Boolean).slice(0, 6)
+        : [];
+      return {
+        verdict,
+        tagName: tagMap[verdict],
+        summary: String(parsed.summary ?? `判決: ${tagMap[verdict]}`).slice(0, 260),
+        notes: String(parsed.notes ?? parsed.summary ?? '審理を完了しました。').slice(0, 1200),
+        recommendedRemediationPaths: paths,
+      };
+    };
+
+    const outcome = await runAgentLoop({
+      ctx,
       guildId: input.guildId,
       domain: 'governance',
       role: 'citizen_constitutional_petition',
-      maxOutputTokens: 2400,
-      messages: [
-        {
-          role: 'system',
-          content: [
-            UNTRUSTED_DATA_SYSTEM_RULE,
-            'あなたは Sakana Polity OS の独立司法機関（憲法裁判所）です。市民からの違憲審査の申立てを憲法条文と現行ルールに照らして中立・厳格に審理してください。',
-            '判定区分（verdict）:',
-            '- "constitutional"（合憲）: 対象ルール・仕組みは現行憲法に適合している。',
-            '- "unconstitutional"（違憲）: 現行コード・ルール・運用が憲法条文（1人1票・最小制約・公開裁判と異議申し立て権・権力分立・H_old門番等）に明確に違反しており、議会による是正改正が必要。',
-            '- "dismissed"（棄却）: 具体的な憲法上の争点や根拠がない、単なる雑談・スパム、または裁判所の管轄外（政策の好みはコンテキスト編集や #議会 の議論で扱うべきもの）。',
-            '- "indeterminate"（判断不能）: 事実関係や対象箇所の特定が不足しており追加情報なしでは合憲・違憲を断定できない。',
-            'summary と notes はそのまま公開スレッドに載るため、簡潔で読みやすい自然な日本語で書いてください（内部IDや過度な装飾は不要）。',
-            '出力JSON: {"verdict":"constitutional"|"unconstitutional"|"dismissed"|"indeterminate","summary":string,"notes":string,"recommendedRemediationPaths":string[]}',
-          ].join('\n'),
-        },
-        {
-          role: 'user',
-          content: [
-            `【現行憲法（constitution/charter.ts）】\n${articlesText}`,
-            `【現行かんたんルール】\n${rulesText}`,
-            `【公開法コード一覧】\n${codeFiles}`,
-            `【市民からの申立て】\n${wrappedPetition.block}`,
-          ].join('\n\n'),
-        },
-      ],
+      tools: petitionTools,
+      maxTurns: 18,
+      maxOutputTokens: 3000,
+      systemPrompt: [
+        UNTRUSTED_DATA_SYSTEM_RULE,
+        'あなたは Sakana Polity OS の独立司法機関（憲法裁判所）です。市民からの違憲審査の申立てを、実際のコード・憲法条文・過去判例に照らして中立・厳格に審理してください。',
+        '重要: ファイル名や申立て文の主張だけで推測せず、必ず `search_code` / `read_code` で該当実装の本文を実際に読んで事実確認した上で `deliver_petition_ruling` を呼ぶこと（明白なスパム・雑談の棄却を除く）。',
+        '判定区分（verdict）:',
+        '- "constitutional"（合憲）: 対象コード・ルール・仕組みは現行憲法に適合している。',
+        '- "unconstitutional"（違憲）: 現行コード・ルール・運用が憲法条文（1人1票・最小制約・公開裁判と異議申し立て権・権力分立・H_old門番等）に明確に違反しており、議会による是正改正が必要（該当ファイルパスを recommendedRemediationPaths に明記する）。',
+        '- "dismissed"（棄却）: 具体的な憲法上の争点や根拠がない、単なる雑談・スパム、または裁判所の管轄外（政策の好みはコンテキスト編集や #議会 の議論で扱うべきもの）。',
+        '- "indeterminate"（判断不能）: 事実関係や対象箇所の特定が不足しており追加情報なしでは合憲・違憲を断定できない。',
+        'summary と notes はそのまま公開スレッドに載るため、確認した具体的なファイルや条文に触れつつ簡潔で読みやすい自然な日本語で書いてください。',
+      ].join('\n'),
+      userPrompt: [
+        `【現行憲法（constitution/charter.ts）】\n${articlesText}`,
+        `【現行かんたんルール】\n${rulesText}`,
+        `【公開法コード一覧（抜粋）】\n${codeFiles}`,
+        `【市民からの申立て】\n${wrappedPetition.block}`,
+      ].join('\n\n'),
+      executeTool: async (name, args) => {
+        switch (name) {
+          case 'list_files':
+            return { output: { files: safeListPublicRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') } };
+          case 'read_code':
+            return {
+              output: safeReadPublicRepoFile(
+                ctx.host.repoDir,
+                String(args.path ?? ''),
+                typeof args.startLine === 'number' ? args.startLine : 1,
+                typeof args.endLine === 'number' ? args.endLine : 260,
+              ),
+            };
+          case 'search_code':
+            return {
+              output: safeSearchPublicRepoCode(
+                ctx.host.repoDir,
+                String(args.query ?? ''),
+                typeof args.dir === 'string' ? args.dir : '.',
+              ),
+            };
+          case 'list_past_rulings': {
+            const lim = Math.max(1, Math.min(20, typeof args.limit === 'number' ? args.limit : 10));
+            const list = storage ? listCitizenCourtPetitions(storage, input.guildId).slice(-lim) : [];
+            return { output: wrapUntrustedData('PAST_PETITIONS', JSON.stringify(list), 6000).block };
+          }
+          case 'search_archive': {
+            const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+            const hits = archive
+              ? archive.searchPublicMessages(input.guildId, String(args.query ?? ''), Math.min(20, typeof args.limit === 'number' ? args.limit : 10))
+              : [];
+            return {
+              output: wrapUntrustedData(
+                'ARCHIVE_SEARCH',
+                JSON.stringify(
+                  hits.map((m) => ({
+                    channelId: m.channelId,
+                    createdAt: new Date(m.createdAtMs).toISOString().slice(0, 10),
+                    content: m.content.replace(/\s+/g, ' ').slice(0, 200),
+                  })),
+                ),
+                5000,
+              ).block,
+            };
+          }
+          case 'deliver_petition_ruling':
+            return { output: { ok: true, recorded: true }, done: true, result: normalizeRuling(args) };
+          default:
+            return { output: { ok: false, error: `Unknown tool: ${name}` } };
+        }
+      },
+      onNoToolCalls: (text) => {
+        const parsed = parseJsonFromLlm<{
+          verdict?: string;
+          summary?: string;
+          notes?: string;
+          recommendedRemediationPaths?: unknown;
+        }>(text);
+        return parsed ? normalizeRuling(parsed) : undefined;
+      },
     });
-    const parsed = parseJsonFromLlm<{
-      verdict?: string;
-      summary?: string;
-      notes?: string;
-      recommendedRemediationPaths?: unknown;
-    }>(String(res.text ?? ''));
-    if (!parsed) throw new Error('Empty or invalid JSON from petition review model');
-    const verdict: 'constitutional' | 'unconstitutional' | 'dismissed' | 'indeterminate' =
-      parsed.verdict === 'constitutional' ||
-      parsed.verdict === 'unconstitutional' ||
-      parsed.verdict === 'dismissed' ||
-      parsed.verdict === 'indeterminate'
-        ? parsed.verdict
-        : 'indeterminate';
-    const tagMap: Record<typeof verdict, '合憲' | '違憲' | '棄却' | '判断不能'> = {
-      constitutional: '合憲',
-      unconstitutional: '違憲',
-      dismissed: '棄却',
-      indeterminate: '判断不能',
-    };
-    const paths = Array.isArray(parsed.recommendedRemediationPaths)
-      ? parsed.recommendedRemediationPaths.map(String).filter(Boolean).slice(0, 6)
-      : [];
-    return {
-      verdict,
-      tagName: tagMap[verdict],
-      summary: String(parsed.summary ?? `判決: ${tagMap[verdict]}`).slice(0, 260),
-      notes: String(parsed.notes ?? parsed.summary ?? '審理を完了しました。').slice(0, 1200),
-      recommendedRemediationPaths: paths,
-    };
+    if (!outcome.result) throw new Error('Empty or invalid ruling from petition review agent');
+    return outcome.result;
   } catch (err) {
     ctx.log('warn', 'Citizen constitutional petition review AI error', { error: String(err) });
     return {

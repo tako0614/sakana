@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
-import type { AiMessage, AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
-import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
+import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
+import { detectPromptInjection, UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
+import type { PolityStorage } from '../../host/physics/storage.js';
 import { SANDBOX_DEV_CHECK_NAMES, type SandboxDevCheckName } from '../../host/watchdog/dev-env.js';
 import {
   ProposalSandboxSession,
@@ -10,12 +11,20 @@ import {
   type SandboxVerifyCommand,
 } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
-import type { AmendmentPlan } from './api.js';
+import { runAgentLoop } from '../shared/agent-loop.js';
+import { quarantineReadUntrustedItems } from '../shared/quarantine-reader.js';
+import type { AmendmentPlan, ProposalRecord } from './api.js';
+import {
+  evaluateAndFinalizeSandboxSubmission,
+  MAX_PROPOSAL_SUBMIT_ATTEMPTS,
+  persistRejectedDraftSnapshot,
+  type RejectedDraftSnapshot,
+} from './submission-gate.js';
 
 // Runaway infinite-loop fuse only (practically uncapped; physical daily AI budget is the real economic brake)
 const MAX_LEGISLATOR_TURNS = 1000;
 
-const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
+export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
@@ -44,26 +53,6 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, dir: { type: 'string' } },
-        required: ['query'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'browse_will_tree',
-      description: 'Layer 2 民意トピック木を俯瞰・ズームする（追加コスト0）。',
-      parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'search_will',
-      description: '任意の話題で市民の生のコンテキスト C(u) 全文を検索する（追加コスト0）。',
-      parameters: {
-        type: 'object',
-        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
         required: ['query'],
       },
     },
@@ -147,11 +136,35 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
       parameters: { type: 'object', properties: {} },
     },
   },
+];
+
+const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
+  ...SANDBOX_CODING_TOOLS,
+  {
+    type: 'function',
+    function: {
+      name: 'browse_will_tree',
+      description: 'Layer 2 民意トピック木を俯瞰・ズームする（追加コスト0）。',
+      parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_will',
+      description: '任意の話題で市民の生のコンテキスト C(u) 全文を検索する（追加コスト0）。',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['query'],
+      },
+    },
+  },
   {
     type: 'function',
     function: {
       name: 'submit_proposal',
-      description: '検証済みの変更を原子的パッチとして提出する（未検証の変更がある場合は自動的にフル検証が走る）。',
+      description: '検証済みの変更を正式提出する（内部で自動検証 → 独立司法の違憲審査 → Jev 市民開票が即座に実行される。却下された場合は指摘内容が返るため、同じ開発環境で修正して再提出できる）。',
       parameters: {
         type: 'object',
         properties: { title: { type: 'string' }, summary: { type: 'string' } },
@@ -178,18 +191,19 @@ export interface DraftedSandboxPatch {
 }
 
 /**
- * Isolated Sandbox Coding Agent (`laws/governance/legislator.ts`).
- * Works inside a dedicated secret-stripped Git worktree dev environment (`host/watchdog/dev-env.ts`),
- * supporting full-repo amendments across Tier 1 (`laws/**`), Tier 2 (`laws/police/**`,
- * `worker/src/polity/**`, `api.ts`), and Tier 3 (`constitution/**`) with TDD, diff review,
- * and adaptive full verification before proposal submission.
+ * Isolated Sandbox Coding & Live-Feedback Submission Agent (`laws/governance/legislator.ts`).
+ *
+ * When `storage` is supplied (standard execution via `legislatePlanInSandbox`), `submit_proposal`
+ * runs the live Court Agent + Design X Jev Ballot INSIDE the agent loop so rejections return
+ * concrete feedback and the agent can revise & re-verify in the same sandbox (up to 3 attempts).
  */
-export async function draftPatchInSandbox(
+export async function legislatePlanInSandbox(
   ctx: LawExecutionContext,
+  storage: PolityStorage,
   guildId: string,
   plan: AmendmentPlan,
   options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
-): Promise<DraftedSandboxPatch | null> {
+): Promise<ProposalRecord | null> {
   const now = ctx.now();
   const proposalId = `p-${now}-${randomUUID().slice(0, 6)}`;
   const baseCommit = ctx.host.activeCommit;
@@ -215,63 +229,176 @@ export async function draftPatchInSandbox(
     );
     const willOverview = willRoot
       ? willRoot.entries.length > 0
-        ? willRoot.entries.map((e, i) => `#${i + 1}: ${e.text.slice(0, 240)}`).join('\n')
+        ? willRoot.entries
+            .filter((e) => !detectPromptInjection(e.text).flagged)
+            .map((e, i) => `#${i + 1}: ${e.text.slice(0, 240)}`)
+            .join('\n')
         : willRoot.children
-            .map((c) => `[${c.nodeId}] ${c.citizenCount}人(${c.sharePercent}%): ${c.sampleSnippets.map((s) => s.text.slice(0, 120)).join(' / ')}`)
+            .map((c) => {
+              const cleanSnippets = c.sampleSnippets
+                .filter((s) => !detectPromptInjection(s.text).flagged)
+                .map((s) => s.text.slice(0, 120))
+                .join(' / ');
+              return `[${c.nodeId}] ${c.citizenCount}人(${c.sharePercent}%): ${cleanSnippets || '（隔離済み）'}`;
+            })
             .join('\n')
       : '（未登録）';
     const wrappedWill = wrapUntrustedData('CITIZEN_WILL_MAP', willOverview || '（なし）', 5500);
 
-    const messages: AiMessage[] = [
-      {
-        role: 'system',
-        content: [
-          UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたは Sakana Polity OS の隔離開発環境（Sandbox Dev Environment）内で動く熟練エンジニア兼立法起草機関です。',
-          '憲法（constitution/**）・法および社会実装（laws/**）・Web UI（worker/src/polity/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
-          '開発プロセス（厳守）:',
-          '1. 編集前に対象コードと関連テストを read_file / search_code で十分に理解する。',
-          '2. 市民の条件（例：「雑談は自由、質問chだけ保護」等）を丁寧に満たす、最小限でクリーンな TypeScript 実装を書く。',
-          '   - `constitution/**` を変える Tier 3 改正では「閉包制約（node:* と同階層の ./* のみ import 可）」を絶対厳守し、条文・重要定数を変えた場合は `constitution/CONSTITUTION.md` も同時に更新する。',
-          '   - `laws/<domain>/**` のルールやユーザー向け仕様を変えた場合は、同ドメインの `LAW.md` も同一パッチ内で最新化し、コードと解説の乖離を防ぐ。',
-          '   - `worker/src/polity/**` を変えるときはインライン `style="` を一切使わず厳格 CSP を守る。',
-          '   - 静的セキュリティ検査で `child_process`・`eval`・秘密環境変数参照・Bidi制御文字は即拒否される。',
-          '3. ロジックを追加・変更したら、関連テストを更新するか `tests/` に簡潔な検証テストを書いて `run_test_file` / `run_check` で TDD 確認する。',
-          '4. 提出前に必ず `git_diff` で自分の差分・改正Tier・閉包・セキュリティ診断を確認し、`run_verify`（または `run_check("full_verify")`）が完全に PASS してから `submit_proposal` を呼ぶ。',
-        ].join('\n'),
-      },
-      {
-        role: 'user',
-        content: [
-          `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,
-          `【改正計画】\n${wrappedPlan.block}`,
-          `【民意地図 (${willRoot?.totalCitizens ?? 0}名・詳細検索は browse_will_tree / search_will を使用)】\n${wrappedWill.block}`,
-          `【初期コード参照】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
-        ].join('\n\n'),
-      },
-    ];
-
-    let submittedMeta: { title: string; summary: string } | null = null;
+    let submitAttempts = 0;
+    let lastRejected: RejectedDraftSnapshot | null = null;
     let aborted = false;
     let abortReason = '';
 
-    for (let step = 0; step < MAX_LEGISLATOR_TURNS; step++) {
-      const remainingTurns = MAX_LEGISLATOR_TURNS - step - 1;
-      const aiRes = await ctx.host.canonicalAi({
-        spec: INITIAL_CONSTITUTION.canonicalLawModel,
-        tools: LEGISLATOR_TOOLS,
-        strictCanonical: true,
-        guildId,
-        domain: 'governance',
-        role: 'draft_code_patch',
-        maxOutputTokens: 8000,
-        messages,
-      });
+    type LoopResult =
+      | { kind: 'finalized'; record: ProposalRecord }
+      | { kind: 'json_fallback'; title: string; summary: string }
+      | { kind: 'aborted'; reason: string };
 
-      const toolCalls = aiRes.toolCalls ?? [];
-      if (toolCalls.length === 0) {
+    const outcome = await runAgentLoop<LoopResult>({
+      ctx,
+      guildId,
+      domain: 'governance',
+      role: 'draft_code_patch',
+      tools: LEGISLATOR_TOOLS,
+      maxTurns: MAX_LEGISLATOR_TURNS,
+      maxOutputTokens: 8000,
+      maxToolOutputChars: 12_000,
+      systemPrompt: [
+        UNTRUSTED_DATA_SYSTEM_RULE,
+        'あなたは Sakana Polity OS の隔離開発環境（Sandbox Dev Environment）内で動く熟練エンジニア兼立法起草機関です。',
+        '憲法（constitution/**）・法および社会実装（laws/**）・Web UI（worker/src/polity/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
+        '開発・提出プロセス:',
+        '1. 編集前に対象コードと関連テストを read_file / search_code で十分に理解する。',
+        '2. 市民の条件を丁寧に満たす、最小限でクリーンな TypeScript 実装を書く。',
+        '   - `constitution/**` を変える Tier 3 改正では「閉包制約（node:* と同階層の ./* のみ import 可）」を絶対厳守し、条文・重要定数を変えた場合は `constitution/CONSTITUTION.md` も同時に更新する。',
+        '   - `laws/<domain>/**` のルールやユーザー向け仕様を変えた場合は、同ドメインの `LAW.md` も同一パッチ内で最新化し、コードと解説の乖離を防ぐ。',
+        '   - `worker/src/polity/**` を変えるときはインライン `style="` を一切使わず厳格 CSP を守る。',
+        '3. ロジックを追加・変更したら、関連テストを更新するか `tests/` に簡潔な検証テストを書いて `run_test_file` / `run_check` で TDD 確認する。',
+        '4. 提出前に必ず `git_diff` で差分・改正Tier・閉包・セキュリティ診断を確認し、`run_verify` が完全に PASS してから `submit_proposal` を呼ぶ。',
+        '5. `submit_proposal` は内部で独立司法の違憲審査と市民開票を即座に実行します。差し戻された場合は返却された理由を読んで同じ開発環境内で修正・再テスト・再提出するか、根本的に不要・困難なら `abort_proposal` で潔く中止してください。',
+      ].join('\n'),
+      userPrompt: [
+        `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,
+        `【改正計画】\n${wrappedPlan.block}`,
+        `【民意地図 (${willRoot?.totalCitizens ?? 0}名・詳細検索は browse_will_tree / search_will を使用)】\n${wrappedWill.block}`,
+        `【初期コード参照】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
+      ].join('\n\n'),
+      executeTool: async (name, args) => {
+        switch (name) {
+          case 'list_files':
+            return { output: { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') } };
+          case 'read_file':
+            return {
+              output: session.readFile(
+                String(args.path ?? ''),
+                typeof args.startLine === 'number' ? args.startLine : 1,
+                typeof args.endLine === 'number' ? args.endLine : 300,
+              ),
+            };
+          case 'search_code':
+            return { output: session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.') };
+          case 'browse_will_tree': {
+            const nodeId = typeof args.nodeId === 'string' ? args.nodeId : undefined;
+            const res = democracy ? await democracy.browseWillTree(guildId, nodeId) : null;
+            const rawItems = !res
+              ? []
+              : res.entries.length > 0
+                ? res.entries.map((e) => ({ sourceId: e.userId, text: e.text }))
+                : res.children.flatMap((c) =>
+                    c.sampleSnippets.map((s) => ({
+                      sourceId: s.userId,
+                      meta: `cluster:${c.nodeId}(${c.citizenCount}人/${c.sharePercent}%)`,
+                      text: s.text,
+                    })),
+                  );
+            return {
+              output: await quarantineReadUntrustedItems({
+                ctx,
+                guildId,
+                label: 'WILL_TREE',
+                topicHint: nodeId ?? 'root',
+                items: rawItems,
+                maxOutputChars: 6000,
+              }),
+            };
+          }
+          case 'search_will': {
+            const query = String(args.query ?? '');
+            const hits = democracy ? await democracy.searchWill(guildId, query, typeof args.limit === 'number' ? args.limit : 20) : [];
+            return {
+              output: await quarantineReadUntrustedItems({
+                ctx,
+                guildId,
+                label: 'WILL_SEARCH',
+                topicHint: query.slice(0, 80),
+                items: hits.map((h) => ({ sourceId: h.userId, text: h.text })),
+                maxOutputChars: 6000,
+              }),
+            };
+          }
+          case 'write_file':
+            return { output: session.writeFile(String(args.path ?? ''), String(args.content ?? '')) };
+          case 'edit_file':
+            return {
+              output: session.editFile(
+                String(args.path ?? ''),
+                String(args.target ?? ''),
+                String(args.replacement ?? ''),
+                Boolean(args.replaceAll),
+              ),
+            };
+          case 'delete_file':
+            return { output: session.deleteFile(String(args.path ?? '')) };
+          case 'git_diff':
+            return { output: session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined) };
+          case 'run_check': {
+            const checkName = String(args.check ?? 'full_verify') as SandboxDevCheckName;
+            return {
+              output:
+                checkName === 'full_verify' && options.verifyCommand
+                  ? session.runVerify(options.verifyCommand)
+                  : session.runDevCheck(checkName),
+            };
+          }
+          case 'run_test_file':
+            return { output: session.runTestFile(String(args.path ?? '')) };
+          case 'run_verify':
+            return { output: runVerificationGate() };
+          case 'submit_proposal': {
+            submitAttempts += 1;
+            const title = String(args.title ?? plan.title).slice(0, 120);
+            const summary = String(args.summary ?? plan.problemStatement).slice(0, 600);
+            const gate = await evaluateAndFinalizeSandboxSubmission(ctx, storage, {
+              session,
+              proposalId,
+              guildId,
+              title,
+              summary,
+              baseCommit,
+              verifyCommand: options.verifyCommand,
+              deliberationId: plan.deliberationId,
+              petitionId: plan.petitionId,
+              attemptNumber: submitAttempts,
+              maxAttempts: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
+            });
+            if (gate.rejectedSnapshot) lastRejected = gate.rejectedSnapshot;
+            if (gate.finalized && gate.record) {
+              return { output: gate.feedback, done: true, result: { kind: 'finalized', record: gate.record } };
+            }
+            return { output: gate.feedback };
+          }
+          case 'abort_proposal':
+            aborted = true;
+            abortReason = String(args.reason ?? 'aborted by legislator').slice(0, 260);
+            return { output: { ok: true, aborted: true, reason: abortReason }, done: true, result: { kind: 'aborted', reason: abortReason } };
+          default:
+            return { output: { ok: false, error: `Unknown tool: ${name}` } };
+        }
+      },
+      onNoToolCalls: (text) => {
         try {
-          const parsed = JSON.parse(String(aiRes.text ?? '{}')) as {
+          const parsed = JSON.parse(text) as {
             shouldPropose?: boolean;
             title?: string;
             summary?: string;
@@ -285,153 +412,131 @@ export async function draftPatchInSandbox(
               if (e.op === 'delete') session.deleteFile(e.path);
               else session.writeFile(e.path, typeof e.content === 'string' ? e.content : '');
             }
-            submittedMeta = {
+            return {
+              kind: 'json_fallback',
               title: String(parsed.title ?? plan.title).slice(0, 120),
               summary: String(parsed.summary ?? plan.problemStatement).slice(0, 600),
             };
           }
         } catch {
-          // Non-JSON text -> abort cleanly
+          // Non-JSON text -> treat as no submission
         }
-        break;
-      }
+        return undefined;
+      },
+    });
 
-      messages.push({
-        role: 'assistant',
-        content: aiRes.text || null,
-        tool_calls: toolCalls,
-        ...(aiRes.reasoningDetails ? { reasoning_details: aiRes.reasoningDetails } : {}),
-      });
-
-      for (const call of toolCalls) {
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-
-        let toolOut: unknown;
-        try {
-          switch (call.function.name) {
-            case 'list_files':
-              toolOut = { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') };
-              break;
-            case 'read_file':
-              toolOut = session.readFile(
-                String(args.path ?? ''),
-                typeof args.startLine === 'number' ? args.startLine : 1,
-                typeof args.endLine === 'number' ? args.endLine : 300,
-              );
-              break;
-            case 'search_code':
-              toolOut = session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.');
-              break;
-            case 'browse_will_tree':
-              toolOut = democracy
-                ? await democracy.browseWillTree(guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined)
-                : { totalCitizens: 0, node: null, children: [], entries: [] };
-              break;
-            case 'search_will':
-              toolOut = democracy
-                ? await democracy.searchWill(guildId, String(args.query ?? ''), typeof args.limit === 'number' ? args.limit : 20)
-                : [];
-              break;
-            case 'write_file':
-              toolOut = session.writeFile(String(args.path ?? ''), String(args.content ?? ''));
-              break;
-            case 'edit_file':
-              toolOut = session.editFile(
-                String(args.path ?? ''),
-                String(args.target ?? ''),
-                String(args.replacement ?? ''),
-                Boolean(args.replaceAll),
-              );
-              break;
-            case 'delete_file':
-              toolOut = session.deleteFile(String(args.path ?? ''));
-              break;
-            case 'git_diff':
-              toolOut = session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined);
-              break;
-            case 'run_check': {
-              const checkName = String(args.check ?? 'full_verify') as SandboxDevCheckName;
-              toolOut =
-                checkName === 'full_verify' && options.verifyCommand
-                  ? session.runVerify(options.verifyCommand)
-                  : session.runDevCheck(checkName);
-              break;
-            }
-            case 'run_test_file':
-              toolOut = session.runTestFile(String(args.path ?? ''));
-              break;
-            case 'run_verify':
-              toolOut = runVerificationGate();
-              break;
-            case 'submit_proposal': {
-              if (session.needsVerification()) {
-                const check = runVerificationGate();
-                if (!check.ok) {
-                  toolOut = { ok: false, error: 'Verification failed! Fix all errors before submitting.', summary: check.summary };
-                  break;
-                }
-              }
-              submittedMeta = {
-                title: String(args.title ?? plan.title).slice(0, 120),
-                summary: String(args.summary ?? plan.problemStatement).slice(0, 600),
-              };
-              toolOut = { ok: true, submitted: true };
-              break;
-            }
-            case 'abort_proposal':
-              aborted = true;
-              abortReason = String(args.reason ?? 'aborted by legislator').slice(0, 260);
-              toolOut = { ok: true, aborted: true, reason: abortReason };
-              break;
-            default:
-              toolOut = { ok: false, error: `Unknown tool: ${call.function.name}` };
-          }
-        } catch (toolErr) {
-          toolOut = { ok: false, error: toolErr instanceof Error ? toolErr.message : String(toolErr) };
-        }
-        const turnNotice =
-          !submittedMeta && !aborted && remainingTurns <= 10
-            ? { _turnBudgetWarning: `残り ${remainingTurns} ターンです。編集と run_verify を完了して submit_proposal（または困難なら abort_proposal）を呼んでください。` }
-            : null;
-        const payload = turnNotice && toolOut && typeof toolOut === 'object' ? { ...(toolOut as Record<string, unknown>), ...turnNotice } : toolOut;
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(payload).slice(0, 12_000) });
-      }
-
-      if (submittedMeta || aborted) break;
+    if (outcome.result?.kind === 'finalized') {
+      return outcome.result.record;
     }
 
-    if (!submittedMeta || aborted) {
-      const finalReason = aborted
-        ? abortReason || 'legislator called abort_proposal'
-        : `turn limit (${MAX_LEGISLATOR_TURNS}) reached before submit_proposal`;
-      ctx.log('warn', 'Legislator exited without submitting proposal', { proposalId, title: plan.title, reason: finalReason });
-      ctx.host.auditAppend?.({
-        eventType: 'proposal_draft_aborted',
+    if (outcome.result?.kind === 'json_fallback') {
+      // Single-shot JSON compatibility fallback (used by minimal E2E / unit test stubs)
+      const gate = await evaluateAndFinalizeSandboxSubmission(ctx, storage, {
+        session,
+        proposalId,
         guildId,
-        payload: { proposalId, title: plan.title, reason: finalReason },
+        title: outcome.result.title,
+        summary: outcome.result.summary,
+        baseCommit,
+        verifyCommand: options.verifyCommand,
+        deliberationId: plan.deliberationId,
+        petitionId: plan.petitionId,
+        attemptNumber: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
+        maxAttempts: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
       });
+      if (gate.record) return gate.record;
+      if (gate.rejectedSnapshot) {
+        return await persistRejectedDraftSnapshot(ctx, storage, gate.rejectedSnapshot);
+      }
       return null;
     }
 
-    if (session.needsVerification()) {
-      runVerificationGate();
+    // If the agent got rejected by Court/Ballot and then chose to abort/stop, record the final rejected attempt transparently.
+    if (lastRejected) {
+      return await persistRejectedDraftSnapshot(ctx, storage, lastRejected);
     }
-    const sandbox = session.commitAndFinalize({
-      commitMessage: `law(${proposalId}): ${submittedMeta.title}`,
-      verifyCommand: options.verifyCommand,
+
+    const finalReason = aborted
+      ? abortReason || 'legislator called abort_proposal'
+      : `turn limit (${MAX_LEGISLATOR_TURNS}) reached before submit_proposal`;
+    ctx.log('warn', 'Legislator exited without submitting proposal', { proposalId, title: plan.title, reason: finalReason });
+    ctx.host.auditAppend?.({
+      eventType: 'proposal_draft_aborted',
+      guildId,
+      payload: { proposalId, title: plan.title, reason: finalReason },
     });
-    return {
-      proposalId,
-      title: submittedMeta.title,
-      summary: submittedMeta.summary,
-      baseCommit,
-      sandbox,
-    };
+    return null;
+  } finally {
+    session.close();
+  }
+}
+
+/**
+ * Legacy helper returning raw `DraftedSandboxPatch` (kept for backward compatibility with direct callers).
+ */
+export async function draftPatchInSandbox(
+  ctx: LawExecutionContext,
+  guildId: string,
+  plan: AmendmentPlan,
+  options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
+): Promise<DraftedSandboxPatch | null> {
+  const now = ctx.now();
+  const proposalId = `p-${now}-${randomUUID().slice(0, 6)}`;
+  const baseCommit = ctx.host.activeCommit;
+  const session = new ProposalSandboxSession({ repoDir: ctx.host.repoDir, baseCommit, proposalId });
+  const runVerificationGate = (): { ok: boolean; summary: string } =>
+    options.verifyCommand ? session.runVerify(options.verifyCommand) : session.runSmartVerify();
+
+  try {
+    let submittedMeta: { title: string; summary: string } | null = null;
+    const outcome = await runAgentLoop<{ title: string; summary: string }>({
+      ctx,
+      guildId,
+      domain: 'governance',
+      role: 'draft_code_patch',
+      tools: LEGISLATOR_TOOLS,
+      maxTurns: MAX_LEGISLATOR_TURNS,
+      maxOutputTokens: 8000,
+      systemPrompt: 'あなたは Sakana Polity OS の隔離開発環境内で動く立法起草機関です。編集・検証後に submit_proposal を呼んでください。',
+      userPrompt: `題名: ${plan.title}\n課題: ${plan.problemStatement}\n対象パス: ${plan.targetPaths.join(', ')}`,
+      executeTool: async (name, args) => {
+        switch (name) {
+          case 'list_files':
+            return { output: { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') } };
+          case 'read_file':
+            return { output: session.readFile(String(args.path ?? ''), typeof args.startLine === 'number' ? args.startLine : 1, typeof args.endLine === 'number' ? args.endLine : 300) };
+          case 'search_code':
+            return { output: session.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.') };
+          case 'write_file':
+            return { output: session.writeFile(String(args.path ?? ''), String(args.content ?? '')) };
+          case 'edit_file':
+            return { output: session.editFile(String(args.path ?? ''), String(args.target ?? ''), String(args.replacement ?? ''), Boolean(args.replaceAll)) };
+          case 'delete_file':
+            return { output: session.deleteFile(String(args.path ?? '')) };
+          case 'git_diff':
+            return { output: session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined) };
+          case 'run_verify':
+            return { output: runVerificationGate() };
+          case 'submit_proposal': {
+            if (session.needsVerification()) {
+              const check = runVerificationGate();
+              if (!check.ok) return { output: { ok: false, error: 'Verification failed', summary: check.summary } };
+            }
+            submittedMeta = { title: String(args.title ?? plan.title).slice(0, 120), summary: String(args.summary ?? plan.problemStatement).slice(0, 600) };
+            return { output: { ok: true, submitted: true }, done: true, result: submittedMeta };
+          }
+          case 'abort_proposal':
+            return { output: { ok: true, aborted: true }, done: true, result: undefined };
+          default:
+            return { output: { ok: false, error: `Unknown tool: ${name}` } };
+        }
+      },
+    });
+    const meta = outcome.result ?? submittedMeta;
+    if (!meta) return null;
+    if (session.needsVerification()) runVerificationGate();
+    const sandbox = session.commitAndFinalize({ commitMessage: `law(${proposalId}): ${meta.title}`, verifyCommand: options.verifyCommand });
+    return { proposalId, title: meta.title, summary: meta.summary, baseCommit, sandbox };
   } finally {
     session.close();
   }

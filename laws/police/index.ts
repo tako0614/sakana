@@ -529,6 +529,8 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           guildId: snap.guildId,
           targetUserId,
           evidenceSummary,
+          channelId: snap.channelId,
+          messageId: snap.referenceMessageId ?? snap.id,
         });
 
         // Fail-safe on AI outage (`initial.guilty === null`): only sanction repeat offenders with recent confirmed violations;

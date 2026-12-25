@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { verifyAuditChain } from '../constitution/audit.ts';
 import { createHostPolityStack } from '../host/boot.ts';
-import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
+import { setPhysicsAiRequesterForTests, setPhysicsDecisionRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
@@ -301,6 +301,17 @@ async function runE2E() {
     console.log(`[PASS] 4. Real-time police private case recorded (${cases.length} private case)`);
 
     // 5. Full Periodic Governance Loop: Chronicle -> Sandbox Patch -> Court (違憲審査) -> Final Ballot -> Watchdog A/B Enactment -> Post-Veto Rollback!
+    setPhysicsDecisionRequesterForTests(async (req) => ({
+      provider: req.spec.provider,
+      model: req.spec.model,
+      answers: Object.fromEntries(
+        Object.keys(req.questions).map((k) => [
+          k,
+          { type: 'choice', choice: 'support', probabilities: { support: 0.95, oppose: 0.05, irrelevant: 0 } },
+        ]),
+      ),
+      usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+    }));
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'compile_chronicle') {
         return {
@@ -466,6 +477,7 @@ async function runE2E() {
     console.log('[PASS] 6. Cloudflare Worker Native Polity Console API sync & Git diff HTML rendering');
 
     setPhysicsAiRequesterForTests(null);
+    setPhysicsDecisionRequesterForTests(null);
     await runtime.shutdown();
   } finally {
     delete process.env.POLITY_ACTIVE_COMMIT;

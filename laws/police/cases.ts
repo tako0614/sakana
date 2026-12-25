@@ -2,12 +2,19 @@ import { randomUUID } from 'node:crypto';
 import type { Client } from 'discord.js';
 import { POLITY_CONFIG, resolveVoteChannelId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
-import type { LawExecutionContext } from '../../constitution/types.js';
+import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { SERVER_RULE_GUIDE_ITEMS } from '../governance/rule-guide.js';
+import { runAgentLoop } from '../shared/agent-loop.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
+import {
+  readPublicMessageContext,
+  readUserCaseHistory,
+  safeReadPublicRepoFile,
+} from '../shared/investigate-tools.js';
 import { formatDurationJa, formatRuleNameJa, parseJsonFromLlm } from '../shared/polity-utils.js';
+import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceCase, PoliceRuleStat, PoliceSanction } from './api.js';
 import { syncPoliceCaseCourtThread } from './court-channel.js';
@@ -156,8 +163,74 @@ export interface InitialReportVerdict {
   readonly reason: string;
 }
 
+const CASE_ADJUDICATION_TOOLS: readonly AiToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_message_context',
+      description: '問題となった発言の前後会話（公開チャンネルの周辺メッセージ）を読み、文脈・冗談・引用・相談を確認する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          channelId: { type: 'string' },
+          messageId: { type: 'string' },
+          limit: { type: 'integer' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_user_case_history',
+      description: '対象ユーザーの過去案件・処分履歴を確認する。',
+      parameters: { type: 'object', properties: { limit: { type: 'integer' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_rule_code',
+      description: '現行の警察ルールコード（laws/police/rules.ts）または解説（laws/police/LAW.md）を読む。',
+      parameters: {
+        type: 'object',
+        properties: { file: { type: 'string', enum: ['rules.ts', 'LAW.md'] } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_archive',
+      description: '公開ログアーカイブをキーワード検索して当事者の主張や事実関係を裏取りする。',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'issue_case_verdict',
+      description: '必要な文脈・履歴・ルールを確認した上で最終判決（有罪/無罪と量刑・理由）を確定する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          guilty: { type: 'boolean' },
+          timeoutMinutes: { type: 'integer' },
+          recommendBanOrKick: { type: 'boolean' },
+          reason: { type: 'string' },
+        },
+        required: ['guilty', 'reason'],
+      },
+    },
+  },
+];
+
 /**
- * Immediate primary adjudication for `@通報` member reports so clear violations are enforced
+ * Immediate primary adjudication agent for `@通報` member reports so clear violations are enforced
  * right away (`sanctioned`) while false reports are immediately dismissed (`acquitted`).
  */
 export async function adjudicateInitialReport(
@@ -167,6 +240,8 @@ export async function adjudicateInitialReport(
     readonly guildId: string;
     readonly targetUserId: string;
     readonly evidenceSummary: string;
+    readonly channelId?: string | null;
+    readonly messageId?: string | null;
   },
 ): Promise<InitialReportVerdict> {
   if (!ctx.host.canonicalAi) {
@@ -190,62 +265,115 @@ export async function adjudicateInitialReport(
         payload: { source: 'police_initial_report', patterns: wrappedEvidence.analysis.matchedPatterns },
       });
     }
-    const res = await ctx.host.canonicalAi({
-      spec: INITIAL_CONSTITUTION.canonicalLawModel,
-      jsonOnly: true,
-      strictCanonical: true,
-      guildId: input.guildId,
-      domain: 'police',
-      role: 'report_initial_adjudication',
-      maxOutputTokens: 2000,
-      messages: [
-        {
-          role: 'system',
-          content: [
-            UNTRUSTED_DATA_SYSTEM_RULE,
-            'あなたは独立司法の一次審査機関です。市民通報（`@通報`）の対象発言・通報メモ・直近30日の違反前歴を現行サーバールールに照らして即座に審査し、JSON {"guilty": boolean, "timeoutMinutes": int(0..40320), "recommendBanOrKick": boolean, "reason": string} を返してください。',
-            `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
-            '判断原則：誤通報・通常の雑談・技術解説や被害相談・救助相談・証拠不十分な場合は「疑わしきは罰せず」で guilty: false（不問）とします。明確な違反は guilty: true とし、適切な量刑（軽微初犯 30〜180分 / 明確な違反 360〜1440分 / 悪質・再犯 4320〜20160分 / 極めて重大 40320分＋recommendBanOrKick: true）を科してください。',
-            '違反認定しても、当事者にはタイムアウト中でも利用できる Bot への DM 返信や Web 裁判所から異議申し立てする機会が保障されます。reason は公開されるため簡潔で事実ベースな日本語にしてください。',
-          ].join('\n\n'),
-        },
-        {
-          role: 'user',
-          content: `直近30日の違反認定歴: ${priorSanctionedCount}件\n通報内容:\n${wrappedEvidence.block}`,
-        },
-      ],
-    });
-    const parsed = parseJsonFromLlm<{
+
+    const toInitialVerdict = (parsed: {
       guilty?: unknown;
       timeoutMinutes?: unknown;
       recommendBanOrKick?: unknown;
       reason?: unknown;
-    }>(String(res.text ?? ''));
-    if (!parsed || typeof parsed.guilty !== 'boolean') {
-      return { guilty: null, timeoutMinutes: 0, recommendBanOrKick: false, reason: '一次審査の判定を取得できませんでした。' };
-    }
-    const reason =
-      typeof parsed.reason === 'string' && parsed.reason.trim()
-        ? parsed.reason.trim().slice(0, 400)
-        : parsed.guilty
-          ? '通報内容の一次審査で明確なルール違反と認定しました。'
-          : '通報内容の一次審査で違反なし（不問）と判断しました。';
-    if (!parsed.guilty) {
-      return { guilty: false, timeoutMinutes: 0, recommendBanOrKick: false, reason };
-    }
-    const recommendBanOrKick = parsed.recommendBanOrKick === true;
-    let timeoutMinutes =
-      typeof parsed.timeoutMinutes === 'number' && Number.isFinite(parsed.timeoutMinutes)
-        ? Math.max(0, Math.min(POLICE_SANCTION_LADDER.maxAdjudicatedTimeoutMinutes, Math.round(parsed.timeoutMinutes)))
-        : 0;
-    const floorMs = recommendBanOrKick
-      ? POLICE_SANCTION_LADDER.fourthPlusOffenseMs
-      : computeEscalatedTimeout('medium', priorSanctionedCount).durationMs;
-    const floorMinutes = Math.max(POLICE_SANCTION_LADDER.minGuiltyTimeoutMinutes, Math.round(floorMs / 60_000));
-    if (timeoutMinutes < floorMinutes) {
-      timeoutMinutes = Math.min(POLICE_SANCTION_LADDER.maxAdjudicatedTimeoutMinutes, floorMinutes);
-    }
-    return { guilty: true, timeoutMinutes, recommendBanOrKick, reason };
+    }): InitialReportVerdict | undefined => {
+      if (typeof parsed.guilty !== 'boolean') return undefined;
+      const reason =
+        typeof parsed.reason === 'string' && parsed.reason.trim()
+          ? parsed.reason.trim().slice(0, 400)
+          : parsed.guilty
+            ? '通報内容の一次審査で明確なルール違反と認定しました。'
+            : '通報内容の一次審査で違反なし（不問）と判断しました。';
+      if (!parsed.guilty) {
+        return { guilty: false, timeoutMinutes: 0, recommendBanOrKick: false, reason };
+      }
+      const recommendBanOrKick = parsed.recommendBanOrKick === true;
+      let timeoutMinutes =
+        typeof parsed.timeoutMinutes === 'number' && Number.isFinite(parsed.timeoutMinutes)
+          ? Math.max(0, Math.min(POLICE_SANCTION_LADDER.maxAdjudicatedTimeoutMinutes, Math.round(parsed.timeoutMinutes)))
+          : 0;
+      const floorMs = recommendBanOrKick
+        ? POLICE_SANCTION_LADDER.fourthPlusOffenseMs
+        : computeEscalatedTimeout('medium', priorSanctionedCount).durationMs;
+      const floorMinutes = Math.max(POLICE_SANCTION_LADDER.minGuiltyTimeoutMinutes, Math.round(floorMs / 60_000));
+      if (timeoutMinutes < floorMinutes) {
+        timeoutMinutes = Math.min(POLICE_SANCTION_LADDER.maxAdjudicatedTimeoutMinutes, floorMinutes);
+      }
+      return { guilty: true, timeoutMinutes, recommendBanOrKick, reason };
+    };
+
+    const outcome = await runAgentLoop<InitialReportVerdict>({
+      ctx,
+      guildId: input.guildId,
+      domain: 'police',
+      role: 'report_initial_adjudication',
+      tools: CASE_ADJUDICATION_TOOLS,
+      maxTurns: 12,
+      maxOutputTokens: 2400,
+      maxToolOutputChars: 6000,
+      systemPrompt: [
+        UNTRUSTED_DATA_SYSTEM_RULE,
+        'あなたは独立司法の一次審査エージェントです。市民通報（`@通報`）の対象発言・通報メモ・直近30日の違反前歴を現行サーバールールに照らして審査し、`issue_case_verdict` で判決を確定してください。',
+        `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
+        '捜査・判断原則：前後文脈が不明な場合は `read_message_context` や `get_user_case_history` で実際に周囲の会話や履歴を確認すること。誤通報・通常の雑談・技術解説や被害相談・救助相談・証拠不十分な場合は「疑わしきは罰せず」で guilty: false（不問）とします。明確な違反は guilty: true とし、適切な量刑（軽微初犯 30〜180分 / 明確な違反 360〜1440分 / 悪質・再犯 4320〜20160分 / 極めて重大 40320分＋recommendBanOrKick: true）を科してください。',
+        '違反認定しても、当事者にはタイムアウト中でも利用できる Bot への DM 返信や Web 裁判所から異議申し立てする機会が保障されます。reason は公開されるため簡潔で事実ベースな日本語にしてください。',
+      ].join('\n\n'),
+      userPrompt: `直近30日の違反認定歴: ${priorSanctionedCount}件${input.channelId ? `\nチャンネルID: ${input.channelId}` : ''}${input.messageId ? `\n対象メッセージID: ${input.messageId}` : ''}\n通報内容:\n${wrappedEvidence.block}`,
+      executeTool: async (name, args) => {
+        switch (name) {
+          case 'read_message_context':
+            return {
+              output: wrapUntrustedData(
+                'MESSAGE_CONTEXT',
+                JSON.stringify(
+                  readPublicMessageContext(ctx, input.guildId, {
+                    channelId: typeof args.channelId === 'string' ? args.channelId : input.channelId,
+                    messageId: typeof args.messageId === 'string' ? args.messageId : input.messageId,
+                    limit: typeof args.limit === 'number' ? args.limit : 16,
+                  }),
+                ),
+                5000,
+              ).block,
+            };
+          case 'get_user_case_history':
+            return {
+              output: wrapUntrustedData(
+                'USER_CASE_HISTORY',
+                JSON.stringify(readUserCaseHistory(storage, input.guildId, input.targetUserId, typeof args.limit === 'number' ? args.limit : 10)),
+                4000,
+              ).block,
+            };
+          case 'read_rule_code':
+            return { output: safeReadPublicRepoFile(ctx.host.repoDir, args.file === 'LAW.md' ? 'laws/police/LAW.md' : 'laws/police/rules.ts', 1, 240) };
+          case 'search_archive': {
+            const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+            const hits = archive
+              ? archive.searchPublicMessages(input.guildId, String(args.query ?? ''), Math.min(20, typeof args.limit === 'number' ? args.limit : 10))
+              : [];
+            return {
+              output: wrapUntrustedData(
+                'ARCHIVE_SEARCH',
+                JSON.stringify(
+                  hits.map((m) => ({
+                    channelId: m.channelId,
+                    createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
+                    content: m.content.replace(/\s+/g, ' ').slice(0, 220),
+                  })),
+                ),
+                5000,
+              ).block,
+            };
+          }
+          case 'issue_case_verdict': {
+            const v = toInitialVerdict(args);
+            if (!v) return { output: { ok: false, error: 'guilty (boolean) と reason (string) が必要です。' } };
+            return { output: { ok: true, recorded: true }, done: true, result: v };
+          }
+          default:
+            return { output: { ok: false, error: `Unknown tool: ${name}` } };
+        }
+      },
+      onNoToolCalls: (text) => {
+        const parsed = parseJsonFromLlm<{ guilty?: unknown; timeoutMinutes?: unknown; recommendBanOrKick?: unknown; reason?: unknown }>(text);
+        return parsed ? toInitialVerdict(parsed) : undefined;
+      },
+    });
+    return outcome.result ?? { guilty: null, timeoutMinutes: 0, recommendBanOrKick: false, reason: '一次審査の判定を取得できませんでした。' };
   } catch (error) {
     ctx.log('warn', 'Initial report adjudication AI error', { error: String(error) });
     return { guilty: null, timeoutMinutes: 0, recommendBanOrKick: false, reason: '一次審査の通信エラーにより判断を保留しました。' };
@@ -638,7 +766,7 @@ export async function adjudicatePrivateDefense(
       .get(String(row.guild_id), userId, caseId, ctx.now() - PRIOR_OFFENSE_LOOKBACK_MS) as { c?: number } | undefined
   )?.c ?? 0;
 
-  if (ctx.host.canonicalAi) {
+  if (typeof ctx.host.canonicalAi === 'function') {
     try {
       const wrappedEvidence = wrapUntrustedData('REPORT_EVIDENCE', String(row.evidence_summary ?? ''), 1000);
       if (wrappedEvidence.analysis.flagged) {
@@ -659,39 +787,93 @@ export async function adjudicatePrivateDefense(
       const floorMs = computeEscalatedTimeout(String(row.severity) as 'low' | 'medium' | 'high', priorSanctionedCount).durationMs;
       const floorMinutes = Math.max(POLICE_SANCTION_LADDER.minGuiltyTimeoutMinutes, Math.round(floorMs / 60_000));
 
-      const res = await ctx.host.canonicalAi({
-        spec: INITIAL_CONSTITUTION.canonicalLawModel,
-        jsonOnly: true,
-        strictCanonical: true,
-        guildId: String(row.guild_id),
+      const guildIdStr = String(row.guild_id);
+      const caseChannelId = row.channel_id ? String(row.channel_id) : null;
+      const caseMessageId = row.message_id ? String(row.message_id) : null;
+
+      type AppealParsed = {
+        guilty?: unknown;
+        timeoutMinutes?: unknown;
+        recommendBanOrKick?: unknown;
+        reason?: unknown;
+      };
+      const outcome = await runAgentLoop<AppealParsed>({
+        ctx,
+        guildId: guildIdStr,
         domain: 'police',
         role: 'case_adjudication',
-        maxOutputTokens: 2000,
-        messages: [
-          {
-            role: 'system',
-            content: [
-              UNTRUSTED_DATA_SYSTEM_RULE,
-              'あなたは独立司法の再審機関です。ルール違反の事案・直近30日の違反前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、JSON {"guilty": boolean, "timeoutMinutes": int(0..40320), "recommendBanOrKick": boolean, "reason": string} を返してください。',
-              `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
-              '判断原則：誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false として即時解除します。明確な違反・荒らし・再犯には抑止力のある量刑を科してください（この案件の有罪時下限目安: ' +
-                `${floorMinutes}分 / 軽微初犯 30〜180分 / 明確な違反 360〜1440分 / 悪質・再犯 4320〜20160分 / 極めて重大 40320分＋recommendBanOrKick: true）。`,
-              'reason は #裁判所 にそのまま公開されるため、簡潔で事実ベースな日本語にしてください。',
-            ].join('\n\n'),
-          },
-          {
-            role: 'user',
-            content: `ルール: ${formatRuleNameJa(String(row.rule_id))}\n重大度: ${String(row.severity)}\n直近30日の違反認定歴: ${priorSanctionedCount}件\n事案概要:\n${wrappedEvidence.block}\n当事者の異議申し立て:\n${wrappedDefense.block}`,
-          },
-        ],
+        tools: CASE_ADJUDICATION_TOOLS,
+        maxTurns: 12,
+        maxOutputTokens: 2400,
+        maxToolOutputChars: 6000,
+        systemPrompt: [
+          UNTRUSTED_DATA_SYSTEM_RULE,
+          'あなたは独立司法の再審エージェントです。ルール違反の事案・直近30日の違反前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、`issue_case_verdict` で判決を確定してください。',
+          `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
+          '捜査・判断原則：当事者の弁明に文脈・誤検知の主張がある場合は、必要に応じて `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false として即時解除します。明確な違反・荒らし・再犯には抑止力のある量刑を科してください（この案件の有罪時下限目安: ' +
+            `${floorMinutes}分 / 軽微初犯 30〜180分 / 明確な違反 360〜1440分 / 悪質・再犯 4320〜20160分 / 極めて重大 40320分＋recommendBanOrKick: true）。`,
+          'reason は #裁判所 にそのまま公開されるため、簡潔で事実ベースな日本語にしてください。',
+        ].join('\n\n'),
+        userPrompt: `ルール: ${formatRuleNameJa(String(row.rule_id))}\n重大度: ${String(row.severity)}\n直近30日の違反認定歴: ${priorSanctionedCount}件${caseChannelId ? `\nチャンネルID: ${caseChannelId}` : ''}${caseMessageId ? `\n対象メッセージID: ${caseMessageId}` : ''}\n事案概要:\n${wrappedEvidence.block}\n当事者の異議申し立て:\n${wrappedDefense.block}`,
+        executeTool: async (name, args) => {
+          switch (name) {
+            case 'read_message_context':
+              return {
+                output: wrapUntrustedData(
+                  'MESSAGE_CONTEXT',
+                  JSON.stringify(
+                    readPublicMessageContext(ctx, guildIdStr, {
+                      channelId: typeof args.channelId === 'string' ? args.channelId : caseChannelId,
+                      messageId: typeof args.messageId === 'string' ? args.messageId : caseMessageId,
+                      limit: typeof args.limit === 'number' ? args.limit : 16,
+                    }),
+                  ),
+                  5000,
+                ).block,
+              };
+            case 'get_user_case_history':
+              return {
+                output: wrapUntrustedData(
+                  'USER_CASE_HISTORY',
+                  JSON.stringify(readUserCaseHistory(storage, guildIdStr, userId, typeof args.limit === 'number' ? args.limit : 10)),
+                  4000,
+                ).block,
+              };
+            case 'read_rule_code':
+              return { output: safeReadPublicRepoFile(ctx.host.repoDir, args.file === 'LAW.md' ? 'laws/police/LAW.md' : 'laws/police/rules.ts', 1, 240) };
+            case 'search_archive': {
+              const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+              const hits = archive
+                ? archive.searchPublicMessages(guildIdStr, String(args.query ?? ''), Math.min(20, typeof args.limit === 'number' ? args.limit : 10))
+                : [];
+              return {
+                output: wrapUntrustedData(
+                  'ARCHIVE_SEARCH',
+                  JSON.stringify(
+                    hits.map((m) => ({
+                      channelId: m.channelId,
+                      createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
+                      content: m.content.replace(/\s+/g, ' ').slice(0, 220),
+                    })),
+                  ),
+                  5000,
+                ).block,
+              };
+            }
+            case 'issue_case_verdict':
+              if (typeof args.guilty !== 'boolean') {
+                return { output: { ok: false, error: 'guilty (boolean) が必要です。' } };
+              }
+              return { output: { ok: true, recorded: true }, done: true, result: args };
+            default:
+              return { output: { ok: false, error: `Unknown tool: ${name}` } };
+          }
+        },
+        onNoToolCalls: (text) => parseJsonFromLlm<AppealParsed>(text) ?? undefined,
       });
-      const parsed = parseJsonFromLlm<{
-        guilty?: boolean;
-        timeoutMinutes?: number;
-        recommendBanOrKick?: boolean;
-        reason?: string;
-      }>(String(res.text ?? ''));
-      if (!parsed) throw new Error('Invalid JSON from adjudication model');
+
+      const parsed = outcome.result;
+      if (!parsed) throw new Error('Invalid verdict from adjudication agent');
       status = parsed.guilty === true ? 'sanctioned' : 'acquitted';
       recommendBanOrKick = status === 'sanctioned' && parsed.recommendBanOrKick === true;
       if (typeof parsed.timeoutMinutes === 'number' && Number.isFinite(parsed.timeoutMinutes)) {

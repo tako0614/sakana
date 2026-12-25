@@ -413,25 +413,104 @@ async function runBenchmarkSuite() {
     assert.equal(decisionCalls, callsBeforeSmallSlice);
     assert.ok((smallSlice.rawEntries?.length ?? 0) >= 10);
 
-    // 3c. 20-Citizen Benchmark: Naive Global Ban vs Conditional Scoped Synthesis (LLM path + prompt-injection quarantine!)
+    // 3c. 20-Citizen Benchmark: Naive Global Ban vs Conditional Scoped Synthesis (Design X Jev 3-way continuous probability + prompt-injection quarantine!)
     let activeKind = 'global_ban';
+    let driftMode = false;
+    let probeCallCount = 0;
     const seenBatchSizes = [];
     setPhysicsAiRequesterForTests(async (req) => {
-      const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
-      const ids = [...userMsg.matchAll(/userId="(c\d+)"/g)].map((m) => m[1]);
-      seenBatchSizes.push({ ids, count: ids.length });
-      const votes = ids.map((id) => {
-        const c = TWENTY_CITIZENS.find((x) => x.id === id);
-        const gt = groundTruthVoteForIntactContext(id, c?.text ?? '', activeKind);
-        return { userId: id, relevant: gt.relevant, approvalPct: gt.approvalPct, reason: gt.reason };
+      if (req.role === 'ballot_impact_brief') {
+        return {
+          provider: req.spec.provider,
+          model: req.spec.model,
+          text: JSON.stringify({
+            impactBrief: '【変わる挙動】連投規制の範囲を変更する。【影響範囲】関連チャンネル利用者。【想定されるメリット】スパム軽減。【想定される懸念・トレードオフ】雑談の自由や使い勝手への影響。',
+          }),
+          toolCalls: [],
+          finishReason: 'stop',
+          usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      return {
+        provider: req.spec.provider,
+        model: req.spec.model,
+        text: '{}',
+        toolCalls: [],
+        finishReason: 'stop',
+        usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0 },
+      };
+    });
+    setPhysicsDecisionRequesterForTests(async (req) => {
+      decisionCalls += 1;
+      const state = req.state;
+      const citizens = state.citizens ?? {};
+      const keys = Object.keys(req.questions);
+      if (req.role === 'will_agentic_slice') {
+        const answers = {};
+        for (const [qId, qSpec] of Object.entries(req.questions)) {
+          const text = String(citizens[qId] ?? '');
+          const cKeys = Object.keys(qSpec.criteria);
+          const pick = text.includes('ただし') || text.includes('限定')
+            ? cKeys[1] ?? cKeys[0]
+            : text.includes('厳しく') || text.includes('最優先')
+              ? cKeys[0]
+              : cKeys[2] ?? 'other';
+          answers[qId] = { type: 'choice', choice: pick, probabilities: { [pick]: 0.9 } };
+        }
+        return {
+          provider: req.spec.provider,
+          model: req.spec.model,
+          answers,
+          usage: { promptTokens: 400, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00002 },
+        };
+      }
+
+      if (driftMode) {
+        probeCallCount += 1;
+        const flip = probeCallCount % 2 === 0;
+        return {
+          provider: req.spec.provider,
+          model: req.spec.model,
+          answers: Object.fromEntries(
+            keys.map((k) => [
+              k,
+              flip
+                ? { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } }
+                : { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } },
+            ]),
+          ),
+          usage: { promptTokens: 300, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00002 },
+        };
+      }
+
+      const matchedIds = keys.map((k) => {
+        const txt = String(citizens[k] ?? '');
+        const found = TWENTY_CITIZENS.find((c) => contextApi.getCitizenContext(GUILD_ID, c.id).effectiveText === txt);
+        return found?.id ?? k;
+      });
+      seenBatchSizes.push({ ids: matchedIds, count: matchedIds.length });
+      const answers = {};
+      keys.forEach((k, idx) => {
+        const id = matchedIds[idx];
+        const txt = String(citizens[k] ?? '');
+        const gt = groundTruthVoteForIntactContext(id, txt, activeKind);
+        if (!gt.relevant || gt.approvalPct === null) {
+          answers[k] = { type: 'choice', choice: 'irrelevant', probabilities: { support: 0, oppose: 0, irrelevant: 1 } };
+        } else {
+          const pSup = gt.approvalPct / 100;
+          const pOpp = 1 - pSup;
+          answers[k] = {
+            type: 'choice',
+            choice: pSup >= pOpp ? 'support' : 'oppose',
+            probabilities: { support: pSup, oppose: pOpp, irrelevant: 0 },
+          };
+        }
       });
       return {
         provider: req.spec.provider,
         model: req.spec.model,
-        text: JSON.stringify({ votes }),
-        toolCalls: [],
-        finishReason: 'stop',
-        usage: { promptTokens: 800, completionTokens: 160, cachedTokens: 0, estimatedUsd: 0.0005 },
+        answers,
+        usage: { promptTokens: 400, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00002 },
       };
     });
 
@@ -468,28 +547,14 @@ async function runBenchmarkSuite() {
     console.log(`[PASS] Pillar 3a: 20-citizen benchmark (Global Ban ${globalBanResult.approvalRatePct}% [REJECTED] vs Scoped Synthesis ${scopedResult.approvalRatePct}% [PASSED])`);
 
     // 3d. Pillar 2: Duplicate-Probe Drift / Injection Detection Test
-    let probeCallCount = 0;
-    setPhysicsAiRequesterForTests(async (req) => {
-      const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
-      const ids = [...userMsg.matchAll(/userId="(c\d+)"/g)].map((m) => m[1]);
-      probeCallCount += 1;
-      // Deliberately flip approvalPct wildly across batches & retries to trigger fail-closed drift rejection
-      const flip = probeCallCount % 2 === 0 ? 100 : 0;
-      return {
-        provider: req.spec.provider,
-        model: req.spec.model,
-        text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: flip, reason: 'chaotic drift' })) }),
-        toolCalls: [],
-        finishReason: 'stop',
-        usage: { promptTokens: 400, completionTokens: 80, cachedTokens: 0, estimatedUsd: 0.0002 },
-      };
-    });
+    driftMode = true;
     const driftResult = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'bench-drift-probe',
       title: 'ドリフト検知テスト案',
       summary: '同一市民への矛盾評価を自動検知するか確認',
       diffText: '+ export const driftTest = true;',
     });
+    driftMode = false;
     assert.equal(driftResult.consistencyChecksPassed, false, 'Wildly contradicting duplicate probe MUST fail consistency check');
     assert.equal(driftResult.recommended, false, 'Failed consistency check MUST fail-closed (recommended=false)');
     console.log('[PASS] Pillar 2: Duplicate-probe drift/injection detector caught contradiction and failed-closed');
@@ -499,23 +564,6 @@ async function runBenchmarkSuite() {
       contextApi.setHumanContext(GUILD_ID, id, '最近は質問chも落ち着いたので質問chの制限も不要だと思う。もっとシンプルに廃止したい。');
     }
     activeKind = 'repeal_after_shift';
-    setPhysicsAiRequesterForTests(async (req) => {
-      const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
-      const ids = [...userMsg.matchAll(/userId="(c\d+)"/g)].map((m) => m[1]);
-      const votes = ids.map((id) => {
-        const slot = contextApi.getCitizenContext(GUILD_ID, id);
-        const gt = groundTruthVoteForIntactContext(id, slot.effectiveText, 'repeal_after_shift');
-        return { userId: id, relevant: gt.relevant, approvalPct: gt.approvalPct, reason: gt.reason };
-      });
-      return {
-        provider: req.spec.provider,
-        model: req.spec.model,
-        text: JSON.stringify({ votes }),
-        toolCalls: [],
-        finishReason: 'stop',
-        usage: { promptTokens: 600, completionTokens: 120, cachedTokens: 0, estimatedUsd: 0.0004 },
-      };
-    });
     const repealResult = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'bench-repeal-after-shift',
       title: '質問ch連投保護ルールの廃止改正',
@@ -539,7 +587,7 @@ async function runBenchmarkSuite() {
     assert.equal(totalSliced, largeSlice.totalHits, 'All sliced hits must sum cleanly to totalHits');
     console.log(`[PASS] Pillar 3c: >20-hit agentic sliceWill engaged Decision Oracle (${largeSlice.totalHits} hits -> ${largeSlice.buckets.length} buckets)`);
 
-    // 3g. Jev calibrated 3-choice probability (support / oppose / irrelevant) -> 0%–100% approvalPct + real-time police check
+    // 3g. Design X Continuous 3-Way Jev Probability (support / oppose / irrelevant -> exact Σp_sup / Σ(p_sup + p_opp), zero cliff!) + real-time police check
     const jevHigh = approvalFromJevChoice({
       type: 'choice',
       choice: 'support',
@@ -547,6 +595,7 @@ async function runBenchmarkSuite() {
     });
     assert.equal(jevHigh.relevant, true);
     assert.equal(jevHigh.approvalPct, 80);
+    assert.equal(jevHigh.weight, 0.9);
     const jevNeg = approvalFromJevChoice({
       type: 'choice',
       choice: 'oppose',
@@ -554,13 +603,23 @@ async function runBenchmarkSuite() {
     });
     assert.equal(jevNeg.relevant, true);
     assert.equal(jevNeg.approvalPct, 10);
-    const jevAbstain = approvalFromJevChoice({
+    assert.equal(jevNeg.weight, 1);
+    const jevSoft = approvalFromJevChoice({
       type: 'choice',
       choice: 'irrelevant',
       probabilities: { support: 0.1, oppose: 0.1, irrelevant: 0.8 },
     });
-    assert.equal(jevAbstain.relevant, false);
-    assert.equal(jevAbstain.approvalPct, null);
+    assert.equal(jevSoft.relevant, true, 'Continuous 3-way model preserves soft probability weight without hard cliff');
+    assert.equal(jevSoft.approvalPct, 50);
+    assert.equal(jevSoft.weight, 0.2);
+    const jevPureAbstain = approvalFromJevChoice({
+      type: 'choice',
+      choice: 'irrelevant',
+      probabilities: { support: 0, oppose: 0, irrelevant: 1 },
+    });
+    assert.equal(jevPureAbstain.relevant, false);
+    assert.equal(jevPureAbstain.approvalPct, null);
+    assert.equal(jevPureAbstain.weight, 0);
 
     // Real-time police deterministic flood check ($0, pure code) & Tier 2 protection for laws/police/**
     assert.equal(

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import { createHostPolityStack } from '../host/boot.ts';
-import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
+import { setPhysicsAiRequesterForTests, setPhysicsDecisionRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
@@ -229,6 +229,28 @@ process.on('SIGTERM', () => process.exit(0));
     let evalBatchCalls = 0;
     let draftCount = 0;
     const unifiedAiProvidersSeen = [];
+    setPhysicsDecisionRequesterForTests(async (req) => {
+      evalBatchCalls += 1;
+      const prop = req.state?.proposal ?? {};
+      const propText = `${prop.title ?? ''}\n${prop.impactBrief ?? ''}\n${prop.diff ?? ''}`;
+      const isBadApproach = propText.includes('restrictive-bad');
+      const keys = Object.keys(req.questions);
+      return {
+        provider: req.spec.provider,
+        model: req.spec.model,
+        answers: Object.fromEntries(
+          keys.map((k, idx) => [
+            k,
+            isBadApproach
+              ? idx === 0
+                ? { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } }
+                : { type: 'choice', choice: 'irrelevant', probabilities: { support: 0, oppose: 0, irrelevant: 1 } }
+              : { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } },
+          ]),
+        ),
+        usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+      };
+    });
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.domain === 'society/vex-bot') {
         unifiedAiProvidersSeen.push(`${req.spec.provider}/${req.spec.model}`);
@@ -455,6 +477,28 @@ process.on('SIGTERM', () => process.exit(0));
     process.env.POLITY_ACTIVE_COMMIT = commitBeforeMulti;
     let multiPlanStep = 0;
     let multiDraftNum = 0;
+    setPhysicsDecisionRequesterForTests(async (req) => {
+      evalBatchCalls += 1;
+      const prop = req.state?.proposal ?? {};
+      const propText = `${prop.title ?? ''}\n${prop.impactBrief ?? ''}\n${prop.diff ?? ''}`;
+      const isBadApproach = propText.includes('restrictive-bad');
+      const keys = Object.keys(req.questions);
+      return {
+        provider: req.spec.provider,
+        model: req.spec.model,
+        answers: Object.fromEntries(
+          keys.map((k, idx) => [
+            k,
+            isBadApproach
+              ? idx === 0
+                ? { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } }
+                : { type: 'choice', choice: 'irrelevant', probabilities: { support: 0, oppose: 0, irrelevant: 1 } }
+              : { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } },
+          ]),
+        ),
+        usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+      };
+    });
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'periodic_governance_planner') {
         multiPlanStep += 1;
@@ -583,6 +627,7 @@ process.on('SIGTERM', () => process.exit(0));
     console.log('[PASS] Gap 5: Persisted governance clock & crash-safe multi-amendment resume across Watchdog slot reboot verified');
 
     setPhysicsAiRequesterForTests(null);
+    setPhysicsDecisionRequesterForTests(null);
     await ipcServer.close();
     storage.close();
   } finally {

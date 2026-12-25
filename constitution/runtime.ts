@@ -60,6 +60,7 @@ const HOST_ONLY_STORAGE_PROPS = new Set([
 ]);
 const HOST_ONLY_DISCORD_PROPS = new Set(['connect', 'disconnect', 'onEvent']);
 const HOST_ONLY_CLIENT_PROPS = new Set(['destroy', 'login', 'rest']);
+const FORBIDDEN_DESTRUCTIVE_DISCORD_PROPS = new Set(['ban', 'kick', 'bulkBan', 'prune', 'leave', 'setOwner']);
 const HOST_ONLY_WATCHDOG_PROPS = new Set([
   'initializeGenesis',
   'startActiveProcess',
@@ -165,15 +166,32 @@ function createScopedStorage(rawStorage: unknown, domain: string, caps: Readonly
   });
 }
 
+interface DiscordProxyCaches {
+  readonly root: WeakMap<object, unknown>;
+  readonly channels: WeakMap<object, unknown>;
+  readonly messages: WeakMap<object, unknown>;
+}
+
+function createDiscordProxyCaches(): DiscordProxyCaches {
+  return {
+    root: new WeakMap<object, unknown>(),
+    channels: new WeakMap<object, unknown>(),
+    messages: new WeakMap<object, unknown>(),
+  };
+}
+
 function createScopedDiscordObject(
   rawObj: object,
   domain: string,
   caps: ReadonlySet<CapabilityPermission>,
-  depth = 0,
+  caches: DiscordProxyCaches,
   scope: 'root' | 'channels' | 'messages' = 'root',
 ): unknown {
-  if (depth > 6) return rawObj;
-  return new Proxy(rawObj as Record<string, unknown>, {
+  const scopeCache = caches[scope];
+  const cached = scopeCache.get(rawObj);
+  if (cached) return cached;
+
+  const proxy = new Proxy(rawObj as Record<string, unknown>, {
     get(target, prop) {
       if (prop === 'token') return null;
       if (typeof prop === 'string' && HOST_ONLY_CLIENT_PROPS.has(prop)) {
@@ -181,7 +199,28 @@ function createScopedDiscordObject(
           throw new Error(`Capability denied for "${domain}": discord.client.${prop}() is host-only`);
         };
       }
-      if (prop === 'ban' || prop === 'kick' || prop === 'timeout' || prop === 'disableCommunicationUntil') {
+      if (typeof prop === 'string' && FORBIDDEN_DESTRUCTIVE_DISCORD_PROPS.has(prop)) {
+        return () => {
+          throw new Error(
+            `Constitutional capability prohibition for "${domain}": "${prop}()" is permanently prohibited from law modules (use reversible timeout/role sanctions)`,
+          );
+        };
+      }
+      if (prop === 'bans') {
+        return new Proxy(
+          {},
+          {
+            get(_bTarget, bProp) {
+              return () => {
+                throw new Error(
+                  `Constitutional capability prohibition for "${domain}": guild.bans.${String(bProp)}() is permanently prohibited from law modules`,
+                );
+              };
+            },
+          },
+        );
+      }
+      if (prop === 'timeout' || prop === 'disableCommunicationUntil') {
         if (!caps.has('discord.moderate')) {
           return () => {
             throw new Error(`Capability denied for "${domain}": missing "discord.moderate" for ${String(prop)}()`);
@@ -220,15 +259,28 @@ function createScopedDiscordObject(
       }
       const value = Reflect.get(target, prop);
       if (typeof value === 'function') {
-        if ((prop === 'fetch' || prop === 'get' || prop === 'find' || prop === 'first') && depth < 6) {
+        if (prop === 'fetch' || prop === 'get' || prop === 'find' || prop === 'first' || prop === 'last' || prop === 'at') {
           return (...args: unknown[]) => {
             const res = value.apply(target, args);
             if (res && typeof (res as Promise<unknown>).then === 'function') {
               return (res as Promise<unknown>).then((resolved) =>
-                resolved && typeof resolved === 'object' ? createScopedDiscordObject(resolved as object, domain, caps, depth + 1, scope) : resolved,
+                resolved && typeof resolved === 'object' ? createScopedDiscordObject(resolved as object, domain, caps, caches, scope) : resolved,
               );
             }
-            return res && typeof res === 'object' ? createScopedDiscordObject(res as object, domain, caps, depth + 1, scope) : res;
+            return res && typeof res === 'object' ? createScopedDiscordObject(res as object, domain, caps, caches, scope) : res;
+          };
+        }
+        if (prop === 'values') {
+          return (...args: unknown[]) => {
+            const iter = value.apply(target, args) as Iterable<unknown> | undefined;
+            if (!iter || typeof iter[Symbol.iterator] !== 'function') return iter;
+            return (function* () {
+              for (const item of iter) {
+                yield item && typeof item === 'object'
+                  ? createScopedDiscordObject(item as object, domain, caps, caches, scope)
+                  : item;
+              }
+            })();
           };
         }
         return value.bind(target);
@@ -236,7 +288,19 @@ function createScopedDiscordObject(
       if (
         value &&
         typeof value === 'object' &&
-        (prop === 'guilds' || prop === 'channels' || prop === 'threads' || prop === 'messages' || prop === 'members' || prop === 'roles' || prop === 'users' || prop === 'cache')
+        (prop === 'client' ||
+          prop === 'guild' ||
+          prop === 'member' ||
+          prop === 'channel' ||
+          prop === 'message' ||
+          prop === 'guilds' ||
+          prop === 'channels' ||
+          prop === 'threads' ||
+          prop === 'messages' ||
+          prop === 'members' ||
+          prop === 'roles' ||
+          prop === 'users' ||
+          prop === 'cache')
       ) {
         if (prop === 'roles' && !caps.has('discord.roles')) {
           return new Proxy(value as Record<string, unknown>, {
@@ -247,25 +311,33 @@ function createScopedDiscordObject(
                 };
               }
               const rv = Reflect.get(rTarget, rProp);
+              if (rv && typeof rv === 'object' && (rProp === 'client' || rProp === 'guild' || rProp === 'member')) {
+                return createScopedDiscordObject(rv as object, domain, caps, caches, 'root');
+              }
               return typeof rv === 'function' ? rv.bind(rTarget) : rv;
             },
           });
         }
         const nextScope =
-          prop === 'channels' || prop === 'threads'
+          prop === 'channels' || prop === 'threads' || prop === 'channel'
             ? 'channels'
-            : prop === 'messages'
+            : prop === 'messages' || prop === 'message'
               ? 'messages'
-              : scope;
-        return createScopedDiscordObject(value as object, domain, caps, depth + 1, nextScope);
+              : prop === 'cache'
+                ? scope
+                : 'root';
+        return createScopedDiscordObject(value as object, domain, caps, caches, nextScope);
       }
       return value;
     },
   });
+  scopeCache.set(rawObj, proxy);
+  return proxy;
 }
 
 function createScopedDiscord(rawDiscord: unknown, domain: string, caps: ReadonlySet<CapabilityPermission>): unknown {
   if (!rawDiscord || typeof rawDiscord !== 'object') return rawDiscord;
+  const caches = createDiscordProxyCaches();
   return new Proxy(rawDiscord as Record<string, unknown>, {
     get(target, prop) {
       if (typeof prop === 'string' && HOST_ONLY_DISCORD_PROPS.has(prop)) {
@@ -279,7 +351,7 @@ function createScopedDiscord(rawDiscord: unknown, domain: string, caps: Readonly
       if (prop === 'client') {
         const client = Reflect.get(target, prop);
         if (client && typeof client === 'object') {
-          return createScopedDiscordObject(client as object, domain, caps, 0);
+          return createScopedDiscordObject(client as object, domain, caps, caches, 'root');
         }
         return client;
       }

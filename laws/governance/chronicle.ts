@@ -1,10 +1,12 @@
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
-import type { LawExecutionContext } from '../../constitution/types.js';
+import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import { listPublicGitCommits, readPublicGitHeadInfo } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
+import { runAgentLoop } from '../shared/agent-loop.js';
 import { getReadyDiscordClient } from '../shared/discord.js';
+import { readPublicMessageContext } from '../shared/investigate-tools.js';
 import {
   formatCaseStatusJa,
   formatProposalStatusJa,
@@ -549,7 +551,7 @@ export async function compileGovernanceChronicle(
   let whitepaperMd = previous?.contentMd ?? '# コミュニティ歴史・現況白書\n（初期観測待ち）';
   const updatedDossiers: ChronicleDocument[] = [];
 
-  if (ctx.host.canonicalAi && (balancedRecent.length > 0 || activeSlots.length > 0 || (willRoot?.totalCitizens ?? 0) > 0 || epochDocs.length > 0)) {
+  if (typeof ctx.host.canonicalAi === 'function' && (balancedRecent.length > 0 || activeSlots.length > 0 || (willRoot?.totalCitizens ?? 0) > 0 || epochDocs.length > 0)) {
     const existingDossiers = listChronicleDocs(storage, guildId, 'dossier').slice(0, MAX_CHRONICLE_DOSSIERS);
     const existingSlugsSummary = existingDossiers
       .map((d) => `${d.docKey.replace(`dossier:${guildId}:`, '')} (${d.title})`)
@@ -557,58 +559,228 @@ export async function compileGovernanceChronicle(
     const wrappedWill = wrapUntrustedData('CITIZEN_WILL_OVERVIEW', willDigest || '（なし）', 10_000);
     const wrappedLogs = wrapUntrustedData('RECENT_30D_PUBLIC_LOGS', logDigest || '（ログなし）', 10_000);
 
-    const res = await ctx.host.canonicalAi({
-      spec: INITIAL_CONSTITUTION.canonicalLawModel,
-      jsonOnly: true,
-      strictCanonical: true,
-      guildId,
-      domain: 'governance',
-      role: 'compile_chronicle',
-      maxOutputTokens: 9000,
-      messages: [
-        {
-          role: 'system',
-          content: [
-            UNTRUSTED_DATA_SYSTEM_RULE,
-            'あなたは Sakana コミュニティの公式「現況白書」編纂官です。初めてこのサーバーを訪れた人や議会が、コミュニティの全体像・文化・民意・法整備・課題をひと目で深く理解できる、充実した俯瞰レポートを日本語 Markdown で執筆してください。',
-            '',
-            '出力 JSON 形式: {"whitepaperMd": string, "dossiers": [{"topic": string, "title": string, "contentMd": string}]}',
-            '',
-            '【whitepaperMd の執筆基準（重要）】',
-            '- 分量目安: 3,000〜5,500字。スカスカの箇条書きや薄い要約にせず、与えられた一次データ（チャンネル別統計・30日ログ・時代史・市民コンテキスト・議会/Git/裁判/警察実績）を織り込んで読み応えのある分析文書にすること。',
-            '- 必ず次の 6 つの `##` 見出し（必要に応じ `###` も活用）で構成すること:',
-            '  1. `## 1. コミュニティの全体像と活動データ`（累計・直近30日の規模、活発な `#チャンネル名` ごとの役割と傾向）',
-            '  2. `## 2. 文化・話題の広がりと歴史的変遷`（時代史から現在までのカルチャー、技術・創作・日常雑談の具体的な中身と変化）',
-            '  3. `## 3. 民意の総意と多様な論点`（アクティブ市民全員の等しい1人1票の視点から、強く共有される価値観、好まれる自由、嫌われる振る舞い、意見が分かれるトレードオフを構造化）',
-            '  4. `## 4. 議会・法整備と Git 運用の現在地`（成立した改正、否決・違憲となった案から見える境界線、現行バージョンと制度の成熟度）',
-            '  5. `## 5. 治安・司法判断・ルール運用の実態`（警察ルールの稼働傾向、再審・異議申し立て、市民の違憲審査申立ての状況）',
-            '  6. `## 6. 中長期の課題と今後の論点`（一次データから読み取れる具体的な構造課題・次に議会で検討すべきテーマ）',
-            '',
-            '【dossiers の執筆基準】',
-            '- 特に掘り下げる価値の高い主要テーマを最大 3 件選び、各 800〜1,500 字の具体的なトピック資料として出力する（既存スラッグがある話題は同じ topic スラッグを再利用して上書き更新する）。',
-            '',
-            '【厳禁事項（AI slop・予防線の徹底排除）】',
-            '- 「断定しない」「一般化できない」「確定するものではない」「断片的な標本に過ぎない」「既存白書とN件の差がある」「自動生成の要約は本人確認済みではない」といった無意味なメタ予防線・言い訳を一切書かないこと。',
-            '- すべてのアクティブ市民コンテキストはコンテキスト民主主義上の等しい 1 票として正面から扱うこと。',
-            '- 個人の Discord ユーザー名・ユーザーID・生の発言引用は載せないこと（チャンネル名 `#xxx` や具体的な技術・文化トピック名は積極的に記載してよい）。',
-          ].join('\n'),
+    const chronicleTools: readonly AiToolDefinition[] = [
+      {
+        type: 'function',
+        function: {
+          name: 'read_channel_messages',
+          description: '注目した公開チャンネル（#名前 または channelId）の直近発言を掘り下げて読む。',
+          parameters: {
+            type: 'object',
+            properties: { channel: { type: 'string' }, limit: { type: 'integer' } },
+            required: ['channel'],
+          },
         },
-        {
-          role: 'user',
-          content: [
-            `【サーバー活動アトラス・統計】\n${atlasSummary}`,
-            `【議会・Git・裁判・警察の実績】\n${govBrief}`,
-            `【既存トピック資料スラッグ】${existingSlugsSummary || '（なし）'}`,
-            `【時代史 (${epochDocs.length}区分)】\n${epochDocs.map((d) => `### ${d.title}\n${d.contentMd.slice(0, 1100)}`).join('\n\n') || '（なし）'}`,
-            `【市民コンテキスト民意 (${activeSlots.length || willRoot?.totalCitizens || 0}名)】\n${wrappedWill.block}`,
-            `【直近30日の公開ログ標本 (${balancedRecent.length}件)】\n${wrappedLogs.block}`,
-          ].join('\n\n'),
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'search_archive',
+          description: '公開ログアーカイブをキーワード検索して、気になる話題や出来事を裏取りする。',
+          parameters: {
+            type: 'object',
+            properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+            required: ['query'],
+          },
         },
-      ],
-    });
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'browse_will_tree',
+          description: 'アクティブ市民コンテキスト {C(u)} の話題クラスタ木をズームして読む。',
+          parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'search_will',
+          description: '特定の話題に関する市民コンテキスト {C(u)} を検索して多様な視点を拾う。',
+          parameters: {
+            type: 'object',
+            properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+            required: ['query'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'read_epoch',
+          description: '指定した時代史（0..7）の全文を読む。',
+          parameters: {
+            type: 'object',
+            properties: { index: { type: 'integer' } },
+            required: ['index'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'publish_whitepaper',
+          description: '十分な一次データ調査のうえで、完成した現況白書とトピック資料（最大3件）を公開保存する。',
+          parameters: {
+            type: 'object',
+            properties: {
+              whitepaperMd: { type: 'string' },
+              dossiers: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    topic: { type: 'string' },
+                    title: { type: 'string' },
+                    contentMd: { type: 'string' },
+                  },
+                  required: ['topic', 'title', 'contentMd'],
+                },
+              },
+            },
+            required: ['whitepaperMd'],
+          },
+        },
+      },
+    ];
+
+    const resolveChannelIdByInput = (raw: string): string | null => {
+      const clean = raw.trim().replace(/^#/, '');
+      if (!clean) return null;
+      if (channelNames.has(clean)) return clean;
+      const lower = clean.toLowerCase();
+      for (const [id, name] of channelNames.entries()) {
+        if (name.toLowerCase() === lower) return id;
+      }
+      return clean;
+    };
+
     try {
-      const parsed = parseJsonFromLlm<{ whitepaperMd?: unknown; dossiers?: unknown[] }>(String(res.text ?? ''));
-      if (!parsed) throw new Error('Invalid JSON from chronicle AI');
+      type ChronicleOutput = { whitepaperMd?: unknown; dossiers?: unknown[] };
+      const outcome = await runAgentLoop<ChronicleOutput>({
+        ctx,
+        guildId,
+        domain: 'governance',
+        role: 'compile_chronicle',
+        tools: chronicleTools,
+        maxTurns: 12,
+        maxOutputTokens: 9000,
+        maxToolOutputChars: 8000,
+        systemPrompt: [
+          UNTRUSTED_DATA_SYSTEM_RULE,
+          'あなたは Sakana コミュニティの公式「現況白書」調査・編纂エージェントです。初めてこのサーバーを訪れた人や議会が、コミュニティの全体像・文化・民意・法整備・課題をひと目で深く理解できる、充実した俯瞰レポートを日本語 Markdown で執筆してください。',
+          '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・市民コンテキストがあれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で自分で掘り下げて裏取りした上で、`publish_whitepaper` を呼んで完成稿を提出してください。',
+          '',
+          '【whitepaperMd の執筆基準（重要）】',
+          '- 分量目安: 3,000〜5,500字。スカスカの箇条書きや薄い要約にせず、一次データ（チャンネル別統計・30日ログ・時代史・市民コンテキスト・議会/Git/裁判/警察実績）を織り込んで読み応えのある分析文書にすること。',
+          '- 必ず次の 6 つの `##` 見出し（必要に応じ `###` も活用）で構成すること:',
+          '  1. `## 1. コミュニティの全体像と活動データ`（累計・直近30日の規模、活発な `#チャンネル名` ごとの役割と傾向）',
+          '  2. `## 2. 文化・話題の広がりと歴史的変遷`（時代史から現在までのカルチャー、技術・創作・日常雑談の具体的な中身と変化）',
+          '  3. `## 3. 民意の総意と多様な論点`（アクティブ市民全員の等しい1人1票の視点から、共有される傾向・好まれる自由・嫌われる振る舞い・意見が分かれるトレードオフを構造化）',
+          '  4. `## 4. 議会・法整備と Git 運用の現在地`（成立した改正、否決・違憲となった案から見える境界線、現行バージョンと制度の成熟度）',
+          '  5. `## 5. 治安・司法判断・ルール運用の実態`（警察ルールの稼働傾向、再審・異議申し立て、市民の違憲審査申立ての状況）',
+          '  6. `## 6. 中長期の課題と今後の論点`（一次データから読み取れる具体的な構造課題・次に議会で検討すべきテーマ）',
+          '',
+          '【dossiers の執筆基準】',
+          '- 特に掘り下げる価値の高い主要テーマを最大 3 件選び、各 800〜1,500 字の具体的なトピック資料として出力する（既存スラッグがある話題は同じ topic スラッグを再利用して上書き更新する）。',
+          '',
+          '【厳禁事項（AI slop・予防線の徹底排除）】',
+          '- 「断定しない」「一般化できない」「確定するものではない」「断片的な標本に過ぎない」「既存白書とN件の差がある」「自動生成の要約は本人確認済みではない」といった無意味なメタ予防線・言い訳を一切書かないこと。',
+          '- 個人の Discord ユーザー名・ユーザーID・生の発言引用は載せないこと（チャンネル名 `#xxx` や具体的な技術・文化トピック名は積極的に記載してよい）。',
+        ].join('\n'),
+        userPrompt: [
+          `【サーバー活動アトラス・統計】\n${atlasSummary}`,
+          `【議会・Git・裁判・警察の実績】\n${govBrief}`,
+          `【既存トピック資料スラッグ】${existingSlugsSummary || '（なし）'}`,
+          `【時代史 (${epochDocs.length}区分・抜粋、全文は read_epoch で参照可)】\n${epochDocs.map((d) => `### ${d.title}\n${d.contentMd.slice(0, 800)}`).join('\n\n') || '（なし）'}`,
+          `【市民コンテキスト民意 (${activeSlots.length || willRoot?.totalCitizens || 0}名)】\n${wrappedWill.block}`,
+          `【直近30日の公開ログ標本 (${balancedRecent.length}件)】\n${wrappedLogs.block}`,
+        ].join('\n\n'),
+        executeTool: async (name, args) => {
+          switch (name) {
+            case 'read_channel_messages': {
+              const chId = resolveChannelIdByInput(String(args.channel ?? ''));
+              const msgs = readPublicMessageContext(ctx, guildId, {
+                channelId: chId,
+                windowMinutes: 30 * 24 * 60,
+                limit: typeof args.limit === 'number' ? args.limit : 25,
+              });
+              return {
+                output: wrapUntrustedData(
+                  'CHANNEL_MESSAGES',
+                  JSON.stringify(
+                    msgs.map((m) => ({
+                      channel: channelLabel(channelNames, m.channelId),
+                      date: m.createdAt.slice(0, 10),
+                      content: m.content.slice(0, 220),
+                    })),
+                  ),
+                  6000,
+                ).block,
+              };
+            }
+            case 'search_archive': {
+              const hits = archive
+                ? archive.searchPublicMessages(guildId, String(args.query ?? ''), Math.min(25, typeof args.limit === 'number' ? args.limit : 15))
+                : [];
+              return {
+                output: wrapUntrustedData(
+                  'ARCHIVE_SEARCH',
+                  JSON.stringify(
+                    hits.map((m) => ({
+                      channel: channelLabel(channelNames, m.channelId),
+                      date: new Date(m.createdAtMs).toISOString().slice(0, 10),
+                      content: m.content.replace(/\s+/g, ' ').slice(0, 220),
+                    })),
+                  ),
+                  6000,
+                ).block,
+              };
+            }
+            case 'browse_will_tree':
+              return {
+                output: wrapUntrustedData(
+                  'WILL_TREE',
+                  JSON.stringify(
+                    democracy
+                      ? await democracy.browseWillTree(guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined)
+                      : { totalCitizens: 0, children: [], entries: [] },
+                  ),
+                  6000,
+                ).block,
+              };
+            case 'search_will': {
+              const hits = democracy
+                ? await democracy.searchWill(guildId, String(args.query ?? ''), Math.min(25, typeof args.limit === 'number' ? args.limit : 15))
+                : [];
+              return {
+                output: wrapUntrustedData(
+                  'WILL_SEARCH',
+                  JSON.stringify(hits.map((h, i) => ({ citizen: `#${i + 1}`, text: h.text.slice(0, 320) }))),
+                  6000,
+                ).block,
+              };
+            }
+            case 'read_epoch': {
+              const idx = Number(args.index);
+              const found = epochDocs.find((d) => d.docKey === `epoch:${guildId}:${idx}`);
+              return { output: found ? { title: found.title, contentMd: found.contentMd } : { ok: false, error: '指定の時代史が見つかりません' } };
+            }
+            case 'publish_whitepaper':
+              return {
+                output: { ok: true, published: true },
+                done: true,
+                result: { whitepaperMd: args.whitepaperMd, dossiers: Array.isArray(args.dossiers) ? args.dossiers : [] },
+              };
+            default:
+              return { output: { ok: false, error: `Unknown tool: ${name}` } };
+          }
+        },
+        onNoToolCalls: (text) => parseJsonFromLlm<ChronicleOutput>(text) ?? undefined,
+      });
+
+      const parsed = outcome.result;
+      if (!parsed) throw new Error('Invalid output from chronicle agent');
       if (typeof parsed.whitepaperMd === 'string' && parsed.whitepaperMd.trim()) {
         whitepaperMd = parsed.whitepaperMd.trim().slice(0, 16_000);
       }

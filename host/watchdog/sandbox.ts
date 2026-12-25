@@ -499,6 +499,10 @@ export class ProposalSandboxSession {
     return this.dirtySinceLastVerify || !this.lastVerifyPassed;
   }
 
+  getLastVerifyState(): { readonly passed: boolean; readonly summary: string } {
+    return { passed: this.lastVerifyPassed, summary: this.lastVerifySummary };
+  }
+
   commitAndFinalize(options: {
     readonly commitMessage: string;
     readonly verifyCommand?: SandboxVerifyCommand;

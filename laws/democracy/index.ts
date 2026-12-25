@@ -314,11 +314,10 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
             const current = api.getCitizenContext(interaction.guildId, interaction.user.id);
             const modal = new ModalBuilder()
               .setCustomId(`polity:context:modal:${interaction.guildId}`)
-              .setTitle('方向性・ビジョンを編集');
+              .setTitle('コンテキストを編集');
             const input = new TextInputBuilder()
               .setCustomId('context_text')
-              .setLabel(`このサーバーの方向性・ビジョン・原則（上限 ${current.maxChars} 文字）`)
-              .setPlaceholder('例: 技術や雑談を自由に楽しめる開かれた場にしたい。個人晒しや過剰な通知は避けつつ、実害のある荒らしには対処してほしい。')
+              .setLabel(`サーバーへの考え・関心・好み・条件（上限 ${current.maxChars} 文字）`)
               .setStyle(TextInputStyle.Paragraph)
               .setMaxLength(Math.min(4000, current.maxChars))
               .setRequired(false)
@@ -394,8 +393,8 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
         const guildId = primaryGuildId();
         if (guildId && getReadyDiscordClient(ctx) && typeof ctx.host.canonicalAi === 'function') {
           const storage = getStorage();
-          const visionDone = Boolean(storage.getLawKv<boolean>('democracy', `vision_context_v3:${guildId}`));
-          if (!visionDone) {
+          const unbiasedDone = Boolean(storage.getLawKv<boolean>('democracy', `unbiased_factual_v4:${guildId}`));
+          if (!unbiasedDone) {
             const legacyAutoCount = Number(
               (
                 storage.polityDb
@@ -414,18 +413,18 @@ export function createDemocracyLaw(): LawModule<DemocracyLawApi> {
                   const upgraded = await runOptionalAutoDraftBatch(ctx, storage, guildId, 120, memberIds, {
                     forceVisionUpgrade: true,
                   });
-                  ctx.log('info', 'Upgraded legacy auto citizen contexts to vision v3', {
+                  ctx.log('info', 'Upgraded legacy auto citizen contexts to unbiased factual v4', {
                     guildId,
                     legacyAutoCount,
                     upgraded,
                   });
                 })().catch((err) => {
-                  ctx.log('warn', 'Post-boot vision v3 context upgrade failed', { error: String(err) });
+                  ctx.log('warn', 'Post-boot unbiased factual v4 context upgrade failed', { error: String(err) });
                 });
               }, 10_000);
               upgradeTimer.unref?.();
             } else {
-              storage.setLawKv('democracy', `vision_context_v3:${guildId}`, true, ctx.now());
+              storage.setLawKv('democracy', `unbiased_factual_v4:${guildId}`, true, ctx.now());
             }
           }
         }

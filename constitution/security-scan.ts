@@ -116,6 +116,12 @@ const FORBIDDEN_ADDED_PATTERNS: readonly ForbiddenPattern[] = [
     re: /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|unlink|rmSync|rmdirSync|renameSync|chmodSync|chownSync|createWriteStream)\s*\(/,
     onlyPrefixes: CORE_NO_RAW_IO_PREFIXES,
   },
+  {
+    id: 'destructive_discord_expulsion',
+    detail: 'Disallowed irreversible Discord member ban/kick/prune in law code (only reversible timeout/role sanctions are permitted)',
+    re: /(?:\.(?:ban|kick|bulkBan|prune)\s*\(|\.bans\s*\.\s*(?:create|bulkCreate)\s*\(|Routes\.(?:guildBan|guildBulkBan|guildPrune)\s*\()/,
+    onlyPrefixes: ['laws/'],
+  },
 ];
 
 function isAllowedInFile(file: string, allowedPrefixes?: readonly string[]): boolean {

@@ -12,7 +12,7 @@ import { advanceAllOpenProposals, advanceSingleProposal, persistProposalRecord }
 import { bindDeliberationThreadToProposal, syncProposalPublicChannels } from './channels.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { reviewPatchConstitutionality } from './court.js';
-import { draftPatchInSandbox } from './legislator.js';
+import { legislatePlanInSandbox } from './legislator.js';
 import { runGovernancePlanner } from './planner.js';
 
 /**
@@ -266,19 +266,7 @@ export async function executeAmendmentPlan(
   plan: AmendmentPlan,
   options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
 ): Promise<ProposalRecord | null> {
-  const drafted = await draftPatchInSandbox(ctx, guildId, plan, { verifyCommand: options.verifyCommand });
-  if (!drafted) return null;
-  if (plan.deliberationId) {
-    bindDeliberationThreadToProposal(ctx, storage, guildId, plan.deliberationId, drafted.proposalId);
-  }
-  return finalizeVerifiedPatch(ctx, storage, {
-    proposalId: drafted.proposalId,
-    guildId,
-    title: drafted.title,
-    summary: drafted.summary,
-    baseCommit: drafted.baseCommit,
-    sandbox: drafted.sandbox,
-  });
+  return await legislatePlanInSandbox(ctx, storage, guildId, plan, { verifyCommand: options.verifyCommand });
 }
 
 function appendResumedProposalToCycleRun(
@@ -432,10 +420,18 @@ export async function runPeriodicGovernanceCycle(
     }
     if (!options.skipChronicle) await compileGovernanceChronicle(ctx, storage, guildId).catch(() => null);
 
-    const planned = await runGovernancePlanner(ctx, storage, guildId, triggerReason);
+    const planned = await runGovernancePlanner(ctx, storage, guildId, triggerReason, {
+      verifyCommand: options.verifyCommand,
+    });
     summary = planned.summary;
     actions.push(...planned.actions);
+    for (const p of planned.proposals) {
+      if (!initiatedProposalIds.includes(p.proposalId)) initiatedProposalIds.push(p.proposalId);
+    }
 
+    const enactedDirectlyNow = planned.proposals.some(
+      (p) => p.status === 'enacted_post_veto' || p.status === 'finalized',
+    );
     if (planned.amendmentPlans.length > 0) {
       const existing = readPendingAmendmentPlans(storage, guildId);
       const taggedNew = planned.amendmentPlans.map((p) => ({ ...p, cycleRunId: runId }));
@@ -443,20 +439,24 @@ export async function runPeriodicGovernanceCycle(
     }
     saveCycle('completed', ctx.now());
 
-    await drainPendingAmendmentPlans(ctx, storage, guildId, {
-      verifyCommand: options.verifyCommand,
-      onProposal: (prop) => {
-        initiatedProposalIds.push(prop.proposalId);
-        actions.push({
-          tool: 'legislate_amendment',
-          target: prop.proposalId,
-          ok: prop.status === 'enacted_post_veto' || prop.status === 'finalized' || prop.status === 'voting_window' || prop.status === 'awaiting_watchdog',
-          detail: `${prop.title} (${prop.status})`,
-          atMs: ctx.now(),
-        });
-        saveCycle('completed', ctx.now());
-      },
-    });
+    // If a Tier 1 patch already enacted directly in the unified Parliament Agent session,
+    // leave any queued follow-up plans for the freshly booted slot so they build on the new HEAD!
+    if (!enactedDirectlyNow) {
+      await drainPendingAmendmentPlans(ctx, storage, guildId, {
+        verifyCommand: options.verifyCommand,
+        onProposal: (prop) => {
+          initiatedProposalIds.push(prop.proposalId);
+          actions.push({
+            tool: 'legislate_amendment',
+            target: prop.proposalId,
+            ok: prop.status === 'enacted_post_veto' || prop.status === 'finalized' || prop.status === 'voting_window' || prop.status === 'awaiting_watchdog',
+            detail: `${prop.title} (${prop.status})`,
+            atMs: ctx.now(),
+          });
+          saveCycle('completed', ctx.now());
+        },
+      });
+    }
   } catch (error) {
     status = 'failed';
     summary = `定期審議エラー: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);

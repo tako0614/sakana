@@ -433,7 +433,7 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
       retryable: false,
     });
   }
-  const endpoint = req.spec.baseUrl?.trim() || 'https://openrouter.ai/api/alpha/decisions';
+  const endpoint = req.spec.baseUrl?.trim() || 'https://openrouter.ai/api/v1/decisions';
   const bodyStr = safeJsonStringify({ model: req.spec.model, state: req.state, questions: req.questions });
   let res: Response | null = null;
   let lastErr: unknown;
@@ -471,9 +471,12 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
     throw lastErr ?? new PhysicsAiError('OpenRouter Decisions request failed', { provider: 'openrouter-decisions', model: req.spec.model });
   }
 
-  let raw: { answers?: Record<string, Record<string, unknown>> };
+  let raw: {
+    answers?: Record<string, Record<string, unknown>>;
+    usage?: { input_tokens?: unknown; output_tokens?: unknown; cost?: unknown };
+  };
   try {
-    raw = (await res.json()) as { answers?: Record<string, Record<string, unknown>> };
+    raw = (await res.json()) as typeof raw;
   } catch (cause) {
     throw new PhysicsAiError('OpenRouter Decisions returned invalid JSON', { provider: 'openrouter-decisions', model: req.spec.model, retryable: false, cause });
   }
@@ -512,15 +515,26 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
     }
   }
   const approxTokens = Math.ceil(Buffer.byteLength(bodyStr, 'utf8') / 3);
+  const promptTokens =
+    typeof raw.usage?.input_tokens === 'number' && Number.isFinite(raw.usage.input_tokens)
+      ? raw.usage.input_tokens
+      : approxTokens;
+  const completionTokens =
+    typeof raw.usage?.output_tokens === 'number' && Number.isFinite(raw.usage.output_tokens)
+      ? raw.usage.output_tokens
+      : 0;
+  const reportedCost =
+    typeof raw.usage?.cost === 'number' && Number.isFinite(raw.usage.cost) ? raw.usage.cost : null;
   return {
     provider: 'openrouter-decisions',
     model: req.spec.model,
     answers,
     usage: {
-      promptTokens: approxTokens,
-      completionTokens: 0,
+      promptTokens,
+      completionTokens,
       cachedTokens: 0,
-      estimatedUsd: estimateCostUsd('openrouter-decisions', req.spec.model, approxTokens, 0, 0),
+      estimatedUsd:
+        reportedCost ?? estimateCostUsd('openrouter-decisions', req.spec.model, promptTokens, completionTokens, 0),
     },
   };
 }

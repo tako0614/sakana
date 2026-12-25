@@ -144,7 +144,8 @@ function formatBallotSummaryLine(socialScoreJson: unknown): string {
     const neu = Number(s.neutralCount ?? 0);
     const abs = Number(s.abstainCount ?? 0);
     const neutralSeg = neu > 0 ? ` / 中立 ${neu}` : '';
-    return `市民開票（ビジョン適合）: 適合率 **${s.approvalRatePct.toFixed(1)}%**（賛成 ${sup}${neutralSeg} / 反対 ${opp} / 棄権 ${abs}・対象 ${total} 名）`;
+    const abstainSeg = abs > 0 ? ` / 関与薄 ${abs}` : '';
+    return `市民開票（Jev 連続確率）: 賛成率 **${s.approvalRatePct.toFixed(1)}%**（賛成寄り ${sup}${neutralSeg} / 反対寄り ${opp}${abstainSeg}・対象 ${total} 名）`;
   }
   return '';
 }

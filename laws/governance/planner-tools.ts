@@ -3,12 +3,13 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { Guild } from 'discord.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
-import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
+import { detectPromptInjection, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
 import { isPrivilegedRole, isPublicTextChannel } from '../shared/discord.js';
+import { quarantineReadUntrustedItems } from '../shared/quarantine-reader.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
 import { observerRoleIdFor } from './brake.js';
@@ -474,11 +475,16 @@ export function createPlannerToolExecutor(input: {
                   nodeId: c.nodeId,
                   citizenCount: c.citizenCount,
                   sharePercent: c.sharePercent,
-                  samples: c.sampleSnippets.map((s) => s.text.slice(0, 120)),
+                  samples: c.sampleSnippets
+                    .filter((s) => !detectPromptInjection(s.text).flagged)
+                    .map((s) => s.text.slice(0, 120)),
                 })),
-                directEntries: willRoot.entries.slice(0, 12).map((e) => ({
-                  text: e.text.slice(0, 150),
-                })),
+                directEntries: willRoot.entries
+                  .filter((e) => !detectPromptInjection(e.text).flagged)
+                  .slice(0, 12)
+                  .map((e) => ({
+                    text: e.text.slice(0, 150),
+                  })),
               }
             : null,
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
@@ -494,13 +500,40 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'browse_will_tree') {
-      const res = democracy ? await democracy.browseWillTree(guildId, typeof args.nodeId === 'string' ? args.nodeId : undefined) : null;
-      return wrapUntrustedData('WILL_TREE', JSON.stringify(res ?? { totalCitizens: 0 }), 6000).block;
+      const nodeId = typeof args.nodeId === 'string' ? args.nodeId : undefined;
+      const res = democracy ? await democracy.browseWillTree(guildId, nodeId) : null;
+      if (!res) return wrapUntrustedData('WILL_TREE', JSON.stringify({ totalCitizens: 0 }), 6000).block;
+      const rawItems =
+        res.entries.length > 0
+          ? res.entries.map((e) => ({ sourceId: e.userId, text: e.text }))
+          : res.children.flatMap((c) =>
+              c.sampleSnippets.map((s) => ({
+                sourceId: s.userId,
+                meta: `cluster:${c.nodeId}(${c.citizenCount}人/${c.sharePercent}%)`,
+                text: s.text,
+              })),
+            );
+      return await quarantineReadUntrustedItems({
+        ctx,
+        guildId,
+        label: 'WILL_TREE',
+        topicHint: nodeId ? `node:${nodeId}` : `root(${res.totalCitizens}名)`,
+        items: rawItems,
+        maxOutputChars: 6000,
+      });
     }
 
     if (name === 'search_will') {
-      const hits = democracy ? await democracy.searchWill(guildId, String(args.query ?? ''), typeof args.limit === 'number' ? args.limit : 20) : [];
-      return wrapUntrustedData('WILL_SEARCH', JSON.stringify(hits), 6000).block;
+      const query = String(args.query ?? '');
+      const hits = democracy ? await democracy.searchWill(guildId, query, typeof args.limit === 'number' ? args.limit : 20) : [];
+      return await quarantineReadUntrustedItems({
+        ctx,
+        guildId,
+        label: 'WILL_SEARCH',
+        topicHint: query.slice(0, 80),
+        items: hits.map((h) => ({ sourceId: h.userId, text: h.text })),
+        maxOutputChars: 6000,
+      });
     }
 
     if (name === 'slice_will') {
@@ -510,7 +543,30 @@ export function createPlannerToolExecutor(input: {
       sliceWillCalls += 1;
       const cats = Array.isArray(args.categories) ? args.categories.map(String) : [];
       const res = democracy ? await democracy.sliceWill(guildId, String(args.query ?? ''), cats) : null;
-      return wrapUntrustedData('WILL_SLICE', JSON.stringify(res ?? {}), 6000).block;
+      if (res && Array.isArray(res.rawEntries) && res.rawEntries.length > 0) {
+        return await quarantineReadUntrustedItems({
+          ctx,
+          guildId,
+          label: 'WILL_SLICE',
+          topicHint: String(args.query ?? '').slice(0, 80),
+          items: res.rawEntries.map((e) => ({ sourceId: e.userId, text: e.text })),
+          maxOutputChars: 6000,
+        });
+      }
+      const sanitizedBuckets = res
+        ? {
+            query: res.query,
+            totalHits: res.totalHits,
+            usedOracle: res.usedOracle,
+            buckets: res.buckets.map((b) => ({
+              category: b.category,
+              citizenCount: b.citizenCount,
+              sharePercent: b.sharePercent,
+              sampleContexts: b.sampleContexts.filter((s) => !detectPromptInjection(s.text).flagged).map((s) => s.text.slice(0, 180)),
+            })),
+          }
+        : {};
+      return wrapUntrustedData('WILL_SLICE', JSON.stringify(sanitizedBuckets), 6000).block;
     }
 
     if (name === 'read_channel_messages') {
@@ -519,15 +575,19 @@ export function createPlannerToolExecutor(input: {
       if (guild && !isPublicTextChannel(guild.channels.cache.get(channelId), guild)) {
         return JSON.stringify({ ok: false, error: '非公開チャンネルまたは存在しないチャンネルのため閲覧禁止です。' });
       }
-      let lines: string[] = [];
+      const rawItems: Array<{ sourceId: string; meta?: string; text: string }> = [];
       if (guild) {
         const ch = guild.channels.cache.get(channelId);
         if (ch && ch.isTextBased() && 'messages' in ch) {
           const fetched = await ch.messages.fetch({ limit }).catch(() => null);
-          if (fetched) lines = [...fetched.values()].reverse().map((m) => `[${m.id}] ${m.author.bot ? '[BOT]' : m.author.id}: ${m.content.slice(0, 240)}`);
+          if (fetched) {
+            for (const m of [...fetched.values()].reverse()) {
+              rawItems.push({ sourceId: m.author.bot ? 'bot' : m.author.id, meta: m.author.bot ? 'bot' : undefined, text: m.content.slice(0, 260) });
+            }
+          }
         }
       }
-      if (lines.length === 0) {
+      if (rawItems.length === 0) {
         try {
           const archDb = storage.getArchiveDb(true);
           const pub = offlinePublicChannelSql(archDb);
@@ -537,12 +597,25 @@ export function createPlannerToolExecutor(input: {
                WHERE m.guild_id = ? AND m.channel_id = ? AND m.deleted = 0 AND ${pub.where} ORDER BY m.created_at DESC LIMIT ?`,
             )
             .all(guildId, channelId, limit) as Array<Record<string, unknown>>;
-          lines = rows.reverse().map((r) => `[${r.message_id}] ${Number(r.is_bot) ? '[BOT]' : r.author_id}: ${String(r.content ?? '').slice(0, 240)}`);
+          for (const r of rows.reverse()) {
+            rawItems.push({
+              sourceId: Number(r.is_bot) ? 'bot' : String(r.author_id),
+              meta: Number(r.is_bot) ? 'bot' : undefined,
+              text: String(r.content ?? '').slice(0, 260),
+            });
+          }
         } catch {
-          lines = [];
+          // ignore
         }
       }
-      return wrapUntrustedData('CHANNEL_MESSAGES', lines.join('\n') || '（公開メッセージなし）', 5000).block;
+      return await quarantineReadUntrustedItems({
+        ctx,
+        guildId,
+        label: 'CHANNEL_MESSAGES',
+        topicHint: `channel:${channelId}`,
+        items: rawItems,
+        maxOutputChars: 5500,
+      });
     }
 
     if (name === 'search_archive') {
@@ -553,11 +626,14 @@ export function createPlannerToolExecutor(input: {
         const archiveApi = ctx.services.get<ArchiveLawApi>('society/archive');
         if (archiveApi && typeof archiveApi.searchPublicMessages === 'function') {
           const hits = archiveApi.searchPublicMessages(guildId, query, limit);
-          return wrapUntrustedData(
-            'ARCHIVE_SEARCH',
-            hits.map((r) => `[ch:${r.channelId} u:${r.authorId}] ${r.content.slice(0, 200)}`).join('\n') || '（一致なし）',
-            4500,
-          ).block;
+          return await quarantineReadUntrustedItems({
+            ctx,
+            guildId,
+            label: 'ARCHIVE_SEARCH',
+            topicHint: query,
+            items: hits.map((r) => ({ sourceId: r.authorId, meta: `ch:${r.channelId}`, text: r.content.slice(0, 220) })),
+            maxOutputChars: 5000,
+          });
         }
         const livePubIds = resolveLivePublicChannelIds(ctx, guildId, guild);
         if (livePubIds && livePubIds.length === 0) return '（一致なし）';
@@ -579,11 +655,14 @@ export function createPlannerToolExecutor(input: {
                  ORDER BY m.created_at DESC LIMIT ?`,
               )
               .all(guildId, `%${query}%`, limit) as Array<Record<string, unknown>>);
-        return wrapUntrustedData(
-          'ARCHIVE_SEARCH',
-          rows.map((r) => `[ch:${r.channel_id} u:${r.author_id}] ${String(r.content ?? '').slice(0, 200)}`).join('\n') || '（一致なし）',
-          4500,
-        ).block;
+        return await quarantineReadUntrustedItems({
+          ctx,
+          guildId,
+          label: 'ARCHIVE_SEARCH',
+          topicHint: query,
+          items: rows.map((r) => ({ sourceId: String(r.author_id), meta: `ch:${String(r.channel_id)}`, text: String(r.content ?? '').slice(0, 220) })),
+          maxOutputChars: 5000,
+        });
       } catch {
         return '（アーカイブ検索不可）';
       }
@@ -707,8 +786,14 @@ export function createPlannerToolExecutor(input: {
       const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 40;
       const res = await readPublicDeliberationMessages(ctx, threadId, limit);
       if (!res.ok) return JSON.stringify({ ok: false, error: res.error ?? 'read failed' });
-      const lines = res.messages.map((m) => `[u:${m.authorId}] ${m.content}`);
-      return wrapUntrustedData('PARLIAMENT_DISCUSSION', lines.join('\n') || '（市民からの発言はまだありません）', 5500).block;
+      return await quarantineReadUntrustedItems({
+        ctx,
+        guildId,
+        label: 'PARLIAMENT_DISCUSSION',
+        topicHint: `thread:${threadId}`,
+        items: res.messages.map((m) => ({ sourceId: m.authorId, text: m.content })),
+        maxOutputChars: 5500,
+      });
     }
 
     if (name === 'close_public_deliberation') {

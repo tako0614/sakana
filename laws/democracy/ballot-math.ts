@@ -20,9 +20,22 @@ export function weightForSlotSource(source: 'human' | 'auto_draft' | 'unknown'):
 
 export function approvalFromJevChoice(
   answer: DecisionAnswer | undefined,
-): { readonly relevant: boolean; readonly approvalPct: number | null; readonly reason: string } {
-  if (!answer || answer.type !== 'choice') {
-    return { relevant: false, approvalPct: null, reason: '無関係（棄権）' };
+): {
+  readonly relevant: boolean;
+  readonly approvalPct: number | null;
+  readonly weight: number;
+  readonly reason: string;
+} {
+  if (!answer) {
+    return { relevant: false, approvalPct: null, weight: 0, reason: '無関係（棄権）' };
+  }
+  if (answer.type === 'noul') {
+    const p = typeof answer.noul === 'number' && Number.isFinite(answer.noul) ? Math.max(0, Math.min(1, answer.noul)) : 0.5;
+    const pct = clampApprovalPct(p * 100);
+    return { relevant: true, approvalPct: pct, weight: 1, reason: `適合確率 ${pct}%（Jev）` };
+  }
+  if (answer.type !== 'choice') {
+    return { relevant: false, approvalPct: null, weight: 0, reason: '無関係（棄権）' };
   }
   const probs = answer.probabilities ?? {};
   const pSupport = typeof probs.support === 'number' && Number.isFinite(probs.support) && probs.support > 0 ? probs.support : 0;
@@ -30,19 +43,34 @@ export function approvalFromJevChoice(
   const pIrr = typeof probs.irrelevant === 'number' && Number.isFinite(probs.irrelevant) && probs.irrelevant > 0 ? probs.irrelevant : 0;
   const totalProb = pSupport + pOppose + pIrr;
 
-  if (totalProb > 0.01) {
+  // Design X (Continuous 3-Way Probability, ZERO hard abstention cliff):
+  // Let w(u) = (p_sup + p_opp) / total and a(u) = 100 * p_sup / (p_sup + p_opp).
+  // Then Σ w(u)*(a(u) - 50) = 50 * Σ (p_sup - p_opp) and
+  // approvalRatePct = 100 * Σ p_sup / Σ (p_sup + p_opp) — exact continuous probability ratio!
+  if (totalProb > 1e-6) {
+    const normSup = pSupport / totalProb;
+    const normOpp = pOppose / totalProb;
     const normIrr = pIrr / totalProb;
-    const relevantProb = (pSupport + pOppose) / totalProb;
-    if (normIrr >= 0.6 || (answer.choice === 'irrelevant' && normIrr >= 0.45) || relevantProb < 0.1) {
-      return { relevant: false, approvalPct: null, reason: '無関係（棄権）' };
+    const relWeight = normSup + normOpp;
+    if (relWeight < 1e-4) {
+      return { relevant: false, approvalPct: null, weight: 0, reason: `賛成 0% / 反対 0% / 無関係 100%（Jev）` };
     }
-    const pct = clampApprovalPct((100 * pSupport) / (pSupport + pOppose));
-    return { relevant: true, approvalPct: pct, reason: `賛成度 ${pct}%` };
+    const pct = clampApprovalPct((100 * normSup) / relWeight);
+    const roundedWeight = Math.round(relWeight * 10_000) / 10_000;
+    const supPct = Math.round(normSup * 100);
+    const oppPct = Math.round(normOpp * 100);
+    const irrPct = Math.round(normIrr * 100);
+    return {
+      relevant: true,
+      approvalPct: pct,
+      weight: roundedWeight,
+      reason: `賛成 ${supPct}% / 反対 ${oppPct}% / 無関係 ${irrPct}%（Jev）`,
+    };
   }
 
-  if (answer.choice === 'support') return { relevant: true, approvalPct: 100, reason: '賛成（100%）' };
-  if (answer.choice === 'oppose') return { relevant: true, approvalPct: 0, reason: '反対（0%）' };
-  return { relevant: false, approvalPct: null, reason: '無関係（棄権）' };
+  if (answer.choice === 'support') return { relevant: true, approvalPct: 100, weight: 1, reason: '賛成（100%）' };
+  if (answer.choice === 'oppose') return { relevant: true, approvalPct: 0, weight: 1, reason: '反対（0%）' };
+  return { relevant: false, approvalPct: null, weight: 0, reason: '無関係（棄権）' };
 }
 
 export function aggregateSocialScores(
@@ -94,19 +122,28 @@ export function aggregateSocialScores(
   let weightedMargin = 0;
 
   for (const e of entries) {
-    if (!e.relevant || e.approvalPct === null || !Number.isFinite(e.approvalPct)) {
+    const w = typeof e.weight === 'number' && Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 0;
+    if (!e.relevant || e.approvalPct === null || !Number.isFinite(e.approvalPct) || w <= 0) {
       abstainCount += 1;
       continue;
     }
-    const w = typeof e.weight === 'number' && Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1;
     const pct = clampApprovalPct(e.approvalPct);
     relevantCount += 1;
     relevantWeight += w;
     weightedMargin += w * (pct - 50);
-    if (pct > 50) supportCount += 1;
-    else if (pct < 50) opposeCount += 1;
-    else neutralCount += 1;
-    if (pct <= 15) strongOpposeCount += 1;
+    // Display categorization: citizens with tiny continuous relevance weight (< 0.20, i.e. > 80% irrelevant)
+    // still contribute their exact continuous probability to `approvalRatePct` / `weightedMargin`,
+    // while displaying honestly in `abstainCount` rather than inflating visible support/oppose headcounts.
+    if (w < 0.2) {
+      abstainCount += 1;
+    } else if (pct > 50) {
+      supportCount += 1;
+    } else if (pct < 50) {
+      opposeCount += 1;
+    } else {
+      neutralCount += 1;
+    }
+    if (w >= 0.2 && pct <= 15) strongOpposeCount += 1;
   }
 
   const roundedWeight = Math.round(relevantWeight * 10_000) / 10_000;

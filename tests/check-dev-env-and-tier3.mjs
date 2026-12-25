@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { classifyAmendmentTier } from '../constitution/amendment.ts';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import { createHostPolityStack } from '../host/boot.ts';
-import { setPhysicsAiRequesterForTests } from '../host/physics/ai.ts';
+import { setPhysicsAiRequesterForTests, setPhysicsDecisionRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
 import { planSmartVerifyChecks } from '../host/watchdog/dev-env.ts';
@@ -209,6 +209,17 @@ async function main() {
     let sawTier3CourtPrompt = false;
     let sawForbiddenRejectInPlanner = false;
 
+    setPhysicsDecisionRequesterForTests(async (req) => ({
+      provider: req.spec.provider,
+      model: req.spec.model,
+      answers: Object.fromEntries(
+        Object.keys(req.questions).map((k) => [
+          k,
+          { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } },
+        ]),
+      ),
+      usage: { promptTokens: 80, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+    }));
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'periodic_governance_planner') {
         plannerTurn += 1;
@@ -438,6 +449,7 @@ async function main() {
     console.log('[PASS] 3. Full E2E Tier 3 Constitutional Self-Amendment (Planner -> DevEnv Legislator -> Court -> Ballot + Observer Double Lock -> Slot B) verified');
 
     setPhysicsAiRequesterForTests(null);
+    setPhysicsDecisionRequesterForTests(null);
     await runtime.shutdown();
     storage.close();
   } finally {

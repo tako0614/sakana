@@ -109,7 +109,8 @@ export class PolityStorage {
         proposal_key TEXT NOT NULL,
         user_id TEXT NOT NULL,
         context_hash TEXT NOT NULL,
-        score INTEGER NOT NULL,
+        score REAL NOT NULL,
+        weight REAL NOT NULL DEFAULT 1.0,
         reason TEXT NOT NULL DEFAULT '',
         evaluated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (guild_id, proposal_key, user_id, context_hash)
@@ -263,6 +264,12 @@ export class PolityStorage {
     );
     if (!ctxCols.has('auto_update_enabled')) {
       this.polityDb.exec(`ALTER TABLE citizen_contexts ADD COLUMN auto_update_enabled INTEGER NOT NULL DEFAULT 1`);
+    }
+    const evalCacheCols = new Set(
+      (this.polityDb.prepare(`PRAGMA table_info(citizen_eval_cache)`).all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!evalCacheCols.has('weight')) {
+      this.polityDb.exec(`ALTER TABLE citizen_eval_cache ADD COLUMN weight REAL NOT NULL DEFAULT 1.0`);
     }
   }
 
