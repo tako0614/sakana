@@ -39,7 +39,7 @@ export const POLITY_CONFIG = {
   ai: {
     provider: 'openai' as 'openai' | 'openrouter',
     canonicalModel: 'gpt-6-luna',
-    dailyBudgetUsd: 1.5,
+    dailyBudgetUsd: 1.5, // OpenRouter 等の外部プロバイダ向け日次上限（OpenAI は無制限・支出記録のみ継続）
     agentReasoningEffort: 'high' as 'low' | 'medium' | 'high',
   },
 

@@ -50,6 +50,43 @@ export interface AgentLoopOutcome<TResult> {
   readonly result: TResult | undefined;
 }
 
+const COMPACT_TRIGGER_CHARS = 140_000;
+const COMPACT_KEEP_TAIL_MESSAGES = 12;
+const COMPACT_TOOL_THRESHOLD_CHARS = 650;
+
+/**
+ * Prevents unbounded prompt bloat across multi-turn tool loops (e.g. Parliament code editing)
+ * by compacting older large `tool` outputs while preserving system/user prompts, the recent tail,
+ * and strict 1-to-1 `tool_call_id` pairing required by OpenAI Responses API.
+ */
+export function compactAgentLoopMessages(
+  messages: readonly AiMessage[],
+  maxTotalChars = COMPACT_TRIGGER_CHARS,
+): AiMessage[] {
+  let totalChars = 0;
+  for (const m of messages) {
+    totalChars += typeof m.content === 'string' ? m.content.length : 0;
+  }
+  if (totalChars <= maxTotalChars || messages.length <= COMPACT_KEEP_TAIL_MESSAGES + 2) {
+    return [...messages];
+  }
+
+  const keepFrom = Math.max(2, messages.length - COMPACT_KEEP_TAIL_MESSAGES);
+  return messages.map((m, idx) => {
+    if (idx < 2 || idx >= keepFrom) return m;
+    if (m.role !== 'tool' || typeof m.content !== 'string' || m.content.length <= COMPACT_TOOL_THRESHOLD_CHARS) {
+      return m;
+    }
+    const len = m.content.length;
+    const head = m.content.slice(0, 360);
+    const tail = m.content.slice(-160);
+    return {
+      ...m,
+      content: `[省略: 旧ツール結果 ${len}文字${m.name ? ` (${m.name})` : ''}]\n${head}\n…\n${tail}`,
+    };
+  });
+}
+
 export async function runAgentLoop<TResult = void>(
   options: RunAgentLoopOptions<TResult>,
 ): Promise<AgentLoopOutcome<TResult>> {
@@ -88,7 +125,7 @@ export async function runAgentLoop<TResult = void>(
       domain,
       role,
       maxOutputTokens: options.maxOutputTokens ?? 6000,
-      messages,
+      messages: compactAgentLoopMessages(messages),
     });
 
     lastText = String(aiRes.text ?? '');

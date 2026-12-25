@@ -504,48 +504,92 @@ async function main() {
     assert.equal(scopedDiscordWatchdogChecked, true);
     console.log('[PASS] 6. ConstitutionalRuntime schedule in-flight lock & hardened runtime capability proxies verified');
 
-    // 7. AI Physical Daily Budget + Emergency +20% Citizen DM Defense Reserve
+    // 7. AI Physical Daily Budget (OpenAI Exempt, OpenRouter Strictly Capped + +20% Citizen DM Reserve) & Agent-Loop Compaction
     const ai = new PhysicsAiClient({ storage, dailyBudgetUsd: 0.01 });
-    setPhysicsAiRequesterForTests(async () => ({
-      provider: 'openai',
-      model: 'gpt-6-luna',
+    setPhysicsAiRequesterForTests(async (req) => ({
+      provider: req.spec.provider,
+      model: req.spec.model,
       text: '{"guilty":false}',
       toolCalls: [],
       finishReason: 'stop',
       usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0.0005 },
     }));
+    // Heavy OpenAI spend MUST NOT block OpenAI OR consume OpenRouter's daily budget!
     storage.recordAiSpend({
       guildId: GUILD_ID,
       domain: 'governance',
       role: 'periodic_governance_planner',
       provider: 'openai',
       model: 'gpt-6-luna',
-      promptTokens: 1000,
-      completionTokens: 500,
+      promptTokens: 500_000,
+      completionTokens: 50_000,
       cachedTokens: 0,
-      estimatedUsd: 0.0105,
+      estimatedUsd: 5.0,
+      status: 'ok',
+    });
+    const openAiOk = await ai.complete({
+      spec: { provider: 'openai', model: 'gpt-6-luna' },
+      messages: [{ role: 'user', content: 'hi' }],
+      domain: 'governance',
+      role: 'periodic_governance_planner',
+    });
+    assert.equal(openAiOk.text, '{"guilty":false}', 'OpenAI must be exempt from daily budget cap');
+    const openRouterBeforeOwnSpend = await ai.complete({
+      spec: { provider: 'openrouter', model: 'deepseek/deepseek-chat' },
+      messages: [{ role: 'user', content: 'hi' }],
+      domain: 'society/vex-bot',
+      role: 'vex_chat',
+    });
+    assert.equal(openRouterBeforeOwnSpend.text, '{"guilty":false}', 'OpenAI spend must NOT block OpenRouter budget');
+
+    // Now exceed OpenRouter's own daily cap -> OpenRouter blocks, while +20% citizen DM reserve still passes!
+    storage.recordAiSpend({
+      guildId: GUILD_ID,
+      domain: 'democracy',
+      role: 'citizen_ballot_jev',
+      provider: 'openrouter-decisions',
+      model: 'typesafe/jev-1.16',
+      promptTokens: 1000,
+      completionTokens: 0,
+      cachedTokens: 0,
+      estimatedUsd: 0.0102,
       status: 'ok',
     });
     await assert.rejects(
       () =>
         ai.complete({
-          spec: INITIAL_CONSTITUTION.canonicalLawModel,
+          spec: { provider: 'openrouter', model: 'deepseek/deepseek-chat' },
           messages: [{ role: 'user', content: 'hi' }],
           domain: 'governance',
           role: 'periodic_governance_planner',
         }),
       /Daily AI budget exceeded/,
     );
-    // Citizen DM defense still succeeds within +20% emergency reserve ($0.0105 < $0.012)!
+    // Citizen DM defense still succeeds within +20% emergency reserve ($0.0107 < $0.012)!
     const defenseRes = await ai.complete({
-      spec: INITIAL_CONSTITUTION.canonicalLawModel,
+      spec: { provider: 'openrouter', model: 'deepseek/deepseek-chat' },
       messages: [{ role: 'user', content: 'defense' }],
       domain: 'police',
       role: 'case_adjudication',
     });
     assert.equal(defenseRes.text, '{"guilty":false}');
     setPhysicsAiRequesterForTests(null);
-    console.log('[PASS] 7. AI daily budget hard brake + emergency +20% citizen DM defense reserve verified');
+
+    // Agent-loop context compaction: compacts old large tool outputs while preserving tail & tool_call_id pairing
+    const { compactAgentLoopMessages } = await import('../laws/shared/agent-loop.ts');
+    const hugeMsgs = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'usr' },
+      ...Array.from({ length: 16 }, (_, idx) => [
+        { role: 'assistant', content: null, tool_calls: [{ id: `tc-${idx}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: `tc-${idx}`, name: 'read_file', content: `chunk-${idx}: ` + 'x'.repeat(12_000) },
+      ]).flat(),
+    ];
+    const compacted = compactAgentLoopMessages(hugeMsgs, 50_000);
+    assert.equal(compacted.length, hugeMsgs.length, 'Compaction must preserve exact message & tool_call_id structure');
+    assert.match(compacted[3].content, /^\[省略: 旧ツール結果/, 'Old huge tool outputs must be compacted');
+    assert.equal(compacted.at(-1).content, hugeMsgs.at(-1).content, 'Recent tail tool outputs must stay verbatim');
+    console.log('[PASS] 7. OpenAI budget exemption, OpenRouter strict daily brake (+20% DM reserve) & agent-loop compaction verified');
 
     // 8. Atomic Monotonic Audit Chain + Hash-Gated Slash Command Sync + Stale `running` Recovery + Police Memory Pruning
     const blocks = [];

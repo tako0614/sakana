@@ -368,6 +368,16 @@ export class PolityStorage {
     return typeof total === 'number' && Number.isFinite(total) ? total : 0;
   }
 
+  /** Sums daily spend strictly for capped external providers (OpenRouter / DeepSeek), excluding OpenAI and local-mimic. */
+  getDailyNonOpenAiSpendUsd(nowMs = Date.now()): number {
+    const dayUtc = new Date(nowMs).toISOString().slice(0, 10);
+    const row = this.polityDb
+      .prepare(`SELECT COALESCE(SUM(estimated_usd), 0) AS total FROM ai_spend_ledger WHERE day_utc = ? AND provider NOT IN ('openai', 'local-mimic')`)
+      .get(dayUtc);
+    const total = (row as { total?: unknown } | undefined)?.total;
+    return typeof total === 'number' && Number.isFinite(total) ? total : 0;
+  }
+
   hasProcessedWebAction(actionId: string): boolean {
     const row = this.polityDb
       .prepare(`SELECT 1 AS found FROM processed_web_actions WHERE action_id = ?`)

@@ -58,7 +58,7 @@ export class PhysicsAiClient {
     const configured =
       typeof options.dailyBudgetUsd === 'number' && Number.isFinite(options.dailyBudgetUsd)
         ? options.dailyBudgetUsd
-        : Number.isFinite(parsedEnv) && parsedEnv > 0
+        : Number.isFinite(parsedEnv) && parsedEnv >= 0
           ? parsedEnv
           : POLITY_CONFIG.ai.dailyBudgetUsd;
     this.dailyBudgetUsd = configured;
@@ -66,7 +66,10 @@ export class PhysicsAiClient {
 
   private assertWithinDailyBudget(role: string, provider: AiProviderKind, model: string): void {
     if (!this.storage || this.dailyBudgetUsd <= 0) return;
-    const spent = this.storage.getDailyAiSpendUsd();
+    // OpenAI & local-mimic are exempt from the daily budget brake (spend is still logged for observability).
+    // OpenRouter / OpenRouter Decisions / DeepSeek retain strict daily budget protection measured strictly on non-OpenAI spend.
+    if (provider === 'openai' || provider === 'local-mimic') return;
+    const spent = this.storage.getDailyNonOpenAiSpendUsd();
     const cap = role === 'case_adjudication' ? this.dailyBudgetUsd * 1.2 : this.dailyBudgetUsd;
     if (spent >= cap) {
       throw new PhysicsAiError(`Daily AI budget exceeded ($${spent.toFixed(4)} / $${cap.toFixed(2)})`, {
@@ -176,8 +179,7 @@ export class PhysicsAiClient {
     if (testEmbedder) return await testEmbedder(texts, model);
 
     const apiKey = readCredential('OPENAI_API_KEY', 'openai-api-key');
-    const overBudget = Boolean(this.storage && this.dailyBudgetUsd > 0 && this.storage.getDailyAiSpendUsd() >= this.dailyBudgetUsd);
-    if (process.env.POLITY_LOCAL_EMBEDDINGS === '1' || !apiKey || overBudget) {
+    if (process.env.POLITY_LOCAL_EMBEDDINGS === '1' || !apiKey) {
       return texts.map((t) => deterministicLocalEmbed(t));
     }
 
