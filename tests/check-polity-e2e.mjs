@@ -79,8 +79,10 @@ function makeMockD1() {
               court_notes: args[13],
               social_score_json: args[14],
               tally_json: args[15],
-              created_at_ms: args[16],
-              updated_at_ms: args[17],
+              window_ends_at_ms: args[16],
+              discord_links_json: args[17],
+              created_at_ms: args[18],
+              updated_at_ms: args[19],
             });
           } else if (sql.includes('INSERT INTO polity_chronicles')) {
             tables.polity_chronicles.set(`${args[0]}:${args[1]}`, {

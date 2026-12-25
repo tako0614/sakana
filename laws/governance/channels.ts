@@ -15,6 +15,7 @@ import {
   resolveVoteChannelId,
 } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
+import { computeUnifiedDiffStat } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
 import { formatGateReasonJa, formatJstShort, safeJsonParse, sha256Short } from '../shared/polity-utils.js';
@@ -275,6 +276,15 @@ export async function syncProposalPublicChannels(
   const title = String(row.title ?? proposalId);
   const summary = String(row.summary ?? '').replace(/\s+/g, ' ').trim();
   const changedFiles = parseChangedFiles(row.changed_files_json);
+  const baseShort = String(row.base_commit ?? '').trim().slice(0, 7);
+  const candShort = String(row.candidate_commit ?? '').trim().slice(0, 7);
+  const diffStat = computeUnifiedDiffStat(String(row.diff_text ?? ''));
+  const gitRefLine =
+    baseShort && candShort
+      ? `Git: \`${baseShort}..${candShort}\`（\`+${diffStat.additions} / -${diffStat.deletions}\`・${changedFiles.length}ファイル）`
+      : changedFiles.length > 0
+        ? `変更: \`+${diffStat.additions} / -${diffStat.deletions}\`・${changedFiles.length}ファイル`
+        : '';
   const courtApproved = Number(row.court_approved ?? 0) === 1;
   const courtNotes = String(row.court_notes ?? '').trim();
   const testPassed = Number(row.test_passed ?? 0) === 1;
@@ -312,7 +322,8 @@ export async function syncProposalPublicChannels(
       const parlLines = [
         `### ${title}`,
         `状態: **${statusBadgeLabel(status, tier)}** ｜ ${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
-        summary ? `\n${summary.slice(0, 650)}` : '',
+        gitRefLine,
+        summary ? `\n${summary.slice(0, 620)}` : '',
         filesLine,
         `自動検証: ${testPassed ? '通過' : '失敗'} ｜ 違憲審査: ${courtNotes ? (courtApproved ? '合憲' : '違憲') : '審査前'}`,
         ballotLine,
@@ -383,6 +394,7 @@ export async function syncProposalPublicChannels(
       const courtLines = [
         `### ${title}`,
         `判決: **${courtApproved ? '合憲' : '違憲'}** ｜ ${tierBadgeLabel(tier)}`,
+        gitRefLine,
         filesLine,
         `\n**審査意見**\n${courtNotes.slice(0, 1200)}`,
       ].filter(Boolean);
@@ -423,7 +435,8 @@ export async function syncProposalPublicChannels(
       const voteLines = [
         `**${title}** — ${statusBadgeLabel(status, tier)}`,
         `${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
-        summary ? summary.slice(0, 260) : '',
+        gitRefLine,
+        summary ? summary.slice(0, 240) : '',
         ballotLine,
         `Observer 投票: 賛成 **${tally.approve}** / 反対 **${tally.reject}**`,
       ].filter(Boolean);
@@ -482,6 +495,7 @@ export async function syncProposalPublicChannels(
       const recLines = [
         `**${title}** — ${statusBadgeLabel(status, tier)}`,
         `${tierBadgeLabel(tier)} ｜ Observer: 賛成 ${tally.approve} / 反対 ${tally.reject}`,
+        gitRefLine,
         ballotLine,
         cleanNote ? cleanNote.slice(0, 220) : summary.slice(0, 220),
       ].filter(Boolean);

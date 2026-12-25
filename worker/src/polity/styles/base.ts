@@ -330,7 +330,115 @@ export const BASE_CSS = `
 .mt-sm { margin-top: 12px; }
 .mt-md { margin-top: 20px; }
 .mt-lg { margin-top: 28px; }
+.mb-sm { margin-bottom: 12px; }
+.mb-md { margin-bottom: 18px; }
 .ml-xs { margin-left: 6px; }
+
+/* ---------- Inline Icons, Filter Bar, Confirm Dialog & Toast ---------- */
+.ico {
+  display: inline-block;
+  vertical-align: -2px;
+  flex-shrink: 0;
+}
+.ico-folder { color: var(--accent-ink); }
+.ico-file { color: var(--muted); }
+
+.text-input,
+.filter-search,
+.repo-search-input,
+.tree-filter-input {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+  padding: 8px 12px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.text-input { width: 100%; }
+.text-input:focus,
+.filter-search:focus,
+.repo-search-input:focus,
+.tree-filter-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--paper);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.filter-pill:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
+.filter-pill.active {
+  background: var(--primary-bg);
+  color: var(--primary-ink);
+  border-color: var(--primary-bg);
+}
+.filter-search {
+  min-width: 200px;
+  padding: 6px 11px;
+  font-size: 13px;
+}
+
+.confirm-dialog {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
+  max-width: 440px;
+  width: calc(100% - 32px);
+  padding: 0;
+  margin: auto;
+}
+.confirm-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(2px);
+}
+.confirm-dialog-body { padding: 22px 24px; }
+.confirm-dialog-actions { justify-content: flex-end; }
+
+.toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  padding: 9px 15px;
+  border-radius: 9px;
+  background: var(--primary-bg);
+  color: var(--primary-ink);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: var(--shadow-md);
+}
 
 /* ---------- Footer ---------- */
 .footer {

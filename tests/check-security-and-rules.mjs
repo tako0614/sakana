@@ -38,6 +38,7 @@ function createRealSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0015_polity_court_cases.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0016_polity_web_craft.sql'), 'utf8'));
 
   const bindStmt = (sql, params = []) => {
     const ordered = [];
@@ -318,7 +319,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/law/1'), env)).status, 404);
     assert.equal((await workerEntry.fetch(new Request('https://sakana.takos.jp/bills'), env)).status, 404);
 
-    // Tab 1 (Root): Unified Code Workspace (`/<guildId>`) — strict CSP, zero inline styles, unified constitution/laws/worker tree
+    // Tab 1 (Root): 議会 (`/<guildId>`) — default landing page, strict CSP, zero inline styles
     const homeRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
     assert.equal(homeRes.status, 200);
     const csp = homeRes.headers.get('content-security-policy') ?? '';
@@ -326,17 +327,47 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(csp.includes('unsafe-inline'), false);
     const homeHtml = await homeRes.text();
     assert.equal(homeHtml.includes('style="'), false, 'HTML must contain zero inline style attributes');
-    assert.match(homeHtml, /constitution\/charter\.ts/);
-    assert.match(homeHtml, /worker\/src\/polity\//);
+    assert.match(homeHtml, /現在、審議・投票中の議案はありません/);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);
+    assert.equal(homeHtml.includes('verify-chain-btn'), false, 'Parliament view must not mix in audit verifier');
 
-    // Tab 2: 議会 (`/<guildId>/parliament`) — unified legislative proposals + periodic governance sessions
+    // `/parliament` alias also renders 議会 cleanly
     const parliamentRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament`), env);
     assert.equal(parliamentRes.status, 200);
     const parliamentHtml = await parliamentRes.text();
     assert.equal(parliamentHtml.includes('style="'), false);
     assert.match(parliamentHtml, /現在、審議・投票中の議案はありません/);
-    assert.equal(parliamentHtml.includes('verify-chain-btn'), false, 'Parliament view must not mix in audit verifier');
+
+    // Tab 4: Git-native Code Repository Root (`/<guildId>/code`) & Directory Browser (`/<guildId>/tree/constitution`)
+    const codeRootRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/code`), env);
+    assert.equal(codeRootRes.status, 200);
+    const codeRootHtml = await codeRootRes.text();
+    assert.equal(codeRootHtml.includes('style="'), false);
+    assert.match(codeRootHtml, /constitution\//);
+    assert.match(codeRootHtml, /worker\/src\/polity\//);
+    const treeConstRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/constitution`), env);
+    assert.equal(treeConstRes.status, 200);
+    assert.match(await treeConstRes.text(), /charter\.ts/);
+    assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/tree/host`), env)).status, 403);
+    assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/raw/host/boot.ts`), env)).status, 403);
+    const rawCharterRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/raw/constitution/charter.ts`), env);
+    assert.equal(rawCharterRes.status, 200);
+    assert.match(await rawCharterRes.text(), /INITIAL_CONSTITUTION/);
+
+    // Full-text Code Search (`/search` & `/api/code-search`)
+    const searchRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/search?q=INITIAL_CONSTITUTION`), env);
+    assert.equal(searchRes.status, 200);
+    const searchHtml = await searchRes.text();
+    assert.equal(searchHtml.includes('style="'), false);
+    assert.match(searchHtml, /constitution\/charter\.ts/);
+    const searchApiJson = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/code-search?q=INITIAL_CONSTITUTION`), env)).json();
+    assert.ok(searchApiJson.hits.some((h) => h.path === 'constitution/charter.ts'));
+
+    // Git Commits History (`/commits` & `/commit/:sha`)
+    const commitsRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/commits`), env);
+    assert.equal(commitsRes.status, 200);
+    const commitsHtml = await commitsRes.text();
+    assert.equal(commitsHtml.includes('style="'), false);
 
     // Legacy `/changes` & `/records` redirect cleanly to `/parliament`
     assert.equal((await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/changes`), env)).status, 302);
@@ -706,7 +737,37 @@ async function runSecurityAndMinimalConsoleTests() {
     ).json();
     assert.equal(actionsJson.actions.length, 3);
     assert.equal(actionsJson.actions[2].kind, 'citizen_case_defense');
-    console.log('[PASS] 5. 4-tab Worker Console (コード / 議会 / 裁判所 / コンテキスト, strict CSP, login-scoped appeals & anti-IDOR, CSRF & OAuth)');
+
+    // Web Constitutional Review Petition (`POST /court/petitions` + cooldown + live polling API)
+    const petForm = new FormData();
+    petForm.set('subject', '連投規制の範囲確認');
+    petForm.set('reason', '通常の雑談での短い連続発言が誤検知されないか違憲審査を要請します。');
+    const petPostRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/court/petitions`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: petForm,
+      }),
+      env,
+    );
+    assert.equal(petPostRes.status, 303);
+    assert.equal(petPostRes.headers.get('location'), `/${GUILD_ID}/court?petitioned=1`);
+    // Second immediate petition hits 10-minute cooldown -> 429!
+    const petCooldownRes = await workerEntry.fetch(
+      new Request(`https://sakana.takos.jp/${GUILD_ID}/court/petitions`, {
+        method: 'POST',
+        headers: { origin: 'https://sakana.takos.jp', cookie: `sk_session_${GUILD_ID}=${sessionToken}` },
+        body: petForm,
+      }),
+      env,
+    );
+    assert.equal(petCooldownRes.status, 429);
+    const petApiJson = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/court-petitions`), env)).json();
+    assert.equal(petApiJson.hasPending, true);
+    const courtWithPetHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/court`), env)).text();
+    assert.match(courtWithPetHtml, /連投規制の範囲確認/);
+    assert.equal(courtWithPetHtml.includes('style="'), false);
+    console.log('[PASS] 5. 4-tab Git-Native Worker Console (議会 / 裁判所 / コンテキスト / コード, search/raw/commits, Web petitions, strict CSP & anti-IDOR)');
 
     await runtime.shutdown();
     storage.close();

@@ -1,11 +1,13 @@
 import type { Session } from './auth.ts';
 import { esc } from './security.ts';
 
-export type ActiveTab = 'code' | 'parliament' | 'court' | 'context';
+export type ActiveTab = 'parliament' | 'court' | 'context' | 'code';
 
 export interface KernelMeta {
   readonly activeCommit: string;
   readonly activeVersion?: string;
+  readonly gitBranch?: string;
+  readonly gitCommitCount?: number;
   readonly publicRepoUrl?: string | null;
   readonly constitutionVersion: string;
   readonly canonicalModel: string;
@@ -27,10 +29,10 @@ export function renderPageShell(opts: PageShellOptions): string {
   const activeCount = opts.activeProposalCount ?? 0;
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
-    { id: 'code', label: 'コード', href: `${base}` },
-    { id: 'parliament', label: '議会', href: `${base}/parliament`, count: activeCount },
+    { id: 'parliament', label: '議会', href: `${base}`, count: activeCount },
     { id: 'court', label: '裁判所', href: `${base}/court` },
     { id: 'context', label: 'コンテキスト', href: `${base}/context` },
+    { id: 'code', label: 'コード', href: `${base}/code` },
   ];
 
   const navHtml = tabs
@@ -73,7 +75,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <title>${esc(opts.title)} — Sakana</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <script src="/assets/theme-init.js?v=1"></script>
-  <link rel="stylesheet" href="/assets/polity.css?v=13">
+  <link rel="stylesheet" href="/assets/polity.css?v=14">
 </head>
 <body data-guild-id="${esc(opts.guildId)}">
   <header class="topbar">
@@ -93,7 +95,8 @@ export function renderPageShell(opts: PageShellOptions): string {
   <footer class="footer">
     <div class="footer-inner">
       <div class="footer-links">
-        <span class="mono">${esc(versionLabel)} · ${esc(opts.kernel.canonicalModel)}</span>
+        <a class="mono" href="${base}/commits" title="稼働中の Git コミット履歴">${esc(versionLabel)}</a>
+        <span class="mono faint">${esc(opts.kernel.canonicalModel)}</span>
         <a href="${base}/chronicle">白書</a>
         <a href="${base}/audit">監査ログ</a>
         ${repoFootHtml}
@@ -104,7 +107,20 @@ export function renderPageShell(opts: PageShellOptions): string {
     </div>
   </footer>
 
-  <script src="/assets/polity.js?v=13" defer></script>
+  <dialog id="polity-confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <div class="confirm-dialog-body">
+      <h3 id="confirm-dialog-title">操作の確認</h3>
+      <p id="confirm-dialog-message" class="muted mt-xs"></p>
+      <div class="btn-row mt-md confirm-dialog-actions">
+        <button type="button" id="confirm-dialog-cancel" class="btn btn-secondary btn-sm">キャンセル</button>
+        <button type="button" id="confirm-dialog-ok" class="btn btn-danger btn-sm">実行する</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="polity-toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/assets/polity.js?v=14" defer></script>
 </body>
 </html>`;
 }

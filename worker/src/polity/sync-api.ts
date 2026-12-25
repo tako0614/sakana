@@ -30,20 +30,25 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     const hasSocialScore =
       body.socialScore && typeof body.socialScore === 'object' && Object.keys(body.socialScore as Record<string, unknown>).length > 0;
     const hasTally = body.tally && typeof body.tally === 'object' && Object.keys(body.tally as Record<string, unknown>).length > 0;
+    const hasDiscordLinks =
+      body.discordLinks && typeof body.discordLinks === 'object' && Object.keys(body.discordLinks as Record<string, unknown>).length > 0;
+    const hasWindowEnd = typeof body.windowEndsAtMs === 'number' && Number.isFinite(body.windowEndsAtMs) && body.windowEndsAtMs > 0;
     await env.LAWS.prepare(`
       INSERT INTO polity_proposals (
         guild_id, proposal_id, tier, status, title, summary, base_commit, candidate_commit,
         diff_text, changed_files_json, test_passed, test_summary, court_approved, court_notes,
-        social_score_json, tally_json, created_at_ms, updated_at_ms
-      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+        social_score_json, tally_json, window_ends_at_ms, discord_links_json, created_at_ms, updated_at_ms
+      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
       ON CONFLICT(guild_id, proposal_id) DO UPDATE SET
         tier=excluded.tier, status=excluded.status, title=excluded.title, summary=excluded.summary,
         candidate_commit=excluded.candidate_commit, diff_text=excluded.diff_text,
         changed_files_json=excluded.changed_files_json, test_passed=excluded.test_passed,
         test_summary=excluded.test_summary, court_approved=excluded.court_approved,
         court_notes=excluded.court_notes,
-        social_score_json=CASE WHEN ?19 = 1 THEN excluded.social_score_json ELSE polity_proposals.social_score_json END,
-        tally_json=CASE WHEN ?20 = 1 THEN excluded.tally_json ELSE polity_proposals.tally_json END,
+        social_score_json=CASE WHEN ?21 = 1 THEN excluded.social_score_json ELSE polity_proposals.social_score_json END,
+        tally_json=CASE WHEN ?22 = 1 THEN excluded.tally_json ELSE polity_proposals.tally_json END,
+        window_ends_at_ms=CASE WHEN ?23 = 1 THEN excluded.window_ends_at_ms ELSE polity_proposals.window_ends_at_ms END,
+        discord_links_json=CASE WHEN ?24 = 1 THEN excluded.discord_links_json ELSE polity_proposals.discord_links_json END,
         updated_at_ms=excluded.updated_at_ms
     `)
       .bind(
@@ -63,10 +68,14 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         String(body.courtNotes ?? ''),
         JSON.stringify(body.socialScore ?? {}),
         JSON.stringify(body.tally ?? {}),
+        hasWindowEnd ? Number(body.windowEndsAtMs) : null,
+        JSON.stringify(body.discordLinks ?? {}),
         Number(body.createdAtMs ?? Date.now()),
         Date.now(),
         hasSocialScore ? 1 : 0,
         hasTally ? 1 : 0,
+        hasWindowEnd ? 1 : 0,
+        hasDiscordLinks ? 1 : 0,
       )
       .run();
     return jsonResponse({ ok: true });
@@ -240,12 +249,18 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
           ? humanText
           : autoDraft;
     const autoUpdateEnabled = body.autoUpdateEnabled === false || body.autoUpdateEnabled === 0 ? 0 : 1;
+    const isActiveVoter = body.isActiveVoter === false || body.isActiveVoter === 0 ? 0 : 1;
+    const activeVoterReason = String(body.activeVoterReason ?? '').slice(0, 60);
     await env.LAWS.prepare(`
-      INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
-      VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+      INSERT INTO polity_citizen_contexts (
+        guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled,
+        is_active_voter, active_voter_reason, max_chars, updated_at_ms
+      )
+      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
       ON CONFLICT(guild_id, user_id) DO UPDATE SET
         human_text=excluded.human_text, auto_draft=excluded.auto_draft,
         effective_text=excluded.effective_text, auto_update_enabled=excluded.auto_update_enabled,
+        is_active_voter=excluded.is_active_voter, active_voter_reason=excluded.active_voter_reason,
         max_chars=excluded.max_chars, updated_at_ms=excluded.updated_at_ms
       WHERE excluded.updated_at_ms >= polity_citizen_contexts.updated_at_ms
     `)
@@ -256,6 +271,8 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         autoDraft,
         effectiveText,
         autoUpdateEnabled,
+        isActiveVoter,
+        activeVoterReason,
         Number(body.maxChars ?? 2000),
         Number(body.updatedAtMs ?? Date.now()),
       )
@@ -268,12 +285,16 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     const guildId = String(body.guildId ?? '');
     const caseId = String(body.caseId ?? '');
     if (!guildId || !caseId) return jsonResponse({ error: 'missing guildId or caseId' }, 400);
+    const courtThreadUrl =
+      typeof body.courtThreadUrl === 'string' && body.courtThreadUrl.startsWith('https://discord.com/channels/')
+        ? body.courtThreadUrl.slice(0, 260)
+        : null;
     await env.LAWS.prepare(`
       INSERT INTO polity_police_cases (
         guild_id, case_id, rule_id, target_user_id, status, severity,
         evidence_summary, defense_text, verdict_reason,
-        active_sanction_summary, active_sanction_expires_at_ms, created_at_ms, updated_at_ms
-      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        active_sanction_summary, active_sanction_expires_at_ms, court_thread_url, created_at_ms, updated_at_ms
+      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
       ON CONFLICT(guild_id, case_id) DO UPDATE SET
         rule_id=excluded.rule_id,
         status=excluded.status,
@@ -283,6 +304,7 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         verdict_reason=excluded.verdict_reason,
         active_sanction_summary=excluded.active_sanction_summary,
         active_sanction_expires_at_ms=excluded.active_sanction_expires_at_ms,
+        court_thread_url=COALESCE(excluded.court_thread_url, polity_police_cases.court_thread_url),
         updated_at_ms=excluded.updated_at_ms
       WHERE excluded.updated_at_ms >= polity_police_cases.updated_at_ms
     `)
@@ -300,11 +322,121 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         typeof body.activeSanctionExpiresAtMs === 'number' && Number.isFinite(body.activeSanctionExpiresAtMs)
           ? Number(body.activeSanctionExpiresAtMs)
           : null,
+        courtThreadUrl,
         Number(body.createdAtMs ?? Date.now()),
         Number(body.updatedAtMs ?? Date.now()),
       )
       .run();
     return jsonResponse({ ok: true });
+  }
+
+  if (request.method === 'PUT' && url.pathname === '/api/polity/git-commits') {
+    const body = (await request.json()) as {
+      guildId?: string;
+      commits?: Array<Record<string, unknown>>;
+    };
+    const guildId = String(body.guildId ?? '');
+    const commits = Array.isArray(body.commits) ? body.commits.slice(0, 50) : [];
+    if (!guildId) return jsonResponse({ error: 'missing guildId' }, 400);
+    if (commits.length > 0) {
+      await env.LAWS.batch(
+        commits
+          .filter((c) => typeof c.sha === 'string' && /^[0-9a-f]{7,40}$/i.test(c.sha))
+          .map((c) => {
+            const safeFiles = Array.isArray(c.files)
+              ? c.files
+                  .map((f) => normalizeAllowedCodePath(String(f)))
+                  .filter((f): f is string => Boolean(f))
+              : [];
+            return env.LAWS.prepare(`
+              INSERT INTO polity_git_commits (
+                guild_id, sha, parent_sha, tag_name, subject, body, author_name,
+                committed_at_ms, files_json, diff_text, proposal_id
+              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+              ON CONFLICT(guild_id, sha) DO UPDATE SET
+                tag_name=COALESCE(excluded.tag_name, polity_git_commits.tag_name),
+                subject=excluded.subject,
+                body=excluded.body,
+                files_json=excluded.files_json,
+                diff_text=CASE WHEN LENGTH(excluded.diff_text) > 0 THEN excluded.diff_text ELSE polity_git_commits.diff_text END,
+                proposal_id=COALESCE(excluded.proposal_id, polity_git_commits.proposal_id)
+            `).bind(
+              guildId,
+              String(c.sha),
+              c.parentSha ? String(c.parentSha) : null,
+              c.tagName ? String(c.tagName).slice(0, 40) : null,
+              String(c.subject ?? '').slice(0, 220),
+              String(c.body ?? '').slice(0, 1500),
+              String(c.authorName ?? '').slice(0, 80),
+              Number(c.committedAtMs ?? Date.now()),
+              JSON.stringify(safeFiles),
+              String(c.diffText ?? '').slice(0, 24_000),
+              c.proposalId ? String(c.proposalId).slice(0, 120) : null,
+            );
+          }),
+      );
+    }
+    return jsonResponse({ ok: true, synced: commits.length });
+  }
+
+  if (request.method === 'PUT' && url.pathname === '/api/polity/court-petitions') {
+    const body = (await request.json()) as {
+      guildId?: string;
+      petitions?: Array<Record<string, unknown>>;
+    };
+    const guildId = String(body.guildId ?? '');
+    const petitions = Array.isArray(body.petitions) ? body.petitions.slice(0, 50) : [];
+    if (!guildId) return jsonResponse({ error: 'missing guildId' }, 400);
+    if (petitions.length > 0) {
+      await env.LAWS.batch(
+        petitions
+          .filter((p) => typeof p.petitionId === 'string' && p.petitionId.trim().length > 0)
+          .map((p) => {
+            const safePaths = Array.isArray(p.remediationPaths)
+              ? p.remediationPaths
+                  .map((fp) => normalizeAllowedCodePath(String(fp)))
+                  .filter((fp): fp is string => Boolean(fp))
+              : [];
+            const threadUrl =
+              typeof p.threadUrl === 'string' && p.threadUrl.startsWith('https://discord.com/channels/')
+                ? p.threadUrl.slice(0, 260)
+                : null;
+            return env.LAWS.prepare(`
+              INSERT INTO polity_court_petitions (
+                guild_id, petition_id, petitioner_user_id, subject, reason,
+                verdict, tag_name, summary, notes, remediation_paths_json,
+                remediation_pending, thread_url, created_at_ms, updated_at_ms
+              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+              ON CONFLICT(guild_id, petition_id) DO UPDATE SET
+                verdict=excluded.verdict,
+                tag_name=excluded.tag_name,
+                summary=excluded.summary,
+                notes=excluded.notes,
+                remediation_paths_json=excluded.remediation_paths_json,
+                remediation_pending=excluded.remediation_pending,
+                thread_url=COALESCE(excluded.thread_url, polity_court_petitions.thread_url),
+                updated_at_ms=excluded.updated_at_ms
+              WHERE excluded.updated_at_ms >= polity_court_petitions.updated_at_ms
+            `).bind(
+              guildId,
+              String(p.petitionId),
+              String(p.petitionerUserId ?? ''),
+              String(p.subject ?? '').slice(0, 140),
+              String(p.reason ?? '').slice(0, 1600),
+              String(p.verdict ?? 'indeterminate').slice(0, 40),
+              String(p.tagName ?? '判断不能').slice(0, 40),
+              String(p.summary ?? '').slice(0, 400),
+              String(p.notes ?? '').slice(0, 1600),
+              JSON.stringify(safePaths),
+              p.remediationPending ? 1 : 0,
+              threadUrl,
+              Number(p.createdAtMs ?? Date.now()),
+              Number(p.updatedAtMs ?? Date.now()),
+            );
+          }),
+      );
+    }
+    return jsonResponse({ ok: true, synced: petitions.length });
   }
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/executive-run') {

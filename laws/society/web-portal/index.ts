@@ -26,7 +26,7 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     },
     parliamentUrl: (guildId) => {
       const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/parliament` : null;
+      return base ? `${base}/${encodeURIComponent(guildId)}` : null;
     },
     courtUrl: (guildId) => {
       const base = basePublicUrl();
@@ -51,8 +51,26 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     codeUrl: (guildId, relPath) => {
       const base = basePublicUrl();
       if (!base) return null;
-      const suffix = relPath ? `/blob/${relPath.replace(/^\/+/, '')}` : '';
-      return `${base}/${encodeURIComponent(guildId)}${suffix}`;
+      const clean = relPath ? relPath.replace(/^\/+/, '') : '';
+      return clean
+        ? `${base}/${encodeURIComponent(guildId)}/blob/${clean}`
+        : `${base}/${encodeURIComponent(guildId)}/code`;
+    },
+    treeUrl: (guildId, dirPath) => {
+      const base = basePublicUrl();
+      if (!base) return null;
+      const clean = dirPath ? dirPath.replace(/^\/+|\/+$/g, '') : '';
+      return clean
+        ? `${base}/${encodeURIComponent(guildId)}/tree/${clean}`
+        : `${base}/${encodeURIComponent(guildId)}/code`;
+    },
+    commitsUrl: (guildId) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/commits` : null;
+    },
+    commitUrl: (guildId, sha) => {
+      const base = basePublicUrl();
+      return base ? `${base}/${encodeURIComponent(guildId)}/commit/${encodeURIComponent(sha)}` : null;
     },
     async syncProposal(payload) {
       if (!bridgeRef?.isConfigured()) return false;
@@ -89,6 +107,10 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/police-case', payload)).ok;
     },
+    async syncCourtPetitions(payload) {
+      if (!bridgeRef?.isConfigured()) return false;
+      return (await bridgeRef.pushJson('/api/polity/court-petitions', payload)).ok;
+    },
     async syncExecutiveRun(payload) {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/executive-run', payload)).ok;
@@ -99,8 +121,8 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     manifest: {
       domain: 'society/web-portal',
       title: '公開Web同期法',
-      version: '3.1.0',
-      summary: 'sakana.takos.jp への現行コード・改正差分・国会記録・白書・監査の同期を提供。',
+      version: '3.2.0',
+      summary: 'sakana.takos.jp への現行コード・Git履歴・議案差分・裁判所判例・白書・監査の同期を提供。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

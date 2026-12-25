@@ -22,8 +22,12 @@ import {
   renderAuditWorkspaceView,
   renderChronicleWorkspaceView,
   renderCodeBlobView,
+  renderCodeSearchView,
+  renderCodeTreeView,
   renderContextView,
   renderCourtView,
+  renderGitCommitDetailView,
+  renderGitCommitsView,
   renderParliamentView,
   renderProposalDetailView,
   type AuditRow,
@@ -33,14 +37,27 @@ import {
   type CitizenEvalRow,
   type CodeFileRow,
   type CodeFileSummary,
+  type CodeSearchHit,
+  type CourtPetitionRow,
   type ExecutiveRunRow,
+  type GitCommitRow,
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,
+  type TelemetryMeta,
   type WorkspaceTreeData,
 } from './views.ts';
 
 const CLOSED_STATUS_SQL = CLOSED_PROPOSAL_STATUSES_LIST.map((s) => `'${s}'`).join(',');
+const ALLOWED_TREE_ROOTS = ['constitution', 'laws', 'worker/src/polity'] as const;
+
+function normalizeAllowedDirPath(raw: string): string | null {
+  const clean = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!clean) return '';
+  if (clean.includes('..') || clean.includes('\0') || !/^[a-zA-Z0-9._/-]+$/.test(clean)) return null;
+  if (ALLOWED_TREE_ROOTS.some((root) => clean === root || clean.startsWith(`${root}/`))) return clean;
+  return null;
+}
 
 async function loadKernel(
   env: PolityEnv,
@@ -61,8 +78,10 @@ async function loadKernel(
   const kernel: KernelMeta = {
     activeCommit: charter?.activeCommit ?? 'genesis',
     ...(charter?.activeVersion ? { activeVersion: charter.activeVersion } : {}),
+    ...(charter?.gitBranch ? { gitBranch: charter.gitBranch } : { gitBranch: 'polity-active' }),
+    ...(typeof charter?.gitCommitCount === 'number' ? { gitCommitCount: charter.gitCommitCount } : {}),
     ...(charter?.publicRepoUrl ? { publicRepoUrl: charter.publicRepoUrl } : {}),
-    constitutionVersion: charter?.version ?? '2.0.0-unified-code',
+    constitutionVersion: charter?.version ?? '4.0.0-clean-batch-polity',
     canonicalModel: charter?.canonicalLawModel
       ? `${charter.canonicalLawModel.provider}/${charter.canonicalLawModel.model}`
       : 'openai/gpt-6-luna',
@@ -72,7 +91,7 @@ async function loadKernel(
 
 async function loadWorkspaceTree(env: PolityEnv, guildId: string): Promise<WorkspaceTreeData> {
   const [filesRes, docsRes] = await Promise.all([
-    env.LAWS.prepare(`SELECT path, tier FROM polity_code_files WHERE guild_id = ?1 ORDER BY path ASC`)
+    env.LAWS.prepare(`SELECT path, tier, size_bytes FROM polity_code_files WHERE guild_id = ?1 ORDER BY path ASC`)
       .bind(guildId)
       .all<CodeFileSummary>(),
     env.LAWS.prepare(
@@ -83,6 +102,53 @@ async function loadWorkspaceTree(env: PolityEnv, guildId: string): Promise<Works
       .all<ChronicleSummary>(),
   ]);
   return { files: filesRes.results ?? [], docs: docsRes.results ?? [] };
+}
+
+async function loadRecentGitCommits(env: PolityEnv, guildId: string, limit = 40): Promise<GitCommitRow[]> {
+  return await env.LAWS.prepare(
+    `SELECT sha, parent_sha, tag_name, subject, body, author_name, committed_at_ms, files_json, '' AS diff_text, proposal_id
+     FROM polity_git_commits WHERE guild_id = ?1 ORDER BY committed_at_ms DESC LIMIT ?2`,
+  )
+    .bind(guildId, limit)
+    .all<GitCommitRow>()
+    .then((r) => r.results ?? [])
+    .catch(() => []);
+}
+
+async function searchCodeInD1(env: PolityEnv, guildId: string, rawQuery: string, limit = 40): Promise<CodeSearchHit[]> {
+  const query = rawQuery.trim();
+  if (!query) return [];
+  const lower = query.toLowerCase();
+  const escaped = query.replace(/[\\%_]/g, '\\$&');
+  const likePattern = `%${escaped}%`;
+  const rows = await env.LAWS.prepare(
+    `SELECT path, tier, content FROM polity_code_files
+     WHERE guild_id = ?1 AND (path LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
+     ORDER BY CASE WHEN path LIKE ?2 ESCAPE '\\' THEN 0 ELSE 1 END, path ASC
+     LIMIT 60`,
+  )
+    .bind(guildId, likePattern)
+    .all<{ path: string; tier: string; content: string }>()
+    .then((r) => r.results ?? [])
+    .catch(() => []);
+
+  const hits: CodeSearchHit[] = [];
+  for (const r of rows) {
+    const pathMatched = r.path.toLowerCase().includes(lower);
+    const lines = r.content.split('\n');
+    const matches: Array<{ line: number; text: string }> = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i]!.toLowerCase().includes(lower)) {
+        matches.push({ line: i + 1, text: lines[i]!.trim().slice(0, 180) });
+        if (matches.length >= 4) break;
+      }
+    }
+    if (pathMatched || matches.length > 0) {
+      hits.push({ path: r.path, tier: r.tier, pathMatched, matches });
+      if (hits.length >= limit) break;
+    }
+  }
+  return hits;
 }
 
 export async function handlePolityNativeRequest(
@@ -138,7 +204,7 @@ export async function handlePolityNativeRequest(
     );
   }
 
-  // 4. Root `/` -> default guild & legacy `/<guildId>/polity/*` redirects
+  // 4. Root `/` -> default guild (議会) & legacy redirects
   const defaultGuildId = resolveDefaultGuildId(env);
   if (isRead && (url.pathname === '/' || url.pathname === '/polity')) {
     const qGuild = url.searchParams.get('guild');
@@ -166,7 +232,6 @@ export async function handlePolityNativeRequest(
     if (subPath === '/records') return redirectResponse(`/${guildId}/parliament#sessions`, 302);
     if (subPath.startsWith('/proposal/')) return redirectResponse(`/${guildId}/parliament/${subPath.slice(10)}`, 302);
     if (subPath.startsWith('/changes/')) return redirectResponse(`/${guildId}/parliament/${subPath.slice(9)}`, 302);
-    if (subPath === '/code') return redirectResponse(`/${guildId}/blob/constitution/charter.ts`, 302);
   }
 
   // 5. Guild Login / Logout
@@ -195,7 +260,77 @@ export async function handlePolityNativeRequest(
     return handleLogoutPost(request, url, guildId);
   }
 
-  // 6. Public Audit Chain JSON API for client-side Web Crypto SHA-256 verification
+  // 6. Public JSON & Raw Endpoints
+  if (isRead && subPath.startsWith('/raw/')) {
+    const requestedRaw = safeDecodeUriComponent(subPath.slice(5));
+    if (requestedRaw === null) return jsonResponse({ error: 'malformed path encoding' }, 400);
+    const normalized = normalizeAllowedCodePath(requestedRaw);
+    if (!normalized) return new Response('Forbidden\n', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    const row = await env.LAWS.prepare(`SELECT content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
+      .bind(guildId, normalized)
+      .first<{ content: string }>();
+    if (!row) return new Response('Not Found\n', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    return new Response(row.content, {
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'public, max-age=60',
+      },
+    });
+  }
+
+  if (isRead && subPath === '/api/code-search') {
+    const q = (url.searchParams.get('q') ?? '').trim().slice(0, 120);
+    const hits = q.length >= 2 ? await searchCodeInD1(env, guildId, q, 25) : [];
+    return jsonResponse({ query: q, hits });
+  }
+
+  const propApiMatch = isRead ? subPath.match(/^\/api\/proposal\/([^/]+)$/) : null;
+  if (propApiMatch) {
+    const proposalId = safeDecodeUriComponent(propApiMatch[1]!);
+    if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
+    const row = await env.LAWS.prepare(
+      `SELECT proposal_id, status, tier, tally_json, window_ends_at_ms, updated_at_ms
+       FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`,
+    )
+      .bind(guildId, proposalId)
+      .first<{
+        proposal_id: string;
+        status: string;
+        tier: string;
+        tally_json: string;
+        window_ends_at_ms: number | null;
+        updated_at_ms: number;
+      }>();
+    if (!row) return jsonResponse({ error: 'not found' }, 404);
+    const tally = safeJsonParse<{ approve?: number; reject?: number }>(row.tally_json, {});
+    return jsonResponse({
+      proposalId: row.proposal_id,
+      status: row.status,
+      tier: row.tier,
+      approve: Number(tally.approve ?? 0),
+      reject: Number(tally.reject ?? 0),
+      windowEndsAtMs: row.window_ends_at_ms ?? null,
+      updatedAtMs: Number(row.updated_at_ms ?? 0),
+    });
+  }
+
+  if (isRead && subPath === '/api/court-petitions') {
+    const res = await env.LAWS.prepare(
+      `SELECT petition_id, verdict, updated_at_ms FROM polity_court_petitions WHERE guild_id = ?1 ORDER BY updated_at_ms DESC LIMIT 20`,
+    )
+      .bind(guildId)
+      .all<{ petition_id: string; verdict: string; updated_at_ms: number }>()
+      .catch(() => ({ results: [] as Array<{ petition_id: string; verdict: string; updated_at_ms: number }> }));
+    const rows = res.results ?? [];
+    const latestUpdatedAtMs = rows.reduce((mx, r) => Math.max(mx, Number(r.updated_at_ms || 0)), 0);
+    return jsonResponse({
+      count: rows.length,
+      latestUpdatedAtMs,
+      hasPending: rows.some((r) => r.verdict === 'pending'),
+    });
+  }
+
   if (isRead && subPath === '/api/audit-chain') {
     const afterSeqRaw = url.searchParams.get('afterSeq');
     const hasAfterSeq = afterSeqRaw !== null && /^\d+$/.test(afterSeqRaw);
@@ -231,12 +366,12 @@ export async function handlePolityNativeRequest(
     });
   }
 
-  // 6b. Authenticated Citizen Context Status JSON API (used by `/context?auto=1` polling)
+  // 6b. Authenticated Citizen Context Status JSON API
   const session = await getAuthenticatedSession(request, env, guildId);
   if (isRead && subPath === '/api/my-context') {
     if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
     const row = await env.LAWS.prepare(
-      `SELECT human_text, auto_draft, effective_text, auto_update_enabled, updated_at_ms
+      `SELECT human_text, auto_draft, effective_text, auto_update_enabled, is_active_voter, active_voter_reason, updated_at_ms
        FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
     )
       .bind(guildId, session.uid)
@@ -245,6 +380,8 @@ export async function handlePolityNativeRequest(
         auto_draft: string;
         effective_text: string;
         auto_update_enabled: number;
+        is_active_voter: number;
+        active_voter_reason: string;
         updated_at_ms: number;
       }>();
     const effective = (row?.effective_text ?? '').trim() || (row?.human_text ?? '').trim() || (row?.auto_draft ?? '').trim();
@@ -254,6 +391,8 @@ export async function handlePolityNativeRequest(
       hasAutoDraft: Boolean(row?.auto_draft && row.auto_draft.trim().length > 0),
       hasEffectiveText: effective.length > 0,
       autoUpdateEnabled: row?.auto_update_enabled === 0 ? false : true,
+      isActiveVoter: row ? row.is_active_voter !== 0 && effective.length > 0 : false,
+      activeVoterReason: row?.active_voter_reason ?? '',
     });
   }
 
@@ -297,22 +436,263 @@ export async function handlePolityNativeRequest(
       status,
     );
 
-  // Tab 1: コード (`/<guildId>`, `/<guildId>/blob/<path>`, `/<guildId>/code/<path>`)
-  if (subPath === '/' || subPath.startsWith('/blob/') || subPath.startsWith('/code/')) {
-    const isRoot = subPath === '/';
-    const requestedRaw = isRoot ? 'constitution/charter.ts' : safeDecodeUriComponent(subPath.slice(6));
+  // Tab 1 (Default Landing): 議会 (`/<guildId>` and `/<guildId>/parliament`)
+  if (subPath === '/' || subPath === '/parliament') {
+    const [propRes, execRes] = await Promise.all([
+      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 60`)
+        .bind(guildId)
+        .all<ProposalRow>(),
+      env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 30`)
+        .bind(guildId)
+        .all<ExecutiveRunRow>()
+        .catch(() => ({ results: [] as ExecutiveRunRow[] })),
+    ]);
+    return page(
+      '議会',
+      'parliament',
+      renderParliamentView({
+        guildId,
+        kernel,
+        proposals: propRes.results ?? [],
+        executiveRuns: execRes.results ?? [],
+      }),
+    );
+  }
+
+  // Tab 1b: 議案詳細 (`/<guildId>/parliament/<proposalId>`)
+  const propDetail = subPath.match(/^\/parliament\/([^/]+)$/);
+  if (propDetail) {
+    const proposalId = safeDecodeUriComponent(propDetail[1]!);
+    if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
+    const proposal = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
+      .bind(guildId, proposalId)
+      .first<ProposalRow>();
+    if (!proposal) {
+      return page(
+        '404',
+        'parliament',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">議会に戻る</a></div></div></div>`,
+        404,
+      );
+    }
+    const [obsMeta, myEval, myLastVoteRow] = await Promise.all([
+      loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
+      session
+        ? env.LAWS.prepare(
+            `SELECT proposal_id, score, reason, updated_at_ms
+             FROM polity_proposal_citizen_evals WHERE guild_id = ?1 AND proposal_id = ?2 AND user_id = ?3`,
+          )
+            .bind(guildId, proposalId, session.uid)
+            .first<CitizenEvalRow>()
+        : Promise.resolve(null),
+      session
+        ? env.LAWS.prepare(
+            `SELECT kind, timestamp_ms FROM polity_signed_web_actions
+             WHERE guild_id = ?1 AND actor_user_id = ?2 AND target_id = ?3
+               AND kind IN ('observer_vote_approve', 'observer_vote_reject', 'observer_rollback')
+             ORDER BY timestamp_ms DESC LIMIT 1`,
+          )
+            .bind(guildId, session.uid, proposalId)
+            .first<{ kind: string; timestamp_ms: number }>()
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
+    const myVoteChoice =
+      myLastVoteRow?.kind === 'observer_vote_approve'
+        ? 'approve'
+        : myLastVoteRow?.kind === 'observer_rollback'
+          ? 'rollback'
+          : myLastVoteRow?.kind === 'observer_vote_reject'
+            ? 'reject'
+            : null;
+    return page(
+      proposal.title,
+      'parliament',
+      renderProposalDetailView({
+        guildId,
+        kernel,
+        proposal,
+        session,
+        isObserver,
+        myEval,
+        myVoteChoice,
+        voted: url.searchParams.get('voted') === '1',
+        errorCode: url.searchParams.get('err') ?? undefined,
+        returnTo: url.pathname,
+      }),
+    );
+  }
+
+  // Tab 2: 裁判所 (`/<guildId>/court`)
+  if (subPath === '/court') {
+    const [rulingsRes, statsRes, petitionsRes, myCasesRes] = await Promise.all([
+      env.LAWS.prepare(
+        `SELECT * FROM polity_proposals
+         WHERE guild_id = ?1
+           AND LOWER(status) NOT IN ('sandbox_failed', 'forbidden')
+           AND (court_approved = 1 OR LOWER(status) = 'court_rejected' OR LENGTH(TRIM(COALESCE(court_notes, ''))) > 0)
+         ORDER BY created_at_ms DESC LIMIT 40`,
+      )
+        .bind(guildId)
+        .all<ProposalRow>(),
+      env.LAWS.prepare(
+        `SELECT rule_id, status, COUNT(*) AS cnt FROM polity_police_cases WHERE guild_id = ?1 GROUP BY rule_id, status`,
+      )
+        .bind(guildId)
+        .all<PoliceCaseStatRow>()
+        .catch(() => ({ results: [] as PoliceCaseStatRow[] })),
+      env.LAWS.prepare(
+        `SELECT petition_id, petitioner_user_id, subject, reason, verdict, tag_name, summary, notes,
+                remediation_paths_json, remediation_pending, thread_url, created_at_ms, updated_at_ms
+         FROM polity_court_petitions WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 40`,
+      )
+        .bind(guildId)
+        .all<CourtPetitionRow>()
+        .catch(() => ({ results: [] as CourtPetitionRow[] })),
+      session
+        ? env.LAWS.prepare(
+            `SELECT case_id, rule_id, status, severity, evidence_summary, defense_text, verdict_reason,
+                    active_sanction_summary, active_sanction_expires_at_ms, court_thread_url, created_at_ms, updated_at_ms
+             FROM polity_police_cases
+             WHERE guild_id = ?1 AND target_user_id = ?2
+             ORDER BY created_at_ms DESC LIMIT 20`,
+          )
+            .bind(guildId, session.uid)
+            .all<PoliceCaseRow>()
+            .catch(() => ({ results: [] as PoliceCaseRow[] }))
+        : Promise.resolve({ results: [] as PoliceCaseRow[] }),
+    ]);
+    return page(
+      '裁判所',
+      'court',
+      renderCourtView({
+        guildId,
+        session,
+        myCases: myCasesRes.results ?? [],
+        petitions: petitionsRes.results ?? [],
+        courtRulings: rulingsRes.results ?? [],
+        caseStats: statsRes.results ?? [],
+        appealed: url.searchParams.get('appealed') === '1',
+        petitioned: url.searchParams.get('petitioned') === '1',
+        errorCode: url.searchParams.get('err') ?? undefined,
+        returnTo: url.pathname,
+      }),
+    );
+  }
+
+  // Tab 3: コンテキスト (`/<guildId>/context`)
+  if (subPath === '/context') {
+    const charterMaxChars = Math.max(200, Math.min(10_000, Number(charter?.maxCitizenContextChars ?? 2000) || 2000));
+    const [telemetry, ctxRow, myEvalsRes] = await Promise.all([
+      loadPolityMeta<TelemetryMeta>(env, guildId, 'telemetry'),
+      session
+        ? env.LAWS.prepare(
+            `SELECT human_text, auto_draft, effective_text, auto_update_enabled, is_active_voter, active_voter_reason, max_chars, updated_at_ms
+             FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
+          )
+            .bind(guildId, session.uid)
+            .first<{
+              human_text: string;
+              auto_draft: string;
+              effective_text: string;
+              auto_update_enabled: number;
+              is_active_voter: number;
+              active_voter_reason: string;
+              max_chars: number;
+              updated_at_ms: number;
+            }>()
+        : Promise.resolve(null),
+      session
+        ? env.LAWS.prepare(`
+            SELECT e.proposal_id, e.score, e.reason, e.updated_at_ms, p.title AS proposal_title
+            FROM polity_proposal_citizen_evals e
+            LEFT JOIN polity_proposals p ON p.guild_id = e.guild_id AND p.proposal_id = e.proposal_id
+            WHERE e.guild_id = ?1 AND e.user_id = ?2
+            ORDER BY e.updated_at_ms DESC LIMIT 20
+          `)
+            .bind(guildId, session.uid)
+            .all<CitizenEvalRow>()
+        : Promise.resolve({ results: [] as CitizenEvalRow[] }),
+    ]);
+    return page(
+      'コンテキスト',
+      'context',
+      renderContextView({
+        guildId,
+        session,
+        row: ctxRow,
+        charterMaxChars,
+        activeVoterCount: Number(telemetry?.contextStats?.activeVoterCount ?? 0),
+        myEvals: myEvalsRes.results ?? [],
+        saved: url.searchParams.get('saved') === '1',
+        deleted: url.searchParams.get('deleted') === '1',
+        autoTriggered: url.searchParams.get('auto') === '1',
+        errorCode: url.searchParams.get('err') ?? undefined,
+        returnTo: url.pathname,
+      }),
+    );
+  }
+
+  // Tab 4: コード — Git-native Repository Root (`/code`) & Directory Browser (`/tree/<dir>`)
+  if (subPath === '/code' || subPath === '/tree' || subPath.startsWith('/tree/')) {
+    const rawDir = subPath.startsWith('/tree/') ? safeDecodeUriComponent(subPath.slice(6)) : '';
+    if (rawDir === null) return jsonResponse({ error: 'malformed path encoding' }, 400);
+    const dirPath = normalizeAllowedDirPath(rawDir);
+    if (dirPath === null) {
+      return page(
+        '閲覧制限',
+        'code',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code>・<code>laws/**</code>・<code>worker/src/polity/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/code">コードへ戻る</a></div></div></div>`,
+        403,
+      );
+    }
+
+    const [tree, commits] = await Promise.all([
+      loadWorkspaceTree(env, guildId),
+      loadRecentGitCommits(env, guildId, 40),
+    ]);
+
+    const readmeCandidate =
+      dirPath === ''
+        ? 'constitution/CONSTITUTION.md'
+        : dirPath === 'constitution'
+          ? 'constitution/CONSTITUTION.md'
+          : `${dirPath}/LAW.md`;
+    const readmeRow = await env.LAWS.prepare(`SELECT path, content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
+      .bind(guildId, readmeCandidate)
+      .first<{ path: string; content: string }>();
+
+    return page(
+      dirPath ? `${dirPath}/ — コード` : 'コード',
+      'code',
+      renderCodeTreeView({
+        guildId,
+        kernel,
+        tree,
+        dirPath,
+        commits,
+        readmeMd: readmeRow?.content ?? null,
+        readmePath: readmeRow?.path ?? null,
+      }),
+    );
+  }
+
+  // Tab 4b: Git Blob Viewer (`/blob/<path>` and `/code/<path>`)
+  if (subPath.startsWith('/blob/') || subPath.startsWith('/code/')) {
+    const requestedRaw = safeDecodeUriComponent(subPath.slice(6));
     if (requestedRaw === null) return jsonResponse({ error: 'malformed path encoding' }, 400);
     const normalized = normalizeAllowedCodePath(requestedRaw);
     if (!normalized) {
       return page(
         '閲覧制限',
         'code',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code>・<code>laws/**</code>・<code>worker/src/polity/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コードへ戻る</a></div></div></div>`,
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>閲覧できません</h1><p class="page-lead">公開対象は <code>constitution/**</code>・<code>laws/**</code>・<code>worker/src/polity/**</code> のみです。物理層（<code>host/**</code>）や非公開ファイルは閲覧できません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/code">コードへ戻る</a></div></div></div>`,
         403,
       );
     }
 
-    const [tree, exactFile] = await Promise.all([
+    const [tree, selectedFile, allCommits, recentProposals] = await Promise.all([
       loadWorkspaceTree(env, guildId),
       env.LAWS.prepare(
         `SELECT path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms
@@ -320,28 +700,33 @@ export async function handlePolityNativeRequest(
       )
         .bind(guildId, normalized)
         .first<CodeFileRow>(),
-    ]);
-    let selectedFile = exactFile;
-    if (isRoot && !selectedFile && tree.files[0]) {
-      selectedFile = await env.LAWS.prepare(
-        `SELECT path, commit_sha, tier, sha256, size_bytes, content, updated_at_ms
-         FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`,
+      loadRecentGitCommits(env, guildId, 40),
+      env.LAWS.prepare(
+        `SELECT proposal_id, tier, status, title, changed_files_json, created_at_ms
+         FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 40`,
       )
-        .bind(guildId, tree.files[0].path)
-        .first<CodeFileRow>();
-    }
-    if (!isRoot && !selectedFile) {
+        .bind(guildId)
+        .all<Pick<ProposalRow, 'proposal_id' | 'tier' | 'status' | 'title' | 'changed_files_json' | 'created_at_ms'>>(),
+    ]);
+    if (!selectedFile) {
       return page(
         '404',
         'code',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">該当ファイルは現在のスナップショットに存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コードへ戻る</a></div></div></div>`,
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">該当ファイルは現在のスナップショットに存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/code">コードへ戻る</a></div></div></div>`,
         404,
       );
     }
 
+    const fileCommits = allCommits
+      .filter((c) => safeJsonParse<string[]>(c.files_json, []).includes(selectedFile.path))
+      .slice(0, 8);
+    const relatedProposals = (recentProposals.results ?? [])
+      .filter((p) => safeJsonParse<string[]>(p.changed_files_json, []).includes(selectedFile.path))
+      .slice(0, 6);
+
     let pairedLawMd: string | null = null;
     let pairedLawDir = '';
-    if (selectedFile && !selectedFile.path.endsWith('.md')) {
+    if (!selectedFile.path.endsWith('.md')) {
       if (selectedFile.path.startsWith('constitution/')) {
         const mdRow = await env.LAWS.prepare(`SELECT content FROM polity_code_files WHERE guild_id = ?1 AND path = ?2`)
           .bind(guildId, 'constitution/CONSTITUTION.md')
@@ -365,10 +750,88 @@ export async function handlePolityNativeRequest(
       }
     }
 
-    return page(selectedFile ? selectedFile.path : 'コード', 'code', renderCodeBlobView({ guildId, tree, selectedFile, pairedLawMd, pairedLawDir }));
+    return page(
+      selectedFile.path,
+      'code',
+      renderCodeBlobView({
+        guildId,
+        kernel,
+        tree,
+        selectedFile,
+        pairedLawMd,
+        pairedLawDir,
+        fileCommits,
+        relatedProposals,
+      }),
+    );
   }
 
-  // Tab 1 (Chronicle): 白書・歴史
+  // Tab 4c: Code Search (`/search?q=...`)
+  if (subPath === '/search') {
+    const query = (url.searchParams.get('q') ?? '').trim().slice(0, 120);
+    const [tree, hits] = await Promise.all([
+      loadWorkspaceTree(env, guildId),
+      query ? searchCodeInD1(env, guildId, query, 50) : Promise.resolve([] as CodeSearchHit[]),
+    ]);
+    return page(
+      query ? `検索: ${query}` : 'コード検索',
+      'code',
+      renderCodeSearchView({ guildId, kernel, tree, query, hits }),
+    );
+  }
+
+  // Tab 4d: Git Commits History (`/commits`)
+  if (subPath === '/commits') {
+    const pathFilter = (url.searchParams.get('path') ?? '').trim();
+    const [tree, allCommits] = await Promise.all([
+      loadWorkspaceTree(env, guildId),
+      loadRecentGitCommits(env, guildId, 50),
+    ]);
+    const commits = pathFilter
+      ? allCommits.filter((c) => safeJsonParse<string[]>(c.files_json, []).some((f) => f === pathFilter || f.startsWith(`${pathFilter}/`)))
+      : allCommits;
+    return page(
+      'コミット履歴',
+      'code',
+      renderGitCommitsView({ guildId, kernel, tree, commits, pathFilter }),
+    );
+  }
+
+  // Tab 4e: Git Commit Detail (`/commit/<sha>`)
+  const commitMatch = subPath.match(/^\/commit\/([0-9a-fA-F]{7,40})$/);
+  if (commitMatch) {
+    const shaPrefix = commitMatch[1]!.toLowerCase();
+    const [tree, commit] = await Promise.all([
+      loadWorkspaceTree(env, guildId),
+      env.LAWS.prepare(
+        `SELECT sha, parent_sha, tag_name, subject, body, author_name, committed_at_ms, files_json, diff_text, proposal_id
+         FROM polity_git_commits WHERE guild_id = ?1 AND LOWER(sha) LIKE ?2 LIMIT 1`,
+      )
+        .bind(guildId, `${shaPrefix}%`)
+        .first<GitCommitRow>()
+        .catch(() => null),
+    ]);
+    if (!commit) {
+      return page(
+        '404',
+        'code',
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定されたコミットは現在の履歴スナップショットに見つかりませんでした。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/commits">コミット履歴へ戻る</a></div></div></div>`,
+        404,
+      );
+    }
+    const linkedProposal = commit.proposal_id
+      ? await env.LAWS.prepare(`SELECT proposal_id, title, status, tier FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
+          .bind(guildId, commit.proposal_id)
+          .first<Pick<ProposalRow, 'proposal_id' | 'title' | 'status' | 'tier'>>()
+      : null;
+    return page(
+      `${commit.sha.slice(0, 7)} — コミット`,
+      'code',
+      renderGitCommitDetailView({ guildId, kernel, tree, commit, linkedProposal }),
+    );
+  }
+
+  // Tab 4f: 白書・歴史 (`/chronicle`)
   if (subPath === '/chronicle' || subPath.startsWith('/chronicle/')) {
     const requestedKey = subPath.startsWith('/chronicle/') ? safeDecodeUriComponent(subPath.slice(11)) : '';
     if (requestedKey === null) return jsonResponse({ error: 'malformed chronicle key' }, 400);
@@ -391,187 +854,88 @@ export async function handlePolityNativeRequest(
         404,
       );
     }
-    return page(selectedDoc ? selectedDoc.title : '白書', 'code', renderChronicleWorkspaceView({ guildId, tree, selectedDoc }));
+    return page(
+      selectedDoc ? selectedDoc.title : '白書',
+      'code',
+      renderChronicleWorkspaceView({ guildId, kernel, tree, selectedDoc }),
+    );
   }
 
-  // Tab 1 (Audit): 監査ログ
+  // Tab 4g: 監査ログ (`/audit` with filter & pagination)
   if (subPath === '/audit') {
+    const eventFilter = (url.searchParams.get('event') ?? '').trim().slice(0, 40);
+    const queryFilter = (url.searchParams.get('q') ?? '').trim().slice(0, 80);
+    const beforeSeqRaw = url.searchParams.get('beforeSeq');
+    const beforeSeq = beforeSeqRaw && /^\d+$/.test(beforeSeqRaw) ? Number(beforeSeqRaw) : null;
+    const PAGE_SIZE = 50;
+
+    const eventCategories: Record<string, readonly string[]> = {
+      legislation: ['proposal_created', 'proposal_enacted', 'proposal_rolled_back', 'proposal_rollback_conflict', 'proposal_draft_aborted'],
+      court: ['court_patch_review', 'court_petition_adjudicated'],
+      cycle: ['governance_cycle_completed'],
+      police: ['rule_case_filed', 'rule_case_adjudicated', 'sanction_applied', 'sanction_apply_failed', 'sanction_revoked', 'police_patrol_completed', 'police_severe_escalation'],
+      security: ['prompt_injection_flagged', 'prompt_injection_quarantined', 'law_circuit_tripped', 'departed_member_web_action_ignored', 'unhandled_rejection'],
+    };
+
+    const whereParts: string[] = ['(guild_id = ?1 OR guild_id IS NULL)'];
+    const params: unknown[] = [guildId];
+    if (beforeSeq !== null) {
+      params.push(beforeSeq);
+      whereParts.push(`seq < ?${params.length}`);
+    }
+    const catEvents = eventFilter ? eventCategories[eventFilter] : undefined;
+    if (catEvents && catEvents.length > 0) {
+      const ph = catEvents.map((ev) => {
+        params.push(ev);
+        return `?${params.length}`;
+      });
+      whereParts.push(`event_type IN (${ph.join(',')})`);
+    }
+    if (queryFilter) {
+      const escQ = `%${queryFilter.replace(/[\\%_]/g, '\\$&')}%`;
+      params.push(escQ);
+      const pIdx = params.length;
+      whereParts.push(`(event_type LIKE ?${pIdx} ESCAPE '\\' OR payload_json LIKE ?${pIdx} ESCAPE '\\' OR COALESCE(new_commit, '') LIKE ?${pIdx} ESCAPE '\\')`);
+    }
+    params.push(PAGE_SIZE + 1);
+    const limitIdx = params.length;
+
     const [tree, auditRes] = await Promise.all([
       loadWorkspaceTree(env, guildId),
       env.LAWS.prepare(
         `SELECT seq, guild_id, created_at_ms, event_type, old_commit, new_commit, payload_json, prev_hash, entry_hash
-         FROM polity_audit_chain WHERE guild_id = ?1 OR guild_id IS NULL ORDER BY seq DESC LIMIT 60`,
+         FROM polity_audit_chain
+         WHERE ${whereParts.join(' AND ')}
+         ORDER BY seq DESC LIMIT ?${limitIdx}`,
       )
-        .bind(guildId)
+        .bind(...params)
         .all<AuditRow>(),
     ]);
-    return page('監査ログ', 'code', renderAuditWorkspaceView({ guildId, tree, auditBlocks: auditRes.results ?? [] }));
-  }
+    const fetched = auditRes.results ?? [];
+    const hasMore = fetched.length > PAGE_SIZE;
+    const auditBlocks = hasMore ? fetched.slice(0, PAGE_SIZE) : fetched;
+    const nextBeforeSeq = hasMore && auditBlocks.length > 0 ? Number(auditBlocks[auditBlocks.length - 1]!.seq) : null;
 
-  // Tab 2: 議会 (`/<guildId>/parliament`)
-  if (subPath === '/parliament') {
-    const [propRes, execRes] = await Promise.all([
-      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 50`)
-        .bind(guildId)
-        .all<ProposalRow>(),
-      env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 30`)
-        .bind(guildId)
-        .all<ExecutiveRunRow>()
-        .catch(() => ({ results: [] as ExecutiveRunRow[] })),
-    ]);
     return page(
-      '議会',
-      'parliament',
-      renderParliamentView({
+      '監査ログ',
+      'code',
+      renderAuditWorkspaceView({
         guildId,
-        proposals: propRes.results ?? [],
-        executiveRuns: execRes.results ?? [],
-      }),
-    );
-  }
-
-  // Tab 2b: 議案詳細 (`/<guildId>/parliament/<proposalId>`)
-  const propDetail = subPath.match(/^\/parliament\/([^/]+)$/);
-  if (propDetail) {
-    const proposalId = safeDecodeUriComponent(propDetail[1]!);
-    if (!proposalId) return jsonResponse({ error: 'malformed proposal id' }, 400);
-    const proposal = await env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
-      .bind(guildId, proposalId)
-      .first<ProposalRow>();
-    if (!proposal) {
-      return page(
-        '404',
-        'parliament',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}/parliament">議会に戻る</a></div></div></div>`,
-        404,
-      );
-    }
-    const [obsMeta, myEval] = await Promise.all([
-      loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
-      session
-        ? env.LAWS.prepare(
-            `SELECT proposal_id, score, reason, updated_at_ms
-             FROM polity_proposal_citizen_evals WHERE guild_id = ?1 AND proposal_id = ?2 AND user_id = ?3`,
-          )
-            .bind(guildId, proposalId, session.uid)
-            .first<CitizenEvalRow>()
-        : Promise.resolve(null),
-    ]);
-    const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
-    return page(
-      proposal.title,
-      'parliament',
-      renderProposalDetailView({
-        guildId,
-        proposal,
-        session,
-        isObserver,
-        myEval,
-        voted: url.searchParams.get('voted') === '1',
-        errorCode: url.searchParams.get('err') ?? undefined,
-        returnTo: url.pathname,
-      }),
-    );
-  }
-
-  // Tab 3: 裁判所 (`/<guildId>/court`)
-  if (subPath === '/court') {
-    const [rulingsRes, statsRes, myCasesRes] = await Promise.all([
-      env.LAWS.prepare(
-        `SELECT * FROM polity_proposals
-         WHERE guild_id = ?1
-           AND LOWER(status) NOT IN ('sandbox_failed', 'forbidden')
-           AND (court_approved = 1 OR LOWER(status) = 'court_rejected' OR LENGTH(TRIM(COALESCE(court_notes, ''))) > 0)
-         ORDER BY created_at_ms DESC LIMIT 40`,
-      )
-        .bind(guildId)
-        .all<ProposalRow>(),
-      env.LAWS.prepare(
-        `SELECT rule_id, status, COUNT(*) AS cnt FROM polity_police_cases WHERE guild_id = ?1 GROUP BY rule_id, status`,
-      )
-        .bind(guildId)
-        .all<PoliceCaseStatRow>()
-        .catch(() => ({ results: [] as PoliceCaseStatRow[] })),
-      session
-        ? env.LAWS.prepare(
-            `SELECT case_id, rule_id, status, severity, evidence_summary, defense_text, verdict_reason,
-                    active_sanction_summary, active_sanction_expires_at_ms, created_at_ms, updated_at_ms
-             FROM polity_police_cases
-             WHERE guild_id = ?1 AND target_user_id = ?2
-             ORDER BY created_at_ms DESC LIMIT 20`,
-          )
-            .bind(guildId, session.uid)
-            .all<PoliceCaseRow>()
-            .catch(() => ({ results: [] as PoliceCaseRow[] }))
-        : Promise.resolve({ results: [] as PoliceCaseRow[] }),
-    ]);
-    return page(
-      '裁判所',
-      'court',
-      renderCourtView({
-        guildId,
-        session,
-        myCases: myCasesRes.results ?? [],
-        courtRulings: rulingsRes.results ?? [],
-        caseStats: statsRes.results ?? [],
-        appealed: url.searchParams.get('appealed') === '1',
-        errorCode: url.searchParams.get('err') ?? undefined,
-        returnTo: url.pathname,
-      }),
-    );
-  }
-
-  // Tab 4: コンテキスト
-  if (subPath === '/context') {
-    const charterMaxChars = Math.max(200, Math.min(10_000, Number(charter?.maxCitizenContextChars ?? 2000) || 2000));
-    const [ctxRow, myEvalsRes] = session
-      ? await Promise.all([
-          env.LAWS.prepare(
-            `SELECT human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms
-             FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
-          )
-            .bind(guildId, session.uid)
-            .first<{
-              human_text: string;
-              auto_draft: string;
-              effective_text: string;
-              auto_update_enabled: number;
-              max_chars: number;
-              updated_at_ms: number;
-            }>(),
-          env.LAWS.prepare(`
-            SELECT e.proposal_id, e.score, e.reason, e.updated_at_ms, p.title AS proposal_title
-            FROM polity_proposal_citizen_evals e
-            LEFT JOIN polity_proposals p ON p.guild_id = e.guild_id AND p.proposal_id = e.proposal_id
-            WHERE e.guild_id = ?1 AND e.user_id = ?2
-            ORDER BY e.updated_at_ms DESC LIMIT 20
-          `)
-            .bind(guildId, session.uid)
-            .all<CitizenEvalRow>(),
-        ])
-      : [null, { results: [] }];
-    return page(
-      'コンテキスト',
-      'context',
-      renderContextView({
-        guildId,
-        session,
-        row: ctxRow,
-        charterMaxChars,
-        myEvals: myEvalsRes.results ?? [],
-        saved: url.searchParams.get('saved') === '1',
-        deleted: url.searchParams.get('deleted') === '1',
-        autoTriggered: url.searchParams.get('auto') === '1',
-        errorCode: url.searchParams.get('err') ?? undefined,
-        returnTo: url.pathname,
+        kernel,
+        tree,
+        auditBlocks,
+        eventFilter,
+        queryFilter,
+        hasMore,
+        nextBeforeSeq,
       }),
     );
   }
 
   return page(
     '404',
-    'code',
-    `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">コード概要へ戻る</a></div></div></div>`,
+    'parliament',
+    `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">議会へ戻る</a></div></div></div>`,
     404,
   );
 }

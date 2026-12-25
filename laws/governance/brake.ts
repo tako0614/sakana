@@ -1,4 +1,4 @@
-import { resolveObserverRoleId } from '../../config.js';
+import { resolveObserverRoleId, resolveVoteChannelId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -194,12 +194,30 @@ async function syncProposalStatus(
   const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (row && portal?.isConfigured()) {
+    const guildId = String(row.guild_id);
+    const st = String(row.status);
+    const parlRef = storage.getLawKv<{ threadId?: string }>('governance', `parliament_thread:${proposalId}`);
+    const courtRef = storage.getLawKv<{ threadId?: string }>('governance', `court_review_thread:${proposalId}`);
+    const voteChId = resolveVoteChannelId();
+    const voteRef = voteChId ? storage.getLawKv<{ messageId?: string }>('governance', `voting_card:${proposalId}:${voteChId}`) : null;
+    const discordLinks: Record<string, string> = {};
+    if (parlRef?.threadId) discordLinks.parliamentThreadUrl = `https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(parlRef.threadId)}`;
+    if (courtRef?.threadId) discordLinks.courtThreadUrl = `https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(courtRef.threadId)}`;
+    if (voteChId && voteRef?.messageId) {
+      discordLinks.voteMessageUrl = `https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(voteChId)}/${encodeURIComponent(voteRef.messageId)}`;
+    }
+    const deadlineMs =
+      st === 'enacted_post_veto'
+        ? Number(row.post_veto_ends_at_ms ?? 0) || null
+        : st === 'voting_window'
+          ? Number(row.window_ends_at_ms ?? 0) || null
+          : null;
     await portal
       .syncProposal({
-        guildId: String(row.guild_id),
+        guildId,
         proposalId,
         tier: String(row.tier),
-        status: String(row.status),
+        status: st,
         title: String(row.title),
         summary: String(row.summary),
         baseCommit: String(row.base_commit),
@@ -212,6 +230,8 @@ async function syncProposalStatus(
         courtNotes: String(row.court_notes),
         socialScore: safeJsonParse<Record<string, unknown>>(String(row.social_score_json || '{}'), {}),
         tally: updates.tally ?? {},
+        windowEndsAtMs: deadlineMs,
+        discordLinks,
         createdAtMs: Number(row.created_at_ms),
       })
       .catch(() => {});

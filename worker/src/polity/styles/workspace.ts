@@ -2,6 +2,102 @@
  * Code Explorer, Audit Verify Banner, Unified Workspace Tree, Session Feed & Responsive Breakpoints (`worker/src/polity/styles/workspace.ts`).
  */
 export const WORKSPACE_CSS = `
+/* ---------- Git-Native Repo Header Bar ---------- */
+.repo-header { overflow: hidden; }
+.repo-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+}
+.repo-ident {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.repo-ext-link { display: inline-flex; align-items: center; gap: 4px; }
+.repo-search-form { flex: 1; max-width: 300px; min-width: 180px; }
+.repo-search-input { width: 100%; padding: 6px 11px; font-size: 13px; }
+.repo-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--canvas);
+  overflow-x: auto;
+}
+.repo-subtab {
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.repo-subtab:hover { color: var(--ink); text-decoration: none; }
+.repo-subtab.active {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+/* ---------- Git Directory Browser & Commits ---------- */
+.commit-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.commit-strip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.commit-sha-link,
+.commit-sha-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+}
+.commit-sha-link:hover,
+.commit-sha-pill:hover { border-color: var(--border-strong); color: var(--accent-ink); text-decoration: none; }
+.commit-strip-subject { color: var(--ink); font-weight: 500; }
+.commit-detail-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+
+.git-tree-table td { vertical-align: middle; padding: 10px 16px; }
+.tree-cell-name { width: 32%; }
+.tree-entry-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-weight: 500;
+}
+.tree-entry-link:hover { color: var(--accent-ink); text-decoration: none; }
+.tree-cell-commit { max-width: 340px; }
+.tree-commit-msg { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-cell-meta { text-align: right; white-space: nowrap; }
+
+.tree-filter-wrap { margin-bottom: 10px; }
+.tree-filter-input { width: 100%; padding: 6px 10px; font-size: 12.5px; }
+
 /* ---------- Code Explorer ---------- */
 .tree-link {
   display: block;
@@ -63,8 +159,38 @@ export const WORKSPACE_CSS = `
 .code-scroll { overflow-x: auto; padding: 12px 0; background: var(--paper); }
 .code-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; line-height: 1.6; }
 .code-table td { padding: 0 14px; vertical-align: top; }
-.code-table .ln { width: 46px; text-align: right; color: var(--faint); user-select: none; border-right: 1px solid var(--border-soft); }
+.code-table .ln { width: 52px; text-align: right; color: var(--faint); user-select: none; border-right: 1px solid var(--border-soft); }
+.ln-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+  padding: 0 2px;
+}
+.ln-link:hover { color: var(--accent-ink); text-decoration: none; }
+.code-table tr.line-selected td { background: var(--accent-soft); }
+.code-table tr.line-selected .ln { color: var(--accent-ink); font-weight: 600; }
 .code-table .lc { white-space: pre; padding-left: 16px; }
+
+.search-hit-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 7px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.search-hit-lines li + li { border-top: 1px solid var(--border-soft); }
+.search-line-link {
+  display: flex;
+  gap: 10px;
+  padding: 6px 11px;
+  font-size: 12px;
+  color: var(--ink-2);
+  overflow-x: auto;
+}
+.search-line-link:hover { background: var(--subtle); color: var(--ink); text-decoration: none; }
+.search-ln { color: var(--accent-ink); font-weight: 600; flex-shrink: 0; }
 .tok-kw { color: var(--tok-kw); }
 .tok-str { color: var(--tok-str); }
 .tok-com { color: var(--tok-com); }
@@ -89,6 +215,11 @@ export const WORKSPACE_CSS = `
 .verify-card.warn .verify-title { color: var(--warn); }
 .verify-card.fail .verify-title { color: var(--danger); }
 .audit-ev { font-weight: 500; color: var(--ink); white-space: nowrap; }
+.audit-raw-type { font-size: 11px; margin-top: 2px; }
+.audit-detail-fold > summary { cursor: pointer; font-size: 12px; }
+.audit-detail-body { font-size: 12px; }
+.audit-verified-mark { color: var(--ok); font-weight: 700; margin-left: 4px; }
+.audit-search-form { margin: 0; }
 
 /* ---------- Unified Code Workspace (Left Persistent Tree + Main Canvas) ---------- */
 .workspace-grid {

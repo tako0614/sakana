@@ -12,6 +12,7 @@ import {
   resolveRulesChannelId,
 } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
+import { readPublicGitHeadInfo } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
 import { sha256Hex } from '../shared/polity-utils.js';
@@ -98,12 +99,17 @@ export interface RenderedRuleGuidePayload {
   readonly components: readonly ActionRowBuilder<ButtonBuilder>[];
 }
 
-export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | null): RenderedRuleGuidePayload {
+export function buildRuleGuidePayload(
+  guildId: string,
+  webBaseUrl?: string | null,
+  gitRefLabel?: string | null,
+): RenderedRuleGuidePayload {
   const origin = (webBaseUrl ?? POLITY_CONFIG.web.publicUrl).trim().replace(/\/+$/, '');
-  const rulesUrl = `${origin}/${encodeURIComponent(guildId)}`;
-  const parliamentUrl = `${rulesUrl}/parliament`;
-  const courtUrl = `${rulesUrl}/court`;
-  const contextUrl = `${rulesUrl}/context`;
+  const baseUrl = `${origin}/${encodeURIComponent(guildId)}`;
+  const parliamentUrl = baseUrl;
+  const courtUrl = `${baseUrl}/court`;
+  const contextUrl = `${baseUrl}/context`;
+  const codeUrl = `${baseUrl}/code`;
 
   const parlCh = resolveParliamentChannelId();
   const courtCh = resolveCourtChannelId();
@@ -120,11 +126,12 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
     `- **処分への異議申し立て**：タイムアウト中でも Bot への DM 返信や [Web 裁判所](<${courtUrl}>) からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら即時解除されます）。`,
   ].join('\n');
 
+  const refSuffix = gitRefLabel ? `（Git: \`${gitRefLabel}\`）` : '';
   const contextCtaBlock = [
     '### コンテキストの編集・公開議論',
     `ルールへの要望やサーバーに望む雰囲気は **コンテキスト民主主義（1人1票）** と ${parlMention} の公開議論に統一されています。`,
     `普段の公開発言から自動で更新され、自分で書き換えた内容を保ちつつ自動更新を続けることも、手動固定や停止もできます → [コンテキストを編集する](<${contextUrl}>)（または \`/mycontext\`）`,
-    `-# 稼働コードと連動して自動更新されます。 [稼働コード](<${rulesUrl}>) · [議会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>)`,
+    `-# 稼働コードと連動して自動更新されます${refSuffix}。 [議会](<${parliamentUrl}>) · [裁判所](<${courtUrl}>) · [稼働コード](<${codeUrl}>) · \`/law\``,
   ].join('\n');
 
   const sections = [
@@ -146,10 +153,10 @@ export function buildRuleGuidePayload(guildId: string, webBaseUrl?: string | nul
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コンテキストを編集').setURL(contextUrl),
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会').setURL(parliamentUrl),
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(courtUrl),
-    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード').setURL(rulesUrl),
+    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('稼働コード').setURL(codeUrl),
   );
 
-  const contentHash = sha256Hex(`${content}|${contextUrl}|${rulesUrl}|${parliamentUrl}|${courtUrl}`);
+  const contentHash = sha256Hex(`${content}|${contextUrl}|${codeUrl}|${parliamentUrl}|${courtUrl}`);
 
   return { content, contentHash, components: [row] };
 }
@@ -215,7 +222,9 @@ export async function syncRulesChannelGuide(
     const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
     const rulesUrl = portal?.rulesUrl(guildId);
     const webBase = rulesUrl ? rulesUrl.replace(new RegExp(`/${guildId}$`), '') : POLITY_CONFIG.web.publicUrl;
-    const rendered = buildRuleGuidePayload(guildId, webBase);
+    const head = ctx.host.repoDir ? readPublicGitHeadInfo(ctx.host.repoDir) : null;
+    const gitRefLabel = head ? (head.tag ? `${head.tag} · ${head.shortCommit}` : head.shortCommit) : null;
+    const rendered = buildRuleGuidePayload(guildId, webBase, gitRefLabel);
 
     const kvKey = `rule_guide_msg:${guildId}:${channelId}`;
     const saved = storage.getLawKv<StoredRuleGuideState>('governance', kvKey);

@@ -2,14 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { POLITY_CONFIG } from '../config.js';
+import { POLITY_CONFIG, resolveVoteChannelId } from '../config.js';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import type { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import type { DiscordPhysicsGateway } from './physics/discord.js';
-import { listAllowedPublicLawFiles } from './physics/public-code.js';
+import { listAllowedPublicLawFiles, listPublicGitCommits, readPublicGitHeadInfo } from './physics/public-code.js';
 import type { PolityStorage } from './physics/storage.js';
 import type { SignedHumanAction } from './physics/types.js';
 
@@ -198,9 +198,10 @@ export async function syncWebPortalMetadata(options: {
   const runtimeStatus = options.runtime.getStatus();
   const storage = (options.storage ?? options.runtime.host.storage) as PolityStorage | null | undefined;
 
-  // 1. Executable Constitution Kernel Parameters
+  // 1. Executable Constitution Kernel Parameters & Live Git HEAD Metadata
   const activeVersion = detectActiveVersion(repoDir);
   const publicRepoUrl = detectPublicRepoUrl();
+  const gitHead = readPublicGitHeadInfo(repoDir);
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
@@ -210,6 +211,8 @@ export async function syncWebPortalMetadata(options: {
         activeVersion,
         ...(publicRepoUrl ? { publicRepoUrl } : {}),
         activeCommit,
+        gitBranch: gitHead.branch,
+        gitCommitCount: gitHead.commitCount,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
         canonicalBallotModel: INITIAL_CONSTITUTION.canonicalBallotModel,
         canonicalEmbeddingModel: INITIAL_CONSTITUTION.canonicalEmbeddingModel,
@@ -295,6 +298,57 @@ export async function syncWebPortalMetadata(options: {
     // Non-fatal if repoDir unavailable in minimal test harness.
   }
 
+  // 3b. Hash-Gated Git Commit Log & Path-Scoped Diffs (`constitution/`, `laws/`, `worker/src/polity/` ONLY)
+  try {
+    const commits = listPublicGitCommits(repoDir, { limit: 35, includeDiff: true, maxDiffChars: 16_000 });
+    if (commits.length > 0) {
+      const commitDigest = createHash('sha256')
+        .update(`${activeCommit}|${commits.map((c) => `${c.sha}:${c.tagName ?? ''}`).join('|')}`)
+        .digest('hex');
+      if (commitDigest !== (storage?.getLawKv<string>('host', `git_commits_sync_hash:${options.guildId}`) ?? '')) {
+        const proposalByCommit = new Map<string, string>();
+        if (storage?.polityDb) {
+          const pRows = storage.polityDb
+            .prepare(`SELECT proposal_id, candidate_commit FROM proposals WHERE guild_id = ? AND candidate_commit IS NOT NULL`)
+            .all(options.guildId) as Array<{ proposal_id: string; candidate_commit: string }>;
+          for (const pr of pRows) {
+            if (pr.candidate_commit) proposalByCommit.set(pr.candidate_commit, pr.proposal_id);
+          }
+        }
+        const payloadCommits = commits.map((c) => ({
+          sha: c.sha,
+          parentSha: c.parentSha,
+          tagName: c.tagName,
+          subject: c.subject,
+          body: c.body,
+          authorName: c.authorName,
+          committedAtMs: c.committedAtMs,
+          files: c.files,
+          diffText: c.diffText ?? '',
+          proposalId: proposalByCommit.get(c.sha) ?? null,
+        }));
+        let commitsAllOk = true;
+        for (let i = 0; i < payloadCommits.length; i += 10) {
+          const res = await options.cloudflare
+            .pushJson('/api/polity/git-commits', {
+              guildId: options.guildId,
+              commits: payloadCommits.slice(i, i + 10),
+            })
+            .catch(() => ({ ok: false }));
+          if (!res.ok) {
+            commitsAllOk = false;
+            break;
+          }
+        }
+        if (commitsAllOk && storage) {
+          storage.setLawKv('host', `git_commits_sync_hash:${options.guildId}`, commitDigest, now);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal in synthetic/non-git harnesses.
+  }
+
   // 4. Anonymized Telemetry + Hash-Gated Executive/Audit/Context Backfills
   if (storage?.polityDb) {
     try {
@@ -322,6 +376,15 @@ export async function syncWebPortalMetadata(options: {
         )
         .all(options.guildId);
 
+      const democracySvc = options.runtime.getService<{
+        listActiveContexts?: (guildId: string, limit?: number) => Array<{ userId: string }>;
+      }>('democracy');
+      const activeVoterIds = new Set<string>(
+        typeof democracySvc?.listActiveContexts === 'function'
+          ? democracySvc.listActiveContexts(options.guildId, 2000).map((s) => s.userId)
+          : [],
+      );
+
       await options.cloudflare
         .pushJson('/api/polity/meta', {
           guildId: options.guildId,
@@ -335,6 +398,7 @@ export async function syncWebPortalMetadata(options: {
               humanCount: Number(contextStats?.humanCount ?? 0),
               autoDraftCount: Number(contextStats?.autoDraftCount ?? 0),
               deletedUnknownCount: Number(contextStats?.deletedUnknownCount ?? 0),
+              activeVoterCount: activeVoterIds.size,
             },
             aiLedger,
           },
@@ -350,6 +414,102 @@ export async function syncWebPortalMetadata(options: {
           return fallback;
         }
       };
+
+      // Backfill proposals with deadlines (`windowEndsAtMs`) & Discord channel links (`discordLinks`)
+      const voteChId = resolveVoteChannelId();
+      const propRows = storage.polityDb
+        .prepare(`SELECT * FROM proposals WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT 40`)
+        .all(options.guildId) as Array<Record<string, unknown>>;
+      const propPayloads = propRows.map((pr) => {
+        const pid = String(pr.proposal_id);
+        const st = String(pr.status ?? '');
+        const parlRef = storage.getLawKv<{ threadId?: string }>('governance', `parliament_thread:${pid}`);
+        const courtRef = storage.getLawKv<{ threadId?: string }>('governance', `court_review_thread:${pid}`);
+        const voteRef = voteChId ? storage.getLawKv<{ messageId?: string }>('governance', `voting_card:${pid}:${voteChId}`) : null;
+        const discordLinks: Record<string, string> = {};
+        if (parlRef?.threadId) {
+          discordLinks.parliamentThreadUrl = `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(parlRef.threadId)}`;
+        }
+        if (courtRef?.threadId) {
+          discordLinks.courtThreadUrl = `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(courtRef.threadId)}`;
+        }
+        if (voteChId && voteRef?.messageId) {
+          discordLinks.voteMessageUrl = `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(voteChId)}/${encodeURIComponent(voteRef.messageId)}`;
+        }
+        const deadlineMs =
+          st === 'enacted_post_veto'
+            ? Number(pr.post_veto_ends_at_ms ?? 0) || null
+            : st === 'voting_window'
+              ? Number(pr.window_ends_at_ms ?? 0) || null
+              : null;
+        return {
+          guildId: options.guildId,
+          proposalId: pid,
+          tier: String(pr.tier ?? 'ordinary'),
+          status: st,
+          title: String(pr.title ?? ''),
+          summary: String(pr.summary ?? ''),
+          baseCommit: String(pr.base_commit ?? ''),
+          candidateCommit: pr.candidate_commit ? String(pr.candidate_commit) : null,
+          diffText: String(pr.diff_text ?? ''),
+          changedFiles: safeParse<string[]>(pr.changed_files_json, []),
+          testPassed: Number(pr.test_passed ?? 0) === 1,
+          testSummary: String(pr.test_summary ?? ''),
+          courtApproved: Number(pr.court_approved ?? 0) === 1,
+          courtNotes: String(pr.court_notes ?? ''),
+          socialScore: safeParse<Record<string, unknown>>(pr.social_score_json, {}),
+          windowEndsAtMs: deadlineMs,
+          discordLinks,
+          createdAtMs: Number(pr.created_at_ms ?? now),
+        };
+      });
+      const propSyncDigest = createHash('sha256')
+        .update(
+          propPayloads
+            .map((p) => `${p.proposalId}:${p.status}:${p.windowEndsAtMs ?? ''}:${JSON.stringify(p.discordLinks)}`)
+            .join('|'),
+        )
+        .digest('hex');
+      if (propPayloads.length > 0 && propSyncDigest !== (storage.getLawKv<string>('host', `proposals_sync_hash_v2:${options.guildId}`) ?? '')) {
+        let propsAllOk = true;
+        for (const p of propPayloads) {
+          const res = await options.cloudflare.pushJson('/api/polity/proposal', p).catch(() => ({ ok: false }));
+          if (!res.ok) propsAllOk = false;
+        }
+        if (propsAllOk) storage.setLawKv('host', `proposals_sync_hash_v2:${options.guildId}`, propSyncDigest, now);
+      }
+
+      // Sync citizen constitutional review petitions (`#裁判所` public petitions)
+      const rawPetitions = storage.getLawKv<Array<Record<string, unknown>>>('governance', `court_petitions:${options.guildId}`);
+      if (Array.isArray(rawPetitions) && rawPetitions.length > 0) {
+        const petDigest = createHash('sha256')
+          .update(rawPetitions.map((p) => `${p.petitionId}:${p.verdict}:${p.remediationPending}:${p.threadId ?? ''}`).join('|'))
+          .digest('hex');
+        if (petDigest !== (storage.getLawKv<string>('host', `court_petitions_sync_hash:${options.guildId}`) ?? '')) {
+          const normalizedPetitions = rawPetitions.slice(0, 50).map((p) => ({
+            petitionId: String(p.petitionId ?? ''),
+            petitionerUserId: String(p.petitionerUserId ?? ''),
+            subject: String(p.subject ?? ''),
+            reason: String(p.reason ?? ''),
+            verdict: String(p.verdict ?? 'indeterminate'),
+            tagName: String(p.tagName ?? '判断不能'),
+            summary: String(p.rulingSummary ?? ''),
+            notes: String(p.rulingNotes ?? ''),
+            remediationPaths: Array.isArray(p.recommendedRemediationPaths) ? p.recommendedRemediationPaths : [],
+            remediationPending: Boolean(p.remediationPending),
+            threadUrl:
+              typeof p.threadId === 'string' && p.threadId
+                ? `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(p.threadId)}`
+                : null,
+            createdAtMs: Number(p.createdAtMs ?? now),
+            updatedAtMs: now,
+          }));
+          const petRes = await options.cloudflare
+            .pushJson('/api/polity/court-petitions', { guildId: options.guildId, petitions: normalizedPetitions })
+            .catch(() => ({ ok: false }));
+          if (petRes.ok) storage.setLawKv('host', `court_petitions_sync_hash:${options.guildId}`, petDigest, now);
+        }
+      }
 
       const execRuns = storage.polityDb
         .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? ORDER BY started_at_ms DESC LIMIT 20`)
@@ -407,7 +567,7 @@ export async function syncWebPortalMetadata(options: {
         if (auditAllOk) storage.setLawKv('host', `audit_sync_hash:${options.guildId}`, latestAuditHash, now);
       }
 
-      const lastCtxSyncMs = storage.getLawKv<number>('host', `ctx_sync_watermark_v2:${options.guildId}`) ?? 0;
+      const lastCtxSyncMs = storage.getLawKv<number>('host', `ctx_sync_watermark_v3:${options.guildId}`) ?? 0;
       const ctxRows = storage.polityDb
         .prepare(
           `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms, auto_update_enabled
@@ -421,6 +581,7 @@ export async function syncWebPortalMetadata(options: {
       let ctxAllOk = true;
       let maxCtxTs = lastCtxSyncMs;
       for (const c of ctxRows) {
+        const uid = String(c.user_id);
         const isDeleted = c.deleted_at_ms != null;
         const autoUpdateEnabled = isDeleted ? false : Number(c.auto_update_enabled ?? 1) !== 0;
         const humanText = isDeleted ? '' : String(c.human_text ?? '');
@@ -433,16 +594,24 @@ export async function syncWebPortalMetadata(options: {
           else if (humanText.trim() && autoDraft.trim()) effectiveText = aTs > hTs ? autoDraft : humanText;
           else effectiveText = humanText.trim() ? humanText : autoDraft;
         }
+        const isActiveVoter = !isDeleted && effectiveText.trim().length > 0 && (activeVoterIds.size === 0 || activeVoterIds.has(uid));
+        const activeVoterReason = isDeleted || !effectiveText.trim()
+          ? 'unregistered'
+          : isActiveVoter
+            ? 'active'
+            : 'inactive_30d';
         const rowUpdatedMs =
           Math.max(hTs, aTs, Number(c.deleted_at_ms ?? 0)) || now;
         const res = await options.cloudflare
           .pushJson('/api/polity/context', {
             guildId: options.guildId,
-            userId: String(c.user_id),
+            userId: uid,
             humanText,
             autoDraft,
             effectiveText,
             autoUpdateEnabled,
+            isActiveVoter,
+            activeVoterReason,
             maxChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
             updatedAtMs: rowUpdatedMs,
           })
@@ -451,10 +620,10 @@ export async function syncWebPortalMetadata(options: {
         else ctxAllOk = false;
       }
       if (ctxAllOk && ctxRows.length > 0) {
-        storage.setLawKv('host', `ctx_sync_watermark_v2:${options.guildId}`, maxCtxTs + 1, now);
+        storage.setLawKv('host', `ctx_sync_watermark_v3:${options.guildId}`, maxCtxTs + 1, now);
       }
 
-      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark:${options.guildId}`) ?? 0;
+      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark_v2:${options.guildId}`) ?? 0;
       const caseRows = storage.polityDb
         .prepare(
           `SELECT case_id, guild_id, rule_id, target_user_id, status, severity,
@@ -489,6 +658,10 @@ export async function syncWebPortalMetadata(options: {
           ? `${activeSanction.kind === 'role' ? 'ロール制限' : 'タイムアウト'}: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
           : '';
         const activeSanctionExpiresAtMs = activeSanction?.expires_at_ms ? Number(activeSanction.expires_at_ms) : null;
+        const courtThreadRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
+        const courtThreadUrl = courtThreadRef?.threadId
+          ? `https://discord.com/channels/${encodeURIComponent(options.guildId)}/${encodeURIComponent(courtThreadRef.threadId)}`
+          : null;
         const rowUpdatedMs = Number(lc.updated_at_ms ?? now);
         const res = await options.cloudflare
           .pushJson('/api/polity/police-case', {
@@ -503,6 +676,7 @@ export async function syncWebPortalMetadata(options: {
             verdictReason,
             activeSanctionSummary,
             activeSanctionExpiresAtMs,
+            courtThreadUrl,
             createdAtMs: Number(lc.created_at_ms ?? now),
             updatedAtMs: rowUpdatedMs,
           })
@@ -511,7 +685,7 @@ export async function syncWebPortalMetadata(options: {
         else caseAllOk = false;
       }
       if (caseAllOk && caseRows.length > 0) {
-        storage.setLawKv('host', `police_cases_sync_watermark:${options.guildId}`, maxCaseTs + 1, now);
+        storage.setLawKv('host', `police_cases_sync_watermark_v2:${options.guildId}`, maxCaseTs + 1, now);
       }
 
       if (typeof storage.pruneOldProcessedWebActions === 'function') {

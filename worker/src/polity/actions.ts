@@ -21,6 +21,7 @@ import type { CharterMeta } from './views.ts';
 const POST_RATE_LIMIT_WINDOW_MS = 60_000;
 const POST_RATE_LIMIT_MAX = 10;
 const AUTO_CONTEXT_COOLDOWN_MS = 5 * 60_000;
+const COURT_PETITION_COOLDOWN_MS = 10 * 60_000;
 
 export function safeDecodeUriComponent(raw: string): string | null {
   try {
@@ -66,6 +67,17 @@ async function isAutoContextCoolingDown(env: PolityEnv, guildId: string, userId:
      ORDER BY timestamp_ms DESC LIMIT 1`,
   )
     .bind(guildId, userId, nowMs - AUTO_CONTEXT_COOLDOWN_MS)
+    .first<{ timestamp_ms: number }>();
+  return Boolean(row?.timestamp_ms);
+}
+
+async function isCourtPetitionCoolingDown(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
+  const row = await env.LAWS.prepare(
+    `SELECT timestamp_ms FROM polity_signed_web_actions
+     WHERE guild_id = ?1 AND actor_user_id = ?2 AND kind = 'citizen_court_petition' AND timestamp_ms >= ?3
+     ORDER BY timestamp_ms DESC LIMIT 1`,
+  )
+    .bind(guildId, userId, nowMs - COURT_PETITION_COOLDOWN_MS)
     .first<{ timestamp_ms: number }>();
   return Boolean(row?.timestamp_ms);
 }
@@ -305,6 +317,68 @@ export async function handleHumanPostAction(input: {
       `).bind(defense, now, guildId, caseId, session.uid),
     ]);
     return redirectResponse(`/${guildId}/court?appealed=1`, 303);
+  }
+
+  if (subPath === '/court/petitions') {
+    if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
+    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/court`)}`);
+    const signingKey = env.POLITY_SIGNING_KEY;
+    if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
+
+    const now = Date.now();
+    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
+      return formErrorResponse(request, `/${guildId}/court`, 'rate_limit', 'too many requests; please wait a moment', 429);
+    }
+    if (await isCourtPetitionCoolingDown(env, guildId, session.uid, now)) {
+      return formErrorResponse(
+        request,
+        `/${guildId}/court`,
+        'petition_cooldown',
+        '違憲審査の申立ては10分に1回までです。少し待ってから再度お試しください。',
+        429,
+      );
+    }
+
+    const form = await safeFormData(request);
+    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
+    const subject = String(form.get('subject') ?? '').trim().slice(0, 120);
+    const reason = String(form.get('reason') ?? '').trim().slice(0, 1500);
+    if (!subject || !reason) {
+      return formErrorResponse(
+        request,
+        `/${guildId}/court`,
+        'empty_petition',
+        '違憲審査の対象と理由を両方入力してください。',
+        400,
+      );
+    }
+
+    const petitionId = `pet-${now}-${crypto.randomUUID().slice(0, 8)}`;
+    const signed = await signWebAction(
+      {
+        actionId: `web-pet-${now}-${crypto.randomUUID().slice(0, 8)}`,
+        kind: 'citizen_court_petition',
+        guildId,
+        actorUserId: session.uid,
+        actorRoleIds: [],
+        targetId: petitionId,
+        source: 'web_oauth',
+        timestampMs: now,
+        data: { subject, reason },
+      },
+      signingKey,
+    );
+    await env.LAWS.batch([
+      insertSignedWebActionStmt(env, signed),
+      env.LAWS.prepare(`
+        INSERT INTO polity_court_petitions (
+          guild_id, petition_id, petitioner_user_id, subject, reason,
+          verdict, tag_name, summary, notes, remediation_paths_json,
+          remediation_pending, thread_url, created_at_ms, updated_at_ms
+        ) VALUES (?1,?2,?3,?4,?5,'pending','審理中','独立司法による憲法適合性の審理を受け付けました。','', '[]', 0, NULL, ?6, ?6)
+      `).bind(guildId, petitionId, session.uid, subject, reason, now),
+    ]);
+    return redirectResponse(`/${guildId}/court?petitioned=1`, 303);
   }
 
   return null;

@@ -5,15 +5,40 @@
 export const POLITY_THEME_INIT_JS = `try{if(localStorage.getItem('polity-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch{}`;
 
 /**
- * Minimal CSP-strict client script served at `/assets/polity.js`.
- * Theme toggle, safe TS syntax highlighting (with multiline template & regex handling),
- * Dual View toggle, Context editor progress & prompt chips, Whitepaper TOC scrollspy,
- * polling with timeout notice, and Web Crypto SHA-256 verifier.
+ * CSP-strict interactive client script served at `/assets/polity.js`.
+ * Handles:
+ *  - Theme toggle & toast notifications
+ *  - Native `<dialog>` confirmation modal for destructive/irreversible actions (`[data-confirm]`)
+ *  - Live deadline countdowns (`[data-deadline-ms]`)
+ *  - Parliament & Court client-side filter pills + search
+ *  - Collapsible diff expand/collapse all
+ *  - Safe DOM TypeScript syntax highlighter (multiline template strings & regex literals)
+ *  - Clickable line numbers (`#L42` & `Shift+Click` `#L42-L58` range highlight), Copy file & Copy link
+ *  - Persisted Dual View toggle (`code` / `split` / `md`)
+ *  - Sidebar file filter + `/` keyboard shortcut for code search
+ *  - Generic live character counters (`[data-char-count-for]`)
+ *  - Context editor progress, unsaved guard (`beforeunload`) & draft restore
+ *  - Live polling for `/context?auto=1`, `/court?appealed=1`, `/court?petitioned=1`, and `/parliament/:id?voted=1`
+ *  - Whitepaper TOC scrollspy & Web Crypto SHA-256 audit chain verifier
  */
 export const POLITY_CLIENT_JS = `(() => {
   'use strict';
 
   const root = document.documentElement;
+  const pageGuildId = document.body.getAttribute('data-guild-id') || '';
+
+  // Toast helper
+  const toastEl = document.getElementById('polity-toast');
+  let toastTimer = null;
+  const showToast = (msg) => {
+    if (!toastEl) return;
+    toastEl.textContent = msg;
+    toastEl.classList.remove('hidden');
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), 2400);
+  };
+
+  // Theme toggle
   const isDarkNow = () => root.getAttribute('data-theme') === 'dark';
   const themeBtn = document.getElementById('theme-toggle');
   if (themeBtn) {
@@ -28,7 +53,199 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // Safe DOM TypeScript syntax highlighter (handles block comments, multiline template strings, and regex literals)
+  // Accessible native <dialog> confirmation for destructive / 1-shot submit buttons
+  const confirmDialog = document.getElementById('polity-confirm-dialog');
+  const confirmMsg = document.getElementById('confirm-dialog-message');
+  const confirmOk = document.getElementById('confirm-dialog-ok');
+  const confirmCancel = document.getElementById('confirm-dialog-cancel');
+  let pendingConfirmBtn = null;
+  if (confirmDialog && confirmMsg && confirmOk && confirmCancel) {
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-confirm]') : null;
+      if (!btn) return;
+      if (btn.getAttribute('data-confirmed-once') === '1') {
+        btn.removeAttribute('data-confirmed-once');
+        return;
+      }
+      const form = btn.form;
+      if (form && typeof form.checkValidity === 'function' && !form.checkValidity()) {
+        form.reportValidity();
+        ev.preventDefault();
+        return;
+      }
+      ev.preventDefault();
+      pendingConfirmBtn = btn;
+      confirmMsg.textContent = btn.getAttribute('data-confirm') || 'この操作を実行しますか？';
+      if (typeof confirmDialog.showModal === 'function') {
+        confirmDialog.showModal();
+      } else if (window.confirm(confirmMsg.textContent)) {
+        btn.setAttribute('data-confirmed-once', '1');
+        if (form && typeof form.requestSubmit === 'function') form.requestSubmit(btn);
+        else btn.click();
+      }
+    });
+    confirmCancel.addEventListener('click', () => {
+      pendingConfirmBtn = null;
+      if (typeof confirmDialog.close === 'function') confirmDialog.close();
+    });
+    confirmOk.addEventListener('click', () => {
+      const btn = pendingConfirmBtn;
+      pendingConfirmBtn = null;
+      if (typeof confirmDialog.close === 'function') confirmDialog.close();
+      if (!btn) return;
+      btn.setAttribute('data-confirmed-once', '1');
+      const form = btn.form;
+      if (form && typeof form.requestSubmit === 'function') form.requestSubmit(btn);
+      else btn.click();
+    });
+  }
+
+  // Live countdown timers ([data-deadline-ms])
+  const deadlineEls = Array.from(document.querySelectorAll('[data-deadline-ms]'));
+  if (deadlineEls.length > 0) {
+    const formatRem = (ms) => {
+      const diff = ms - Date.now();
+      if (diff <= 0) return '締切処理待ち';
+      const totalMin = Math.ceil(diff / 60000);
+      const d = Math.floor(totalMin / 1440);
+      const h = Math.floor((totalMin % 1440) / 60);
+      const m = totalMin % 60;
+      if (d > 0) return 'あと ' + d + '日 ' + h + '時間';
+      if (h > 0) return 'あと ' + h + '時間 ' + m + '分';
+      return 'あと ' + m + '分';
+    };
+    const refreshDeadlines = () => {
+      deadlineEls.forEach((el) => {
+        const ms = Number(el.getAttribute('data-deadline-ms') || '0');
+        const prefix = el.getAttribute('data-deadline-prefix') || '';
+        const span = el.querySelector('span');
+        if (ms > 0 && span) span.textContent = (prefix ? prefix + ' ' : '') + formatRem(ms);
+      });
+    };
+    refreshDeadlines();
+    window.setInterval(refreshDeadlines, 30000);
+  }
+
+  // Parliament filter pills + instant search
+  const propFilterBtns = Array.from(document.querySelectorAll('[data-prop-filter]'));
+  const propSearchInput = document.getElementById('proposal-search-input');
+  const propItems = Array.from(document.querySelectorAll('[data-proposal-item]'));
+  const propSections = Array.from(document.querySelectorAll('[data-bucket-section]'));
+  const propFilterEmpty = document.getElementById('proposal-filter-empty');
+  if (propFilterBtns.length > 0 && propItems.length > 0) {
+    let activeBucket = 'all';
+    const applyPropFilters = () => {
+      const q = (propSearchInput ? propSearchInput.value : '').trim().toLowerCase();
+      let visibleTotal = 0;
+      const countsByBucket = { active: 0, resolved: 0, rejected: 0 };
+      propItems.forEach((el) => {
+        const bucket = el.getAttribute('data-bucket') || '';
+        const hay = el.getAttribute('data-search') || '';
+        const matchBucket = activeBucket === 'all' || bucket === activeBucket;
+        const matchQuery = !q || hay.includes(q);
+        const show = matchBucket && matchQuery;
+        el.classList.toggle('hidden', !show);
+        if (show) {
+          visibleTotal += 1;
+          if (bucket in countsByBucket) countsByBucket[bucket] += 1;
+        }
+      });
+      propSections.forEach((sec) => {
+        const b = sec.getAttribute('data-bucket-section') || '';
+        const shouldHide =
+          (activeBucket !== 'all' && b !== activeBucket) ||
+          (q.length > 0 && (countsByBucket[b] || 0) === 0);
+        sec.classList.toggle('hidden', shouldHide);
+      });
+      const rejectedFold = document.getElementById('rejected-proposals-fold');
+      if (rejectedFold && (activeBucket === 'rejected' || (q.length > 0 && countsByBucket.rejected > 0))) {
+        rejectedFold.open = true;
+      }
+      if (propFilterEmpty) propFilterEmpty.classList.toggle('hidden', visibleTotal > 0);
+    };
+    propFilterBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeBucket = btn.getAttribute('data-prop-filter') || 'all';
+        propFilterBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        applyPropFilters();
+      });
+    });
+    if (propSearchInput) propSearchInput.addEventListener('input', applyPropFilters);
+  }
+
+  // Court legislative ruling filter pills
+  const rulingFilterBtns = Array.from(document.querySelectorAll('[data-ruling-filter]'));
+  const rulingItems = Array.from(document.querySelectorAll('[data-ruling-item]'));
+  if (rulingFilterBtns.length > 0 && rulingItems.length > 0) {
+    rulingFilterBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-ruling-filter') || 'all';
+        rulingFilterBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        rulingItems.forEach((row) => {
+          const v = row.getAttribute('data-ruling-item') || '';
+          row.classList.toggle('hidden', target !== 'all' && v !== target);
+        });
+      });
+    });
+  }
+
+  // Diff expand / collapse all buttons
+  document.querySelectorAll('[data-diff-toggle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const expand = btn.getAttribute('data-diff-toggle') === 'expand';
+      document.querySelectorAll('details.diff-card').forEach((d) => { d.open = expand; });
+    });
+  });
+
+  // Generic live character counters ([data-char-count-for])
+  document.querySelectorAll('[data-char-count-for]').forEach((badge) => {
+    const targetId = badge.getAttribute('data-char-count-for');
+    const field = targetId ? document.getElementById(targetId) : null;
+    if (!field) return;
+    const maxLen = Number(field.getAttribute('maxlength') || '1500');
+    const update = () => { badge.textContent = field.value.length + ' / ' + maxLen; };
+    update();
+    field.addEventListener('input', update);
+  });
+
+  // Keyboard shortcut: press '/' to focus code search input
+  const repoSearchInput = document.getElementById('repo-search-input');
+  if (repoSearchInput) {
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key !== '/' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      ev.preventDefault();
+      repoSearchInput.focus();
+      repoSearchInput.select();
+    });
+  }
+
+  // Live sidebar file tree filter
+  document.querySelectorAll('.tree-filter-input').forEach((input) => {
+    const container = input.closest('.workspace-tree, .toc-mobile-body');
+    if (!container) return;
+    input.addEventListener('input', () => {
+      const q = (input.value || '').trim().toLowerCase();
+      const links = container.querySelectorAll('.tree-file[data-tree-path]');
+      const folders = container.querySelectorAll('details.tree-folder');
+      links.forEach((a) => {
+        const p = a.getAttribute('data-tree-path') || '';
+        a.classList.toggle('hidden', q.length > 0 && !p.includes(q));
+      });
+      if (q.length > 0) {
+        folders.forEach((f) => {
+          const hasVisible = f.querySelector('.tree-file:not(.hidden)');
+          f.classList.toggle('hidden', !hasVisible && f.querySelectorAll('.tree-file').length > 0);
+          if (hasVisible) f.open = true;
+        });
+      } else {
+        folders.forEach((f) => f.classList.remove('hidden'));
+      }
+    });
+  });
+
+  // Safe DOM TypeScript syntax highlighter (block comments, multiline template strings & regex literals)
   const KEYWORDS = new Set([
     'import', 'export', 'from', 'const', 'let', 'var', 'function', 'async', 'await',
     'return', 'if', 'else', 'for', 'of', 'in', 'while', 'switch', 'case', 'break',
@@ -177,15 +394,85 @@ export const POLITY_CLIENT_JS = `(() => {
     }
   });
 
-  // Code Explorer Dual View toggle
+  // Code Blob: Clickable line selection (#L42 / #L42-L58), Copy file & Copy permalink
+  const blobTable = document.getElementById('blob-code-table');
+  const copyBlobBtn = document.getElementById('copy-blob-btn');
+  const copyLineBtn = document.getElementById('copy-line-link-btn');
+  const blobRawSource = document.getElementById('blob-raw-source');
+  if (copyBlobBtn && blobRawSource) {
+    copyBlobBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(blobRawSource.value || '');
+        showToast('ファイル内容をコピーしました');
+      } catch {
+        showToast('コピーに失敗しました');
+      }
+    });
+  }
+  if (blobTable) {
+    let anchorLine = null;
+    const applyLineSelection = (start, end, scrollIntoView) => {
+      const lo = Math.min(start, end);
+      const hi = Math.max(start, end);
+      blobTable.querySelectorAll('tr.line-selected').forEach((r) => r.classList.remove('line-selected'));
+      let firstRow = null;
+      for (let ln = lo; ln <= hi; ln += 1) {
+        const row = blobTable.querySelector('tr[data-line="' + ln + '"]');
+        if (row) {
+          row.classList.add('line-selected');
+          if (!firstRow) firstRow = row;
+        }
+      }
+      if (copyLineBtn) copyLineBtn.classList.toggle('hidden', !firstRow);
+      if (scrollIntoView && firstRow) {
+        firstRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    };
+    const parseHashRange = () => {
+      const m = window.location.hash.match(/^#L(\\d+)(?:-L(\\d+))?$/);
+      if (!m) return null;
+      const a = Number(m[1]);
+      const b = m[2] ? Number(m[2]) : a;
+      return { a, b };
+    };
+    const initialRange = parseHashRange();
+    if (initialRange) {
+      anchorLine = initialRange.a;
+      applyLineSelection(initialRange.a, initialRange.b, true);
+    }
+    blobTable.addEventListener('click', (ev) => {
+      const link = ev.target && ev.target.closest ? ev.target.closest('a.ln-link[data-line-num]') : null;
+      if (!link) return;
+      ev.preventDefault();
+      const clicked = Number(link.getAttribute('data-line-num') || '0');
+      if (!clicked) return;
+      const start = ev.shiftKey && anchorLine ? Math.min(anchorLine, clicked) : clicked;
+      const end = ev.shiftKey && anchorLine ? Math.max(anchorLine, clicked) : clicked;
+      if (!ev.shiftKey) anchorLine = clicked;
+      const nextHash = start === end ? '#L' + start : '#L' + start + '-L' + end;
+      try { window.history.replaceState(null, '', nextHash); } catch {}
+      applyLineSelection(start, end, false);
+    });
+    if (copyLineBtn) {
+      copyLineBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(window.location.href);
+          showToast('行リンクをコピーしました');
+        } catch {
+          showToast('リンクのコピーに失敗しました');
+        }
+      });
+    }
+  }
+
+  // Code Explorer Dual View toggle (persisted in localStorage)
   const dualPane = document.getElementById('dual-pane');
   const dualMd = document.getElementById('dual-md');
   const dualCode = document.getElementById('dual-code');
-  document.querySelectorAll('.dual-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const mode = btn.getAttribute('data-dual');
-      document.querySelectorAll('.dual-tab').forEach((b) => b.classList.toggle('active', b === btn));
-      if (!dualPane || !dualMd || !dualCode) return;
+  const dualTabs = Array.from(document.querySelectorAll('.dual-tab'));
+  if (dualPane && dualMd && dualCode && dualTabs.length > 0) {
+    const setDualMode = (mode) => {
+      dualTabs.forEach((b) => b.classList.toggle('active', b.getAttribute('data-dual') === mode));
       if (mode === 'split') {
         dualPane.classList.add('split');
         dualMd.classList.remove('hidden');
@@ -199,36 +486,53 @@ export const POLITY_CLIENT_JS = `(() => {
         dualMd.classList.add('hidden');
         dualCode.classList.remove('hidden');
       }
+    };
+    try {
+      const savedMode = localStorage.getItem('polity-dual-mode');
+      if (savedMode === 'split' || savedMode === 'md' || savedMode === 'code') {
+        setDualMode(savedMode);
+      }
+    } catch {}
+    dualTabs.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-dual') || 'code';
+        setDualMode(mode);
+        try { localStorage.setItem('polity-dual-mode', mode); } catch {}
+      });
     });
-  });
+  }
 
-  // Context C(u) char counter, progress bar, prompt starter chips & draft adopt
+  // Context C(u) char counter, progress bar, unsaved guard & draft restore
+  const ctxForm = document.getElementById('citizen-context-form');
   const ctxTextarea = document.getElementById('citizen-context-input');
   const ctxCounter = document.getElementById('citizen-context-counter');
   const ctxProgress = document.getElementById('citizen-context-progress');
-  if (ctxTextarea && ctxCounter) {
+  const unsavedPill = document.getElementById('unsaved-indicator');
+  if (ctxForm && ctxTextarea && ctxCounter) {
     const maxLen = Number(ctxTextarea.getAttribute('maxlength') || 2000);
-    const updateCount = () => {
+    const autoCheckbox = ctxForm.querySelector('input[name="autoUpdate"]');
+    const initialText = ctxTextarea.value;
+    const initialChecked = autoCheckbox ? autoCheckbox.checked : true;
+    let isSubmitting = false;
+    const isDirty = () =>
+      !isSubmitting && (ctxTextarea.value !== initialText || (autoCheckbox ? autoCheckbox.checked !== initialChecked : false));
+    const updateState = () => {
       const len = ctxTextarea.value.length;
       ctxCounter.textContent = len + ' / ' + maxLen;
       if (ctxProgress) ctxProgress.value = len;
+      if (unsavedPill) unsavedPill.classList.toggle('hidden', !isDirty());
     };
-    updateCount();
-    ctxTextarea.addEventListener('input', updateCount);
-  }
-  document.querySelectorAll('.prompt-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      if (!ctxTextarea) return;
-      const snippet = (chip.getAttribute('data-insert') || '').replace(/\\\\n/g, '\\n');
-      if (!snippet) return;
-      const cur = ctxTextarea.value;
-      const sep = cur.length > 0 && !cur.endsWith('\\n') ? '\\n\\n' : '';
-      ctxTextarea.value = (cur + sep + snippet).slice(0, Number(ctxTextarea.getAttribute('maxlength') || 2000));
-      ctxTextarea.dispatchEvent(new Event('input'));
-      ctxTextarea.focus();
-      ctxTextarea.selectionStart = ctxTextarea.selectionEnd = ctxTextarea.value.length;
+    updateState();
+    ctxTextarea.addEventListener('input', updateState);
+    if (autoCheckbox) autoCheckbox.addEventListener('change', updateState);
+    ctxForm.addEventListener('submit', () => { isSubmitting = true; });
+    window.addEventListener('beforeunload', (ev) => {
+      if (isDirty()) {
+        ev.preventDefault();
+        ev.returnValue = '';
+      }
     });
-  });
+  }
   const adoptBtn = document.getElementById('adopt-auto-draft');
   const draftSource = document.getElementById('auto-draft-raw');
   if (adoptBtn && draftSource && ctxTextarea) {
@@ -236,12 +540,11 @@ export const POLITY_CLIENT_JS = `(() => {
       ctxTextarea.value = draftSource.textContent || '';
       ctxTextarea.dispatchEvent(new Event('input'));
       ctxTextarea.focus();
+      showToast('エディタへ読み込みました（保存を押すと確定します）');
     });
   }
 
-  // Auto-poll /api/my-context when redirected to /context?auto=1 (with timeout notice)
-  const ctxForm = document.getElementById('citizen-context-form');
-  const pageGuildId = document.body.getAttribute('data-guild-id') || '';
+  // Auto-poll /api/my-context when redirected to /context?auto=1
   if (ctxForm && pageGuildId && new URLSearchParams(window.location.search).get('auto') === '1') {
     const initialUpdatedAt = Number(ctxForm.getAttribute('data-updated-at') || '0');
     let attempts = 0;
@@ -264,13 +567,40 @@ export const POLITY_CLIENT_JS = `(() => {
           window.clearInterval(pollTimer);
           window.location.replace(window.location.pathname);
         }
-      } catch {
-        // Ignore transient network errors while polling
-      }
+      } catch {}
     }, 3000);
   }
 
-  // Auto-poll /api/my-cases when redirected to /court?appealed=1 (with timeout notice)
+  // Auto-poll /api/proposal/:id right after Observer votes (?voted=1)
+  const votePanel = document.getElementById('observer-vote-panel');
+  if (votePanel && pageGuildId && votePanel.getAttribute('data-voted') === '1') {
+    const propId = votePanel.getAttribute('data-proposal-id') || '';
+    const initialUpdated = Number(votePanel.getAttribute('data-updated-at') || '0');
+    let vAttempts = 0;
+    const vTimer = window.setInterval(async () => {
+      vAttempts += 1;
+      if (vAttempts > 20 || !propId) {
+        window.clearInterval(vTimer);
+        const stEl = document.getElementById('vote-poll-status');
+        if (stEl) {
+          stEl.className = 'notice warn';
+          stEl.textContent = '投票の同期に少し時間がかかっています。しばらく後に再読み込みして集計を確認してください。';
+        }
+        return;
+      }
+      try {
+        const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/proposal/' + encodeURIComponent(propId), { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && Number(data.updatedAtMs || 0) > initialUpdated) {
+          window.clearInterval(vTimer);
+          window.location.replace(window.location.pathname);
+        }
+      } catch {}
+    }, 3000);
+  }
+
+  // Auto-poll /api/my-cases when redirected to /court?appealed=1
   const courtPanel = document.getElementById('court-cases-panel');
   if (
     courtPanel &&
@@ -299,9 +629,40 @@ export const POLITY_CLIENT_JS = `(() => {
           window.clearInterval(courtTimer);
           window.location.replace(window.location.pathname);
         }
-      } catch {
-        // Ignore transient network errors while polling
+      } catch {}
+    }, 3000);
+  }
+
+  // Auto-poll /api/court-petitions when a Web constitutional petition is pending (?petitioned=1)
+  const petitionsPanel = document.getElementById('court-petitions-panel');
+  if (
+    petitionsPanel &&
+    pageGuildId &&
+    (new URLSearchParams(window.location.search).get('petitioned') === '1' ||
+      petitionsPanel.getAttribute('data-has-pending') === '1')
+  ) {
+    const initialPetUpdated = Number(petitionsPanel.getAttribute('data-updated-at') || '0');
+    let petAttempts = 0;
+    const petTimer = window.setInterval(async () => {
+      petAttempts += 1;
+      if (petAttempts > 25) {
+        window.clearInterval(petTimer);
+        const stEl = document.getElementById('petition-poll-status');
+        if (stEl) {
+          stEl.className = 'notice warn';
+          stEl.textContent = '違憲審査の審理に少し時間がかかっています。数十秒後にページを再読み込みしてください。';
+        }
+        return;
       }
+      try {
+        const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/court-petitions', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && !data.hasPending && Number(data.latestUpdatedAtMs || 0) > initialPetUpdated) {
+          window.clearInterval(petTimer);
+          window.location.replace(window.location.pathname);
+        }
+      } catch {}
     }, 3000);
   }
 
@@ -327,7 +688,6 @@ export const POLITY_CLIENT_JS = `(() => {
   }
 
   // Client-side Web Crypto SHA-256 Audit Chain Verifier
-  const guildId = document.body.getAttribute('data-guild-id') || '';
   const verifyBtn = document.getElementById('verify-chain-btn');
   const verifyBanner = document.getElementById('verify-banner');
   const verifyStatusText = document.getElementById('verify-status-text');
@@ -343,7 +703,7 @@ export const POLITY_CLIENT_JS = `(() => {
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   };
 
-  if (verifyBtn && verifyBanner && verifyStatusText && guildId) {
+  if (verifyBtn && verifyBanner && verifyStatusText && pageGuildId) {
     verifyBtn.addEventListener('click', async () => {
       verifyStatusText.textContent = 'SHA-256 を検証中...';
       verifyBanner.className = 'surface verify-card';
@@ -352,7 +712,7 @@ export const POLITY_CLIENT_JS = `(() => {
         let afterSeq = 0;
         let truncated = false;
         for (let page = 0; page < 200; page += 1) {
-          const res = await fetch('/' + encodeURIComponent(guildId) + '/api/audit-chain?afterSeq=' + afterSeq);
+          const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/audit-chain?afterSeq=' + afterSeq);
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
           const chunk = Array.isArray(data.blocks) ? data.blocks : [];
@@ -372,6 +732,7 @@ export const POLITY_CLIENT_JS = `(() => {
         let prevSeq = 0;
         let skippedSeqs = 0;
         let brokenAt = null;
+        const verifiedSeqs = new Set();
         for (const b of blocks) {
           if (b.seq <= prevSeq) {
             brokenAt = { seq: b.seq, reason: 'seq 順序異常' };
@@ -400,19 +761,27 @@ export const POLITY_CLIENT_JS = `(() => {
             prevHash: b.prevHash,
           });
           if ((await sha256Hex(preimage)) !== b.entryHash) { brokenAt = { seq: b.seq, reason: 'entryHash 不一致' }; break; }
+          verifiedSeqs.add(Number(b.seq));
           expectedPrev = b.entryHash;
           prevSeq = b.seq;
         }
         if (brokenAt) {
           verifyBanner.className = 'surface verify-card fail';
           verifyStatusText.textContent = '整合性エラー: seq #' + brokenAt.seq + ' (' + brokenAt.reason + ')';
-        } else if (skippedSeqs > 0 || truncated) {
-          verifyBanner.className = 'surface verify-card warn';
-          verifyStatusText.textContent =
-            '取得できたブロックの SHA-256 は一致しましたが、未連続ブロックがあります（' + blocks.length + '件 / #' + blocks[0].seq + '〜#' + prevSeq + '・未連続 ' + skippedSeqs + '件' + (truncated ? '・上限到達' : '') + '）';
         } else {
-          verifyBanner.className = 'surface verify-card ok';
-          verifyStatusText.textContent = '完全検証一致: #1〜#' + prevSeq + ' の全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
+          document.querySelectorAll('tr[data-audit-seq]').forEach((row) => {
+            const seq = Number(row.getAttribute('data-audit-seq') || '0');
+            const mark = row.querySelector('.audit-verified-mark');
+            if (mark && verifiedSeqs.has(seq)) mark.classList.remove('hidden');
+          });
+          if (skippedSeqs > 0 || truncated) {
+            verifyBanner.className = 'surface verify-card warn';
+            verifyStatusText.textContent =
+              '取得できたブロックの SHA-256 は一致しましたが、未連続ブロックがあります（' + blocks.length + '件 / #' + blocks[0].seq + '〜#' + prevSeq + '・未連続 ' + skippedSeqs + '件' + (truncated ? '・上限到達' : '') + '）';
+          } else {
+            verifyBanner.className = 'surface verify-card ok';
+            verifyStatusText.textContent = '完全検証一致: #1〜#' + prevSeq + ' の全 ' + blocks.length + ' ブロック改ざんなし（最新 ' + expectedPrev.slice(0, 12) + '…）';
+          }
         }
       } catch (err) {
         verifyBanner.className = 'surface verify-card fail';

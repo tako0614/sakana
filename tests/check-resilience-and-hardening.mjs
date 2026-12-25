@@ -68,6 +68,7 @@ function createSqliteD1() {
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0013_polity_audit_index.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0014_context_auto_update.sql'), 'utf8'));
   db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0015_polity_court_cases.sql'), 'utf8'));
+  db.exec(readFileSync(join(REPO_ROOT, 'worker/migrations/0016_polity_web_craft.sql'), 'utf8'));
   const bindStmt = (sql, params = []) => {
     const ordered = [];
     const normalizedSql = sql.replace(/\?(\d+)/g, (_m, n) => {
@@ -2473,15 +2474,16 @@ async function main() {
       const lastField = rulesEmbed.fields?.[rulesEmbed.fields.length - 1];
       assert.ok(lastField && /コンテキストの編集/.test(lastField.name), '/rules embed must end with context editing guidance');
 
-      // 20f. Clean 4-tab Web UI (`コード` / `議会` / `裁判所` / `コンテキスト`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
+      // 20f. Clean 4-tab Web UI (`議会` / `裁判所` / `コンテキスト` / `コード`), zero "改正" tab, zero "自分の枠", plus `/api/my-cases` & Police `citizen_case_defense` webAction
       const rootWebRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}`), env);
       assert.equal(rootWebRes.status, 200);
       const rootWebHtml = await rootWebRes.text();
       assert.equal(rootWebHtml.includes('自分の枠'), false, 'Web UI must not use "自分の枠"');
       assert.equal(rootWebHtml.includes(`href="/${GUILD_ID}/changes">改正`), false, 'Old "改正" nav tab must be removed');
-      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/parliament">議会`), '4-tab nav must include "議会"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}">議会`), '4-tab nav must put "議会" as landing tab');
       assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/court">裁判所</a>`), '4-tab nav must include "裁判所"');
       assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/context">コンテキスト</a>`), '4-tab nav must include "コンテキスト"');
+      assert.ok(rootWebHtml.includes(`href="/${GUILD_ID}/code">コード</a>`), '4-tab nav must include "コード"');
       const ctxPageRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/context`), env);
       const ctxHtml = await ctxPageRes.text();
       assert.equal(ctxHtml.includes('自分の枠'), false, '/context page must not contain "自分の枠"');
@@ -3595,6 +3597,152 @@ async function main() {
       ).text();
       assert.match(postVetoHtml, /事後ロールバックを要請/, 'enacted_post_veto proposal MUST show rollback button for Observers');
       console.log('[PASS] 23. De-slop & craft hardening regressions (modal <=45, scoped IPC/Discord, config.ts + dynamic import closure, fenced JSON, extended markdown, focused patrol & rollback gating) verified');
+    }
+
+    // 24. Git-Native Law & Web UI Functional Craft (`/law` slash command, Vex git_log/git_show,
+    //     PR countdown/Discord links/test_summary/diff index, Git commits/tree/blob/raw/search, Web court petition dispatch)
+    {
+      // 24a. `/law` slash command (`status`, `log`, `show`, `diff`) + strict host/ block!
+      const gitStack = createHostPolityStack({
+        repoDir,
+        storage,
+        discord: null,
+        cloudflare: null,
+        ipcClient: null,
+        now: () => 1_770_000_000_000,
+      });
+      await gitStack.runtime.reconcileAll();
+      assert.equal(gitStack.runtime.getCommandJsonList().some((c) => c.name === 'law'), true, '/law slash command must be registered');
+
+      const invokeLaw = async (sub, strings = {}) => {
+        let out = '';
+        await gitStack.runtime.dispatchEvent({
+          type: 'interaction',
+          kind: 'command',
+          nameOrId: 'law',
+          raw: {
+            guildId: GUILD_ID,
+            user: { id: 'u-git-24' },
+            options: {
+              getSubcommand: () => sub,
+              getString: (k) => strings[k] ?? null,
+            },
+            reply: async (p) => {
+              out = String(p.content ?? '');
+            },
+          },
+        });
+        return out;
+      };
+      const lawStatusOut = await invokeLaw('status');
+      assert.match(lawStatusOut, /稼働法リポジトリ（Git Status）/);
+      const lawLogOut = await invokeLaw('log');
+      assert.match(lawLogOut, /法コード Git 履歴/);
+      const lawShowOk = await invokeLaw('show', { path: 'constitution/charter.ts' });
+      assert.match(lawShowOk, /constitution\/charter\.ts/);
+      const lawShowBlocked = await invokeLaw('show', { path: 'host/boot.ts' });
+      assert.match(lawShowBlocked, /公開コード閲覧範囲外/);
+
+      // 24b. Vex governance tool `git_log` & `git_show` work on public law paths only
+      const { queryPolityGovernanceInfo, registerLivePolityInspector } = await import('../laws/society/vex-bot/agent/boundary.ts');
+      registerLivePolityInspector({
+        repoDir,
+        activeCommit: watchdog.readState().activeCommit,
+        listManifests: () => [],
+        getHealthStatus: () => ({ loadedDomains: [], trippedDomains: [] }),
+      });
+      try {
+        const gitLogJson = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'git_log', limit: 5 }));
+        assert.ok(gitLogJson.commits.length >= 1, 'Vex git_log must return real public Git commits');
+        const firstSha = gitLogJson.commits[0].fullSha;
+        const gitShowJson = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'git_show', id: firstSha }));
+        assert.ok(typeof gitShowJson.diff === 'string' && gitShowJson.diff.length > 0, 'Vex git_show must return path-scoped public diff');
+      } finally {
+        registerLivePolityInspector(null);
+      }
+
+      // 24c. Proposal countdown, Discord links, test_summary, collapsible diff index, Git commits API & zero inline styles
+      const futureDeadline = Date.now() + 12 * 3600 * 1000;
+      await pushApi('/api/polity/proposal', {
+        guildId: GUILD_ID,
+        proposalId: 'p-24-git-pr',
+        tier: 'restricted',
+        status: 'voting_window',
+        title: 'Git-Native PR 検証案',
+        summary: '締切・Discordリンク・テスト出力・diff目次を検証します。',
+        baseCommit: '1111111abcdef',
+        candidateCommit: '2222222abcdef',
+        diffText:
+          'diff --git a/laws/police/rules.ts b/laws/police/rules.ts\n--- a/laws/police/rules.ts\n+++ b/laws/police/rules.ts\n@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;\ndiff --git a/laws/police/LAW.md b/laws/police/LAW.md\n--- a/laws/police/LAW.md\n+++ b/laws/police/LAW.md\n@@ -1 +1 @@\n-old\n+new',
+        changedFiles: ['laws/police/rules.ts', 'laws/police/LAW.md'],
+        testPassed: true,
+        testSummary: 'tsc clean && check-polity-e2e PASS (12/12)',
+        courtApproved: true,
+        courtNotes: '合憲：手続適正',
+        socialScore: { totalActiveCitizens: 40, approvalRatePct: 77.5, supportCount: 24, opposeCount: 7, abstainCount: 9 },
+        windowEndsAtMs: futureDeadline,
+        discordLinks: {
+          parliamentThreadUrl: `https://discord.com/channels/${GUILD_ID}/111111111111111111`,
+          voteMessageUrl: `https://discord.com/channels/${GUILD_ID}/222222222222222222/333333333333333333`,
+        },
+        createdAtMs: Date.now(),
+      });
+      await pushApi('/api/polity/git-commits', {
+        guildId: GUILD_ID,
+        commits: [
+          {
+            sha: '2222222abcdef000000000000000000000000000',
+            parentSha: '1111111abcdef000000000000000000000000000',
+            tagName: 'v2.14.0',
+            subject: 'release(v2.14.0): git-native law & web ui',
+            body: 'Detailed release notes',
+            authorName: 'Sakana Polity',
+            committedAtMs: Date.now(),
+            files: ['laws/police/rules.ts', 'host/secret-must-be-filtered.ts'],
+            diffText: '+export const a = 2;',
+            proposalId: 'p-24-git-pr',
+          },
+        ],
+      });
+
+      const prHtml = await (await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/parliament/p-24-git-pr`), env)).text();
+      assert.equal(prHtml.includes('style="'), false, 'PR detail must contain zero inline styles');
+      assert.match(prHtml, /data-deadline-ms="/, 'PR detail must render live countdown deadline');
+      assert.match(prHtml, /#議会 スレッド/, 'PR detail must link to Discord #議会 thread');
+      assert.match(prHtml, /#投票 カード/, 'PR detail must link to Discord #投票 card');
+      assert.match(prHtml, /check-polity-e2e PASS/, 'PR detail must surface test_summary');
+      assert.match(prHtml, /data-diff-toggle="collapse"/, 'Multi-file PR diff must render file index & collapse toggles');
+      assert.match(prHtml, /<progress class="meter-bar/, 'PR detail must render semantic <progress> approval bar');
+
+      const propApiRes = await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/api/proposal/p-24-git-pr`), env);
+      assert.equal(propApiRes.status, 200);
+      const propApiJson = await propApiRes.json();
+      assert.equal(propApiJson.windowEndsAtMs, futureDeadline);
+
+      const commitDetailHtml = await (
+        await workerEntry.fetch(new Request(`https://sakana.takos.jp/${GUILD_ID}/commit/2222222`), env)
+      ).text();
+      assert.equal(commitDetailHtml.includes('style="'), false);
+      assert.match(commitDetailHtml, /v2\.14\.0/);
+      assert.match(commitDetailHtml, /Git-Native PR 検証案/);
+      assert.equal(commitDetailHtml.includes('host/secret-must-be-filtered.ts'), false, 'Sync API must strip host/ paths from synced git commits');
+
+      // 24d. Context page renders active voter status, zero gimmicky prompt-chip, and data-confirm on destructive clear
+      const ctxAuthHtml = await (
+        await workerEntry.fetch(
+          new Request(`https://sakana.takos.jp/${GUILD_ID}/context`, {
+            headers: { cookie: `sk_session_${GUILD_ID}=${delToken}` },
+          }),
+          env,
+        )
+      ).text();
+      assert.equal(ctxAuthHtml.includes('style="'), false);
+      assert.equal(ctxAuthHtml.includes('prompt-chip'), false, 'Gimmicky prompt-chip buttons must be removed');
+      assert.match(ctxAuthHtml, /投票権:/, 'Context page must show explicit voter eligibility status');
+      assert.match(ctxAuthHtml, /data-confirm=/, 'Destructive clear button must require confirmation dialog');
+
+      await gitStack.runtime.shutdown();
+      console.log('[PASS] 24. Git-native /law command, Vex git_log/git_show, PR countdown/Discord/test/diff UX, commits API & Context craft verified');
     }
 
     d1.db.close();

@@ -150,7 +150,8 @@ export type HumanActionKind =
   | 'citizen_context_edit'
   | 'citizen_context_auto'
   | 'citizen_context_delete'
-  | 'citizen_case_defense';
+  | 'citizen_case_defense'
+  | 'citizen_court_petition';
 
 export interface HumanActionPayload {
   readonly actionId: string;

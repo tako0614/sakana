@@ -13,6 +13,9 @@ import { sanitizeUntrustedText, stripInvisibleAndBidi } from '../../../../host/p
 import {
   getLivePolityInspector,
   listAllowedPublicLawFiles,
+  listPublicGitCommits,
+  readPublicGitCommitDiff,
+  readPublicGitHeadInfo,
   registerLivePolityInspector,
   resolveAllowedPublicLawPath,
   type LivePolityInspector,
@@ -151,6 +154,54 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
     );
   }
 
+  if (action === 'git_log' || action === 'commits') {
+    const pathFilter = typeof args.path === 'string' ? args.path.trim() : '';
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.min(20, Math.max(1, Math.floor(args.limit))) : 10;
+    const head = readPublicGitHeadInfo(repoDir);
+    const commits = listPublicGitCommits(repoDir, { limit, ...(pathFilter ? { path: pathFilter } : {}) });
+    return JSON.stringify(
+      {
+        head,
+        pathFilter: pathFilter || null,
+        commits: commits.map((c) => ({
+          sha: c.sha.slice(0, 7),
+          fullSha: c.sha,
+          tag: c.tagName,
+          subject: c.subject,
+          author: c.authorName,
+          committedAtMs: c.committedAtMs,
+          files: c.files.slice(0, 12),
+          additions: c.additions,
+          deletions: c.deletions,
+          webUrl: guildUrl(guildId, `/commit/${c.sha}`),
+        })),
+        webUrl: guildUrl(guildId, '/commits'),
+      },
+      null,
+      2,
+    );
+  }
+
+  if (action === 'git_show' || action === 'commit') {
+    const sha = String(args.id ?? args.sha ?? '').trim();
+    if (!/^[0-9a-f]{7,40}$/i.test(sha)) {
+      return JSON.stringify({ error: '有効なコミットSHA（7〜40桁の16進数）を指定してください。' });
+    }
+    const diff = readPublicGitCommitDiff(repoDir, sha, 7500);
+    if (!diff) {
+      return JSON.stringify({ error: `公開コード範囲（constitution/**, laws/**, worker/src/polity/**）の変更を含むコミットが見つかりません: ${sha}` });
+    }
+    return JSON.stringify(
+      {
+        sha,
+        diff,
+        webUrl: guildUrl(guildId, `/commit/${sha}`),
+      },
+      null,
+      2,
+    );
+  }
+
   const db = openPolityReadonly();
   try {
     if (action === 'status' || action === 'institutions' || action === 'procedures') {
@@ -171,9 +222,11 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
           proposalCount,
           chronicleDocCount: docCount,
           urls: {
-            code: guildUrl(guildId),
-            changes: guildUrl(guildId, '/changes'),
+            parliament: guildUrl(guildId),
+            court: guildUrl(guildId, '/court'),
             context: guildUrl(guildId, '/context'),
+            code: guildUrl(guildId, '/code'),
+            commits: guildUrl(guildId, '/commits'),
             chronicle: guildUrl(guildId, '/chronicle'),
             audit: guildUrl(guildId, '/audit'),
           },
@@ -261,7 +314,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
               id: String(p.proposal_id),
               title: safeClean(p.title, 120),
               snippet: safeClean(p.summary, 220),
-              webUrl: guildUrl(guildId, `/changes/${encodeURIComponent(String(p.proposal_id))}`),
+              webUrl: guildUrl(guildId, `/parliament/${encodeURIComponent(String(p.proposal_id))}`),
             });
           }
         }
@@ -309,7 +362,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             courtApproved: Number(row.court_approved) === 1,
             courtNotes: safeClean(row.court_notes, 400),
             diffPreview: safeClean(row.diff_text, 2200),
-            webUrl: guildUrl(guildId, `/changes/${encodeURIComponent(id)}`),
+            webUrl: guildUrl(guildId, `/parliament/${encodeURIComponent(id)}`),
           },
           null,
           2,
@@ -327,9 +380,9 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
             title: safeClean(r.title, 120),
             summary: safeClean(r.summary, 200),
             createdAtMs: r.created_at_ms,
-            webUrl: guildUrl(guildId, `/changes/${encodeURIComponent(String(r.proposal_id))}`),
+            webUrl: guildUrl(guildId, `/parliament/${encodeURIComponent(String(r.proposal_id))}`),
           })),
-          webUrl: guildUrl(guildId, '/changes'),
+          webUrl: guildUrl(guildId),
         },
         null,
         2,

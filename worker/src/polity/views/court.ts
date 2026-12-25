@@ -1,24 +1,28 @@
 import type { Session } from '../auth.ts';
-import { esc, formatJst } from '../security.ts';
+import { esc, formatJst, safeJsonParse } from '../security.ts';
 import {
   caseStatusPill,
   courtVerdictPill,
   flashErrorMessage,
+  ICON_EXTERNAL,
+  parseDiscordLinks,
+  petitionVerdictPill,
   ruleNameLabel,
   severityLabel,
   statusPill,
   tierLabel,
+  type CourtPetitionRow,
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,
 } from './shared.ts';
 
 /**
- * Tab 3 View (`worker/src/polity/views/court.ts`):
- * Web Court / Judicial Portal (`/<guildId>/court`).
- * Transparent `#裁判所` trials + login-scoped personal appeal form (always reachable during timeouts):
- *  - Personal case list & appeal form are login-scoped strictly to `session.uid`.
- *  - Submitted appeal statements & re-adjudication verdicts are published transparently in Discord `#裁判所`.
+ * Tab 2 View (`worker/src/polity/views/court.ts`):
+ * Public Constitutional Court & Timeout-Safe Appeal Portal (`/<guildId>/court`).
+ *  - Public citizen constitutional petitions + Web petition submission form.
+ *  - Login-scoped personal police cases & 1-shot appeal form (zero PII leaked when logged out, zero IDOR).
+ *  - Public legislative constitutional review log & anonymized enforcement stats.
  */
 
 const APPEAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -27,9 +31,11 @@ export function renderCourtView(input: {
   readonly guildId: string;
   readonly session: Session | null;
   readonly myCases: readonly PoliceCaseRow[];
+  readonly petitions: readonly CourtPetitionRow[];
   readonly courtRulings: readonly ProposalRow[];
   readonly caseStats: readonly PoliceCaseStatRow[];
   readonly appealed?: boolean;
+  readonly petitioned?: boolean;
   readonly errorCode?: string;
   readonly returnTo: string;
 }): string {
@@ -40,7 +46,110 @@ export function renderCourtView(input: {
 
   const hasPendingAdjudication = input.myCases.some((c) => c.status === 'adjudicating');
   const latestCaseUpdatedAt = input.myCases.reduce((mx, c) => Math.max(mx, Number(c.updated_at_ms || 0)), 0);
+  const hasPendingPetition = input.petitions.some((p) => p.verdict === 'pending');
+  const latestPetitionUpdatedAt = input.petitions.reduce((mx, p) => Math.max(mx, Number(p.updated_at_ms || 0)), 0);
 
+  // 1. Citizen Constitutional Review Petitions + Web Submission Form
+  const petitionFormHtml = input.session
+    ? `<details class="surface fold-card mb-md"${input.errorCode === 'empty_petition' ? ' open' : ''}>
+        <summary>Web から違憲審査を申し立てる（審理と判決は #裁判所 に公開されます）</summary>
+        <form method="POST" action="${base}/court/petitions" class="fold-body field-stack">
+          <div>
+            <label class="court-label" for="petition-subject">審査の対象（ルール・コード・運用など・120文字以内）</label>
+            <input
+              id="petition-subject"
+              name="subject"
+              type="text"
+              class="text-input"
+              maxlength="120"
+              required
+              placeholder="例: 連投判定ルールの適用範囲について"
+            >
+          </div>
+          <div>
+            <div class="prop-top">
+              <label class="court-label" for="petition-reason">違憲・不当と考える理由（憲法条文との関係・具体的事情）</label>
+              <span class="faint mono num" data-char-count-for="petition-reason">0 / 1500</span>
+            </div>
+            <textarea
+              id="petition-reason"
+              name="reason"
+              class="court-textarea"
+              rows="4"
+              maxlength="1500"
+              required
+              placeholder="どのルール・運用が憲法のどの原則に反すると考えるか具体的に書いてください。違憲と判断された場合、次回議会で是正改正が検討されます。"
+            ></textarea>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn btn-sm">違憲審査を申し立てる</button>
+            <span class="faint">提出後、公開スレッドが #裁判所 に作成され自動で審理されます（10分に1回まで）</span>
+          </div>
+        </form>
+      </details>`
+    : `<div class="surface surface-pad-sm mb-md">
+        <div class="prop-top">
+          <div>
+            <strong>市民からの違憲審査申立て</strong>
+            <p class="muted mt-xs">Discord でログインすると、現行ルールや運用について Web から直接違憲審査を申し立てできます。</p>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="${esc(loginUrl)}">ログインして申し立てる</a>
+        </div>
+      </div>`;
+
+  const petitionsListHtml =
+    input.petitions.length > 0
+      ? `<div class="card-stack">
+          ${input.petitions
+            .map((p) => {
+              const paths = safeJsonParse<string[]>(p.remediation_paths_json, []);
+              const remBadge =
+                p.verdict === 'unconstitutional'
+                  ? p.remediation_pending
+                    ? '<span class="pill pill-warn">議会で是正待ち</span>'
+                    : '<span class="pill pill-ok">議会で是正済み</span>'
+                  : '';
+              const pathsHtml =
+                paths.length > 0
+                  ? `<div class="btn-row mt-xs">${paths
+                      .map((fp) => `<a class="mono code-chip" href="${base}/blob/${esc(fp)}">${esc(fp)}</a>`)
+                      .join('')}</div>`
+                  : '';
+              return `<div class="surface surface-pad-sm">
+                <div class="prop-top">
+                  <span class="prop-title">${esc(p.subject)}</span>
+                  <div class="repo-meta">
+                    ${petitionVerdictPill(p.verdict, p.tag_name)}
+                    ${remBadge}
+                    <span class="faint num">${formatJst(p.created_at_ms)}</span>
+                  </div>
+                </div>
+                ${p.summary ? `<p class="prop-summary">${esc(p.summary)}</p>` : ''}
+                ${
+                  p.notes || p.reason
+                    ? `<details class="case-section">
+                        <summary class="faint">申立て内容と判決理由を見る</summary>
+                        ${p.reason ? `<div class="mt-xs"><span class="case-meta-label">申立て理由</span><p class="muted mt-xs">${esc(p.reason)}</p></div>` : ''}
+                        ${p.notes ? `<div class="mt-sm"><span class="case-meta-label">判決理由</span><p class="muted mt-xs">${esc(p.notes)}</p></div>` : ''}
+                      </details>`
+                    : ''
+                }
+                ${pathsHtml}
+                ${
+                  p.thread_url
+                    ? `<div class="mt-xs"><a class="quiet-link" href="${esc(p.thread_url)}" target="_blank" rel="noopener noreferrer">#裁判所 公開スレッドを見る ${ICON_EXTERNAL}</a></div>`
+                    : ''
+                }
+              </div>`;
+            })
+            .join('')}
+        </div>`
+      : `<div class="surface empty-card">
+          <div class="empty-title">市民からの違憲審査申立てはまだありません</div>
+          <p class="empty-body">Discord の <code>#裁判所</code> または上のフォームから違憲審査を申し立てると、すべての判決と是正状況がここに公開されます。</p>
+        </div>`;
+
+  // 2. Login-scoped Personal Appeals (strictly `session.uid`)
   const personalSectionHtml = !input.session
     ? `<section class="block">
         <div class="block-head"><h2>自分の案件・異議申し立て</h2><span class="muted">ログインが必要</span></div>
@@ -86,7 +195,10 @@ export function renderCourtView(input: {
                         : '';
                     const defenseBlock = canAppeal
                       ? `<form method="POST" action="${base}/court/cases/${esc(c.case_id)}/defense" class="case-section">
-                          <label class="court-label" for="def-${esc(c.case_id)}">異議申し立て（7日以内・内容と再審判決は #裁判所 に公開されます）</label>
+                          <div class="prop-top">
+                            <label class="court-label" for="def-${esc(c.case_id)}">異議申し立て（7日以内・1回限り・内容と再審判決は #裁判所 に公開されます）</label>
+                            <span class="faint mono num" data-char-count-for="def-${esc(c.case_id)}">0 / 1800</span>
+                          </div>
                           <textarea
                             id="def-${esc(c.case_id)}"
                             name="defense"
@@ -97,7 +209,7 @@ export function renderCourtView(input: {
                             placeholder="誤検知の理由や当時の状況・事情を具体的に書いてください。誤検知と認められた場合、適用中の処分は即時解除されます。"
                           ></textarea>
                           <div class="btn-row mt-xs">
-                            <button type="submit" class="btn btn-sm">異議申し立てを提出する</button>
+                            <button type="submit" class="btn btn-sm" data-confirm="この内容で異議申し立てを提出しますか？提出は1案件につき1回限りで、内容と再審判決は #裁判所 に公開されます。">異議申し立てを提出する</button>
                             <span class="faint">タイムアウト中でも Bot への DM 返信から提出できます</span>
                           </div>
                         </form>`
@@ -125,6 +237,11 @@ export function renderCourtView(input: {
                       ${sanctionLine}
                       ${verdictLine}
                       ${defenseBlock}
+                      ${
+                        c.court_thread_url
+                          ? `<div class="mt-xs"><a class="quiet-link" href="${esc(c.court_thread_url)}" target="_blank" rel="noopener noreferrer">#裁判所 スレッドを見る ${ICON_EXTERNAL}</a></div>`
+                          : ''
+                      }
                     </div>`;
                   })
                   .join('')}
@@ -132,15 +249,24 @@ export function renderCourtView(input: {
         }
       </section>`;
 
-  // 2. Public Constitutional Review Rulings (filtered strictly to actually reviewed proposals)
+  // 3. Public Legislative Constitutional Review Rulings (with verdict filter)
+  const approvedCount = input.courtRulings.filter((p) => Boolean(p.court_approved)).length;
+  const rejectedCount = input.courtRulings.length - approvedCount;
   const rulingsHtml =
     input.courtRulings.length > 0
-      ? `<div class="surface list-surface">
+      ? `<div class="filter-pills mb-sm" role="tablist" aria-label="違憲審査フィルタ">
+          <button type="button" class="filter-pill active" data-ruling-filter="all">すべて <span class="num">${input.courtRulings.length}</span></button>
+          <button type="button" class="filter-pill" data-ruling-filter="approved">合憲 <span class="num">${approvedCount}</span></button>
+          <button type="button" class="filter-pill" data-ruling-filter="rejected">違憲・却下 <span class="num">${rejectedCount}</span></button>
+        </div>
+        <div class="surface list-surface">
           ${input.courtRulings
             .map((p) => {
-              return `<a class="list-row" href="${base}/parliament/${esc(p.proposal_id)}">
+              const verdictBucket = p.court_approved ? 'approved' : 'rejected';
+              const links = parseDiscordLinks(p.discord_links_json);
+              return `<div class="list-row" data-ruling-item="${verdictBucket}">
                 <div class="prop-top">
-                  <span class="prop-title">${esc(p.title)}</span>
+                  <a class="prop-title" href="${base}/parliament/${esc(p.proposal_id)}">${esc(p.title)}</a>
                   <div class="repo-meta">${courtVerdictPill(p)}${statusPill(p.status, p.tier)}</div>
                 </div>
                 <div class="prop-summary">${esc(p.court_notes || '（審査意見なし）')}</div>
@@ -148,8 +274,10 @@ export function renderCourtView(input: {
                   <span>${esc(tierLabel(p.tier))}</span>
                   <span>自動テスト ${p.test_passed ? '通過' : '失敗'}</span>
                   <span>${formatJst(p.created_at_ms)}</span>
+                  <a class="quiet-link" href="${base}/parliament/${esc(p.proposal_id)}">議案・差分を見る →</a>
+                  ${links.courtThreadUrl ? `<a class="quiet-link" href="${esc(links.courtThreadUrl)}" target="_blank" rel="noopener noreferrer">#裁判所 ${ICON_EXTERNAL}</a>` : ''}
                 </div>
-              </a>`;
+              </div>`;
             })
             .join('')}
         </div>`
@@ -158,7 +286,7 @@ export function renderCourtView(input: {
           <p class="empty-body">議会へ法改正案が上程されると、独立司法による違憲審査の結果と意見がすべてここに公開されます。</p>
         </div>`;
 
-  // 3. Public Anonymized Enforcement Transparency Stats (compact summary strip + table)
+  // 4. Public Anonymized Enforcement Stats
   const totals = { all: 0, sanctioned: 0, acquitted: 0, adjudicating: 0 };
   const byRule = new Map<string, { all: number; sanctioned: number; acquitted: number; adjudicating: number }>();
   for (const row of input.caseStats) {
@@ -212,13 +340,19 @@ export function renderCourtView(input: {
     <div class="wrap-home">
       <div class="page-header">
         <h1>裁判所</h1>
-        <p class="page-lead">法改正の違憲審査ログと執行統計を公開しています。自分の処分への異議申し立てはタイムアウト中でもここから提出でき、審理と判決は Discord の <code>#裁判所</code> に公開されます。</p>
+        <p class="page-lead">市民からの違憲審査申立て・法改正の違憲審査ログ・執行統計を公開しています。自分の処分への異議申し立てはタイムアウト中でもここから提出でき、審理と判決は Discord の <code>#裁判所</code> に公開されます。</p>
       </div>
       ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
       ${input.appealed ? '<div class="notice ok">異議申し立てを受け付けました。数秒で再審判決が確定し、誤検知と認められれば処分は即時解除されます。</div>' : ''}
+      ${input.petitioned ? '<div class="notice ok" id="petition-poll-status">違憲審査の申立てを受け付けました。独立司法が憲法に基づき審理中で、まもなく判決が自動で反映されます。</div>' : ''}
       ${personalSectionHtml}
+      <section class="block" id="court-petitions-panel" data-has-pending="${hasPendingPetition ? '1' : '0'}" data-updated-at="${latestPetitionUpdatedAt}">
+        <div class="block-head"><h2>市民からの違憲審査申立て</h2><span class="muted num">${input.petitions.length}件</span></div>
+        ${petitionFormHtml}
+        ${petitionsListHtml}
+      </section>
       <section class="block">
-        <div class="block-head"><h2>違憲審査・憲法判断</h2><span class="muted num">${input.courtRulings.length}件</span></div>
+        <div class="block-head"><h2>議会法改正の違憲審査・憲法判断</h2><span class="muted num">${input.courtRulings.length}件</span></div>
         ${rulingsHtml}
       </section>
       ${statsSectionHtml}

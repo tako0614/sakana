@@ -492,6 +492,148 @@ export async function handleCourtButtonInteraction(
   return false;
 }
 
+export async function submitAndAdjudicateCitizenPetition(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  input: {
+    readonly guildId: string;
+    readonly petitionerUserId: string;
+    readonly subject: string;
+    readonly reason: string;
+    readonly petitionId?: string;
+    readonly source?: 'discord' | 'web_oauth';
+  },
+): Promise<{ readonly record: CitizenCourtPetitionRecord; readonly threadUrl: string | null }> {
+  const guildId = input.guildId;
+  const subject = input.subject.trim().slice(0, 120);
+  const reason = input.reason.trim().slice(0, 1500);
+  const now = ctx.now();
+
+  const client = getReadyDiscordClient(ctx);
+  const courtChId = courtChannelIdFor();
+  const ch = courtChId && client ? await client.channels?.fetch?.(courtChId).catch(() => null) : null;
+  const forum = ch && ch.type === ChannelType.GuildForum ? (ch as ForumChannel) : null;
+
+  const sourceTag = input.source === 'web_oauth' ? '（Web 裁判所より申立て）' : '';
+  const buildStarterBody = (statusLine: string): string =>
+    [
+      `### ${subject}`,
+      `申立人: <@${input.petitionerUserId}>${sourceTag}`,
+      '',
+      `**申立て理由**\n${reason}`,
+      '',
+      `-# ${statusLine}`,
+    ]
+      .join('\n')
+      .slice(0, 1980);
+
+  let createdThread: ThreadChannel | null = null;
+  if (forum) {
+    const pendingTags = resolveForumTagIds(forum, ['判断中', '回答待ち']);
+    createdThread = await forum.threads
+      .create({
+        name: `違憲審査: ${subject}`.slice(0, 96),
+        ...(pendingTags.length > 0 ? { appliedTags: pendingTags } : {}),
+        message: {
+          content: buildStarterBody('憲法条文に基づき審理しています…'),
+          allowedMentions: NO_MENTIONS,
+        },
+      })
+      .catch(() => null);
+    if (createdThread) {
+      storage.setLawKv('governance', `court_petition_handled:${createdThread.id}`, now, now);
+    }
+  }
+
+  const ruling = await adjudicateCitizenConstitutionalPetition(ctx, { guildId, subject, reason });
+  const petitionId =
+    input.petitionId?.trim() || `pet-${now}-${sha256Short(`${input.petitionerUserId}:${subject}:${now}`, 6)}`;
+  const record: CitizenCourtPetitionRecord = {
+    petitionId,
+    guildId,
+    petitionerUserId: input.petitionerUserId,
+    threadId: createdThread?.id ?? '',
+    subject,
+    reason,
+    verdict: ruling.verdict,
+    tagName: ruling.tagName,
+    rulingSummary: ruling.summary,
+    rulingNotes: ruling.notes,
+    recommendedRemediationPaths: ruling.recommendedRemediationPaths,
+    remediationPending: ruling.verdict === 'unconstitutional',
+    createdAtMs: now,
+  };
+  saveCitizenCourtPetition(ctx, storage, record);
+
+  const threadUrl = createdThread
+    ? `https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(createdThread.id)}`
+    : null;
+
+  const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
+  if (portal?.isConfigured()) {
+    void portal
+      .syncCourtPetitions({
+        guildId,
+        petitions: [
+          {
+            petitionId: record.petitionId,
+            petitionerUserId: record.petitionerUserId,
+            subject: record.subject,
+            reason: record.reason,
+            verdict: record.verdict,
+            tagName: record.tagName,
+            summary: record.rulingSummary,
+            notes: record.rulingNotes,
+            remediationPaths: record.recommendedRemediationPaths,
+            remediationPending: record.remediationPending,
+            threadUrl,
+            createdAtMs: record.createdAtMs,
+            updatedAtMs: now,
+          },
+        ],
+      })
+      .catch(() => {});
+  }
+
+  ctx.host.auditAppend?.({
+    eventType: 'court_petition_adjudicated',
+    guildId,
+    payload: {
+      petitionId,
+      verdict: ruling.verdict,
+      tagName: ruling.tagName,
+      subject,
+      source: input.source ?? 'discord',
+      threadId: createdThread?.id ?? null,
+    },
+  });
+
+  if (createdThread && forum) {
+    const finalTags = resolveForumTagIds(forum, [ruling.tagName, '判断不能']);
+    if (finalTags.length > 0 && 'setAppliedTags' in createdThread && typeof createdThread.setAppliedTags === 'function') {
+      await createdThread.setAppliedTags(finalTags).catch(() => {});
+    }
+    const starter = await createdThread.fetchStarterMessage().catch(() => null);
+    if (starter && typeof starter.edit === 'function') {
+      await starter
+        .edit({ content: buildStarterBody(`審理完了（判決: ${ruling.tagName}）`), allowedMentions: NO_MENTIONS })
+        .catch(() => {});
+    }
+    const remediationNote =
+      ruling.verdict === 'unconstitutional'
+        ? `\n\n**議会への是正通知**\n違憲判決として記録しました。次回の議会審議で是正改正が検討されます${ruling.recommendedRemediationPaths.length ? `（対象候補: ${ruling.recommendedRemediationPaths.map((p) => `\`${p}\``).join(', ')}）` : ''}。`
+        : '';
+    await createdThread
+      .send({
+        content: `**判決: ${ruling.tagName}**\n${ruling.summary}\n\n**判決理由**\n${ruling.notes}${remediationNote}`.slice(0, 1980),
+        allowedMentions: NO_MENTIONS,
+      })
+      .catch(() => {});
+  }
+
+  return { record, threadUrl };
+}
+
 export async function handleCourtModalInteraction(
   ctx: LawExecutionContext,
   storage: PolityStorage,
@@ -525,99 +667,19 @@ export async function handleCourtModalInteraction(
     lastPetitionByUser.set(`${guildId}:${modal.user.id}`, now);
     await modal.deferReply({ flags: MessageFlags.Ephemeral });
 
-    const client = getReadyDiscordClient(ctx);
-    const courtChId = courtChannelIdFor();
-    const ch = courtChId && client ? await client.channels?.fetch?.(courtChId).catch(() => null) : null;
-    const forum = ch && ch.type === ChannelType.GuildForum ? (ch as ForumChannel) : null;
-
-    const buildStarterBody = (statusLine: string): string =>
-      [
-        `### ${subject}`,
-        `申立人: <@${modal.user.id}>`,
-        '',
-        `**申立て理由**\n${reason}`,
-        '',
-        `-# ${statusLine}`,
-      ]
-        .join('\n')
-        .slice(0, 1980);
-
-    let createdThread: ThreadChannel | null = null;
-    if (forum) {
-      const pendingTags = resolveForumTagIds(forum, ['判断中', '回答待ち']);
-      createdThread = await forum.threads
-        .create({
-          name: `違憲審査: ${subject}`.slice(0, 96),
-          ...(pendingTags.length > 0 ? { appliedTags: pendingTags } : {}),
-          message: {
-            content: buildStarterBody('憲法条文に基づき審理しています…'),
-            allowedMentions: NO_MENTIONS,
-          },
-        })
-        .catch(() => null);
-      if (createdThread) {
-        storage.setLawKv('governance', `court_petition_handled:${createdThread.id}`, now, now);
-      }
-    }
-
-    const ruling = await adjudicateCitizenConstitutionalPetition(ctx, { guildId, subject, reason });
-    const petitionId = `pet-${now}-${sha256Short(`${modal.user.id}:${subject}:${now}`, 6)}`;
-    const record: CitizenCourtPetitionRecord = {
-      petitionId,
+    const { record } = await submitAndAdjudicateCitizenPetition(ctx, storage, {
       guildId,
       petitionerUserId: modal.user.id,
-      threadId: createdThread?.id ?? '',
       subject,
       reason,
-      verdict: ruling.verdict,
-      tagName: ruling.tagName,
-      rulingSummary: ruling.summary,
-      rulingNotes: ruling.notes,
-      recommendedRemediationPaths: ruling.recommendedRemediationPaths,
-      remediationPending: ruling.verdict === 'unconstitutional',
-      createdAtMs: now,
-    };
-    saveCitizenCourtPetition(ctx, storage, record);
-
-    ctx.host.auditAppend?.({
-      eventType: 'court_petition_adjudicated',
-      guildId,
-      payload: {
-        petitionId,
-        verdict: ruling.verdict,
-        tagName: ruling.tagName,
-        subject,
-        threadId: createdThread?.id ?? null,
-      },
+      source: 'discord',
     });
 
-    if (createdThread && forum) {
-      const finalTags = resolveForumTagIds(forum, [ruling.tagName, '判断不能']);
-      if (finalTags.length > 0 && 'setAppliedTags' in createdThread && typeof createdThread.setAppliedTags === 'function') {
-        await createdThread.setAppliedTags(finalTags).catch(() => {});
-      }
-      // Update starter message so it no longer says "審理しています…" after completion
-      const starter = await createdThread.fetchStarterMessage().catch(() => null);
-      if (starter && typeof starter.edit === 'function') {
-        await starter.edit({ content: buildStarterBody(`審理完了（判決: ${ruling.tagName}）`), allowedMentions: NO_MENTIONS }).catch(() => {});
-      }
-      const remediationNote =
-        ruling.verdict === 'unconstitutional'
-          ? `\n\n**議会への是正通知**\n違憲判決として記録しました。次回の議会審議で是正改正が検討されます${ruling.recommendedRemediationPaths.length ? `（対象候補: ${ruling.recommendedRemediationPaths.map((p) => `\`${p}\``).join(', ')}）` : ''}。`
-          : '';
-      await createdThread
-        .send({
-          content: `**判決: ${ruling.tagName}**\n${ruling.summary}\n\n**判決理由**\n${ruling.notes}${remediationNote}`.slice(0, 1980),
-          allowedMentions: NO_MENTIONS,
-        })
-        .catch(() => {});
-    }
-
-    const threadLink = createdThread ? `<#${createdThread.id}>` : '';
+    const threadLink = record.threadId ? `<#${record.threadId}>` : '';
     await modal.editReply({
       content: [
         '違憲審査の申立てを受理し、審理を完了しました。',
-        `判決: **${ruling.tagName}** — ${ruling.summary}`,
+        `判決: **${record.tagName}** — ${record.rulingSummary}`,
         threadLink ? `公開スレッド: ${threadLink}` : '',
       ]
         .filter(Boolean)

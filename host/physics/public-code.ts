@@ -1,17 +1,20 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { LawModuleManifest } from '../../constitution/types.js';
 
 /**
- * Unified 2B Public Code Boundary & Live Polity Inspector Registry (`host/physics/public-code.ts`).
+ * Unified 2B Public Code Boundary, Read-Only Git Inspector & Live Polity Registry (`host/physics/public-code.ts`).
  *
- * Single source of truth shared by `host/boot.ts`, `laws/governance`, and `laws/society/vex-bot/agent/boundary.ts`:
+ * Single source of truth shared by `host/boot.ts`, `host/sync.ts`, `laws/governance`, and `laws/society/vex-bot`:
  *  - Publicly readable scope is strictly `constitution/**`, `laws/**`, and `worker/src/polity/**`.
- *  - `host/**`, `.env`, symlinks escaping scope, and secrets are NEVER exposed.
+ *  - `host/**`, `.env`, symlinks escaping scope, and secrets are NEVER exposed (neither files nor Git diffs).
  */
 
 export const PUBLIC_CODE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/'] as const;
+const PUBLIC_GIT_PATHSPECS = ['constitution', 'laws', 'worker/src/polity'] as const;
 const SAFE_PUBLIC_FILENAME_RE = /^[a-zA-Z0-9._/-]+\.(?:tsx?|js|mjs|md)$/;
+const SAFE_GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 export interface LivePolityInspector {
   readonly repoDir: string;
@@ -92,4 +95,213 @@ export function listAllowedPublicLawFiles(repoDir: string): string[] {
     walk(start);
   }
   return out.sort();
+}
+
+export interface PublicGitHeadInfo {
+  readonly branch: string;
+  readonly commit: string;
+  readonly shortCommit: string;
+  readonly tag: string | null;
+  readonly commitCount: number;
+}
+
+export interface PublicGitCommitEntry {
+  readonly sha: string;
+  readonly parentSha: string | null;
+  readonly tagName: string | null;
+  readonly subject: string;
+  readonly body: string;
+  readonly authorName: string;
+  readonly committedAtMs: number;
+  readonly files: readonly string[];
+  readonly additions: number;
+  readonly deletions: number;
+  readonly diffText?: string;
+}
+
+export function computeUnifiedDiffStat(diffText: string): { readonly additions: number; readonly deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+  }
+  return { additions, deletions };
+}
+
+function runPublicGit(repoDir: string, args: readonly string[]): string {
+  return execFileSync('git', [...args], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function isAllowedPublicPathString(p: string): boolean {
+  const clean = String(p ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
+  return PUBLIC_CODE_PREFIXES.some((prefix) => clean.startsWith(prefix)) && SAFE_PUBLIC_FILENAME_RE.test(clean);
+}
+
+/** Reads safe read-only Git HEAD metadata (branch, commit SHA, exact SemVer tag, public commit count). */
+export function readPublicGitHeadInfo(repoDir: string): PublicGitHeadInfo {
+  let commit = process.env.POLITY_ACTIVE_COMMIT?.trim() || 'genesis';
+  let branch = 'polity-active';
+  let tag: string | null = process.env.POLITY_ACTIVE_VERSION?.trim() || null;
+  let commitCount = 0;
+  try {
+    const rev = runPublicGit(repoDir, ['rev-parse', 'HEAD']).trim();
+    if (rev) commit = rev;
+  } catch {
+    // non-git or worktree fallback
+  }
+  try {
+    const b = runPublicGit(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    if (b && b !== 'HEAD') branch = b;
+  } catch {
+    // detached HEAD
+  }
+  if (!tag) {
+    try {
+      const t = runPublicGit(repoDir, ['describe', '--tags', '--exact-match', '--match', 'v*.*.*']).trim();
+      if (t) tag = t;
+    } catch {
+      // untagged HEAD
+    }
+  }
+  try {
+    const cnt = runPublicGit(repoDir, ['rev-list', '--count', 'HEAD', '--', ...PUBLIC_GIT_PATHSPECS]).trim();
+    commitCount = Number.parseInt(cnt, 10) || 0;
+  } catch {
+    commitCount = 0;
+  }
+  return {
+    branch,
+    commit,
+    shortCommit: commit.slice(0, 7),
+    tag,
+    commitCount,
+  };
+}
+
+/**
+ * Lists recent Git commits touching public law/code paths ONLY (`constitution/`, `laws/`, `worker/src/polity/`).
+ * Optionally scoped to a specific allowed public file or folder path and/or including path-scoped unified diffs.
+ */
+export function listPublicGitCommits(
+  repoDir: string,
+  options: { readonly limit?: number; readonly path?: string; readonly includeDiff?: boolean; readonly maxDiffChars?: number } = {},
+): PublicGitCommitEntry[] {
+  const limit = Math.max(1, Math.min(60, Math.floor(options.limit ?? 30)));
+  const maxDiffChars = Math.max(1000, Math.min(40_000, options.maxDiffChars ?? 18_000));
+
+  let pathspecs: string[] = [...PUBLIC_GIT_PATHSPECS];
+  if (options.path?.trim()) {
+    const clean = options.path.trim().replace(/^\/+|\/+$/g, '').replace(/\\/g, '/');
+    if (
+      clean === 'constitution' ||
+      clean === 'laws' ||
+      clean === 'worker/src/polity' ||
+      PUBLIC_CODE_PREFIXES.some((p) => clean.startsWith(p))
+    ) {
+      if (!clean.includes('..') && !clean.includes('\0')) {
+        pathspecs = [clean];
+      }
+    } else {
+      return [];
+    }
+  }
+
+  const FIELD_SEP = '\x1f';
+  const REC_SEP = '\x1e';
+  let raw = '';
+  try {
+    raw = runPublicGit(repoDir, [
+      'log',
+      '-n',
+      String(limit),
+      `--format=${REC_SEP}%H${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%an${FIELD_SEP}%ct${FIELD_SEP}%s${FIELD_SEP}%b`,
+      '--numstat',
+      '--',
+      ...pathspecs,
+    ]);
+  } catch {
+    return [];
+  }
+
+  const entries: PublicGitCommitEntry[] = [];
+  for (const chunk of raw.split(REC_SEP)) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const fields = trimmed.split(FIELD_SEP);
+    if (fields.length < 7) continue;
+    const sha = (fields[0] ?? '').trim();
+    if (!SAFE_GIT_SHA_RE.test(sha)) continue;
+    const parentSha = (fields[1] ?? '').trim().split(/\s+/)[0] || null;
+    const decor = (fields[2] ?? '').trim();
+    const tagMatch = decor.match(/tag:\s*(v[0-9]+\.[0-9]+\.[0-9]+[^\s,]*)/);
+    const tagName = tagMatch ? tagMatch[1]! : null;
+    const authorName = (fields[3] ?? '').trim().slice(0, 80);
+    const committedAtMs = (Number.parseInt((fields[4] ?? '').trim(), 10) || 0) * 1000;
+    const subject = (fields[5] ?? '').trim().slice(0, 200);
+    const bodyAndNumstat = fields.slice(6).join(FIELD_SEP);
+
+    const lines = bodyAndNumstat.split('\n');
+    const bodyLines: string[] = [];
+    const files: string[] = [];
+    let additions = 0;
+    let deletions = 0;
+    for (const line of lines) {
+      const numstat = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
+      if (numstat) {
+        const filePath = numstat[3]!.trim();
+        if (isAllowedPublicPathString(filePath)) {
+          files.push(filePath);
+          if (numstat[1] !== '-') additions += Number.parseInt(numstat[1]!, 10) || 0;
+          if (numstat[2] !== '-') deletions += Number.parseInt(numstat[2]!, 10) || 0;
+        }
+      } else {
+        bodyLines.push(line);
+      }
+    }
+    const body = bodyLines.join('\n').trim().slice(0, 1200);
+    const diffText = options.includeDiff ? readPublicGitCommitDiff(repoDir, sha, maxDiffChars) : undefined;
+    entries.push({
+      sha,
+      parentSha,
+      tagName,
+      subject,
+      body,
+      authorName,
+      committedAtMs,
+      files,
+      additions,
+      deletions,
+      ...(diffText !== undefined ? { diffText } : {}),
+    });
+  }
+  return entries;
+}
+
+/**
+ * Reads a strictly path-scoped unified diff for a single commit SHA (public law/code paths ONLY).
+ * `host/**`, `.env`, and secrets are physically excluded by git pathspec.
+ */
+export function readPublicGitCommitDiff(repoDir: string, sha: string, maxChars = 18_000): string {
+  const cleanSha = String(sha ?? '').trim();
+  if (!SAFE_GIT_SHA_RE.test(cleanSha)) return '';
+  try {
+    const out = runPublicGit(repoDir, [
+      'show',
+      '--format=',
+      '--unified=3',
+      cleanSha,
+      '--',
+      ...PUBLIC_GIT_PATHSPECS,
+    ]);
+    if (out.length <= maxChars) return out;
+    return `${out.slice(0, maxChars)}\n... (diff truncated at ${maxChars} chars)`;
+  } catch {
+    return '';
+  }
 }
