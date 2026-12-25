@@ -691,7 +691,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       };
     });
 
-    // Verify `@通報` without reply or mention NEVER files a self-incriminating case against the reporter!
+    // Verify `@通報` without reply or mention in a channel with zero prior human messages reacts `❓` and NEVER files a self-incriminating case against the reporter!
     const casesBeforeAmbiguousReport = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
     let ambiguousReact = '';
     await runtime.dispatchEvent({

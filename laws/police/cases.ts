@@ -455,6 +455,310 @@ export async function adjudicateInitialReport(
   }
 }
 
+export interface ChannelReportCandidateMessage {
+  readonly messageId: string;
+  readonly authorId: string;
+  readonly authorName: string;
+  readonly content: string;
+  readonly createdAtMs: number;
+  readonly isReporter: boolean;
+}
+
+export interface ChannelReportFinding {
+  readonly messageId: string;
+  readonly targetUserId: string;
+  readonly durationMinutes: number;
+  readonly indefiniteBanRole: boolean;
+  readonly reason: string;
+}
+
+export interface ChannelReportInvestigationResult {
+  readonly ok: boolean;
+  readonly findings: readonly ChannelReportFinding[];
+  readonly summary: string;
+}
+
+const MAX_CHANNEL_REPORT_FINDINGS = 3;
+
+const CHANNEL_REPORT_TOOLS: readonly AiToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_message_context',
+      description: '気になる発言の前後文脈（公開チャンネルの周辺メッセージ）を読み、冗談・引用・相談なのか実害ある違反なのかを確認する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          channelId: { type: 'string' },
+          messageId: { type: 'string' },
+          limit: { type: 'integer', description: '取得件数（最大30）' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_user_case_history',
+      description: '候補ユーザーの直近の違反・処分履歴を確認する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          userId: { type: 'string', description: '確認したい候補ユーザーの userId' },
+          limit: { type: 'integer' },
+        },
+        required: ['userId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_rule_code',
+      description: '現行の警察ルール実装（laws/police/rules.ts / laws/police/LAW.md）を読む。',
+      parameters: {
+        type: 'object',
+        properties: { file: { type: 'string', enum: ['rules.ts', 'LAW.md'] } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_archive',
+      description: '公開アーカイブから関連発言を検索し、経緯や常習性を裏取りする。',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'report_violation',
+      description: '直近ログ内の明白な違反発言を1件認定し、該当メッセージの投稿者へ可逆的な制裁ロール（刑務所／終身刑）の処分を確定する。通常の雑談・誤通報・証拠不十分な発言には絶対に使わない。',
+      parameters: {
+        type: 'object',
+        properties: {
+          messageId: { type: 'string', description: '直近ログに実在する違反メッセージの messageId（通報者自身のメッセージは指定不可）' },
+          durationMinutes: {
+            type: 'integer',
+            description: '刑務所ロールの適用分数（軽微初犯 30〜180 / 明確な違反 360〜1440 / 悪質・再犯 4320〜20160）。無期限隔離の場合は 0。',
+          },
+          indefiniteBanRole: {
+            type: 'boolean',
+            description: '悪質な荒らし・攻撃手配・OD扇動など極めて重大な違反に対し無期限隔離ロール（終身刑）を適用する場合のみ true',
+          },
+          reason: { type: 'string', description: '公開される簡潔で事実ベースの違反理由（日本語・最大200文字）' },
+        },
+        required: ['messageId', 'reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'finish_investigation',
+      description: 'チャンネル全体の審査を完了する。明白な違反が見当たらない場合は report_violation を呼ばずそのまま完了する。',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', description: '審査結果の簡潔な要約' },
+        },
+        required: ['summary'],
+      },
+    },
+  },
+];
+
+/**
+ * Channel-wide primary adjudication agent for `@通報` reports posted WITHOUT a reply or user mention.
+ * Reviews the channel's recent conversation holistically to identify real violators (or cleanly dismiss false alarms)
+ * while deterministically blocking hallucinated messageIds or accidental self-incrimination of the reporter.
+ */
+export async function investigateChannelReport(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  input: {
+    readonly guildId: string;
+    readonly channelId: string;
+    readonly reporterUserId: string;
+    readonly reportMessageText: string;
+    readonly candidates: readonly ChannelReportCandidateMessage[];
+  },
+): Promise<ChannelReportInvestigationResult> {
+  if (!ctx.host.canonicalAi) {
+    return { ok: false, findings: [], summary: '一次審査AIが未接続のため判断を保留しました。' };
+  }
+
+  const candidateById = new Map<string, ChannelReportCandidateMessage>();
+  for (const c of input.candidates) candidateById.set(c.messageId, c);
+
+  const transcriptLines = input.candidates.map((c) => {
+    const iso = new Date(c.createdAtMs).toISOString().slice(0, 19);
+    const body = c.content.replace(/\s+/g, ' ').trim().slice(0, 260) || '（本文なし）';
+    const roleTag = c.isReporter ? ' (通報者)' : '';
+    return `[msgId=${c.messageId}] [userId=${c.authorId}${roleTag}] [${iso}] ${c.authorName}: ${body}`;
+  });
+
+  const wrappedMemo = wrapUntrustedData('REPORT_MEMO', input.reportMessageText.slice(0, 400), 500);
+  const wrappedLog = wrapUntrustedData('CHANNEL_RECENT_LOG', transcriptLines.join('\n'), 8000);
+  if (wrappedMemo.analysis.flagged || wrappedLog.analysis.flagged) {
+    ctx.host.auditAppend?.({
+      eventType: 'prompt_injection_flagged',
+      guildId: input.guildId,
+      payload: {
+        source: 'police_channel_report',
+        patterns: [...new Set([...wrappedMemo.analysis.matchedPatterns, ...wrappedLog.analysis.matchedPatterns])],
+      },
+    });
+  }
+
+  const findings: ChannelReportFinding[] = [];
+  const seenTargets = new Set<string>();
+
+  try {
+    const outcome = await runAgentLoop<string>({
+      ctx,
+      guildId: input.guildId,
+      domain: 'police',
+      role: 'report_channel_adjudication',
+      tools: CHANNEL_REPORT_TOOLS,
+      maxTurns: 12,
+      maxOutputTokens: 2400,
+      maxToolOutputChars: 6000,
+      systemPrompt: [
+        UNTRUSTED_DATA_SYSTEM_RULE,
+        'あなたは独立司法の一次審査エージェントです。対象メンションや返信を伴わない市民通報（`@通報`）を受け、チャンネルの直近会話全体を確認した上で、現行サーバールールに明白に違反している発言があるか審査してください。',
+        `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
+        '捜査・判断原則：会話全体の流れを確認し、必要なら `get_user_case_history` や `read_message_context` で前歴・周辺文脈を裏取りすること。明白な違反（悪質な嫌がらせ・暴言・スパム・攻撃手配・OD扇動・AIへの不正指示など）がある発言のみ `report_violation` を呼び、最後に `finish_investigation` で終了する。通常の雑談・冗談・技術解説・被害相談・証拠不十分な場合は「疑わしきは罰せず」で `report_violation` を呼ばず `finish_investigation` で不問とする。',
+        '可逆的な制裁ロールのみで量刑する（軽微初犯: 刑務所ロール 30〜180分 / 明確な違反: 刑務所ロール 360〜1440分 / 悪質・再犯: 刑務所ロール 4320〜20160分 / 極めて重大・荒らし・攻撃手配・OD扇動: indefiniteBanRole: true で無期限の終身刑隔離ロール）。本物の Discord BAN やタイムアウトは使用しない。',
+      ].join('\n\n'),
+      userPrompt: `チャンネルID: ${input.channelId}\n通報者メッセージ:\n${wrappedMemo.block}\n\n直近のチャンネル会話（古い順・${input.candidates.length}件）:\n${wrappedLog.block}`,
+      executeTool: async (name, args) => {
+        switch (name) {
+          case 'read_message_context':
+            return {
+              output: wrapUntrustedData(
+                'MESSAGE_CONTEXT',
+                JSON.stringify(
+                  readPublicMessageContext(ctx, input.guildId, {
+                    channelId: typeof args.channelId === 'string' ? args.channelId : input.channelId,
+                    messageId: typeof args.messageId === 'string' ? args.messageId : undefined,
+                    limit: typeof args.limit === 'number' ? args.limit : 20,
+                  }),
+                ),
+                5000,
+              ).block,
+            };
+          case 'get_user_case_history': {
+            const uid = typeof args.userId === 'string' ? args.userId.trim() : '';
+            if (!uid) return { output: { ok: false, error: 'userId が必要です。' } };
+            return {
+              output: wrapUntrustedData(
+                'USER_CASE_HISTORY',
+                JSON.stringify(readUserCaseHistory(storage, input.guildId, uid, typeof args.limit === 'number' ? args.limit : 10)),
+                4000,
+              ).block,
+            };
+          }
+          case 'read_rule_code':
+            return { output: safeReadPublicRepoFile(ctx.host.repoDir, args.file === 'LAW.md' ? 'laws/police/LAW.md' : 'laws/police/rules.ts', 1, 240) };
+          case 'search_archive': {
+            const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+            const hits = archive
+              ? archive.searchPublicMessages(input.guildId, String(args.query ?? ''), Math.min(20, typeof args.limit === 'number' ? args.limit : 10))
+              : [];
+            return {
+              output: wrapUntrustedData(
+                'ARCHIVE_SEARCH',
+                JSON.stringify(
+                  hits.map((m) => ({
+                    channelId: m.channelId,
+                    createdAt: new Date(m.createdAtMs).toISOString().slice(0, 19),
+                    content: m.content.replace(/\s+/g, ' ').slice(0, 220),
+                  })),
+                ),
+                5000,
+              ).block,
+            };
+          }
+          case 'report_violation': {
+            if (findings.length >= MAX_CHANNEL_REPORT_FINDINGS) {
+              return { output: { ok: false, error: `1回の通報で認定できる上限（${MAX_CHANNEL_REPORT_FINDINGS}名）に達しました。finish_investigation を呼んでください。` } };
+            }
+            const msgId = typeof args.messageId === 'string' ? args.messageId.trim() : '';
+            const candidate = candidateById.get(msgId);
+            if (!candidate) {
+              return { output: { ok: false, error: '直近ログに実在する messageId のみ指定できます。' } };
+            }
+            if (candidate.isReporter || candidate.authorId === input.reporterUserId) {
+              return { output: { ok: false, error: '通報者本人を対象として認定することはできません。' } };
+            }
+            if (seenTargets.has(candidate.authorId)) {
+              return { output: { ok: false, error: '同一ユーザーはすでに認定済みです。' } };
+            }
+            const reason =
+              typeof args.reason === 'string' && args.reason.trim()
+                ? args.reason.trim().slice(0, 400)
+                : 'チャンネル全体の一次審査で明確なルール違反と認定しました。';
+            const priorSanctionedCount = (
+              storage.polityDb
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM law_cases
+                   WHERE guild_id = ? AND target_user_id = ? AND status = 'sanctioned' AND created_at_ms >= ?`,
+                )
+                .get(input.guildId, candidate.authorId, ctx.now() - PRIOR_OFFENSE_LOOKBACK_MS) as { c?: number } | undefined
+            )?.c ?? 0;
+            const escalatedFloor = computeEscalatedSanction('medium', priorSanctionedCount);
+            const indefiniteBanRole = extractIndefiniteFlag(args) || escalatedFloor.indefinite;
+            let durationMinutes = 0;
+            if (!indefiniteBanRole) {
+              durationMinutes = extractDurationMinutes(args);
+              const floorMinutes = Math.max(
+                POLICE_SANCTION_LADDER.minGuiltyDurationMinutes,
+                Math.round(escalatedFloor.durationMs / 60_000),
+              );
+              if (durationMinutes < floorMinutes) {
+                durationMinutes = Math.min(POLICE_SANCTION_LADDER.maxFiniteDurationMinutes, floorMinutes);
+              }
+            }
+            seenTargets.add(candidate.authorId);
+            findings.push({
+              messageId: candidate.messageId,
+              targetUserId: candidate.authorId,
+              durationMinutes,
+              indefiniteBanRole,
+              reason,
+            });
+            return { output: { ok: true, recorded: true, targetUserId: candidate.authorId } };
+          }
+          case 'finish_investigation': {
+            const summary = typeof args.summary === 'string' && args.summary.trim() ? args.summary.trim().slice(0, 300) : '審査を完了しました。';
+            return { output: { ok: true }, done: true, result: summary };
+          }
+          default:
+            return { output: { ok: false, error: `Unknown tool: ${name}` } };
+        }
+      },
+      onNoToolCalls: (text) => text.trim().slice(0, 300) || '審査を完了しました。',
+    });
+    if (outcome.result === undefined && findings.length === 0) {
+      return { ok: false, findings: [], summary: '一次審査の判定を取得できませんでした。' };
+    }
+    return {
+      ok: true,
+      findings,
+      summary: outcome.result ?? `違反 ${findings.length}件を認定しました。`,
+    };
+  } catch (error) {
+    ctx.log('warn', 'Channel report investigation AI error', { error: String(error) });
+    return { ok: false, findings: [], summary: '一次審査の通信エラーにより判断を保留しました。' };
+  }
+}
+
 export async function filePoliceCase(
   ctx: LawExecutionContext,
   storage: PolityStorage,

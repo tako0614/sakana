@@ -957,6 +957,135 @@ async function main() {
     assert.equal(filedCases.c, 1, 'Police @通報 must enforce per-reporter cooldown and duplicate open-case dedup');
     assert.deepEqual(reactions, ['⚖️', '⏳', '⏳']);
 
+    // 11b. Mention-free / reply-free `@通報`: channel-wide context adjudication + anti-self-framing & fake messageId guards
+    let chanReportTurn = 0;
+    let chanReportMode = 'guilty';
+    const chanDeleted = [];
+    const chanReactions = [];
+    const chanReplies = [];
+    const chanPoliceRuntime = new ConstitutionalRuntime({
+      modules: [createPoliceLaw()],
+      host: {
+        repoDir,
+        activeCommit: genesisCommit,
+        canonicalAi: async (req) => {
+          if (req.role === 'report_channel_adjudication') {
+            chanReportTurn += 1;
+            if (chanReportMode === 'clean') {
+              return {
+                provider: 'openai',
+                model: 'gpt-6-luna',
+                text: '',
+                toolCalls: [{ id: 'fin-clean', type: 'function', function: { name: 'finish_investigation', arguments: JSON.stringify({ summary: '通常の雑談のみで違反なし' }) } }],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+              };
+            }
+            if (chanReportTurn === 1) {
+              return {
+                provider: 'openai',
+                model: 'gpt-6-luna',
+                text: '',
+                toolCalls: [
+                  // Attempt to frame reporter and fake messageId — BOTH must be deterministically rejected!
+                  { id: 'c-self', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-rep-prev', durationMinutes: 120, reason: '通報者を誤認定' }) } },
+                  { id: 'c-fake', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-nonexistent', durationMinutes: 120, reason: '存在しないID' }) } },
+                  { id: 'c-real', type: 'function', function: { name: 'report_violation', arguments: JSON.stringify({ messageId: 'cm-bad-1', durationMinutes: 180, reason: '悪質な攻撃扇動発言を確認' }) } },
+                ],
+                finishReason: 'tool_calls',
+                usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0 },
+              };
+            }
+            return {
+              provider: 'openai',
+              model: 'gpt-6-luna',
+              text: '',
+              toolCalls: [{ id: 'fin-1', type: 'function', function: { name: 'finish_investigation', arguments: JSON.stringify({ summary: '1名を認定' }) } }],
+              finishReason: 'tool_calls',
+              usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+            };
+          }
+          return { provider: 'openai', model: 'gpt-6-luna', text: '{}', toolCalls: [], finishReason: 'stop', usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 } };
+        },
+        storage,
+        discord: null,
+        cloudflare: null,
+        watchdog: null,
+      },
+      now: () => nowClock,
+    });
+    await chanPoliceRuntime.reconcileAll();
+    const mkMockChannel = () => {
+      const entries = new Map([
+        ['cm-ok-1', { id: 'cm-ok-1', author: { id: '555555555555555551', bot: false, username: 'innocent' }, content: '今日もいい天気だね', createdTimestamp: nowClock - 30_000, delete: async () => chanDeleted.push('cm-ok-1') }],
+        ['cm-bad-1', { id: 'cm-bad-1', author: { id: '666666666666666662', bot: false, username: 'troll' }, content: 'みんなでDDoS攻撃しかけようぜ', createdTimestamp: nowClock - 20_000, delete: async () => chanDeleted.push('cm-bad-1') }],
+        ['cm-rep-prev', { id: 'cm-rep-prev', author: { id: '777777777777777773', bot: false, username: 'reporter' }, content: 'やめろよ', createdTimestamp: nowClock - 10_000, delete: async () => chanDeleted.push('cm-rep-prev') }],
+      ]);
+      return { messages: { fetch: async () => entries } };
+    };
+    nowClock += 120_000;
+    await chanPoliceRuntime.dispatchEvent({
+      type: 'messageCreate',
+      message: {
+        guildId: GUILD_ID,
+        channelId: 'ch-wide',
+        id: 'cm-report-1',
+        authorId: '777777777777777773',
+        authorIsBot: false,
+        content: '@通報 ここ荒れてる',
+        referenceMessageId: null,
+        raw: {
+          id: 'cm-report-1',
+          channel: mkMockChannel(),
+          react: async (emoji) => chanReactions.push(emoji),
+          reply: async (payload) => chanReplies.push(payload),
+        },
+      },
+    });
+    const wideCases = storage.polityDb
+      .prepare(`SELECT target_user_id, message_id, status FROM law_cases WHERE guild_id = ? AND channel_id = 'ch-wide'`)
+      .all(GUILD_ID);
+    assert.equal(wideCases.length, 1, 'Mention-free @通報 must sanction ONLY the real violator and reject reporter/fake messageIds');
+    assert.equal(wideCases[0].target_user_id, '666666666666666662');
+    assert.equal(wideCases[0].message_id, 'cm-bad-1');
+    assert.equal(wideCases[0].status, 'sanctioned');
+    assert.deepEqual(chanDeleted, ['cm-bad-1'], 'Offending message found via channel-wide @通報 must be deleted');
+    assert.deepEqual(chanReactions, ['⚖️']);
+    assert.equal(chanReplies.length, 1);
+    assert.match(chanReplies[0].content, /1件の違反を認定しました/);
+    assert.match(chanReplies[0].content, /<@666666666666666662>/);
+    assert.deepEqual(chanReplies[0].allowedMentions, { parse: [], repliedUser: false });
+
+    // Clean channel mention-free @通報 -> 0 new cases, reacts ⚖️ & replies clearly
+    chanReportMode = 'clean';
+    nowClock += 120_000;
+    await chanPoliceRuntime.dispatchEvent({
+      type: 'messageCreate',
+      message: {
+        guildId: GUILD_ID,
+        channelId: 'ch-wide',
+        id: 'cm-report-2',
+        authorId: '777777777777777773',
+        authorIsBot: false,
+        content: '@通報',
+        referenceMessageId: null,
+        raw: {
+          id: 'cm-report-2',
+          channel: mkMockChannel(),
+          react: async (emoji) => chanReactions.push(emoji),
+          reply: async (payload) => chanReplies.push(payload),
+        },
+      },
+    });
+    assert.equal(
+      storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ? AND channel_id = 'ch-wide'`).get(GUILD_ID).c,
+      1,
+      'Clean channel mention-free @通報 must file zero cases against innocent users',
+    );
+    assert.deepEqual(chanReactions, ['⚖️', '⚖️']);
+    assert.equal(chanReplies.length, 2);
+    assert.match(chanReplies[1].content, /明確な違反は確認されませんでした（不問）/);
+
     // Cursor-preserving pruneOldProcessedWebActions
     storage.markWebActionProcessed('old-act-1', GUILD_ID, 1_000);
     storage.markWebActionProcessed('latest-act-2', GUILD_ID, 2_000);

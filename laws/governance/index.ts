@@ -227,8 +227,8 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
 
           const guideLines = SERVER_RULE_GUIDE_ITEMS.map((item) => `- **${item.title}**: ${item.lines.join(' ')}`);
           const supportLines = [
-            '- 違反を通報する: 対象メッセージに返信して `@通報`',
-            `- 処分への異議申し立て: タイムアウト中でも Bot への DM 返信や Web 裁判所からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら即時解除されます）。`,
+            '- 違反を通報する: チャンネルで `@通報`（返信・メンション無しでも直近の会話全体を確認して審査します）',
+            `- 処分への異議申し立て: 制限・隔離ロール適用中でも Bot への DM 返信や Web 裁判所からいつでも申し立てできます。通常時は ${courtMention} や \`/appeal submit\` からも行えます（内容と判決は ${courtMention} に公開され、誤検知なら即時解除されます）。`,
           ];
           const proposalLines =
             openProps.length > 0
