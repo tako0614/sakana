@@ -388,7 +388,7 @@ export async function syncProposalPublicChannels(
   const existingCourt = storage.getLawKv<StoredThreadRef>('governance', courtKvKey);
   const courtThreadUrl: string | null = existingCourt?.threadId ? threadUrlFor(guildId, existingCourt.threadId) : null;
 
-  // 3. `#投票` Text Channel Card (Interactive voting buttons + live tally + independent bill evaluation)
+  // 3. `#投票` Text Channel Card (Ultra-concise 3-second glanceable card; full diff/details live on Web)
   const voteChId = voteChannelIdFor();
   const voteKvKey = voteChId ? `voting_card:${proposalId}:${voteChId}` : '';
   const existingVoteCard = voteKvKey ? storage.getLawKv<StoredMessageRef>('governance', voteKvKey) : null;
@@ -398,15 +398,29 @@ export async function syncProposalPublicChannels(
   if (voteChId && shouldHaveVoteCard) {
     const voteCh = await client.channels?.fetch?.(voteChId).catch(() => null);
     if (voteCh && voteCh.isTextBased() && !voteCh.isDMBased()) {
-      const evalLine = courtNotes ? `独立評価（憲法・技術）: ${courtNotes.replace(/\s+/g, ' ').slice(0, 220)}` : '';
+      const compactSummary = summary.replace(/\s+/g, ' ').trim();
+      const shortSummary = compactSummary.length > 140 ? `${compactSummary.slice(0, 139)}…` : compactSummary;
+      const cleanEval = courtNotes.replace(/\s+/g, ' ').trim();
+      const isCaution = cleanEval.includes('要注意') || cleanEval.includes('懸念') || cleanEval.includes('注意');
+      const shortEvalLine = !cleanEval
+        ? ''
+        : !courtApproved
+          ? `❌ 独立評価: ${cleanEval.slice(0, 90)}${cleanEval.length > 90 ? '…' : ''}`
+          : isCaution
+            ? `⚠️ 独立評価: ${cleanEval.slice(0, 90)}${cleanEval.length > 90 ? '…' : ''}`
+            : '✅ 独立評価: 問題なし（憲法適合）';
+      const compactBallot =
+        typeof score.approvalRatePct === 'number'
+          ? `市民開票: 賛成 **${score.approvalRatePct.toFixed(0)}%**（賛成 ${score.supportCount ?? 0} / 反対 ${score.opposeCount ?? 0}）`
+          : '';
+      const tierPrefix = tier === 'constitutional' ? '【憲法改正】' : '';
+      const statusSuffix = isVotingOpen ? '' : ` — **${statusBadgeLabel(status, tier)}**`;
+      const metaParts = [compactBallot, deadlineLine].filter(Boolean).join(' ｜ ');
       const voteLines = [
-        `**${title}** — ${statusBadgeLabel(status, tier)}`,
-        `${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
-        gitRefLine,
-        summary ? summary.slice(0, 240) : '',
-        evalLine,
-        ballotLine,
-        `Observer 投票: 賛成 **${tally.approve}** / 反対 **${tally.reject}**`,
+        `### ${tierPrefix}${title}${statusSuffix}`,
+        shortSummary,
+        shortEvalLine,
+        metaParts,
       ].filter(Boolean);
       const voteContent = voteLines.join('\n').slice(0, 1980);
       const voteComponents = buildProposalVoteComponents({

@@ -184,7 +184,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'set_policy_direction',
-      description: '民意を土台にした一貫した基本方針・向かう先・重点整備項目（最大1800字）を策定・更新して次回以降へ引き継ぐ。',
+      description: 'Discordコミュニティの向かう先・雰囲気・ルール方針・重視する機能（最大1200字）を策定・更新して次回以降へ引き継ぐ。白書同期や統計セル数などシステム内部の実装仕様・デバッグ手順は書かないこと。',
       parameters: {
         type: 'object',
         properties: { direction: { type: 'string' } },

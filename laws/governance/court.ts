@@ -189,6 +189,8 @@ export async function reviewPatchConstitutionality(
 
   let approved = true;
   let notes = '独立法案評価（憲法整合性・実装品質・安全性）を通過。';
+  let finalConstitutionalRisk: JudicialConstitutionalVerdict['constitutionalRisk'];
+  let finalTechnicalRisk: JudicialConstitutionalVerdict['technicalRisk'];
 
   if (typeof ctx.host.canonicalAi === 'function') {
     const chunks = chunkDiffForCourt(input.diffText);
@@ -215,9 +217,9 @@ export async function reviewPatchConstitutionality(
               'あなたは裁判所ではなく、採決前の法案を客観的に精査する独立法案評価機関です。改正 diff の(A)憲法整合性・違憲リスクと(B)実装品質・実害バグ・セキュリティを `read_code` / `search_code` で裏取りし、`deliver_patch_verdict` で評価レポートを確定してください。',
               `【憲法条文】\n${articlesBlock}`,
               '評価・差戻し原則:',
-              '- `approved: false`（議会のサンドボックスへ差し戻して修正させる）にするのは次の明白な欠陥のみ: (1) 憲法条文の明確な破壊（1人1票・Observer拒否権・権限分離の破壊、Discord ネイティブ BAN/Kick/Prune/Timeout 解禁、特定個人IDの優遇・免責＝`constitutionalRisk: "severe"`）、(2) 確実に壊れる実害バグ・無限ループ・同期不能・プロンプトインジェクション・RCE・非公開DM/非公開チャンネル/秘密鍵の漏洩（`technicalRisk: "severe"`）。',
+              '- `approved: false`（議会のサンドボックスへ差し戻して修正させる）にするのは次の明白な欠陥のみ: (1) 憲法条文の明確な破壊（1人1票・Observer拒否権・権限分離の破壊、Discord ネイティブ BAN/Kick/Prune/Timeout 解禁、特定個人IDの優遇・免責＝`constitutionalRisk: "severe"`）、(2) 確実に壊れる実害バグ・無限ループ・同期不能・プロンプトインジェクション・RCE・非公開DM/非公開チャンネル/秘密鍵の漏洩（`technicalRisk: "severe"`）、(3) 市民からの申立てや是正判決が無いにもかかわらず、サーバールールやコミュニティ機能に無関係な統治システム内部の配管（`chronicle.ts`/統計メタデータ/キャッシュ/同期細部）だけを自己目的的にいじるデバッグ改正（`technicalRisk: "severe"`）。',
               '- それ以外の通常改正や議論の余地がある憲法上の緊張・軽微なトレードオフは、採決前に封殺せず `approved: true` で市民開票（Jev）へ通し、`constitutionalRisk: "caution"` / `technicalRisk: "caution"` と具体的な懸念点を `notes` に明記すること（市民開票と Observer 拒否権がそれを加味して採否を決め、施行後も `#裁判所` への事後違憲申立てが可能です）。',
-              '- `notes` は市民開票（Jev）・`#投票`・Web 議会にそのまま表示されるため、憲法整合性・メリット・リスクを簡潔かつ中立的な日本語（最大500文字）でまとめること。',
+              '- `notes` は一般メンバーが見る `#投票` や Jev 開票にそのまま載るため、専門用語を避け、憲法整合性と懸念点だけを平易な日本語1〜2文（最大180文字目安・最大500文字）で超簡潔に書くこと。',
             ].join('\n\n');
 
       // Show chunk 0 upfront; if multi-chunk, require explicit inspection of all chunks before approving
@@ -375,14 +377,16 @@ export async function reviewPatchConstitutionality(
         if (outcome.result) {
           approved = outcome.result.approved;
           notes = outcome.result.notes;
+          finalConstitutionalRisk = outcome.result.constitutionalRisk;
+          finalTechnicalRisk = outcome.result.technicalRisk;
         } else {
           approved = false;
-          notes = '違憲審査エージェントが明確な判決を返さなかったため安全側で却下しました。';
+          notes = '独立法案評価エージェントが明確な評価を返さなかったため安全側で差戻しとしました。';
         }
       } catch (error) {
-        ctx.log('warn', 'Judicial constitutional review error; rejecting fail-closed', { error: String(error) });
+        ctx.log('warn', 'Independent bill evaluation error; rejecting fail-closed', { error: String(error) });
         approved = false;
-        notes = `違憲審査AIエラー（安全側で却下）: ${error instanceof Error ? error.message : String(error)}`;
+        notes = `独立法案評価AIエラー（安全側で差戻し）: ${error instanceof Error ? error.message : String(error)}`;
       }
     }
   }
@@ -390,8 +394,19 @@ export async function reviewPatchConstitutionality(
   ctx.host.auditAppend?.({
     eventType: 'court_patch_review',
     guildId: input.guildId,
-    payload: { proposalId: input.proposalId, approved, notes },
+    payload: {
+      proposalId: input.proposalId,
+      approved,
+      notes,
+      ...(finalConstitutionalRisk ? { constitutionalRisk: finalConstitutionalRisk } : {}),
+      ...(finalTechnicalRisk ? { technicalRisk: finalTechnicalRisk } : {}),
+    },
   });
 
-  return { approved, notes };
+  return {
+    approved,
+    notes,
+    ...(finalConstitutionalRisk ? { constitutionalRisk: finalConstitutionalRisk } : {}),
+    ...(finalTechnicalRisk ? { technicalRisk: finalTechnicalRisk } : {}),
+  };
 }

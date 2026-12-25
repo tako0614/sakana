@@ -3416,7 +3416,8 @@ async function main() {
         assert.equal(createdThreads.filter((t) => t.forumId === 'ch-court-22').length, 0, '#裁判所 must stay free of pre-ballot legislative spam');
         const voteCards = sentByCh.get('ch-vote-22') ?? [];
         assert.equal(voteCards.length, 1, '#投票 must receive exactly 1 interactive voting card');
-        assert.match(voteCards[0].content, /独立評価（憲法・技術）:/, '#投票 card must surface the independent bill evaluation');
+        assert.match(voteCards[0].content, /独立評価:/, '#投票 card must surface the concise 1-line independent bill evaluation');
+        assert.equal(voteCards[0].content.includes('Git:'), false, '#投票 card must stay low-cognitive-load without raw Git hashes');
         const btnJson = voteCards[0].components[0].toJSON().components;
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:approve:p-22-vote' && b.label === '賛成 (1)'), true, 'Vote card must include live interactive approve button reflecting Watchdog-verified vote');
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:reject:p-22-vote'), true, 'Vote card must include interactive reject button');
