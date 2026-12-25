@@ -328,10 +328,10 @@ export async function syncProposalPublicChannels(
         gitRefLine,
         summary ? `\n${summary.slice(0, 620)}` : '',
         filesLine,
-        `自動検証: ${testPassed ? '通過' : '失敗'} ｜ 違憲審査: ${courtNotes ? (courtApproved ? '合憲' : '違憲') : '審査前'}`,
+        `自動検証: ${testPassed ? '通過' : '失敗'} ｜ 独立評価: ${courtNotes ? (courtApproved ? '通過' : '差戻し') : '評価前'}`,
         ballotLine,
         `Observer 投票: 賛成 **${tally.approve}** / 反対 **${tally.reject}**`,
-        courtNotes ? `\n**裁判所の意見**\n${courtNotes.replace(/\s+/g, ' ').slice(0, 320)}` : '',
+        courtNotes ? `\n**独立法案評価（憲法整合性・技術所見）**\n${courtNotes.replace(/\s+/g, ' ').slice(0, 320)}` : '',
         isVotingOpen ? '\n-# Observer は下のボタンまたは Web 議会から投票できます。' : '',
       ].filter(Boolean);
       const parlContent = parlLines.join('\n').slice(0, 1980);
@@ -382,50 +382,13 @@ export async function syncProposalPublicChannels(
     }
   }
 
-  // 2. `#裁判所` Forum Thread (Constitutional Review record tagged `合憲`/`違憲`)
-  let courtThreadUrl: string | null = null;
-  const courtChId = courtChannelIdFor();
+  // 2. `#裁判所` does NOT intervene in pre-ballot legislation (strict separation of powers).
+  // Retain read-only link only for historical records that already have a legacy `court_review_thread`.
   const courtKvKey = `court_review_thread:${proposalId}`;
   const existingCourt = storage.getLawKv<StoredThreadRef>('governance', courtKvKey);
-  if (existingCourt?.threadId) courtThreadUrl = threadUrlFor(guildId, existingCourt.threadId);
+  const courtThreadUrl: string | null = existingCourt?.threadId ? threadUrlFor(guildId, existingCourt.threadId) : null;
 
-  if (courtNotes && !existingCourt?.threadId) {
-    const courtForum = await fetchForumChannel(ctx, courtChId);
-    if (courtForum) {
-      const courtTagIds = resolveForumTagIds(courtForum, [courtApproved ? '合憲' : '違憲', '判断不能']);
-      const verdictTitle = `違憲審査: ${title}`.slice(0, 96);
-      const courtLines = [
-        `### ${title}`,
-        `判決: **${courtApproved ? '合憲' : '違憲'}** ｜ ${tierBadgeLabel(tier)}`,
-        gitRefLine,
-        filesLine,
-        `\n**審査意見**\n${courtNotes.slice(0, 1200)}`,
-      ].filter(Boolean);
-      const courtButtons = [
-        ...(parliamentThreadUrl
-          ? [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会スレッド').setURL(parliamentThreadUrl)]
-          : []),
-        new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コード差分を見る').setURL(webUrl),
-      ];
-      try {
-        const created = await courtForum.threads.create({
-          name: verdictTitle,
-          ...(courtTagIds.length > 0 ? { appliedTags: courtTagIds } : {}),
-          message: {
-            content: courtLines.join('\n').slice(0, 1980),
-            components: [new ActionRowBuilder<ButtonBuilder>().addComponents(...courtButtons)],
-            allowedMentions: NO_MENTIONS,
-          },
-        });
-        courtThreadUrl = threadUrlFor(guildId, created.id);
-        storage.setLawKv('governance', courtKvKey, { threadId: created.id, lastStatus: courtApproved ? 'approved' : 'rejected' }, ctx.now());
-      } catch (err) {
-        ctx.log('warn', 'Failed to create #裁判所 constitutional review thread', { proposalId, error: String(err) });
-      }
-    }
-  }
-
-  // 3. `#投票` Text Channel Card (Interactive voting buttons + live tally)
+  // 3. `#投票` Text Channel Card (Interactive voting buttons + live tally + independent bill evaluation)
   const voteChId = voteChannelIdFor();
   const voteKvKey = voteChId ? `voting_card:${proposalId}:${voteChId}` : '';
   const existingVoteCard = voteKvKey ? storage.getLawKv<StoredMessageRef>('governance', voteKvKey) : null;
@@ -435,11 +398,13 @@ export async function syncProposalPublicChannels(
   if (voteChId && shouldHaveVoteCard) {
     const voteCh = await client.channels?.fetch?.(voteChId).catch(() => null);
     if (voteCh && voteCh.isTextBased() && !voteCh.isDMBased()) {
+      const evalLine = courtNotes ? `独立評価（憲法・技術）: ${courtNotes.replace(/\s+/g, ' ').slice(0, 220)}` : '';
       const voteLines = [
         `**${title}** — ${statusBadgeLabel(status, tier)}`,
         `${tierBadgeLabel(tier)}${deadlineLine ? ` ｜ ${deadlineLine}` : ''}`,
         gitRefLine,
         summary ? summary.slice(0, 240) : '',
+        evalLine,
         ballotLine,
         `Observer 投票: 賛成 **${tally.approve}** / 反対 **${tally.reject}**`,
       ].filter(Boolean);

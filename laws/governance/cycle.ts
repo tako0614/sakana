@@ -177,6 +177,7 @@ export async function finalizeVerifiedPatch(
           title: input.title,
           summary: input.summary,
           diffText: sandbox.diffText,
+          independentEvaluation: courtNotes,
         });
         if (!socialScore.recommended) {
           status = 'ballot_rejected';

@@ -349,19 +349,19 @@ export function renderCourtView(input: {
     <div class="wrap-home">
       <div class="page-header">
         <h1>裁判所</h1>
-        <p class="page-lead">市民からの違憲審査申立て・法改正の違憲審査ログ・執行統計を公開しています。自分の処分への異議申し立てはタイムアウト中でもここから提出でき、審理と判決は Discord の <code>#裁判所</code> に公開されます。</p>
+        <p class="page-lead">裁判所は立法の採決前には介入せず、市民からの事後的な違憲審査申立てと処分への異議申し立てを審理します（制限・隔離ロール適用中でもここから提出可能／審理と判決は Discord の <code>#裁判所</code> に公開）。</p>
       </div>
       ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
       ${input.appealed ? '<div class="notice ok">異議申し立てを受け付けました。数秒で再審判決が確定し、誤検知と認められれば処分は即時解除されます。</div>' : ''}
       ${input.petitioned ? '<div class="notice ok" id="petition-poll-status">違憲審査の申立てを受け付けました。独立司法が憲法に基づき審理中で、まもなく判決が自動で反映されます。</div>' : ''}
       ${personalSectionHtml}
       <section class="block" id="court-petitions-panel" data-has-pending="${hasPendingPetition ? '1' : '0'}" data-updated-at="${latestPetitionUpdatedAt}">
-        <div class="block-head"><h2>市民からの違憲審査申立て</h2><span class="muted num">${input.petitions.length}件</span></div>
+        <div class="block-head"><h2>市民からの違憲審査申立て（事後審査）</h2><span class="muted num">${input.petitions.length}件</span></div>
         ${petitionFormHtml}
         ${petitionsListHtml}
       </section>
       <section class="block">
-        <div class="block-head"><h2>議会法改正の違憲審査・憲法判断</h2><span class="muted num">${input.courtRulings.length}件</span></div>
+        <div class="block-head"><h2>議会法案の独立評価・憲法整合性ログ（参考）</h2><span class="muted num">${input.courtRulings.length}件</span></div>
         ${rulingsHtml}
       </section>
       ${statsSectionHtml}

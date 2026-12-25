@@ -94,7 +94,7 @@ export function renderParliamentView(input: {
       ${gitRefHtml}
       ${diffStatHtml}
       <span>テスト ${p.test_passed ? '通過' : '失敗'}</span>
-      <span>違憲審査 ${esc(courtVerdictText(p))}</span>
+      <span>独立評価 ${esc(courtVerdictText(p))}</span>
       ${!showMeter && approvalText ? `<span class="num">${esc(approvalText)}</span>` : ''}
       <span class="num">Observer 賛成 ${tally.approve ?? 0} / 反対 ${tally.reject ?? 0}</span>
       ${files.length > 0 ? `<span class="num">${files.length} ファイル</span>` : ''}
@@ -126,7 +126,7 @@ export function renderParliamentView(input: {
           <div class="block-head"><h2>審議・投票中の議案</h2><span class="muted num">0件</span></div>
           <div class="surface empty-card">
             <div class="empty-title">現在、審議・投票中の議案はありません</div>
-            <p class="empty-body">定期審議で法・警察ルール・機能の改正が必要と判断されると、Git パッチ起草・自動テスト・違憲審査・市民開票（1人1票）を経てここに上程されます。</p>
+            <p class="empty-body">定期審議で法・警察ルール・機能の改正が必要と判断されると、Git パッチ起草・自動テスト・独立法案評価（憲法整合性・技術所見）・市民開票（1人1票）を経てここに上程されます。</p>
           </div>
         </section>`;
 
@@ -142,7 +142,7 @@ export function renderParliamentView(input: {
     internalRejected.length > 0
       ? `<section class="block" data-bucket-section="rejected">
           <details class="surface fold-card" id="rejected-proposals-fold">
-            <summary>投票前の審査（自動テスト・違憲審査・市民開票）で不成立となった議案を見る（${internalRejected.length}件）</summary>
+            <summary>投票前の審査（自動テスト・独立評価・市民開票）で不成立となった議案を見る（${internalRejected.length}件）</summary>
             <div class="fold-list">${internalRejected.map((p) => renderProposalRow(p, 'rejected')).join('')}</div>
           </details>
         </section>`
@@ -413,7 +413,7 @@ export function renderProposalDetailView(input: {
           ${
             p.court_notes
               ? `<div class="surface surface-pad-sm">
-                  <div class="prop-top"><h3>違憲審査の意見</h3><a class="quiet-link" href="${base}/court">裁判所で見る →</a></div>
+                  <div class="prop-top"><h3>独立法案評価（憲法整合性・技術所見）</h3></div>
                   <p class="mt-xs">${esc(p.court_notes)}</p>
                 </div>`
               : ''
@@ -431,7 +431,7 @@ export function renderProposalDetailView(input: {
             ${renderApprovalMeter(score.approvalRatePct)}
             <ul class="check-list">
               <li><span class="check-label">自動テスト・安全検証</span><span class="check-val">${p.test_passed ? '<span class="pill pill-ok">通過</span>' : '<span class="pill pill-danger">失敗</span>'}</span></li>
-              <li><span class="check-label">違憲審査</span><span class="check-val">${courtVerdictPill(p)}</span></li>
+              <li><span class="check-label">独立法案評価</span><span class="check-val">${courtVerdictPill(p)}</span></li>
               <li><span class="check-label">市民開票内訳</span><span class="check-val num">賛成 ${score.supportCount ?? 0}${(score.neutralCount ?? 0) > 0 ? ` / 中立 ${score.neutralCount}` : ''} / 反対 ${score.opposeCount ?? 0} / 棄権 ${score.abstainCount ?? 0}</span></li>
               ${typeof score.totalActiveCitizens === 'number' && score.totalActiveCitizens > 0 ? `<li><span class="check-label">開票対象アクティブ市民</span><span class="check-val num">${score.totalActiveCitizens}名</span></li>` : ''}
               ${(score.strongOpposeCount ?? 0) > 0 ? `<li><span class="check-label">強い反対（15%以下）</span><span class="check-val"><span class="pill pill-danger num">${score.strongOpposeCount}名</span></span></li>` : ''}

@@ -113,6 +113,12 @@ export interface DemocracyLawApi {
   sliceWill(guildId: string, query: string, categories: readonly string[], options?: { readonly maxHits?: number }): Promise<WillSliceResult>;
   evaluateProposal(
     guildId: string,
-    proposal: { readonly proposalId: string; readonly title: string; readonly summary: string; readonly diffText: string },
+    proposal: {
+      readonly proposalId: string;
+      readonly title: string;
+      readonly summary: string;
+      readonly diffText: string;
+      readonly independentEvaluation?: string;
+    },
   ): Promise<DeterministicSocialScore>;
 }

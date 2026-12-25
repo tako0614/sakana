@@ -3409,14 +3409,14 @@ async function main() {
           window_ends_at_ms: 1_760_086_400_000,
         };
 
-        // First sync of fast-track proposal (NO prior deliberation): skips #議会 thread, creates #裁判所 thread (合憲) & #投票 card (with interactive buttons & live tally=1!)
+        // First sync of fast-track proposal (NO prior deliberation): skips #議会 thread & NEVER intervenes in #裁判所 before ballot; creates #投票 card (with independent evaluation, interactive buttons & live tally=1!)
         const res22 = await syncProposalPublicChannels(pubChCtx, storage, row22);
         assert.equal(res22.parliamentThreadUrl, null, 'Fast-track proposal without deliberation must NOT create an unnecessary #議会 thread');
-        assert.ok(res22.courtThreadUrl?.includes('ch-court-22-th-1'));
-        const courtTh = createdThreads.find((t) => t.forumId === 'ch-court-22');
-        assert.deepEqual(courtTh.thread.appliedTags, ['ch-court-22-tag-3'], '#裁判所 thread must auto-apply 合憲 tag');
+        assert.equal(res22.courtThreadUrl, null, '#裁判所 must NOT create pre-ballot legislative threads (separation of powers)');
+        assert.equal(createdThreads.filter((t) => t.forumId === 'ch-court-22').length, 0, '#裁判所 must stay free of pre-ballot legislative spam');
         const voteCards = sentByCh.get('ch-vote-22') ?? [];
         assert.equal(voteCards.length, 1, '#投票 must receive exactly 1 interactive voting card');
+        assert.match(voteCards[0].content, /独立評価（憲法・技術）:/, '#投票 card must surface the independent bill evaluation');
         const btnJson = voteCards[0].components[0].toJSON().components;
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:approve:p-22-vote' && b.label === '賛成 (1)'), true, 'Vote card must include live interactive approve button reflecting Watchdog-verified vote');
         assert.equal(btnJson.some((b) => b.custom_id === 'polity:vote:reject:p-22-vote'), true, 'Vote card must include interactive reject button');
@@ -3424,7 +3424,7 @@ async function main() {
 
         // Transition to finalized: edits #投票 card in place (no duplicate), removes voting buttons, and logs once to #記録!
         await syncProposalPublicChannels(pubChCtx, storage, { ...row22, status: 'finalized' }, { eventNote: '24時間事前拒否権期間満了により成立。', emitRecordLog: true });
-        assert.equal(createdThreads.length, 1, 'Status update must NOT create duplicate #裁判所 threads');
+        assert.equal(createdThreads.length, 0, 'Finalized fast-track bill must not create spurious #裁判所 threads');
         assert.equal((sentByCh.get('ch-vote-22') ?? []).length, 1, 'Status update must edit #投票 card in place (no duplicate)');
         assert.equal((sentByCh.get('ch-rec-22') ?? []).length, 1, 'Finalized bill must log once to #記録');
         const closedBtnJson = buildProposalVoteComponents({ proposalId: 'p-22-vote', status: 'finalized', tally: { approve: 1, reject: 0 }, webUrl: 'https://sakana.takos.jp' })[0].toJSON().components;
@@ -3517,7 +3517,7 @@ async function main() {
           proposal_id: 'p-22-from-delib',
           title: '議論反映テスト改正案',
         });
-        assert.equal(createdThreads.length, threadsBeforeSync + 1, 'Must reuse existing #議会 deliberation thread (creating only the #裁判所 thread)');
+        assert.equal(createdThreads.length, threadsBeforeSync, 'Must reuse existing #議会 deliberation thread without creating any pre-ballot #裁判所 thread');
         assert.deepEqual(delibTh.appliedTags, ['ch-parl-22-tag-2'], 'Reused #議会 deliberation thread must transition from 議論中 -> 投票中!');
 
         // 22e. `#裁判所` 申立て intake thread, interactive buttons/modals (違憲審査 + 異議申し立て + 自分の事件) & direct citizen `#裁判所` Forum post!
@@ -4206,6 +4206,91 @@ async function main() {
       });
       assert.equal(courtVerdict25.approved, true);
       assert.equal(courtSawLawMdContent, true, 'Court Agent must actually read live repo files via read_code tool');
+
+      // 25a2. Independent Bill Evaluation (`caution` passes to ballot with warning tag) + Jev receives `independentEvaluation`!
+      const cautionCtx = {
+        ...courtCtx,
+        host: {
+          ...courtCtx.host,
+          canonicalAi: async () => ({
+            provider: 'openai',
+            model: 'gpt-6-luna',
+            text: '',
+            toolCalls: [
+              {
+                id: 'ev-caution',
+                type: 'function',
+                function: {
+                  name: 'deliver_patch_verdict',
+                  arguments: JSON.stringify({
+                    approved: true,
+                    constitutionalRisk: 'caution',
+                    technicalRisk: 'none',
+                    notes: '第2条の透明性原則との緊張に注意が必要ですが、採決へ付します。',
+                  }),
+                },
+              },
+            ],
+            finishReason: 'tool_calls',
+            usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0 },
+          }),
+        },
+      };
+      const cautionEval = await reviewPatchConstitutionality(cautionCtx, {
+        proposalId: 'p-25-caution',
+        guildId: GUILD_ID,
+        tier: 'ordinary',
+        title: '要注意評価テスト',
+        summary: 'テスト',
+        changedFiles: ['laws/police/LAW.md'],
+        diffText: '+テスト',
+        testPassed: true,
+        testSummary: 'ok',
+      });
+      assert.equal(cautionEval.approved, true, 'Constitutional caution must pass to citizen ballot instead of pre-ballot judicial veto');
+      assert.equal(cautionEval.constitutionalRisk, 'caution');
+      assert.match(cautionEval.notes, /^【憲法整合性・要注意】/);
+
+      let seenJevIndepEval = '';
+      const evalGuild = 'g-eval-jev-25';
+      setHumanContext(null, storage, evalGuild, 'u-jev-eval-1', '透明性と憲法原則を大事にしたい');
+      await runFinalProposalBallot({
+        ctx: {
+          ...courtCtx,
+          host: {
+            ...courtCtx.host,
+            canonicalAi: async () => ({
+              provider: 'openai',
+              model: 'gpt-6-luna',
+              text: JSON.stringify({ impactBrief: '中立影響要約' }),
+              toolCalls: [],
+              finishReason: 'stop',
+              usage: { promptTokens: 20, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0 },
+            }),
+            ballotDecide: async (req) => {
+              seenJevIndepEval = String(req.state?.proposal?.independentEvaluation ?? '');
+              return {
+                provider: 'openrouter-decisions',
+                model: 'typesafe/jev-1.16',
+                answers: Object.fromEntries(
+                  Object.keys(req.questions).map((k) => [k, { type: 'choice', choice: 'oppose', probabilities: { support: 0.1, oppose: 0.85, irrelevant: 0.05 } }]),
+                ),
+                usage: { promptTokens: 50, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0 },
+              };
+            },
+          },
+        },
+        storage,
+        guildId: evalGuild,
+        proposal: {
+          proposalId: 'p-25-caution',
+          title: '要注意評価テスト',
+          summary: 'テスト',
+          diffText: '+テスト',
+          independentEvaluation: cautionEval.notes,
+        },
+      });
+      assert.match(seenJevIndepEval, /【憲法整合性・要注意】/, 'Jev Citizen Ballot must receive independentEvaluation (including constitutionality risk)');
 
       const petRuling25 = await adjudicateCitizenConstitutionalPetition(courtCtx, {
         guildId: GUILD_ID,

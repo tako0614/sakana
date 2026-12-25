@@ -335,7 +335,7 @@ export function statusPill(status: string, tier?: string): string {
     return '<span class="pill pill-accent">反映準備中</span>';
   }
   if (s === 'ballot_rejected') return '<span class="pill pill-danger">開票否決</span>';
-  if (s === 'court_rejected') return '<span class="pill pill-danger">違憲審査却下</span>';
+  if (s === 'court_rejected') return '<span class="pill pill-danger">独立評価差戻し</span>';
   if (s === 'sandbox_failed') return '<span class="pill pill-danger">自動検証失敗</span>';
   if (s === 'stale_conflict') return '<span class="pill pill-warn">差分競合</span>';
   if (s === 'forbidden') return '<span class="pill pill-danger">編集禁止領域</span>';
@@ -348,20 +348,26 @@ export function statusPill(status: string, tier?: string): string {
 
 export function courtVerdictPill(p: Pick<ProposalRow, 'status' | 'court_approved' | 'court_notes'>): string {
   const s = String(p.status || '').toLowerCase();
-  if (s === 'sandbox_failed' || s === 'forbidden') return '<span class="pill">未審査</span>';
-  if (p.court_approved) return '<span class="pill pill-ok">合憲</span>';
-  if (s === 'court_rejected' || String(p.court_notes || '').trim().length > 0) {
-    return '<span class="pill pill-danger">違憲・却下</span>';
+  if (s === 'sandbox_failed' || s === 'forbidden') return '<span class="pill">未評価</span>';
+  if (p.court_approved) {
+    if (String(p.court_notes || '').includes('要注意')) return '<span class="pill pill-warn">要注意・通過</span>';
+    return '<span class="pill pill-ok">適合・通過</span>';
   }
-  return '<span class="pill">審査待ち</span>';
+  if (s === 'court_rejected' || String(p.court_notes || '').trim().length > 0) {
+    return '<span class="pill pill-danger">差戻し</span>';
+  }
+  return '<span class="pill">評価待ち</span>';
 }
 
 export function courtVerdictText(p: Pick<ProposalRow, 'status' | 'court_approved' | 'court_notes'>): string {
   const s = String(p.status || '').toLowerCase();
-  if (s === 'sandbox_failed' || s === 'forbidden') return '未審査';
-  if (p.court_approved) return '合憲';
-  if (s === 'court_rejected' || String(p.court_notes || '').trim().length > 0) return '違憲・却下';
-  return '審査待ち';
+  if (s === 'sandbox_failed' || s === 'forbidden') return '未評価';
+  if (p.court_approved) {
+    if (String(p.court_notes || '').includes('要注意')) return '要注意・通過';
+    return '適合・通過';
+  }
+  if (s === 'court_rejected' || String(p.court_notes || '').trim().length > 0) return '差戻し';
+  return '評価待ち';
 }
 
 export function petitionVerdictPill(verdict: string, tagName?: string): string {

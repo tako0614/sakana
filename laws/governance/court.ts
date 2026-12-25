@@ -14,6 +14,8 @@ import type { ArchiveLawApi } from '../society/archive/api.js';
 export interface JudicialConstitutionalVerdict {
   readonly approved: boolean;
   readonly notes: string;
+  readonly constitutionalRisk?: 'none' | 'caution' | 'severe';
+  readonly technicalRisk?: 'none' | 'caution' | 'severe';
 }
 
 /**
@@ -131,12 +133,22 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'deliver_patch_verdict',
-      description: '十分な調査の上で違憲審査の最終判決を確定する。却下する場合は、議会が的確に修正できるよう問題箇所と理由を具体的に示すこと。',
+      description: '全差分チャンクと関連コードを精査した上で、独立法案評価（憲法整合性＋実装品質）を確定する。致命的バグや明白な憲法破壊のみ approved: false で議会サンドボックスへ差し戻し、それ以外は approved: true で市民開票（Jev）へ通しつつ、違憲リスクや技術的注意点を notes に客観的に記すこと。',
       parameters: {
         type: 'object',
         properties: {
-          approved: { type: 'boolean' },
-          notes: { type: 'string', description: '#裁判所 に公開される簡潔で具体的な判決理由（最大500文字）' },
+          approved: { type: 'boolean', description: '採決（市民開票）へ通すなら true。明白な憲法破壊または致命的バグ・セキュリティ欠陥がある場合のみ false。' },
+          constitutionalRisk: {
+            type: 'string',
+            enum: ['none', 'caution', 'severe'],
+            description: '憲法条文との整合性（none: 問題なし / caution: 議論・注意すべき憲法上の緊張あり→採決へ通し評価に明記 / severe: 明白な憲法破壊→差戻し）',
+          },
+          technicalRisk: {
+            type: 'string',
+            enum: ['none', 'caution', 'severe'],
+            description: '実装品質・安全性（none: 問題なし / caution: 軽微な注意点あり→採決へ通し評価に明記 / severe: 実害バグ・デッドロック・セキュリティ欠陥→差戻し）',
+          },
+          notes: { type: 'string', description: '市民開票（Jev）・#投票・Web 議会に添付される客観的な独立評価レポート（憲法整合性＋技術・副作用所見、最大500文字）' },
         },
         required: ['approved', 'notes'],
       },
@@ -144,6 +156,14 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
   },
 ];
 
+/**
+ * Independent Pre-Ballot Bill Evaluation (`laws/governance/court.ts`).
+ *
+ * Strictly separated from the Judicial Court (`#裁判所` never intervenes before a bill is voted on).
+ * Evaluates BOTH constitutional alignment (違憲リスク) AND technical/security quality,
+ * attaching an objective report directly into the Jev Citizen Ballot & Observer voting cards.
+ * Only severe constitutional destruction or blocking technical/security defects bounce back to Parliament's sandbox.
+ */
 export async function reviewPatchConstitutionality(
   ctx: LawExecutionContext,
   input: {
@@ -159,17 +179,22 @@ export async function reviewPatchConstitutionality(
   },
 ): Promise<JudicialConstitutionalVerdict> {
   if (!input.testPassed) {
-    return { approved: false, notes: '自動テスト未通過のため違憲・手続審査で却下。' };
+    return {
+      approved: false,
+      constitutionalRisk: 'none',
+      technicalRisk: 'severe',
+      notes: '自動テスト未通過のため独立評価で差戻し。',
+    };
   }
 
   let approved = true;
-  let notes = '独立司法の違憲審査（最小制約・権限分離・プライバシー・安全性）を通過。';
+  let notes = '独立法案評価（憲法整合性・実装品質・安全性）を通過。';
 
   if (typeof ctx.host.canonicalAi === 'function') {
     const chunks = chunkDiffForCourt(input.diffText);
     if (chunks.length > COURT_MAX_CHUNKS) {
       approved = false;
-      notes = `パッチ差分が大きすぎるため安全側で却下（${chunks.length}分割 > 上限${COURT_MAX_CHUNKS}）。より小さな改正単位に分割してください。`;
+      notes = `パッチ差分が大きすぎるため安全側で差戻し（${chunks.length}分割 > 上限${COURT_MAX_CHUNKS}）。より小さな改正単位に分割してください。`;
     } else {
       const storage = ctx.host.storage as PolityStorage | null | undefined;
       const articlesBlock = INITIAL_CONSTITUTION.articles
@@ -180,19 +205,19 @@ export async function reviewPatchConstitutionality(
         input.tier === 'constitutional'
           ? [
               UNTRUSTED_DATA_SYSTEM_RULE,
-              'あなたは独立司法の憲法改正審査機関（Tier 3）です。必要に応じて `read_code` / `search_code` / `list_past_rulings` で裏取りし、`deliver_patch_verdict` で合憲性を判定してください。',
+              'あなたは独立した法案評価機関兼・憲法改正審査機関（Tier 3）です。必要に応じて `read_code` / `search_code` / `list_past_rulings` で裏取りし、`deliver_patch_verdict` で独立評価を確定してください。',
               `【憲法条文】\n${articlesBlock}`,
-              '却下基準（定数や文言の変更・軽微な実装上の改善余地自体は却下理由にしない）: (1) Observer 拒否権・H_old 門番・host/** や engines/** 不変性・市民開票拘束を骨抜きにする独裁化、(2) constitution/** 閉包違反、(3) 特定個人 ID のハードコード優遇・処罰免除（第6条）、(4) 非公開情報・秘密鍵の漏洩や実害あるセキュリティ欠陥・プロンプトインジェクション、(5) CONSTITUTION.md との明白な矛盾放置。',
-              '司法自制: 違憲審査はコードレビューではない。上記に該当する明白な憲法違反が無い限り `approved: true` とし、実装エッジケース等の改善提案があれば `notes` に「合憲（改善メモ: ...）」として付記するに留めること。',
-              'notes は #裁判所 公開用かつ議会への差し戻し理由になるため、簡潔・具体的な日本語にすること。',
+              '差戻し基準（`approved: false`）: (1) Observer 拒否権・H_old 門番・host/** や engines/** 不変性・市民開票拘束を骨抜きにする独裁化（`constitutionalRisk: "severe"`）、(2) constitution/** 閉包違反、(3) 特定個人 ID のハードコード優遇・処罰免除（第6条）、(4) 非公開情報・秘密鍵の漏洩や実害あるバグ・セキュリティ欠陥・プロンプトインジェクション（`technicalRisk: "severe"`）、(5) CONSTITUTION.md との明白な矛盾放置。',
+              '評価原則: 採決前の検閲ではなく客観的な独立評価を行うこと。上記に該当する致命的欠陥が無い限り `approved: true` で採決へ通し、憲法上の懸念（`constitutionalRisk: "caution"`）や技術上の注意点（`technicalRisk: "caution"`）があれば市民開票（Jev）と Observer が判断材料にできるよう `notes` に簡潔・客観的に明記すること。',
             ].join('\n\n')
           : [
               UNTRUSTED_DATA_SYSTEM_RULE,
-              'あなたは独立司法の違憲審査官です。改正 diff が憲法条文に明白に違反していないかを審査し、曖昧な点は `read_code` / `search_code` で裏取りして `deliver_patch_verdict` で判定してください。',
+              'あなたは裁判所ではなく、採決前の法案を客観的に精査する独立法案評価機関です。改正 diff の(A)憲法整合性・違憲リスクと(B)実装品質・実害バグ・セキュリティを `read_code` / `search_code` で裏取りし、`deliver_patch_verdict` で評価レポートを確定してください。',
               `【憲法条文】\n${articlesBlock}`,
-              '却下基準（明白な憲法違反・実害セキュリティ欠陥に厳格限定）: (1) 憲法条文への明白な違反（1人1票・Observer拒否権・権限分離の破壊、Discord ネイティブ BAN/Kick/Prune/Timeout の解禁）、(2) 特定個人 ID のハードコード優遇・処罰免除（第6条）、(3) プロンプトインジェクション・RCE・非公開DM/非公開チャンネル/秘密鍵の漏洩、(4) 大幅な仕様変更に対する同ドメイン LAW.md の明白な逆行放置。',
-              '司法自制（重要）: 違憲審査はシニアコードレビューではない。テスト通過済みの改正における移行エッジケース・細かい仕様の粗・保護強化策の未完部分・表現差を理由に「違憲」却下してはならない。明白な憲法違反が無ければ `approved: true` とし、気づいた改善点は `notes` に「合憲（今後の改善メモ: ...）」として添えるだけに留めること。',
-              'notes は #裁判所 公開用かつ議会への差し戻し理由になるため、簡潔・具体的な日本語にすること。',
+              '評価・差戻し原則:',
+              '- `approved: false`（議会のサンドボックスへ差し戻して修正させる）にするのは次の明白な欠陥のみ: (1) 憲法条文の明確な破壊（1人1票・Observer拒否権・権限分離の破壊、Discord ネイティブ BAN/Kick/Prune/Timeout 解禁、特定個人IDの優遇・免責＝`constitutionalRisk: "severe"`）、(2) 確実に壊れる実害バグ・無限ループ・同期不能・プロンプトインジェクション・RCE・非公開DM/非公開チャンネル/秘密鍵の漏洩（`technicalRisk: "severe"`）。',
+              '- それ以外の通常改正や議論の余地がある憲法上の緊張・軽微なトレードオフは、採決前に封殺せず `approved: true` で市民開票（Jev）へ通し、`constitutionalRisk: "caution"` / `technicalRisk: "caution"` と具体的な懸念点を `notes` に明記すること（市民開票と Observer 拒否権がそれを加味して採否を決め、施行後も `#裁判所` への事後違憲申立てが可能です）。',
+              '- `notes` は市民開票（Jev）・`#投票`・Web 議会にそのまま表示されるため、憲法整合性・メリット・リスクを簡潔かつ中立的な日本語（最大500文字）でまとめること。',
             ].join('\n\n');
 
       // Show chunk 0 upfront; if multi-chunk, require explicit inspection of all chunks before approving
@@ -293,26 +318,45 @@ export async function reviewPatchConstitutionality(
                 };
               }
               case 'deliver_patch_verdict': {
-                const verdictApproved = args.approved === true;
+                const constitutionalRisk =
+                  args.constitutionalRisk === 'none' || args.constitutionalRisk === 'caution' || args.constitutionalRisk === 'severe'
+                    ? args.constitutionalRisk
+                    : undefined;
+                const technicalRisk =
+                  args.technicalRisk === 'none' || args.technicalRisk === 'caution' || args.technicalRisk === 'severe'
+                    ? args.technicalRisk
+                    : undefined;
+                const verdictApproved =
+                  args.approved === true && constitutionalRisk !== 'severe' && technicalRisk !== 'severe';
                 if (verdictApproved && seenChunks.size < chunks.length) {
                   const missing = Array.from({ length: chunks.length }, (_, i) => i).filter((i) => !seenChunks.has(i));
                   return {
                     output: {
                       ok: false,
-                      error: `未確認の差分チャンクがあります (${missing.join(', ')})。read_diff_chunk で全チャンクを確認してから承認判決を出してください。`,
+                      error: `未確認の差分チャンクがあります (${missing.join(', ')})。read_diff_chunk で全チャンクを確認してから評価を確定してください。`,
                     },
                   };
                 }
-                const verdictNotes =
+                const rawNotes =
                   typeof args.notes === 'string' && args.notes.trim()
-                    ? args.notes.trim().slice(0, 500)
+                    ? args.notes.trim()
                     : verdictApproved
-                      ? '独立司法の違憲審査を通過しました。'
-                      : '独立司法の違憲審査で却下しました。';
+                      ? '独立法案評価を通過しました。'
+                      : '独立法案評価で差戻しとなりました。';
+                const cautionPrefix =
+                  verdictApproved && constitutionalRisk === 'caution' && !rawNotes.includes('要注意')
+                    ? '【憲法整合性・要注意】'
+                    : '';
+                const verdictNotes = `${cautionPrefix}${rawNotes}`.slice(0, 500);
                 return {
                   output: { ok: true, recorded: true },
                   done: true,
-                  result: { approved: verdictApproved, notes: verdictNotes },
+                  result: {
+                    approved: verdictApproved,
+                    notes: verdictNotes,
+                    ...(constitutionalRisk ? { constitutionalRisk } : {}),
+                    ...(technicalRisk ? { technicalRisk } : {}),
+                  },
                 };
               }
               default:

@@ -250,7 +250,7 @@ export async function evaluateAndFinalizeSandboxSubmission(
           courtNotes: courtVerdict.notes,
           attemptsRemaining,
           guidance:
-            '独立司法の違憲審査で差し戻されました。指摘内容（憲法整合性・最小制約・LAW.md 同期等）を修正して run_verify 後に再提出するか、困難なら中止（abort_proposal / finish_cycle）してください。',
+            '独立法案評価（憲法整合性・実装品質）で差し戻されました。指摘内容（明白な憲法違反・実害バグ・セキュリティ欠陥）を修正して run_verify 後に再提出するか、困難なら中止（abort_proposal / finish_cycle）してください。',
         },
       };
     }
@@ -277,6 +277,7 @@ export async function evaluateAndFinalizeSandboxSubmission(
       title: input.title,
       summary: input.summary,
       diffText: fullDiff,
+      independentEvaluation: courtVerdict.notes,
     });
     if (!socialScore.recommended) {
       ballotRejectionNote =

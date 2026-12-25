@@ -404,7 +404,8 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(courtPublicRes.status, 200);
     const courtPublicHtml = await courtPublicRes.text();
     assert.equal(courtPublicHtml.includes('style="'), false);
-    assert.match(courtPublicHtml, /違憲審査・憲法判断/);
+    assert.match(courtPublicHtml, /市民からの違憲審査申立て（事後審査）/);
+    assert.match(courtPublicHtml, /独立評価・憲法整合性ログ/);
     assert.match(courtPublicHtml, /#裁判所/);
     assert.equal(courtPublicHtml.includes('公開晒し禁止'), false, 'Court page must not carry stale private-trial copy');
 
@@ -679,7 +680,7 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.equal(parliamentFullHtml.includes('style="'), false);
     assert.equal(parliamentFullHtml.includes('住民投票'), false, 'Community polls must be removed');
     assert.match(parliamentFullHtml, /成立済みの改正テスト/);
-    assert.match(parliamentFullHtml, /投票前の審査（自動テスト・違憲審査・市民開票）で不成立となった議案を見る（2件）/);
+    assert.match(parliamentFullHtml, /投票前の審査（自動テスト・独立評価・市民開票）で不成立となった議案を見る（2件）/);
     assert.match(parliamentFullHtml, /定期審議の実行ログを見る/);
     assert.match(parliamentFullHtml, /activity_surge/);
     assert.match(parliamentFullHtml, /\/parliament\/prop-enacted-1/);
