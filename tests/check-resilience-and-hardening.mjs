@@ -5228,6 +5228,240 @@ async function main() {
       } finally {
         setJapanLawFetcherForTests(null);
       }
+
+      // =========================================================================
+      // 27. Observer Dual-Key `/ban` Command -> `#internal` Approval -> `終身刑` Role
+      // =========================================================================
+      {
+        const {
+          handleObserverBanButtonInteraction,
+          handleObserverBanCommand,
+          OBSERVER_BAN_BUTTON_PREFIX,
+        } = await import('../laws/police/observer-ban.ts');
+        const { resolveInternalChannelId } = await import('../config.ts');
+        assert.equal(resolveInternalChannelId(), '1284141544957546547', 'Default #internal channel ID must be configured');
+
+        const prevObsEnv = process.env.POLITY_OBSERVER_ROLE_ID;
+        const prevIntEnv = process.env.POLITY_INTERNAL_CHANNEL_ID;
+        process.env.POLITY_OBSERVER_ROLE_ID = OBSERVER_ROLE;
+        process.env.POLITY_INTERNAL_CHANNEL_ID = 'ch-internal-27';
+
+        try {
+          const internalSent = [];
+          const internalEdits = [];
+          const banAddedRoles = [];
+          const obsBanAuditEvents = [];
+          let banNow = 4_000_000_000;
+
+          const makeRoleCache = (ids) => ({ cache: { has: (id) => ids.includes(id) } });
+          const fakeMembers = new Map([
+            ['u-obs-a', { id: 'u-obs-a', guild: { ownerId: 'u-owner' }, roles: makeRoleCache([OBSERVER_ROLE]), permissions: { has: () => false } }],
+            ['u-obs-b', { id: 'u-obs-b', guild: { ownerId: 'u-owner' }, roles: makeRoleCache([OBSERVER_ROLE]), permissions: { has: () => false } }],
+            ['u-target-27', {
+              id: 'u-target-27',
+              guild: { ownerId: 'u-owner' },
+              roles: {
+                cache: { has: () => false },
+                add: async (rid) => { banAddedRoles.push({ user: 'u-target-27', rid }); },
+                remove: async () => {},
+              },
+              permissions: { has: () => false },
+              voice: { channelId: null },
+            }],
+            ['u-target-cancel', {
+              id: 'u-target-cancel',
+              guild: { ownerId: 'u-owner' },
+              roles: {
+                cache: { has: () => false },
+                add: async (rid) => { banAddedRoles.push({ user: 'u-target-cancel', rid }); },
+                remove: async () => {},
+              },
+              permissions: { has: () => false },
+              voice: { channelId: null },
+            }],
+          ]);
+
+          const fakeInternalChannel = {
+            id: 'ch-internal-27',
+            send: async (payload) => {
+              const msg = {
+                id: `int-msg-${internalSent.length + 1}`,
+                payload,
+                edit: async (next) => { internalEdits.push({ id: msg.id, next }); },
+              };
+              internalSent.push(msg);
+              return msg;
+            },
+          };
+
+          const banCtx = {
+            domain: 'police',
+            capabilities: new Set(['discord.read', 'discord.send', 'discord.channels', 'discord.commands', 'discord.moderate', 'discord.roles', 'db.polity.read', 'db.polity.write', 'audit.append']),
+            services: { get: () => undefined, listDomains: () => [] },
+            host: {
+              repoDir,
+              activeCommit: genesisCommit,
+              canonicalAi: async () => { throw new Error('unused'); },
+              storage,
+              discord: {
+                client: {
+                  isReady: () => true,
+                  user: { id: 'bot-self-27' },
+                  users: { fetch: async () => null },
+                  channels: { fetch: async (id) => (id === 'ch-internal-27' ? fakeInternalChannel : null) },
+                  guilds: {
+                    fetch: async () => ({
+                      id: GUILD_ID,
+                      ownerId: 'u-owner',
+                      roles: { cache: new Map() },
+                      members: { fetch: async (uid) => fakeMembers.get(uid) ?? null },
+                    }),
+                  },
+                },
+              },
+              cloudflare: null,
+              watchdog: null,
+              auditAppend: (entry) => obsBanAuditEvents.push(entry),
+            },
+            now: () => banNow,
+            log: () => {},
+          };
+
+          const makeBanCmdInteraction = ({ userId, roleIds, targetUser, reason }) => {
+            const replies = [];
+            return {
+              replies,
+              guildId: GUILD_ID,
+              user: { id: userId },
+              member: { roles: makeRoleCache(roleIds) },
+              options: {
+                getUser: () => targetUser,
+                getString: () => reason,
+              },
+              reply: async (p) => { replies.push(p); },
+            };
+          };
+
+          // 27a. Non-Observer rejected
+          const nonObsIx = makeBanCmdInteraction({
+            userId: 'u-regular',
+            roleIds: [],
+            targetUser: { id: 'u-target-27', username: 'target27', bot: false },
+            reason: 'テスト',
+          });
+          await handleObserverBanCommand(banCtx, storage, nonObsIx);
+          assert.match(nonObsIx.replies[0].content, /Observer ロール保持者のみ/);
+          assert.equal(internalSent.length, 0);
+
+          // 27b. Observer targeting another Observer rejected
+          const targetObsIx = makeBanCmdInteraction({
+            userId: 'u-obs-a',
+            roleIds: [OBSERVER_ROLE],
+            targetUser: { id: 'u-obs-b', username: 'obsB', bot: false },
+            reason: 'テスト',
+          });
+          await handleObserverBanCommand(banCtx, storage, targetObsIx);
+          assert.match(targetObsIx.replies[0].content, /Observer ロール保持者は/);
+          assert.equal(internalSent.length, 0);
+
+          // 27c. Observer A creates valid /ban request -> posted to #internal
+          const validIx = makeBanCmdInteraction({
+            userId: 'u-obs-a',
+            roleIds: [OBSERVER_ROLE],
+            targetUser: { id: 'u-target-27', username: 'target27', bot: false },
+            reason: '悪質な複数アカウント荒らし行為',
+          });
+          await handleObserverBanCommand(banCtx, storage, validIx);
+          assert.equal(internalSent.length, 1);
+          assert.match(internalSent[0].payload.content, /終身刑ロール適用申請/);
+          assert.deepEqual(internalSent[0].payload.allowedMentions, { parse: [] });
+          const approveBtnId = internalSent[0].payload.components[0].components[0].data.custom_id;
+          assert.ok(approveBtnId.startsWith(`${OBSERVER_BAN_BUTTON_PREFIX}approve:${GUILD_ID}:`));
+
+          // 27d. Duplicate pending /ban on same user rejected
+          const dupIx = makeBanCmdInteraction({
+            userId: 'u-obs-b',
+            roleIds: [OBSERVER_ROLE],
+            targetUser: { id: 'u-target-27', username: 'target27', bot: false },
+            reason: '重複申請テスト',
+          });
+          await handleObserverBanCommand(banCtx, storage, dupIx);
+          assert.match(dupIx.replies[0].content, /すでに承認待ち/);
+          assert.equal(internalSent.length, 1);
+
+          const makeBtnIx = ({ customId, userId, roleIds, channelId = 'ch-internal-27', msgObj = internalSent[0] }) => {
+            const replies = [];
+            return {
+              replies,
+              isButton: () => true,
+              customId,
+              guildId: GUILD_ID,
+              channelId,
+              user: { id: userId },
+              member: { roles: makeRoleCache(roleIds) },
+              message: msgObj,
+              reply: async (p) => { replies.push(p); },
+              deferReply: async () => {},
+              editReply: async (p) => { replies.push(p); },
+            };
+          };
+
+          // 27e. Self-approval by Observer A MUST be blocked!
+          const selfApproveBtn = makeBtnIx({ customId: approveBtnId, userId: 'u-obs-a', roleIds: [OBSERVER_ROLE] });
+          await handleObserverBanButtonInteraction(banCtx, storage, selfApproveBtn);
+          assert.match(selfApproveBtn.replies[0].content, /申請者本人は承認できません/);
+          assert.equal(banAddedRoles.length, 0);
+
+          // 27f. Approval outside #internal MUST be blocked!
+          const wrongChBtn = makeBtnIx({ customId: approveBtnId, userId: 'u-obs-b', roleIds: [OBSERVER_ROLE], channelId: 'ch-other' });
+          await handleObserverBanButtonInteraction(banCtx, storage, wrongChBtn);
+          assert.match(wrongChBtn.replies[0].content, /#internal/);
+          assert.equal(banAddedRoles.length, 0);
+
+          // 27g. Non-Observer clicking approve MUST be blocked!
+          const nonObsBtn = makeBtnIx({ customId: approveBtnId, userId: 'u-regular', roleIds: [] });
+          await handleObserverBanButtonInteraction(banCtx, storage, nonObsBtn);
+          assert.match(nonObsBtn.replies[0].content, /Observer ロール保持者のみ/);
+          assert.equal(banAddedRoles.length, 0);
+
+          // 27h. Second distinct Observer B approves in #internal -> applies 終身刑 role + records case + disables card!
+          const okApproveBtn = makeBtnIx({ customId: approveBtnId, userId: 'u-obs-b', roleIds: [OBSERVER_ROLE] });
+          await handleObserverBanButtonInteraction(banCtx, storage, okApproveBtn);
+          assert.equal(banAddedRoles.length, 1);
+          assert.deepEqual(banAddedRoles[0], { user: 'u-target-27', rid: '1582005026132463786' });
+          assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-target-27', banNow), true);
+          assert.equal(internalEdits.length, 1);
+          assert.match(internalEdits[0].next.content, /承認・執行済み/);
+          assert.equal(internalEdits[0].next.components[0].components[0].data.disabled, true);
+          assert.ok(obsBanAuditEvents.some((e) => e.eventType === 'observer_ban_executed'));
+
+          // 27i. Requester can cancel their own pending request via Reject/Cancel button
+          const cancelCmdIx = makeBanCmdInteraction({
+            userId: 'u-obs-a',
+            roleIds: [OBSERVER_ROLE],
+            targetUser: { id: 'u-target-cancel', username: 'targetCancel', bot: false },
+            reason: '誤入力のため取り消しテスト',
+          });
+          await handleObserverBanCommand(banCtx, storage, cancelCmdIx);
+          assert.equal(internalSent.length, 2);
+          const rejectBtnId = internalSent[1].payload.components[0].components[1].data.custom_id;
+          const selfCancelBtn = makeBtnIx({ customId: rejectBtnId, userId: 'u-obs-a', roleIds: [OBSERVER_ROLE], msgObj: internalSent[1] });
+          await handleObserverBanButtonInteraction(banCtx, storage, selfCancelBtn);
+          assert.match(selfCancelBtn.replies[0].content, /取り消しました/);
+          assert.equal(hasActivePoliceSanction(storage, GUILD_ID, 'u-target-cancel', banNow), false);
+
+          // 27j. Police law module exports `/ban` command
+          const polMod = createPoliceLaw();
+          assert.ok(polMod.commands.some((c) => c.name === 'ban'), 'Police law module must export /ban slash command');
+
+          console.log('[PASS] 27. Observer dual-key /ban -> #internal approval -> 終身刑 role enforcement & self-approval/channel guards verified');
+        } finally {
+          if (prevObsEnv === undefined) delete process.env.POLITY_OBSERVER_ROLE_ID;
+          else process.env.POLITY_OBSERVER_ROLE_ID = prevObsEnv;
+          if (prevIntEnv === undefined) delete process.env.POLITY_INTERNAL_CHANNEL_ID;
+          else process.env.POLITY_INTERNAL_CHANNEL_ID = prevIntEnv;
+        }
+      }
     }
 
     d1.db.close();

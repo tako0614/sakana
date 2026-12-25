@@ -30,6 +30,7 @@ export const POLITY_CONFIG = {
     courtChannelId: '1582004639170166886',
     recordChannelId: '1582004640839376977',
     rulesChannelId: '1255365538130034750',
+    internalChannelId: '1284141544957546547',
     reportRoleId: '1582004474871021630',
     muteSanctionRoleId: '1582005020121899129', // 刑務所（有期制限ロール・タイムアウト代替）
     banSanctionRoleId: '1582005026132463786', // 終身刑（無期限隔離ロール・BAN代替）
@@ -155,6 +156,10 @@ export function resolveRulesChannelId(): string | null {
   return envOrConfig('POLITY_RULES_CHANNEL_ID', POLITY_CONFIG.discord.rulesChannelId) || null;
 }
 
+export function resolveInternalChannelId(): string | null {
+  return envOrConfig('POLITY_INTERNAL_CHANNEL_ID', POLITY_CONFIG.discord.internalChannelId) || null;
+}
+
 export function resolveMuteSanctionRoleId(): string | null {
   return envOrConfig('POLITY_MUTE_SANCTION_ROLE_ID', POLITY_CONFIG.discord.muteSanctionRoleId) || null;
 }
@@ -186,6 +191,7 @@ export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): R
     POLITY_COURT_CHANNEL_ID: POLITY_CONFIG.discord.courtChannelId,
     POLITY_RECORD_CHANNEL_ID: POLITY_CONFIG.discord.recordChannelId,
     POLITY_RULES_CHANNEL_ID: POLITY_CONFIG.discord.rulesChannelId,
+    POLITY_INTERNAL_CHANNEL_ID: POLITY_CONFIG.discord.internalChannelId,
     POLITY_REPORT_ROLE_ID: POLITY_CONFIG.discord.reportRoleId,
     POLITY_MUTE_SANCTION_ROLE_ID: POLITY_CONFIG.discord.muteSanctionRoleId,
     POLITY_BAN_SANCTION_ROLE_ID: POLITY_CONFIG.discord.banSanctionRoleId,

@@ -1,4 +1,12 @@
-import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type GuildMember, type Message, type VoiceState } from 'discord.js';
+import {
+  MessageFlags,
+  SlashCommandBuilder,
+  type ButtonInteraction,
+  type ChatInputCommandInteraction,
+  type GuildMember,
+  type Message,
+  type VoiceState,
+} from 'discord.js';
 import { POLITY_CONFIG, resolveCourtChannelId, resolveObserverRoleId, resolvePrimaryGuildId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
@@ -25,6 +33,11 @@ import {
   type ChannelReportCandidateMessage,
 } from './cases.js';
 import { findCourtThreadCase } from './court-channel.js';
+import {
+  handleObserverBanButtonInteraction,
+  handleObserverBanCommand,
+  observerBanCommand,
+} from './observer-ban.js';
 import { runPolicePatrol } from './patrol.js';
 import { formatSanctionMeasureJa, syncSanctionRoleOverwrites } from './roles-sync.js';
 import { computeEscalatedSanction, POLICE_THRESHOLDS, PoliceRuleEngine } from './rules.js';
@@ -296,6 +309,14 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           });
         },
       },
+      {
+        name: 'ban',
+        dataJson: observerBanCommand.toJSON() as unknown as Record<string, unknown>,
+        async execute(rawInteraction, ctx) {
+          ctxRef = ctx;
+          await handleObserverBanCommand(ctx, getStorage(), rawInteraction as ChatInputCommandInteraction);
+        },
+      },
     ],
     onReconcile(ctx) {
       ctxRef = ctx;
@@ -312,6 +333,14 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           void syncSanctionRoleOverwrites(ctx, gid).catch((err) => {
             ctx.log('warn', 'Background sanction role overwrite sync failed', { guildId: gid, error: String(err) });
           });
+        }
+        return;
+      }
+
+      if (event.type === 'interaction' && event.kind === 'button') {
+        const btn = event.raw as ButtonInteraction | undefined;
+        if (btn && typeof btn.isButton === 'function' && btn.isButton()) {
+          await handleObserverBanButtonInteraction(ctx, getStorage(), btn);
         }
         return;
       }
