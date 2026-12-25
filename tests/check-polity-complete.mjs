@@ -801,7 +801,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         if (plannerStep8 === 2) {
           const toolReply = req.messages.filter((m) => m.role === 'tool').map((m) => String(m.content ?? '')).join('\n');
           assert.match(toolReply, /citizenContextStats/);
-          assert.match(toolReply, /historicalEpochs/);
+          assert.match(toolReply, /chronicleIndex/);
           return {
             provider: 'openai',
             model: INITIAL_CONSTITUTION.canonicalLawModel.model,

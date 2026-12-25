@@ -29,7 +29,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'list_files',
-      description: '隔離開発環境内のファイル一覧を取得する（"constitution", "laws", "worker/src/polity", "tests", "." 等。host/**・秘密ファイルは除外）。',
+      description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -37,7 +37,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: '隔離開発環境内のファイルを行番号付きで読む（最大300行ずつ）。',
+      description: 'ファイルを行番号付きで読む（最大300行）。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
@@ -49,7 +49,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_code',
-      description: '隔離開発環境内のコードを文字列検索する。',
+      description: 'コード内を文字列検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, dir: { type: 'string' } },
@@ -61,7 +61,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: 'constitution/・laws/・worker/src/polity/・tests/ の既存ファイルを正確に部分置換する（複数箇所に一致した場合はエラーで教えてくれる。全置換したいときのみ replaceAll: true）。',
+      description: '既存ファイルを正確に部分置換する（全置換時のみ replaceAll: true）。',
       parameters: {
         type: 'object',
         properties: {
@@ -78,7 +78,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'constitution/・laws/・worker/src/polity/・tests/ にファイルを新規作成または上書きする（host/**・.env・wrangler.jsonc は物理禁止）。新規回帰テストを tests/ に書くことも可能。',
+      description: '改正可能領域へファイルを新規作成・上書きする。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, content: { type: 'string' } },
@@ -90,7 +90,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'delete_file',
-      description: '不要になったファイルを laws/・tests/ から削除する（constitution/・host/・設定ファイルは削除不可）。',
+      description: '不要ファイルを laws/・tests/ から削除する。',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     },
   },
@@ -98,7 +98,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'git_diff',
-      description: '現在の変更ファイル一覧・判定される改正Tier（ordinary/restricted/constitutional）・静的セキュリティ検査・憲法閉包チェック・実際の unified diff を確認する。提出前に必ず確認する。',
+      description: '変更ファイル・Tier・静的セキュリティ/閉包結果・unified diff を確認する。',
       parameters: { type: 'object', properties: { path: { type: 'string' } } },
     },
   },
@@ -106,7 +106,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'run_check',
-      description: '秘密情報を完全に遮断した隔離開発環境で個別チェックまたはスマート全体検証を実行する（typecheck / typecheck_worker / health_check / closure_check / security_scan / test_constitution / test_security / test_democracy / test_e2e / test_complete / test_gaps / test_lawsite / test_agent / full_verify）。',
+      description: '型検査・閉包・セキュリティ・個別テストを実行する。',
       parameters: {
         type: 'object',
         properties: {
@@ -266,17 +266,11 @@ export async function legislatePlanInSandbox(
       maxToolOutputChars: 12_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS の隔離開発環境（Sandbox Dev Environment）内で動く熟練エンジニア兼立法起草機関です。',
-        '憲法（constitution/**）・法および社会実装（laws/**）・Web UI（worker/src/polity/**）・テスト（tests/**）のすべてを実行可能コードとして一元的に開発・改正できます（host/**・.env・wrangler.jsonc は物理禁止）。',
-        '開発・提出プロセス:',
-        '1. 編集前に対象コードと関連テストを read_file / search_code で十分に理解する。',
-        '2. 市民の条件を丁寧に満たす、最小限でクリーンな TypeScript 実装を書く。',
-        '   - `constitution/**` を変える Tier 3 改正では「閉包制約（node:* と同階層の ./* のみ import 可）」を絶対厳守し、条文・重要定数を変えた場合は `constitution/CONSTITUTION.md` も同時に更新する。',
-        '   - `laws/<domain>/**` のルールやユーザー向け仕様を変えた場合は、同ドメインの `LAW.md` も同一パッチ内で最新化し、コードと解説の乖離を防ぐ。',
-        '   - `worker/src/polity/**` を変えるときはインライン `style="` を一切使わず厳格 CSP を守る。',
-        '3. ロジックを追加・変更したら、関連テストを更新するか `tests/` に簡潔な検証テストを書いて `run_test_file` / `run_check` で TDD 確認する。',
-        '4. 提出前に必ず `git_diff` で差分・改正Tier・閉包・セキュリティ診断を確認し、`run_verify` が完全に PASS してから `submit_proposal` を呼ぶ。',
-        '5. `submit_proposal` は内部で独立司法の違憲審査と市民開票を即座に実行します。差し戻された場合は返却された理由を読んで同じ開発環境内で修正・再テスト・再提出するか、根本的に不要・困難なら `abort_proposal` で潔く中止してください。',
+        'あなたは Sakana Polity OS の立法起草エンジニアです。与えられた改正計画を最小限でクリーンな TypeScript パッチとして実装し、検証して提出してください。',
+        '制約:',
+        '- 編集可: `constitution/**` / `laws/**` / `worker/src/polity/**` / `tests/**`（`host/**`・`config.ts`・秘密ファイルは不可）。',
+        '- `constitution/**` は外部 import 禁止（閉包厳守）＋ `CONSTITUTION.md` 同期。`laws/<domain>/**` の仕様変更は同ドメインの `LAW.md` も同時更新。`worker/src/polity/**` はインライン `style="` 禁止。',
+        '- テストを追加/更新し、`git_diff` と `run_verify` を通してから `submit_proposal` を呼ぶ。差し戻されたら理由を見て修正再提出し、困難なら `abort_proposal` で中止する。',
       ].join('\n'),
       userPrompt: [
         `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,

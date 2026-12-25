@@ -34,14 +34,14 @@ const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'submit_proposal',
-      description: '隔離開発環境（sandbox）内で編集・検証したパッチを直接提出する（内部で自動テスト → 独立司法の違憲審査 → Jev 市民開票が即座に走る。差し戻された場合は指摘が返るため、同じセッション内で修正して再提出できる）。',
+      description: '編集・検証済みパッチを提出する（テスト → 独立違憲審査 → Jev 市民開票が即座に走り、差し戻し理由が返るため同環境で修正再提出できる）。',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string' },
           summary: { type: 'string' },
-          deliberationId: { type: 'string', description: '先行する #議会 公開議論から法案化する場合に指定' },
-          petitionId: { type: 'string', description: '#裁判所 の違憲判決を是正する場合に指定' },
+          deliberationId: { type: 'string' },
+          petitionId: { type: 'string' },
         },
         required: ['title', 'summary'],
       },
@@ -51,7 +51,7 @@ const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'reset_sandbox',
-      description: '現在の隔離開発環境の未提出変更を破棄してクリーンな状態へ戻す（別のアプローチへ切り替えたいときに使用）。',
+      description: '未提出の編集を破棄してクリーンな状態に戻す。',
       parameters: { type: 'object', properties: {} },
     },
   },
@@ -119,34 +119,47 @@ export async function runGovernancePlanner(
   };
 
   const articlesSummary = INITIAL_CONSTITUTION.articles.map((a) => `第${a.number}条(${a.title})`).join(' / ');
+  const savedPolicy = storage.getLawKv<{ direction?: string; updatedAtMs?: number }>('governance', `policy_direction:${guildId}`);
+  const currentDirectionText = savedPolicy?.direction?.trim()
+    ? savedPolicy.direction.trim()
+    : '（未策定：全体像・白書・全市民コンテキスト・現行コードから、向かう先と一貫した基本方針をまず明確にし、`set_policy_direction` へ記録すること）';
+
+  const plannerSpec = {
+    ...INITIAL_CONSTITUTION.canonicalLawModel,
+    reasoningEffort:
+      INITIAL_CONSTITUTION.canonicalLawModel.provider === 'openai'
+        ? ('high' as const)
+        : INITIAL_CONSTITUTION.canonicalLawModel.reasoningEffort,
+  };
 
   try {
     const outcome = await runAgentLoop<string>({
       ctx,
+      spec: plannerSpec,
       guildId,
       domain: 'governance',
       role: 'periodic_governance_planner',
       tools: PARLIAMENT_UNIFIED_TOOLS,
       maxTurns: MAX_PARLIAMENT_TURNS,
-      maxOutputTokens: 8000,
+      maxOutputTokens: 10_000,
       maxToolOutputChars: 11_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS の自律型議会エージェント（laws/governance/planner）です。',
-        '調査・議論・コード実装・テスト・提出・違憲審査/開票フィードバックを受けた推敲まで、すべて1つの思考ループの中で一貫して自律的に遂行できます。',
-        `憲法条文（constitution/charter.ts）: ${articlesSummary}`,
-        '行動指針:',
-        '1. まず `inspect_state`・`browse_will_tree`・`search_will`・`read_code` 等で現状・民意（1人1票）・進行中の `#議会` 議論・未是正の `#裁判所` 違憲判決・警察実績・現行コードを自律的に調査する。',
-        '2. `courtRulingsRequiringRemediation` に未是正の違憲判決がある場合は最優先で実コードを確認し是正改正を行う。',
-        '3. 進行中の公開議論（openDeliberations）で意見が集まったものは `read_deliberation_thread` で市民の意見を読み、法案化へ進む（`submit_proposal(..., deliberationId)`）か、不要なら `close_public_deliberation` で理由を示して閉じる。',
-        '4. 法改正を行うときは、そのまま `edit_file` / `write_file` / `run_check` / `run_test_file` / `run_verify` で隔離開発環境内で実装・TDD検証し、`git_diff` を確認して `submit_proposal` を呼ぶ。',
-        '   - `laws/<domain>/**` のルールや仕様を変えたら同ドメインの `LAW.md`、`constitution/**` を変えたら `constitution/CONSTITUTION.md` も同一パッチで更新する。',
-        '   - `worker/src/polity/**` はインライン `style="` 禁止（厳格 CSP）。`host/**`・`config.ts`・秘密ファイルは物理禁止。',
-        '   - `submit_proposal` は内部で独立司法の違憲審査と Jev 市民開票を即座に実行し、差し戻し理由や開票結果を返します。問題があれば同じ環境で修正して再提出でき、議論が必要なら `open_public_deliberation` へ切り替えられます。',
-        '   - Tier 1 の即時発効（スロット切替）後にまだ追加で改正したい案件が残る場合は、`queue_amendment` に積んで次スロットへ引き継ぐ。',
-        '5. すべての調査・必要な改正または議論開設が完了したら `finish_cycle(summary)` を呼ぶ。根拠のない改正や議論の乱立は避け、変更不要ならそのまま終了する。',
+        'あなたは Sakana コミュニティの立法府（自律型議会）です。',
+        '目的は、全アクティブ市民の総合的な民意を土台に「このコミュニティがどこへ向かうか」を明確にし、一貫性のある合理的な法整備・制度設計・社会実装を行うことです。',
+        `憲法: ${articlesSummary}`,
+        '',
+        '原則:',
+        '- 直近ログの些細な出来事だけで判断しない。白書・全市民コンテキスト・現行コード全体から全体像を掴み、向かう先（基本方針）を明確にして一貫した政策を進める。',
+        '- やるべきときはやり切る：基本法整備の欠落、ルールと実装コードの乖離、構造的な不備、方針上まだ未完の柱があるなら、遠慮や先送りをせず必要な分を順番に実装・提出する（方針が大きく割れる重要論点は先に `#議会` で議論を立ててもよい）。',
+        '- 平常時は無理に変えない：基礎と方針が十分に整っており今変える必然性がないなら、余計な改正を作らず現状維持で終了する。',
+        '- 合憲性と民意の最終判定は、提出後の独立裁判所・全市民開票（Jev）・Observer 拒否権が担う。理にかなった一貫政策を議会側が過剰に自己検閲して止めない。',
+        '- 変更後はテストを通して `submit_proposal` で提出する（差し戻しがあれば修正して再提出）。基本方針を策定・更新したら `set_policy_direction` に簡潔に記録し、すべて終えたら `finish_cycle` を呼ぶ。',
       ].join('\n'),
-      userPrompt: `定期審議セッションを開始します。理由: ${reason}\n現状・民意・未是正の違憲判決・進行中議論・現行コードを自律的に調査し、必要な対応（直接実装・提出、公開議論、または変更不要の判断）を完了して finish_cycle を呼んでください。`,
+      userPrompt: [
+        `審議開始（理由: ${reason}）`,
+        `【現在の基本方針・向かう先】\n${currentDirectionText}`,
+      ].join('\n\n'),
       executeTool: async (name, args) => {
         if (name === 'finish_cycle') {
           const finalSummary = String(args.summary ?? summary).slice(0, 800);

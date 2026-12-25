@@ -2956,6 +2956,15 @@ async function main() {
       assert.equal('activeHumanCount' in stateJson.citizenContextStats, false, 'inspect_state must not split human vs auto counts');
       assert.equal('activeAutoDraftCount' in stateJson.citizenContextStats, false, 'inspect_state must not split human vs auto counts');
       assert.equal(stateJson.willTreeOverview.directEntries.every((e) => !('source' in e)), true, 'directEntries must not label auto_draft vs human');
+      assert.ok(Array.isArray(stateJson.chronicleIndex), 'inspect_state must expose lightweight chronicleIndex');
+      const fullContextsOut = await p21Planner('read_citizen_contexts', { offset: 0, limit: 10 });
+      assert.match(fullContextsOut, /totalActive=2 offset=0 returned=2 hasMore=false/, 'read_citizen_contexts must paginate all active contexts verbatim');
+      assert.match(fullContextsOut, /<UNTRUSTED_FILTERED_CITIZEN_CONTEXTS_0_2_[a-f0-9]+>/);
+      const chronReadOut = await p21Planner('read_chronicle', {});
+      assert.match(chronReadOut, /<UNTRUSTED_CHRONICLE_DOC_[a-f0-9]+>/);
+      const dirSetRes = JSON.parse(await p21Planner('set_policy_direction', { direction: '自由な技術交流と最小限の可逆ルールを軸に基礎法整備を完了させる。' }));
+      assert.equal(dirSetRes.ok, true);
+      assert.match(storage.getLawKv('governance', `policy_direction:${p21Guild}`)?.direction ?? '', /自由な技術交流/);
 
       // 21f. Democracy independent low-frequency `auto-context-sweep` schedule (weekly 7d cadence, decoupled from Parliament!)
       const prevPrimaryGuild = process.env.POLITY_PRIMARY_GUILD_ID;

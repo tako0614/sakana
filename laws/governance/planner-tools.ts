@@ -32,23 +32,37 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'inspect_state',
-      description: 'サーバー全体の現況（公開チャンネル・一般ロール・民意地図・警察実績・進行中の議会議論・未是正の違憲判決・直近の改正案・公開コード一覧）を一括取得する。',
+      description: 'サーバー全体の要約（公開チャンネル・市民数・進行中の議論/改正案・未是正の違憲判決・警察実績・白書/時代史一覧）を取得する。',
       parameters: { type: 'object', properties: {} },
     },
   },
   {
     type: 'function',
     function: {
-      name: 'browse_will_tree',
-      description: '民意トピック木を俯瞰・ズームし、市民コンテキスト {C(u)} の話題分布を読む。',
-      parameters: { type: 'object', properties: { nodeId: { type: 'string' } } },
+      name: 'read_chronicle',
+      description: 'コミュニティ白書全文（docKey省略時）または指定した時代史・トピック資料の全文を読む。',
+      parameters: { type: 'object', properties: { docKey: { type: 'string' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_citizen_contexts',
+      description: '全アクティブ市民のコンテキスト C(u) をページ単位で漏れなく読む（offset/limit、デフォルト30件）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          offset: { type: 'integer' },
+          limit: { type: 'integer' },
+        },
+      },
     },
   },
   {
     type: 'function',
     function: {
       name: 'search_will',
-      description: '任意の話題で市民の生のコンテキスト C(u) 全文を検索する。',
+      description: '特定トピックで市民コンテキスト C(u) を検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, limit: { type: 'integer' } },
@@ -60,7 +74,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'slice_will',
-      description: '検索ヒットが20人超のときのみ立場別に集計する（20人以下なら生C(u)をそのまま返却、1サイクル上限あり）。',
+      description: '検索ヒットが20人超のとき立場別に集計する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, categories: { type: 'array', items: { type: 'string' } } },
@@ -71,20 +85,8 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'read_channel_messages',
-      description: '公開チャンネルの直近メッセージを読む（非公開チャンネルは読取不可）。',
-      parameters: {
-        type: 'object',
-        properties: { channelId: { type: 'string' }, limit: { type: 'integer' } },
-        required: ['channelId'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'search_archive',
-      description: '公開ログアーカイブをキーワード検索する。',
+      description: '全期間の公開ログアーカイブをキーワード検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, limit: { type: 'integer' } },
@@ -96,7 +98,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'analyze_archive_pattern',
-      description: '直近の公開ログにキーワードまたは正規表現を当て、実際のヒット数・人数・誤爆サンプルを実測する。',
+      description: '公開ログに文字列・正規表現を当て、ヒット数・人数・誤爆サンプルを実測する。',
       parameters: {
         type: 'object',
         properties: { pattern: { type: 'string' }, isRegex: { type: 'boolean' }, days: { type: 'integer' } },
@@ -107,28 +109,20 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'read_code',
-      description: '改正可能なリポジトリコード（constitution/**, laws/**, worker/src/polity/**, tests/**）を読む（host/**・config.ts・秘密設定は不可）。',
+      name: 'read_channel_messages',
+      description: '指定した公開チャンネルの直近メッセージを読む。',
       parameters: {
         type: 'object',
-        properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
-        required: ['path'],
+        properties: { channelId: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['channelId'],
       },
     },
   },
   {
     type: 'function',
     function: {
-      name: 'list_repo_files',
-      description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する。',
-      parameters: { type: 'object', properties: { dir: { type: 'string' } } },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'open_public_deliberation',
-      description: 'いきなり法改正コードを書く前に、#議会 フォーラムへ公開議論スレッド（議論中）を立てて市民の意見を募る。賛否が割れやすい大きな制度変更・新規規制・憲法改正・具体仕様の詰めに議論が有益な論点で使用する。',
+      description: '賛否が割れやすい大きな制度変更の前に #議会 へ公開議論スレッドを立てて市民意見を募る。',
       parameters: {
         type: 'object',
         properties: {
@@ -146,7 +140,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_deliberation_thread',
-      description: '#議会 フォーラムの公開議論スレッドまたは進行中の改正案スレッドに投稿された市民の意見を読む。',
+      description: '#議会 の公開議論・改正案スレッドの市民コメントを読む。',
       parameters: {
         type: 'object',
         properties: { threadId: { type: 'string' }, limit: { type: 'integer' } },
@@ -158,7 +152,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'close_public_deliberation',
-      description: '公開議論の結果、今回の法改正を見送る場合に #議会 議論スレッドへ理由を明記して閉じる。法案化へ進む場合は閉じずに queue_amendment(deliberationId) を使う。',
+      description: '公開議論を見送りで閉じる（法案化するときは閉じずに submit_proposal に deliberationId を渡す）。',
       parameters: {
         type: 'object',
         properties: { deliberationId: { type: 'string' }, closingSummary: { type: 'string' } },
@@ -170,7 +164,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'queue_amendment',
-      description: '今回のループで実行すべきコード改正を登録する。対象は constitution/**・laws/**・worker/src/polity/**・tests/**（最大15件）。先行する #議会 公開議論から法案化する場合は deliberationId、#裁判所 の違憲判決を是正する場合は petitionId を指定する。',
+      description: 'Tier 1 即時発効でスロット切替が発生した後に残りの追加改正を次スロットへ引き継ぐ。',
       parameters: {
         type: 'object',
         properties: {
@@ -189,13 +183,23 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'finish_cycle',
-      description: '今回の審議の調査・改正登録を完了し、簡潔な要約を返す。',
+      name: 'set_policy_direction',
+      description: '民意を土台にした一貫した基本方針・向かう先・重点整備項目（最大1800字）を策定・更新して次回以降へ引き継ぐ。',
       parameters: {
         type: 'object',
-        properties: {
-          summary: { type: 'string' },
-        },
+        properties: { direction: { type: 'string' } },
+        required: ['direction'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'finish_cycle',
+      description: '今サイクルの調査・法整備をすべて完了して終了する。',
+      parameters: {
+        type: 'object',
+        properties: { summary: { type: 'string' } },
         required: ['summary'],
       },
     },
@@ -334,9 +338,6 @@ function serializeBoundedStateJson(payload: Record<string, unknown>, maxChars = 
 
   const trimmed1: Record<string, unknown> = {
     ...payload,
-    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 1400),
-    historicalEpochs: Array.isArray(payload.historicalEpochs) ? payload.historicalEpochs.slice(0, 4) : [],
-    topicDossiers: Array.isArray(payload.topicDossiers) ? payload.topicDossiers.slice(0, 3) : [],
     publicCodeFiles: Array.isArray(payload.publicCodeFiles) ? payload.publicCodeFiles.slice(0, 45) : [],
   };
   fitted = tryFit(trimmed1);
@@ -347,9 +348,6 @@ function serializeBoundedStateJson(payload: Record<string, unknown>, maxChars = 
     publicChannels: Array.isArray(payload.publicChannels) ? payload.publicChannels.slice(0, 18) : [],
     communityRoles: Array.isArray(payload.communityRoles) ? payload.communityRoles.slice(0, 12) : [],
     recentProposals: Array.isArray(payload.recentProposals) ? payload.recentProposals.slice(0, 6) : [],
-    whitepaperExcerpt: String(payload.whitepaperExcerpt ?? '').slice(0, 800),
-    historicalEpochs: [],
-    topicDossiers: [],
     publicCodeFiles: Array.isArray(payload.publicCodeFiles) ? payload.publicCodeFiles.slice(0, 25) : [],
   };
   fitted = tryFit(trimmed2);
@@ -362,8 +360,9 @@ function serializeBoundedStateJson(payload: Record<string, unknown>, maxChars = 
     openDeliberations: payload.openDeliberations,
     courtRulingsRequiringRemediation: payload.courtRulingsRequiringRemediation,
     policeCaseStats: payload.policeCaseStats,
+    chronicleIndex: payload.chronicleIndex,
     recentProposals: Array.isArray(payload.recentProposals) ? payload.recentProposals.slice(0, 4) : [],
-    note: '詳細は list_repo_files / browse_will_tree / read_code で確認してください。',
+    note: '詳細は read_chronicle / read_citizen_contexts / list_files / read_file で確認してください。',
   });
 }
 
@@ -413,8 +412,8 @@ export function createPlannerToolExecutor(input: {
         createdAtMs: Number(p.created_at_ms),
       }));
       const whitepaper = listChronicleDocs(storage, guildId, 'whitepaper')[0];
-      const epochDocs = listChronicleDocs(storage, guildId, 'epoch').slice(0, 6);
-      const dossierDocs = listChronicleDocs(storage, guildId, 'dossier').slice(0, 5);
+      const epochDocs = listChronicleDocs(storage, guildId, 'epoch');
+      const dossierDocs = listChronicleDocs(storage, guildId, 'dossier');
       const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
       const ctxStatsRow = storage.polityDb
         .prepare(
@@ -453,6 +452,12 @@ export function createPlannerToolExecutor(input: {
           threadId: p.threadId,
         }));
 
+      const chronicleIndex = [
+        ...(whitepaper ? [{ docKey: whitepaper.docKey, kind: 'whitepaper', title: whitepaper.title, chars: whitepaper.contentMd.length }] : []),
+        ...dossierDocs.map((d) => ({ docKey: d.docKey, kind: 'dossier', title: d.title, chars: d.contentMd.length })),
+        ...epochDocs.map((d) => ({ docKey: d.docKey, kind: 'epoch', title: d.title, chars: d.contentMd.length })),
+      ];
+
       const boundedJson = serializeBoundedStateJson(
         {
           guildId,
@@ -462,7 +467,7 @@ export function createPlannerToolExecutor(input: {
           activeCitizensCount: willRoot?.totalCitizens ?? activeSlots.length,
           citizenContextStats: {
             activeEqualWeightVoters: activeSlots.length,
-            ballotWeightRule: '全アクティブ市民（自動更新・手動編集いずれも）1人1票',
+            ballotWeightRule: '全アクティブ市民（1人1票）',
             dormantCount: Math.max(0, Number(ctxStatsRow?.totalActiveOrDormantRows ?? 0) - activeSlots.length),
             deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
           },
@@ -475,28 +480,67 @@ export function createPlannerToolExecutor(input: {
                   nodeId: c.nodeId,
                   citizenCount: c.citizenCount,
                   sharePercent: c.sharePercent,
-                  samples: c.sampleSnippets
-                    .filter((s) => !detectPromptInjection(s.text).flagged)
-                    .map((s) => s.text.slice(0, 120)),
                 })),
                 directEntries: willRoot.entries
                   .filter((e) => !detectPromptInjection(e.text).flagged)
-                  .slice(0, 12)
+                  .slice(0, 8)
                   .map((e) => ({
                     text: e.text.slice(0, 150),
                   })),
               }
             : null,
           policeCaseStats: police?.getCaseStats(guildId) ?? [],
-          recentProposals,
-          whitepaperExcerpt: whitepaper?.contentMd.slice(0, 2200) ?? '（白書未作成）',
-          historicalEpochs: epochDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 180) })),
-          topicDossiers: dossierDocs.map((d) => ({ title: d.title, excerpt: d.contentMd.slice(0, 180) })),
+          recentProposals: recentProposals.slice(0, 8),
+          chronicleIndex,
           publicCodeFiles: listAllowedPublicLawFiles(ctx.host.repoDir),
         },
         8000,
       );
       return wrapUntrustedData('GUILD_GOVERNANCE_STATE', boundedJson, 9000).block;
+    }
+
+    if (name === 'read_chronicle') {
+      const requestedKey = typeof args.docKey === 'string' ? args.docKey.trim() : '';
+      const allDocs = listChronicleDocs(storage, guildId);
+      if (allDocs.length === 0) {
+        return wrapUntrustedData('CHRONICLE_DOC', JSON.stringify({ note: '白書・時代史はまだ作成されていません。' }), 2000).block;
+      }
+      const target = requestedKey
+        ? allDocs.find((d) => d.docKey === requestedKey || d.title === requestedKey)
+        : allDocs.find((d) => d.kind === 'whitepaper') ?? allDocs[0];
+      if (!target) {
+        return JSON.stringify({
+          ok: false,
+          error: `docKey が見つかりません: ${requestedKey}`,
+          available: allDocs.map((d) => ({ docKey: d.docKey, kind: d.kind, title: d.title })),
+        });
+      }
+      const payload = {
+        docKey: target.docKey,
+        kind: target.kind,
+        title: target.title,
+        version: target.version,
+        contentMd: target.contentMd,
+        otherDocs: allDocs
+          .filter((d) => d.docKey !== target.docKey)
+          .map((d) => ({ docKey: d.docKey, kind: d.kind, title: d.title, chars: d.contentMd.length })),
+      };
+      return wrapUntrustedData('CHRONICLE_DOC', JSON.stringify(payload), 10_500).block;
+    }
+
+    if (name === 'read_citizen_contexts') {
+      const allActive = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
+      const offset = Math.max(0, Math.floor(Number(args.offset ?? 0) || 0));
+      const limit = Math.max(1, Math.min(40, Math.floor(Number(args.limit ?? 30) || 30)));
+      const page = allActive.slice(offset, offset + limit);
+      const filteredBlock = await quarantineReadUntrustedItems({
+        ctx,
+        guildId,
+        label: `CITIZEN_CONTEXTS_${offset}_${offset + page.length}`,
+        items: page.map((s) => ({ sourceId: s.userId, text: s.effectiveText })),
+        maxOutputChars: 10_000,
+      });
+      return `totalActive=${allActive.length} offset=${offset} returned=${page.length} hasMore=${offset + page.length < allActive.length}\n${filteredBlock}`;
     }
 
     if (name === 'browse_will_tree') {
@@ -740,6 +784,19 @@ export function createPlannerToolExecutor(input: {
 
     if (name === 'list_repo_files') {
       return JSON.stringify({ files: listEditableRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') });
+    }
+
+    if (name === 'set_policy_direction') {
+      const direction = String(args.direction ?? '').trim().slice(0, 1800);
+      if (!direction) return JSON.stringify({ ok: false, error: 'direction を空にはできません。' });
+      storage.setLawKv('governance', `policy_direction:${guildId}`, { direction, updatedAtMs: now }, now);
+      ctx.host.auditAppend?.({
+        eventType: 'policy_direction_updated',
+        guildId,
+        payload: { length: direction.length, preview: direction.slice(0, 180) },
+      });
+      actions.push({ tool: name, target: 'policy_direction', ok: true, detail: '基本方針・向かう先を更新', atMs: now });
+      return JSON.stringify({ ok: true, savedChars: direction.length });
     }
 
     if (name === 'open_public_deliberation') {
