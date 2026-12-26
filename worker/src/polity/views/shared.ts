@@ -151,8 +151,20 @@ export interface AnonymousBallotEvalRow {
 
 export interface RuleGuideItemMeta {
   readonly id: string;
+  readonly articleNo?: number;
   readonly title: string;
   readonly lines: readonly string[];
+  readonly rationale?: string;
+  readonly enforcementPosture?: 'punitive' | 'guidance_first';
+  readonly elements?: readonly string[];
+  readonly explicitExemptions?: readonly string[];
+  readonly arrestAllow?: readonly string[];
+  readonly arrestForbid?: readonly string[];
+  readonly firstOffense?: string;
+  readonly severeOrRepeat?: string;
+  readonly indefiniteEligible?: boolean;
+  readonly japanLawVerifyRequired?: boolean;
+  readonly detectionSummary?: string;
 }
 
 export interface LawModuleMeta {

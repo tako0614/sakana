@@ -10,12 +10,19 @@ import {
   type Message,
   type VoiceState,
 } from 'discord.js';
-import { POLITY_CONFIG, resolveCourtChannelId, resolveObserverRoleId, resolvePoliceDryRun, resolvePrimaryGuildId } from '../../config.js';
+import {
+  POLITY_CONFIG,
+  resolveCourtChannelId,
+  resolveInternalChannelId,
+  resolveObserverRoleId,
+  resolvePoliceDryRun,
+  resolvePrimaryGuildId,
+} from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { LawExecutionContext, LawModule, RuntimeEvent } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { SignedHumanAction } from '../../host/physics/types.js';
-import { getReadyDiscordClient } from '../shared/discord.js';
+import { getReadyDiscordClient, isPublicTextChannel } from '../shared/discord.js';
 import { formatRuleNameJa } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { PoliceLawApi } from './api.js';
@@ -48,6 +55,8 @@ import {
 import { runPolicePatrol } from './patrol.js';
 import { formatSanctionMeasureJa, syncSanctionRoleOverwrites, syncSingleChannelSanctionOverwrites } from './roles-sync.js';
 import { PoliceRuleEngine } from './rules.js';
+import { scanRealtimeRiskSignals } from './signals.js';
+import { resetRealtimeTriageState, triageRealtimeSignal } from './triage.js';
 
 const appealCommand = new SlashCommandBuilder()
   .setName('appeal')
@@ -340,6 +349,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     onReconcile(ctx) {
       ctxRef = ctx;
       engine.reset();
+      resetRealtimeTriageState();
       lastReportByReporter.clear();
       lastEmptyDmReplyByUser.clear();
       pendingDmDefenseByUser.clear();
@@ -650,15 +660,22 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         });
         if (match) {
           const offendingRawMsg = snap.raw as Message | undefined;
-          if (!resolvePoliceDryRun() && offendingRawMsg && typeof offendingRawMsg.delete === 'function') {
+          const shouldDelete = match.deleteMessageRecommended !== false;
+          if (shouldDelete && !resolvePoliceDryRun() && offendingRawMsg && typeof offendingRawMsg.delete === 'function') {
             await offendingRawMsg.delete().catch(() => {});
           }
 
           const isOngoingSpamDisruption =
-            match.ruleId === 'police/short-burst-flood' ||
-            match.ruleId === 'police/duplicate-spam' ||
-            match.ruleId === 'police/mass-mention-abuse' ||
-            match.severity === 'high';
+            typeof match.arrestRecommended === 'boolean'
+              ? match.arrestRecommended
+              : match.ruleId === 'police/short-burst-flood' ||
+                match.ruleId === 'police/duplicate-spam' ||
+                match.ruleId === 'police/cross-channel-spam' ||
+                match.ruleId === 'police/mass-mention-abuse' ||
+                match.ruleId === 'police/chat-obliteration-flood' ||
+                match.ruleId === 'police/phishing-scam-link' ||
+                match.ruleId === 'police/invite-spam' ||
+                match.severity === 'high';
           const arrestReason = isOngoingSpamDisruption
             ? `進行中の${formatRuleNameJa(match.ruleId)}を止めるため判決まで仮拘束`
             : null;
@@ -699,7 +716,51 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           trimmed.startsWith('@通報') ||
           trimmed.startsWith('通報:') ||
           (Boolean(reportRoleId) && trimmed.includes(`<@&${reportRoleId}>`));
-        if (!isReport) return;
+        if (!isReport) {
+          // 3. Stage-1 real-time semantic risk signal scan ($0, <1ms) -> Stage-2 non-blocking contextual AI triage
+          if (!ctx.host.canonicalAi) return;
+          const rawCandidate = snap.raw as Message | undefined;
+          const courtChId = resolveCourtChannelId();
+          const internalChId = resolveInternalChannelId();
+          const parentChId =
+            rawCandidate?.channel && 'parentId' in rawCandidate.channel && typeof rawCandidate.channel.parentId === 'string'
+              ? rawCandidate.channel.parentId
+              : null;
+          if (
+            (courtChId && (snap.channelId === courtChId || parentChId === courtChId)) ||
+            (internalChId && (snap.channelId === internalChId || parentChId === internalChId))
+          ) {
+            return;
+          }
+          if (
+            rawCandidate?.guild &&
+            rawCandidate.channel &&
+            !rawCandidate.channel.isDMBased() &&
+            !isPublicTextChannel(rawCandidate.channel, rawCandidate.guild)
+          ) {
+            return;
+          }
+          const signal = scanRealtimeRiskSignals({ channelId: snap.channelId, content });
+          if (signal) {
+            void triageRealtimeSignal(ctx, storage, {
+              guildId: snap.guildId,
+              channelId: snap.channelId,
+              messageId: String(snap.id ?? ''),
+              authorId: snap.authorId,
+              content,
+              signal,
+              rawMessage: rawCandidate,
+              api,
+            }).catch((err) => {
+              ctx.log('warn', 'Background real-time signal triage error', {
+                guildId: snap.guildId,
+                signalKind: signal.signalKind,
+                error: String(err),
+              });
+            });
+          }
+          return;
+        }
 
         const rawMsg = snap.raw as Message | undefined;
         let targetUserId: string | null = null;

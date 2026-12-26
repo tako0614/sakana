@@ -31,7 +31,8 @@ import { formatCaseStatusJa, formatRuleNameJa, parseJsonFromLlm, sha256Short } f
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import { courtChannelIdFor } from './channels.js';
-import { SERVER_RULE_GUIDE_ITEMS } from './rule-guide.js';
+import { formatDetailedStatutesForPrompt } from '../police/statutes.js';
+import { BANNED_WORDS } from '../police/rules.js';
 
 /**
  * Interactive `#裁判所` Intake Thread, Citizen Constitutional Petitions & Appeal Modals (`laws/governance/court-intake.ts`).
@@ -244,7 +245,7 @@ export async function adjudicateCitizenConstitutionalPetition(
   const articlesText = INITIAL_CONSTITUTION.articles
     .map((a) => `第${a.number}条（${a.title}）: ${a.text}`)
     .join('\n');
-  const rulesText = SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`).join('\n');
+  const rulesText = formatDetailedStatutesForPrompt(BANNED_WORDS);
   const codeFiles = listAllowedPublicLawFiles(ctx.host.repoDir).slice(0, 60).join(', ');
   const wrappedPetition = wrapUntrustedData(
     'CITIZEN_COURT_PETITION',

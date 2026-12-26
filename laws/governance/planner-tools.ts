@@ -8,7 +8,8 @@ import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
-import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_SANCTION_LADDER, POLICE_THRESHOLDS } from '../police/rules.js';
+import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_SANCTION_LADDER, POLICE_THRESHOLDS, PROMO_CHANNEL_IDS } from '../police/rules.js';
+import { INITIAL_SERVER_STATUTES } from '../police/statutes.js';
 import { isPrivilegedRole, isPublicTextChannel } from '../shared/discord.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa, safeJsonParse } from '../shared/polity-utils.js';
@@ -620,15 +621,24 @@ export function createPlannerToolExecutor(input: {
       });
 
       const payload = {
-        currentServerRules: SERVER_RULE_GUIDE_ITEMS.map((item) => ({
-          id: item.id,
-          title: item.title,
-          lines: item.lines,
+        currentServerRules: INITIAL_SERVER_STATUTES.map((statute) => ({
+          id: statute.id,
+          articleNo: statute.articleNo,
+          title: statute.title,
+          lines: statute.publicLines,
+          rationale: statute.rationale,
+          enforcementPosture: statute.enforcementPosture,
+          elementsCount: statute.elements.length,
+          exemptionsCount: statute.explicitExemptions.length,
+          indefiniteEligible: statute.sanctionGuideline.indefiniteEligible,
+          japanLawVerifyRequired: statute.sanctionGuideline.japanLawVerifyRequired,
+          detectorRuleIds: statute.detectorRuleIds,
         })),
         policeCodeConfig: {
           bannedWordsCount: BANNED_WORDS.length,
           bannedWords: BANNED_WORDS.slice(0, 40),
           thresholds: POLICE_THRESHOLDS,
+          promoChannelIds: PROMO_CHANNEL_IDS,
           sanctionLadder: {
             firstMediumMinutes: Math.round(POLICE_SANCTION_LADDER.firstMediumMs / 60_000),
             firstHighMinutes: Math.round(POLICE_SANCTION_LADDER.firstHighMs / 60_000),

@@ -8,7 +8,7 @@ import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../consti
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import type { ConstitutionalRuntime } from '../constitution/runtime.js';
 import { listPublicDeliberations } from '../laws/governance/channels.js';
-import { SERVER_RULE_GUIDE_ITEMS } from '../laws/governance/rule-guide.js';
+import { INITIAL_SERVER_STATUTES } from '../laws/police/statutes.js';
 import type { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import type { DiscordPhysicsGateway } from './physics/discord.js';
 import { listAllowedPublicLawFiles, listPublicGitCommits, readPublicGitHeadInfo } from './physics/public-code.js';
@@ -266,17 +266,29 @@ export async function syncWebPortalMetadata(options: {
     })
     .catch(() => {});
 
-  // 2b. Living Server Rules Guide (`polity_meta('rules')`) for Web `/<guildId>/rules`
+  // 2b. Living Server Rules Guide + Detailed Internal Statutes (`polity_meta('rules')`) for Web `/<guildId>/rules`
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
       key: 'rules',
       value: {
         activeCommit,
-        items: SERVER_RULE_GUIDE_ITEMS.map((item) => ({
-          id: item.id,
-          title: item.title,
-          lines: [...item.lines],
+        items: INITIAL_SERVER_STATUTES.map((statute) => ({
+          id: statute.id,
+          articleNo: statute.articleNo,
+          title: statute.title,
+          lines: [...statute.publicLines],
+          rationale: statute.rationale,
+          enforcementPosture: statute.enforcementPosture,
+          elements: [...statute.elements],
+          explicitExemptions: [...statute.explicitExemptions],
+          arrestAllow: [...statute.arrestCriteria.allowArrestWhen],
+          arrestForbid: [...statute.arrestCriteria.forbidArrestWhen],
+          firstOffense: statute.sanctionGuideline.firstOffense,
+          severeOrRepeat: statute.sanctionGuideline.severeOrRepeat,
+          indefiniteEligible: statute.sanctionGuideline.indefiniteEligible,
+          japanLawVerifyRequired: statute.sanctionGuideline.japanLawVerifyRequired,
+          detectionSummary: statute.detectionSummary,
         })),
       },
       updatedAtMs: now,

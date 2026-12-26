@@ -4,7 +4,6 @@ import { POLITY_CONFIG, resolveInternalChannelId, resolvePoliceDryRun } from '..
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { SERVER_RULE_GUIDE_ITEMS } from '../governance/rule-guide.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
 import {
@@ -25,6 +24,7 @@ import {
   resolveSanctionRoleIdForGuild,
 } from './roles-sync.js';
 import { BANNED_WORDS, computeEscalatedSanction, POLICE_SANCTION_LADDER } from './rules.js';
+import { formatDetailedStatutesForPrompt, resolveStatuteForRuleId } from './statutes.js';
 
 const MAX_FINITE_SANCTION_MS = 365 * 24 * 60 * 60 * 1000;
 export const TRIAL_DEFENSE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -45,11 +45,7 @@ export const NULLA_POENA_SINE_LEGE_RULE =
   '【厳守：日本国法令違反の条文確認義務】「違法行為・攻撃の手助けは禁止」（日本国法令違反を含む）の疑いを審査するときは、記憶や推測で法名・条番号を決めつけず、必ず `search_japan_laws` / `read_japan_law_article`（公式 e-Gov 法令API v2）で実在の現行条文と構成要件を確認した上で該当性を判断すること。実在の法令の構成要件に明確に該当する行為（現実の脅迫・詐欺・不正アクセス・個人情報や私的情報の悪質な晒し・違法薬物売買/譲渡・著作権侵害ファイル配布・犯罪実行の教唆/手配等）のみ有罪とし、理由に確認した法令名・条番号（例: 刑法第222条）を明記すること。単なる悪口・冗談・時事ニュース共有・法制度の議論・被害相談を日本国法令違反に拡大解釈してはならない。';
 
 export function formatLiveServerRulesForPrompt(): string {
-  const guideLines = SERVER_RULE_GUIDE_ITEMS.map((r) => `- ${r.title}: ${r.lines.join(' ')}`);
-  const bannedLine = `- 明文の禁止語句（laws/police/rules.ts の BANNED_WORDS）: ${
-    BANNED_WORDS.length > 0 ? BANNED_WORDS.join('、') : '現在は未設定（0語・禁止語句リストは空）'
-  }`;
-  return [...guideLines, bannedLine].join('\n');
+  return formatDetailedStatutesForPrompt(BANNED_WORDS);
 }
 
 export function hasActivePoliceSanction(
@@ -444,10 +440,10 @@ const SHARED_CASE_INVESTIGATION_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_rule_code',
-      description: '現行の警察ルールコード（laws/police/rules.ts）または解説（laws/police/LAW.md）を読む。',
+      description: '現行の内部法典（laws/police/statutes.ts）、即時検知ルール（laws/police/rules.ts）、または解説（laws/police/LAW.md）を読む。',
       parameters: {
         type: 'object',
-        properties: { file: { type: 'string', enum: ['rules.ts', 'LAW.md'] } },
+        properties: { file: { type: 'string', enum: ['statutes.ts', 'rules.ts', 'LAW.md'] } },
       },
     },
   },
@@ -679,7 +675,18 @@ export async function adjudicateInitialReport(
               ).block,
             };
           case 'read_rule_code':
-            return { output: safeReadPublicRepoFile(ctx.host.repoDir, args.file === 'LAW.md' ? 'laws/police/LAW.md' : 'laws/police/rules.ts', 1, 240) };
+            return {
+              output: safeReadPublicRepoFile(
+                ctx.host.repoDir,
+                args.file === 'LAW.md'
+                  ? 'laws/police/LAW.md'
+                  : args.file === 'statutes.ts'
+                    ? 'laws/police/statutes.ts'
+                    : 'laws/police/rules.ts',
+                1,
+                240,
+              ),
+            };
           case 'search_archive': {
             const archive = ctx.services.get<ArchiveLawApi>('society/archive');
             const hits = archive
@@ -806,10 +813,10 @@ const CHANNEL_REPORT_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_rule_code',
-      description: '現行の警察ルール実装（laws/police/rules.ts / laws/police/LAW.md）を読む。',
+      description: '現行の内部法典（laws/police/statutes.ts）・即時検知ルール（laws/police/rules.ts）・解説（laws/police/LAW.md）を読む。',
       parameters: {
         type: 'object',
-        properties: { file: { type: 'string', enum: ['rules.ts', 'LAW.md'] } },
+        properties: { file: { type: 'string', enum: ['statutes.ts', 'rules.ts', 'LAW.md'] } },
       },
     },
   },
@@ -963,7 +970,18 @@ export async function investigateChannelReport(
             };
           }
           case 'read_rule_code':
-            return { output: safeReadPublicRepoFile(ctx.host.repoDir, args.file === 'LAW.md' ? 'laws/police/LAW.md' : 'laws/police/rules.ts', 1, 240) };
+            return {
+              output: safeReadPublicRepoFile(
+                ctx.host.repoDir,
+                args.file === 'LAW.md'
+                  ? 'laws/police/LAW.md'
+                  : args.file === 'statutes.ts'
+                    ? 'laws/police/statutes.ts'
+                    : 'laws/police/rules.ts',
+                1,
+                240,
+              ),
+            };
           case 'search_archive': {
             const archive = ctx.services.get<ArchiveLawApi>('society/archive');
             const hits = archive
@@ -1992,13 +2010,21 @@ async function runCaseTrialAdjudication(
               ? Math.max(minAllowed, Math.min(requestedMin, origDurationMinutes))
               : origDurationMinutes;
         } else {
+          const caseStatute = resolveStatuteForRuleId(String(row.rule_id));
           indefiniteBanRole = extractIndefiniteFlag(parsed) || (floorPlan.indefinite && extractDurationMinutes(parsed) === 0);
+          if (caseStatute && !caseStatute.sanctionGuideline.indefiniteEligible) {
+            indefiniteBanRole = false;
+          }
           if (!indefiniteBanRole) {
             recommendedDurationMinutes = extractDurationMinutes(parsed);
             // First-instance trial allows proportional sentencing down to 30m (doesn't force harsh repeat floor over judge's discretion).
             const minFloor = wasPreTrial || origWasIndefinite ? POLICE_SANCTION_LADDER.minGuiltyDurationMinutes : floorMinutes;
             if (recommendedDurationMinutes < minFloor) {
               recommendedDurationMinutes = Math.min(POLICE_SANCTION_LADDER.maxFiniteDurationMinutes, minFloor);
+            }
+            const statuteMaxMins = caseStatute?.sanctionGuideline.maxFiniteMinutes ?? null;
+            if (statuteMaxMins !== null && recommendedDurationMinutes > statuteMaxMins) {
+              recommendedDurationMinutes = statuteMaxMins;
             }
           }
         }

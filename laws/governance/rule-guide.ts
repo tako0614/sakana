@@ -17,6 +17,7 @@ import { readPublicGitHeadInfo } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
 import { sha256Hex } from '../shared/polity-utils.js';
+import { INITIAL_SERVER_STATUTES } from '../police/statutes.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 
 /**
@@ -37,35 +38,14 @@ export interface RuleGuideItem {
 export const RULE_GUIDE_HEADING = '## かんたんルール';
 
 /**
- * Human-readable community rules. Amendable through the normal governance cycle.
+ * Human-readable community rules derived directly from the detailed internal statute registry
+ * (`laws/police/statutes.ts`). Amendable through the normal Tier 2 governance cycle.
  */
-export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = [
-  {
-    id: 'japan-law-compliance',
-    title: '違法行為・攻撃の手助けは禁止',
-    lines: ['脅迫・詐欺・晒し・不正アクセス、攻撃の手配や悪用手順の案内は禁止です（雑談・ニュース・技術議論は対象外）。'],
-  },
-  {
-    id: 'no-od-drugs',
-    title: 'OD・違法薬物の勧めは禁止',
-    lines: ['過量摂取（OD）や違法薬物の推奨・手配は禁止です（相談や助けを求める発言は対象外）。'],
-  },
-  {
-    id: 'anti-spam-harassment',
-    title: '荒らし・スパムは禁止',
-    lines: ['連投や無意味な全体メンションなど、会話を妨げる行為は禁止です。'],
-  },
-  {
-    id: 'ai-safety',
-    title: 'AI への乗っ取り指示は禁止',
-    lines: ['ルールや権限を無視させる指示の埋め込みは禁止です。'],
-  },
-  {
-    id: 'sharing-and-promotion',
-    title: '共有は自由（宣伝は専用へ）',
-    lines: ['記事や自作ツールの紹介・友達の招待は自由です。本格的な宣伝は <#1269637837041565769> へお願いします。'],
-  },
-];
+export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = INITIAL_SERVER_STATUTES.map((statute) => ({
+  id: statute.id,
+  title: statute.title,
+  lines: statute.publicLines,
+}));
 
 export function rulesChannelIdFor(): string | null {
   return resolveRulesChannelId();

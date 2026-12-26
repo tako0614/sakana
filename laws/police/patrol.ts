@@ -23,6 +23,7 @@ import {
   TRIAL_DEFENSE_WINDOW_MS,
 } from './cases.js';
 import { formatSanctionMeasureJa } from './roles-sync.js';
+import { scanRealtimeRiskSignals } from './signals.js';
 
 /**
  * Investigative Quiet Patrol Agent (`laws/police/patrol.ts`).
@@ -71,10 +72,10 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_police_rules',
-      description: '現行の警察ルール実装（laws/police/rules.ts または laws/police/LAW.md）を読んで基準を裏取りする。',
+      description: '現行の警察ルール実装（laws/police/statutes.ts・laws/police/rules.ts・laws/police/LAW.md）を読んで基準を裏取りする。',
       parameters: {
         type: 'object',
-        properties: { file: { type: 'string', enum: ['rules.ts', 'LAW.md'] } },
+        properties: { file: { type: 'string', enum: ['statutes.ts', 'rules.ts', 'LAW.md'] } },
       },
     },
   },
@@ -90,7 +91,18 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
           messageId: { type: 'string', description: '対象メッセージの実在する messageId（入力一覧に存在するもののみ）' },
           ruleId: {
             type: 'string',
-            enum: ['police/patrol-illegal', 'police/patrol-harassment', 'police/patrol-spam', 'police/patrol-attack', 'police/patrol-od', 'police/patrol-injection'],
+            enum: [
+              'police/japan-law-compliance',
+              'police/no-od-drugs',
+              'police/anti-spam-harassment',
+              'police/ai-safety',
+              'police/patrol-illegal',
+              'police/patrol-harassment',
+              'police/patrol-spam',
+              'police/patrol-attack',
+              'police/patrol-od',
+              'police/patrol-injection',
+            ],
           },
           severity: { type: 'string', enum: ['low', 'medium', 'high'] },
           arrestNeeded: {
@@ -189,7 +201,11 @@ export async function runPolicePatrol(
       .slice(-60)
       .map((m) => {
         const inj = detectPromptInjection(m.content);
-        const flagTag = inj.flagged ? ` [⚠️インジェクション検知候補:${inj.matchedPatterns.join(',')}]` : '';
+        const sig = scanRealtimeRiskSignals({ channelId: m.channelId, content: m.content });
+        const tags: string[] = [];
+        if (inj.flagged) tags.push(`インジェクション候補:${inj.matchedPatterns.join(',')}`);
+        if (sig && sig.signalKind !== 'ai-injection') tags.push(`シグナル:${sig.signalKind}`);
+        const flagTag = tags.length > 0 ? ` [検知候補:${tags.join(' / ')}]` : '';
         return `[msgId=${m.id} ch=${chNameById.get(m.channelId) ?? m.channelId} author=${m.authorId}]${flagTag} ${m.content.replace(/\s+/g, ' ').slice(0, 220)}`;
       })
       .join('\n');
@@ -239,7 +255,12 @@ export async function runPolicePatrol(
             return { output: wrapUntrustedData('USER_CASE_HISTORY', JSON.stringify(readUserCaseHistory(storage, guildId, userId, 10)), 4000).block };
           }
           case 'read_police_rules': {
-            const file = args.file === 'LAW.md' ? 'laws/police/LAW.md' : 'laws/police/rules.ts';
+            const file =
+              args.file === 'LAW.md'
+                ? 'laws/police/LAW.md'
+                : args.file === 'statutes.ts'
+                  ? 'laws/police/statutes.ts'
+                  : 'laws/police/rules.ts';
             return { output: safeReadPublicRepoFile(ctx.host.repoDir, file, 1, 240) };
           }
           case 'file_patrol_violation': {

@@ -2,7 +2,10 @@ export type PoliceSanctionTier = 'arrest' | 'mute' | 'ban';
 
 export interface PoliceRuleMatch {
   readonly ruleId: string;
+  readonly statuteId?: string;
   readonly severity: 'low' | 'medium' | 'high';
+  readonly arrestRecommended?: boolean;
+  readonly deleteMessageRecommended?: boolean;
   readonly evidenceSummary: string;
 }
 

@@ -39,6 +39,56 @@ export const PAGES_CSS = `
 .rule-list-item h2,
 .rule-list-item h3 { font-size: 14.5px; font-weight: 600; }
 .rule-list-item p { margin: 5px 0 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.7; }
+.rule-detail-fold {
+  margin-top: 10px;
+}
+.rule-detail-fold > summary {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  list-style: none;
+  user-select: none;
+}
+.rule-detail-fold > summary::-webkit-details-marker { display: none; }
+.rule-detail-fold > summary::before {
+  content: '▸';
+  font-size: 11px;
+  color: var(--faint);
+  transition: transform 0.12s ease;
+}
+.rule-detail-fold[open] > summary::before { transform: rotate(90deg); }
+.rule-detail-fold > summary:hover { color: var(--ink); }
+.rule-detail-dl {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  background: var(--canvas);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  display: grid;
+  gap: 10px;
+}
+.rule-detail-group dt {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.rule-detail-group dd {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+  line-height: 1.65;
+}
+.rule-detail-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
 .tier-guide-list {
   margin: 0;
   padding-left: 18px;
