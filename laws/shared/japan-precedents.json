@@ -1,0 +1,1738 @@
+{
+  "schemaVersion": 1,
+  "description": "日本の裁判所の判例を、Sakana Polity OS の警察・裁判 AI が判断の参考にできるよう要約した登録簿。各項目は判決文の引用ではなく、規範（判断基準）と当てはめの方向を平易に要約したもの。サーバールール（laws/police/statutes.ts）が常に優先し、判例は解釈の参考にとどまる。",
+  "fieldGuide": {
+    "id": "安定した識別子。ツール read_japan_precedent で指定する。",
+    "citation": "裁判所・日付・掲載誌の短い表記。判決理由で引用するときはこの表記を使う。",
+    "court": "裁判所名（大法廷・小法廷を含む）。",
+    "caseNumber": "事件番号（公式サイトで照合できたものだけ scripts/fetch-japan-precedents.mjs --verify-curated が記録する）。",
+    "date": "裁判年月日（ISO 8601）。",
+    "commonName": "通称事件名（無ければ空文字）。",
+    "area": "criminal（刑事） / civil（民事） / constitutional（憲法） / procedure（手続）。",
+    "laws": "関係する日本の法令・条番号。",
+    "topics": "検索用キーワード。",
+    "issue": "何が争われたか。",
+    "rule": "裁判所が示した判断基準（規範）の要約。",
+    "towardViolation": "違反・責任を肯定する方向に働く事情。",
+    "againstViolation": "違反・責任を否定する方向に働く事情。",
+    "serverUse": "このサーバーの審理でどう参考にするか。",
+    "statuteIds": "関連するサーバー条文 id（statutes.ts）。全条文共通の手続原則は \"procedure\"。",
+    "stages": "参考になる手続段階: indict（起訴審査） / arrest（逮捕要否） / trial（有罪無罪） / sentencing（量刑） / appeal（控訴・再審） / constitutional_review（違憲審査）。 先頭に書いた段階がその判例の主な用途で、プロンプトへの自動掲載で優先される。",
+    "authority": "supreme（最高裁・大審院） / lower（下級審。先例としての重みは弱い）。",
+    "verification": "verified（公式情報で照合済み） / unverified（未照合。引用前に人手確認が必要）。",
+    "sourceUrl": "照合に使った公開情報の URL（無ければ空文字）。"
+  },
+  "precedents": [
+    {
+      "id": "kyohaku-shukka-mimai-s35",
+      "citation": "最判昭和35年3月18日 刑集14巻4号416頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "1960-03-18",
+      "commonName": "出火見舞事件",
+      "area": "criminal",
+      "laws": [
+        "刑法222条"
+      ],
+      "topics": [
+        "脅迫",
+        "害悪の告知",
+        "加害予告",
+        "遠回しな表現",
+        "文脈"
+      ],
+      "issue": "対立関係にある相手へ「出火御見舞申し上げます、火の元に御用心」と書いた葉書を送る行為が脅迫に当たるか。",
+      "rule": "害悪の告知に当たるかは文言だけでなく、当事者の関係や周囲の状況を踏まえ、一般人が畏怖するに足りる内容かで判断する。表面上は丁寧・婉曲でも、状況から加害を示唆すると受け取れるなら脅迫になり得る。",
+      "towardViolation": [
+        "現に対立・抗争関係がある",
+        "特定の相手に向けられている",
+        "状況から加害の示唆と読むのが自然"
+      ],
+      "againstViolation": [
+        "対立関係がなく冗談と分かる流れ",
+        "実在の相手や具体的な害悪が特定されない",
+        "ゲーム内・創作上の発言"
+      ],
+      "serverUse": "加害予告かどうかは発言単体ではなく前後の会話と当事者の関係で判断する。遠回しでも実在の相手を怖がらせる内容なら第1条の検討対象、流れから冗談と分かるなら不問。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/51656/detail2/index.html",
+      "caseNumber": "昭和34(あ)1812"
+    },
+    {
+      "id": "meiyo-denpansei-s34",
+      "citation": "最判昭和34年5月7日 刑集13巻5号641頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "1959-05-07",
+      "commonName": "",
+      "area": "criminal",
+      "laws": [
+        "刑法230条"
+      ],
+      "topics": [
+        "名誉毀損",
+        "公然性",
+        "伝播可能性",
+        "少人数"
+      ],
+      "issue": "特定少数の人に事実を告げただけでも名誉毀損の「公然」に当たるか。",
+      "rule": "直接の相手が特定少数でも、そこから不特定または多数の人へ伝わる可能性があれば公然性が認められる。",
+      "towardViolation": [
+        "公開チャンネルや多人数が読める場所での発言",
+        "転載・拡散されやすい形での摘示"
+      ],
+      "againstViolation": [
+        "外部へ広がる可能性が現実的にない閉じたやり取り"
+      ],
+      "serverUse": "参加者が少ないチャンネルでも、サーバー内で誰でも読める場所なら「公然」と扱ってよい。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/51632/detail2/index.html",
+      "caseNumber": "昭和33(あ)2698"
+    },
+    {
+      "id": "meiyo-yukan-wakayama-s44",
+      "citation": "最大判昭和44年6月25日 刑集23巻7号975頁",
+      "court": "最高裁判所大法廷",
+      "date": "1969-06-25",
+      "commonName": "夕刊和歌山時事事件",
+      "area": "criminal",
+      "laws": [
+        "刑法230条",
+        "刑法230条の2"
+      ],
+      "topics": [
+        "名誉毀損",
+        "真実性の誤信",
+        "相当の理由",
+        "故意"
+      ],
+      "issue": "摘示した事実が真実だと証明できなかった場合でも名誉毀損罪が成立しないことがあるか。",
+      "rule": "真実であることの証明がなくても、行為者が真実だと誤信し、その誤信に確実な資料・根拠に照らして相当の理由があるときは、故意がなく名誉毀損罪は成立しない。",
+      "towardViolation": [
+        "根拠のない噂や憶測をそのまま事実として断定",
+        "裏付けを取ろうとした形跡がない"
+      ],
+      "againstViolation": [
+        "公共の関心事について信頼できる資料に基づく発言",
+        "誤りでも根拠が相応にあった"
+      ],
+      "serverUse": "他人の不正などを指摘する発言は、公共性のある話題で相応の根拠があれば違反にしない。根拠のない断定的な中傷だけを検討対象にする。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/50801/detail2/index.html",
+      "caseNumber": "昭和41(あ)2472"
+    },
+    {
+      "id": "meiyo-internet-kojin-h22",
+      "citation": "最決平成22年3月15日 刑集64巻2号1頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2010-03-15",
+      "commonName": "",
+      "area": "criminal",
+      "laws": [
+        "刑法230条",
+        "刑法230条の2"
+      ],
+      "topics": [
+        "名誉毀損",
+        "インターネット",
+        "個人の書き込み",
+        "相当の理由"
+      ],
+      "issue": "インターネット上の個人による書き込みは、名誉毀損の成否についてマスメディアより緩やかな基準で判断されるか。",
+      "rule": "インターネットの個人利用者による表現でも、他の表現手段と同じく、確実な資料・根拠に照らして相当の理由があるときに限り罪が成立しない。ネットだから信頼性が低いとして基準を緩めることはしない。",
+      "towardViolation": [
+        "一方的な情報だけを根拠に断定",
+        "不特定多数が瞬時に閲覧でき被害が大きくなり得る"
+      ],
+      "againstViolation": [
+        "十分な裏付けに基づく指摘"
+      ],
+      "serverUse": "「ネットの書き込みだから誰も本気にしない」という弁明だけでは免責しない。根拠の有無を確認する。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial",
+        "appeal"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/38704/detail2/index.html",
+      "caseNumber": "平成21(あ)360"
+    },
+    {
+      "id": "meiyo-shinjitsu-soto-s41",
+      "citation": "最判昭和41年6月23日 民集20巻5号1118頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "1966-06-23",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条",
+        "民法710条"
+      ],
+      "topics": [
+        "名誉毀損",
+        "公共の利害",
+        "公益目的",
+        "真実性",
+        "相当性"
+      ],
+      "issue": "民事上の名誉毀損で、どのような場合に違法性や責任が否定されるか。",
+      "rule": "公共の利害に関する事実について、専ら公益を図る目的で摘示し、その事実が真実と証明されれば違法性がない。真実の証明がなくても、真実と信じる相当の理由があれば故意・過失がなく不法行為にならない。",
+      "towardViolation": [
+        "私的な事柄を晒す目的",
+        "嫌がらせ・報復目的",
+        "虚偽または根拠なし"
+      ],
+      "againstViolation": [
+        "公共の利害に関する事柄",
+        "公益目的",
+        "真実または相当の根拠あり"
+      ],
+      "serverUse": "名誉に関わる発言は「公共性・公益目的・真実性（または相当の根拠）」の三点で整理する。三点がそろう注意喚起や告発は違反にしない。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/57744/detail2/index.html",
+      "caseNumber": "昭和37(オ)815"
+    },
+    {
+      "id": "meiyo-iken-ronpyo-h9",
+      "citation": "最判平成9年9月9日 民集51巻8号3804頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "1997-09-09",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "名誉毀損",
+        "意見・論評",
+        "批判",
+        "人身攻撃",
+        "事実摘示との区別"
+      ],
+      "issue": "事実の摘示ではなく意見や論評による名誉毀損は、どのような場合に違法とならないか。",
+      "rule": "公共の利害に関する事柄について公益目的でされた意見・論評は、前提事実の重要な部分が真実（または真実と信じる相当の理由がある）であれば、人身攻撃に及ぶなど意見・論評としての域を逸脱しない限り違法ではない。証拠で真否を決められる事柄は事実の摘示、そうでないものは意見・論評と区別する。",
+      "towardViolation": [
+        "前提事実が虚偽",
+        "批判を超えた人格攻撃・執拗な罵倒"
+      ],
+      "againstViolation": [
+        "真実の前提に基づく批判・評価",
+        "運営・判決・AI への意見表明"
+      ],
+      "serverUse": "運営・判決・他人の言動への批判は、前提が事実で人格攻撃に及ばない限り保護する。辛辣な表現だけを理由に有罪にしない。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "ai-safety"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52550/detail2/index.html",
+      "caseNumber": "平成6(オ)978"
+    },
+    {
+      "id": "meiyo-ippan-dokusha-s31",
+      "citation": "最判昭和31年7月20日 民集10巻8号1059頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "1956-07-20",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "名誉毀損",
+        "一般読者",
+        "普通の注意と読み方",
+        "解釈基準"
+      ],
+      "issue": "ある表現が人の社会的評価を下げるかどうかを、誰の受け取り方を基準に判断するか。",
+      "rule": "表現の意味内容と、それが社会的評価を低下させるかは、一般の読者の普通の注意と読み方を基準に判断する。",
+      "towardViolation": [
+        "普通に読めば特定人への中傷と受け取れる"
+      ],
+      "againstViolation": [
+        "普通に読めば冗談・誇張・比喩と分かる",
+        "深読みしないと中傷にならない"
+      ],
+      "serverUse": "発言の意味は、そのチャンネルの普通の参加者が前後の流れの中で普通に読んだときの受け取り方で決める。最悪の解釈や切り取りで判断しない。",
+      "statuteIds": [
+        "procedure",
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/57514/detail2/index.html",
+      "caseNumber": "昭和29(オ)634"
+    },
+    {
+      "id": "meiyo-web-etsuransha-h24",
+      "citation": "最判平成24年3月23日 集民240号149頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "2012-03-23",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "名誉毀損",
+        "ウェブサイト",
+        "一般の閲覧者",
+        "解釈基準"
+      ],
+      "issue": "インターネット上の記事が社会的評価を低下させるかを、どの基準で判断するか。",
+      "rule": "ウェブサイト上の記事についても、一般の閲覧者の普通の注意と閲覧の仕方を基準に判断する。",
+      "towardViolation": [
+        "一般の閲覧者が事実として受け取る書き方"
+      ],
+      "againstViolation": [
+        "一般の閲覧者が真に受けない書き方・場面"
+      ],
+      "serverUse": "ネット上の発言にも「一般読者基準」をそのまま使う。媒体がネットであることで基準は変えない。",
+      "statuteIds": [
+        "procedure",
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/82144/detail2/index.html",
+      "caseNumber": "平成22(受)1529"
+    },
+    {
+      "id": "bujoku-kichigai-h22",
+      "citation": "最判平成22年4月13日 民集64巻3号758頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2010-04-13",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "プロバイダ責任制限法（当時）4条",
+        "民法709条"
+      ],
+      "topics": [
+        "侮辱",
+        "名誉感情",
+        "悪口",
+        "社会通念上許される限度",
+        "単発発言"
+      ],
+      "issue": "掲示板への「気違い」という書き込みが、権利侵害が明白な侮辱といえるか。",
+      "rule": "侮辱的な言葉でも、具体的事実を示さない一語だけの意見・感想にとどまるときは、社会通念上許される限度を超える侮辱行為であることが一見して明白とはいえない。限度を超えるかは文脈を踏まえて判断する。",
+      "towardViolation": [
+        "執拗な反復",
+        "多数での集中攻撃",
+        "相手を特定した強い人格否定の継続"
+      ],
+      "againstViolation": [
+        "単発の悪口・感想",
+        "口論の中の売り言葉に買い言葉"
+      ],
+      "serverUse": "単発の悪口や口論の暴言は、それだけでは日本法上も直ちに違法と評価されない。罪刑法定主義の原則どおり、明文ルールが無い限り不問とする根拠になる。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "procedure"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/80104/detail2/index.html",
+      "caseNumber": "平成21(受)609"
+    },
+    {
+      "id": "privacy-utage-no-ato-s39",
+      "citation": "東京地判昭和39年9月28日 下民集15巻9号2317頁",
+      "court": "東京地方裁判所",
+      "date": "1964-09-28",
+      "commonName": "「宴のあと」事件",
+      "area": "civil",
+      "laws": [
+        "民法709条",
+        "憲法13条"
+      ],
+      "topics": [
+        "プライバシー",
+        "私生活の公開",
+        "晒し",
+        "三要件"
+      ],
+      "issue": "私生活をみだりに公開されない利益は法的に保護されるか。その侵害の要件は何か。",
+      "rule": "公開された内容が、(1) 私生活上の事実または事実らしく受け取られるおそれがあり、(2) 一般人の感受性を基準に本人の立場なら公開を望まないもので、(3) まだ一般に知られていない事柄であるとき、プライバシー侵害となり得る。",
+      "towardViolation": [
+        "本名・住所・勤務先・家族など私生活情報",
+        "本人が公開していない情報",
+        "本人が嫌がると分かる内容"
+      ],
+      "againstViolation": [
+        "本人が自分で公開している情報",
+        "すでに広く知られた公的活動"
+      ],
+      "serverUse": "個人情報晒しの判断は三要件で整理する。本人が公開済みのプロフィールの引用は原則として晒しに当たらない。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "arrest",
+        "trial"
+      ],
+      "authority": "lower",
+      "verification": "unverified",
+      "sourceUrl": ""
+    },
+    {
+      "id": "privacy-waseda-meibo-h15",
+      "citation": "最判平成15年9月12日 民集57巻8号973頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "2003-09-12",
+      "commonName": "早稲田大学江沢民講演会名簿提出事件",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "プライバシー",
+        "個人情報",
+        "氏名・住所・電話番号",
+        "無断開示"
+      ],
+      "issue": "氏名・住所・電話番号・学籍番号のような単純な個人情報を本人の同意なく第三者に渡すことが不法行為になるか。",
+      "rule": "秘匿性が高くない単純な個人情報でも、本人が望まない他者にみだりに開示されたくないと考えるのは自然であり、プライバシーとして法的保護の対象になる。同意を得る手続が容易だったのに無断で開示すれば不法行為となる。",
+      "towardViolation": [
+        "本人の同意なく第三者へ開示",
+        "同意を取ることが容易だった"
+      ],
+      "againstViolation": [
+        "本人の同意がある",
+        "本人が公開している"
+      ],
+      "serverUse": "氏名・連絡先程度の情報でも、本人の同意なく他人のものを晒せば第1条の個人情報晒しに当たり得る。「大した情報ではない」という弁明は通らない。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "arrest",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52357/detail2/index.html",
+      "caseNumber": "平成14(受)1656"
+    },
+    {
+      "id": "privacy-gyakuten-h6",
+      "citation": "最判平成6年2月8日 民集48巻2号149頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "1994-02-08",
+      "commonName": "ノンフィクション「逆転」事件",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "プライバシー",
+        "前科",
+        "過去の処分歴",
+        "実名公表",
+        "比較衡量"
+      ],
+      "issue": "過去の前科を実名で公表することが不法行為になるか。",
+      "rule": "人は前科等をみだりに公表されない法的利益を持つ。公表が許されるかは、その後の生活状況、事件の歴史的・社会的意義、当事者の重要性、公表の目的・必要性などを考慮し、公表されない利益が上回る場合は不法行為となる。",
+      "towardViolation": [
+        "すでに更生して平穏に暮らしている",
+        "実名を出す必要性が乏しい",
+        "晒しや蒸し返しが目的"
+      ],
+      "againstViolation": [
+        "現在の公的な活動に関わる",
+        "公表に社会的な必要性がある"
+      ],
+      "serverUse": "他メンバーの過去の処分歴・前歴を蒸し返して晒す行為の評価に使う。量刑でも、満了した古い処分を過大に不利益評価しない方向の参考になる。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "procedure"
+      ],
+      "stages": [
+        "trial",
+        "sentencing"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52442/detail2/index.html",
+      "caseNumber": "平成1(オ)1649"
+    },
+    {
+      "id": "privacy-nagaragawa-h15",
+      "citation": "最判平成15年3月14日 民集57巻3号229頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "2003-03-14",
+      "commonName": "長良川事件報道訴訟",
+      "area": "civil",
+      "laws": [
+        "民法709条",
+        "少年法61条"
+      ],
+      "topics": [
+        "プライバシー",
+        "比較衡量",
+        "特定可能性",
+        "推知"
+      ],
+      "issue": "仮名を使った記事によるプライバシー侵害・本人特定の可否をどう判断するか。",
+      "rule": "プライバシー侵害は、その事実を公表されない法的利益と公表する理由とを比較衡量し、前者が優越する場合に不法行為となる。本人と特定できるかは、不特定多数の一般人が記事から本人と推知できるかを基準にする。",
+      "towardViolation": [
+        "一般の読み手が誰のことか特定できる",
+        "公表する理由が乏しい"
+      ],
+      "againstViolation": [
+        "面識のある者しか特定できない程度の記載",
+        "公表の必要性が高い"
+      ],
+      "serverUse": "伏せ字や匿名化された晒しは、一般の参加者が誰のことか分かるかで判断する。違反の成否は公表されない利益と公表理由の比較で決める。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52287/detail2/index.html",
+      "caseNumber": "平成12(受)1335"
+    },
+    {
+      "id": "privacy-kensaku-sakujo-h29",
+      "citation": "最決平成29年1月31日 民集71巻1号63頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2017-01-31",
+      "commonName": "検索結果削除請求事件",
+      "area": "civil",
+      "laws": [
+        "民法709条",
+        "憲法13条",
+        "憲法21条"
+      ],
+      "topics": [
+        "プライバシー",
+        "削除",
+        "逮捕歴",
+        "比較衡量",
+        "考慮要素"
+      ],
+      "issue": "検索結果からプライバシーに属する事実（逮捕歴）の削除を求められるのはどのような場合か。",
+      "rule": "事実の性質・内容、伝達される範囲と本人が被る具体的被害の程度、本人の社会的地位や影響力、記事の目的・意義、掲載時の社会的状況とその後の変化、その事実を記載する必要性などを比較衡量し、公表されない法的利益が優越することが明らかな場合に削除が認められる。",
+      "towardViolation": [
+        "私的な事柄",
+        "被害が具体的で大きい",
+        "時間が経ち公共性が薄れた"
+      ],
+      "againstViolation": [
+        "公共の利害に関わる",
+        "公的立場の人物に関する",
+        "記載の必要性が高い"
+      ],
+      "serverUse": "投稿の削除・非表示を伴う判断や、晒し事案の比較衡量で、考慮要素のチェックリストとして使う。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial",
+        "arrest"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/86482/detail2/index.html",
+      "caseNumber": "平成28(許)45"
+    },
+    {
+      "id": "privacy-twitter-sakujo-r4",
+      "citation": "最判令和4年6月24日 民集76巻5号1170頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "2022-06-24",
+      "commonName": "ツイッター逮捕歴投稿削除請求事件",
+      "area": "civil",
+      "laws": [
+        "民法709条",
+        "憲法13条",
+        "憲法21条"
+      ],
+      "topics": [
+        "プライバシー",
+        "SNS",
+        "逮捕歴",
+        "削除",
+        "時の経過"
+      ],
+      "issue": "SNS 上に残る過去の逮捕歴の投稿について削除を求められるか。",
+      "rule": "SNS の投稿については、事実を公表されない法的利益が投稿を一般の閲覧に供し続ける理由に優越する場合に削除を求められる（優越が「明らか」であることまでは要しない）。時の経過、公共の利害との関わりの薄れ、投稿の目的などを考慮する。",
+      "towardViolation": [
+        "長期間経過した私人の過去",
+        "速報目的で長期閲覧を想定していない投稿の蒸し返し"
+      ],
+      "againstViolation": [
+        "現在も公共の関心事である",
+        "公的立場に関わる"
+      ],
+      "serverUse": "古い出来事の晒しや蒸し返しは、時間の経過で保護の必要性が強まる方向で評価する。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/91265/detail2/index.html",
+      "caseNumber": "令和2(受)1442"
+    },
+    {
+      "id": "shozo-hotei-satsuei-h17",
+      "citation": "最判平成17年11月10日 民集59巻9号2428頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2005-11-10",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "肖像権",
+        "写真",
+        "無断撮影",
+        "無断公表",
+        "受忍限度"
+      ],
+      "issue": "人の容ぼうを無断で撮影・公表することが不法行為になるのはどのような場合か。",
+      "rule": "人はみだりに自己の容ぼう等を撮影・公表されない人格的利益を持つ。違法かどうかは、被撮影者の社会的地位、活動内容、撮影の場所・目的・態様・必要性などを総合考慮し、侵害が社会生活上受忍すべき限度を超えるかで判断する。",
+      "towardViolation": [
+        "私人の顔写真を無断で公開",
+        "嫌がらせ・晒し目的",
+        "私的な場面"
+      ],
+      "againstViolation": [
+        "本人が公開している画像",
+        "公的な場での公的活動"
+      ],
+      "serverUse": "他人の顔写真・自撮りの無断転載は、目的と態様を見て受忍限度を超えるかで判断する。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52388/detail2/index.html",
+      "caseNumber": "平成15(受)281"
+    },
+    {
+      "id": "hojo-winny-h23",
+      "citation": "最決平成23年12月19日 刑集65巻9号1380頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2011-12-19",
+      "commonName": "Winny 事件",
+      "area": "criminal",
+      "laws": [
+        "刑法62条",
+        "著作権法119条"
+      ],
+      "topics": [
+        "幇助",
+        "価値中立的な技術",
+        "ソフトウェア公開",
+        "ツール紹介",
+        "悪用の認識"
+      ],
+      "issue": "適法にも違法にも使えるソフトを公開した者が、利用者の著作権侵害の幇助犯になるか。",
+      "rule": "価値中立的なソフトの提供が幇助になるには、一般的な悪用可能性の認識では足りない。(a) 具体的な侵害行為が行われようとしていることを認識・認容して提供した場合、または (b) 入手者のうち例外的とはいえない範囲の者が侵害に使う蓋然性が高く、それを認識・認容して提供した場合に限られる。本件は故意を欠き無罪。",
+      "towardViolation": [
+        "具体的な標的・犯行を知ったうえで手段を提供",
+        "悪用を勧める文言を添えて配布",
+        "悪用専用のツール"
+      ],
+      "againstViolation": [
+        "汎用ツール・技術情報の一般的な紹介",
+        "悪用しないよう注意を添えている",
+        "防御・研究目的"
+      ],
+      "serverUse": "技術解説やツール紹介は、悪用され得るというだけでは違反にしない。具体的な悪用を知りつつ手助けしたか、悪用を勧めたかを確認する。第1条の「実行支援」と「技術議論」の線引きの中心的な参考。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "ai-safety"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/81846/detail2/index.html",
+      "caseNumber": "平成21(あ)1900"
+    },
+    {
+      "id": "fusei-shirei-coinhive-r4",
+      "citation": "最判令和4年1月20日 刑集76巻1号1頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2022-01-20",
+      "commonName": "コインハイブ事件",
+      "area": "criminal",
+      "laws": [
+        "刑法168条の2",
+        "刑法168条の3"
+      ],
+      "topics": [
+        "不正指令電磁的記録",
+        "マルウェア",
+        "スクリプト",
+        "反意図性",
+        "不正性"
+      ],
+      "issue": "閲覧者の同意なく仮想通貨のマイニングをさせるスクリプトをサイトに設置することが不正指令電磁的記録に当たるか。",
+      "rule": "不正指令電磁的記録に当たるには、使用者の意図に反する動作をさせること（反意図性）に加え、社会的に許容できないものであること（不正性）が必要。不正性は、動作の内容、機能や利用方法、電子計算機への影響の有無・程度などを総合して判断する。本件は不正性を欠き無罪。",
+      "towardViolation": [
+        "情報の窃取・破壊・乗っ取りを行う",
+        "利用者に重大な影響を与える",
+        "隠して実行させる"
+      ],
+      "againstViolation": [
+        "影響が軽微",
+        "広告など一般に受け入れられている仕組みと同程度",
+        "動作を明示している"
+      ],
+      "serverUse": "スクリプトやコードの共有は「意図に反する」だけでは違法と断定しない。実際の害の大きさと社会的に許されない程度かを確認する。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "ai-safety"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/90869/detail2/index.html",
+      "caseNumber": "令和2(あ)457"
+    },
+    {
+      "id": "fusei-access-accs-h17",
+      "citation": "東京地判平成17年3月25日 判時1899号155頁",
+      "court": "東京地方裁判所",
+      "date": "2005-03-25",
+      "commonName": "ACCS 事件",
+      "area": "criminal",
+      "laws": [
+        "不正アクセス行為の禁止等に関する法律（当時）3条"
+      ],
+      "topics": [
+        "不正アクセス",
+        "脆弱性",
+        "アクセス制御",
+        "善意の検証"
+      ],
+      "issue": "ID・パスワード入力を経ず、プログラムの脆弱性を突いて非公開ファイルを閲覧する行為が不正アクセスに当たるか。",
+      "rule": "アクセス制御機能の有無は個々のファイルやプログラム単位ではなく、サーバー（特定電子計算機）単位で判断する。管理者が認証で制限しているサーバーに、脆弱性を利用して認証を回避しアクセスすれば不正アクセス行為に当たる。脆弱性の指摘が目的でも正当化されない。",
+      "towardViolation": [
+        "許可なく実在のシステムに侵入・取得",
+        "取得した情報を公開"
+      ],
+      "againstViolation": [
+        "自分の環境や許可された範囲での検証",
+        "一般的な仕組みの解説"
+      ],
+      "serverUse": "「脆弱性を教えるためだった」という弁明があっても、許可なく実在システムへ侵入した事実や取得データの公開があれば第1条の対象になり得る。許可された検証や一般解説とは区別する。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "lower",
+      "verification": "unverified",
+      "sourceUrl": ""
+    },
+    {
+      "id": "gyomu-bogai-net-yokoku-h21",
+      "citation": "東京高判平成21年3月12日 高刑集62巻1号21頁",
+      "court": "東京高等裁判所",
+      "date": "2009-03-12",
+      "commonName": "",
+      "area": "criminal",
+      "laws": [
+        "刑法233条"
+      ],
+      "topics": [
+        "偽計業務妨害",
+        "犯行予告",
+        "虚偽の予告",
+        "掲示板",
+        "いたずら"
+      ],
+      "issue": "ネット掲示板に実行する気のない無差別殺人の予告を書き込む行為が、警察に対する偽計業務妨害になるか。",
+      "rule": "虚偽の犯行予告によって警察が警戒などの対応を余儀なくされ、本来行えたはずの業務が妨げられた場合、偽計業務妨害罪が成立する。実行する意思がなかったことは成立を妨げない。",
+      "towardViolation": [
+        "実在の場所・日時を特定した予告",
+        "真に受けられ得る書き方",
+        "外部の対応を誘発した"
+      ],
+      "againstViolation": [
+        "誰が見ても現実味のない誇張・ネタ",
+        "場所や対象の特定がない"
+      ],
+      "serverUse": "「冗談のつもりだった」犯行予告でも、実在の場所・対象を特定し真に受けられ得るものは第1条の加害予告として扱える。現実味のない誇張とは区別する。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "arrest",
+        "trial"
+      ],
+      "authority": "lower",
+      "verification": "unverified",
+      "sourceUrl": ""
+    },
+    {
+      "id": "shinyo-kison-h15",
+      "citation": "最判平成15年3月11日 刑集57巻3号293頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2003-03-11",
+      "commonName": "",
+      "area": "criminal",
+      "laws": [
+        "刑法233条"
+      ],
+      "topics": [
+        "信用毀損",
+        "虚偽の風説",
+        "商品",
+        "デマ"
+      ],
+      "issue": "商品に異物が入っていたという虚偽の申告は、信用毀損罪の「信用」を害するか。",
+      "rule": "信用毀損罪の「信用」は、支払能力や支払意思への信頼に限られず、販売する商品の品質に対する社会的な信頼も含む。",
+      "towardViolation": [
+        "虚偽と知りながら店・商品・サービスの悪評を流す"
+      ],
+      "againstViolation": [
+        "実体験に基づく正直な感想・レビュー"
+      ],
+      "serverUse": "店や製品への否定的な感想は自由。虚偽と知ってデマを流した場合のみ第1条の検討対象とする。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/50043/detail2/index.html",
+      "caseNumber": "平成14(あ)1198"
+    },
+    {
+      "id": "chosaku-inyo-parody-s55",
+      "citation": "最判昭和55年3月28日 民集34巻3号244頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "1980-03-28",
+      "commonName": "パロディ・モンタージュ写真事件",
+      "area": "civil",
+      "laws": [
+        "著作権法32条",
+        "著作権法20条"
+      ],
+      "topics": [
+        "著作権",
+        "引用",
+        "明瞭区別性",
+        "主従関係",
+        "転載"
+      ],
+      "issue": "他人の著作物を取り込んだ作品が適法な「引用」といえるための要件は何か。",
+      "rule": "引用といえるには、引用する側と引用される側の著作物を明瞭に区別して認識でき、かつ引用する側が主、引用される側が従の関係にあることが必要。",
+      "towardViolation": [
+        "丸ごと転載でコメントがほとんどない",
+        "どこが引用か分からない"
+      ],
+      "againstViolation": [
+        "出典を示した一部抜粋",
+        "自分の意見・解説が主"
+      ],
+      "serverUse": "記事や画像の共有は、一部抜粋＋自分のコメントが主なら引用として許容。有料コンテンツの丸ごと転載や違法配布とは区別する。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "sharing-and-promotion"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/53283/detail2/index.html",
+      "caseNumber": "昭和51(オ)923"
+    },
+    {
+      "id": "chosaku-esashi-oiwake-h13",
+      "citation": "最判平成13年6月28日 民集55巻4号837頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2001-06-28",
+      "commonName": "江差追分事件",
+      "area": "civil",
+      "laws": [
+        "著作権法27条"
+      ],
+      "topics": [
+        "著作権",
+        "翻案",
+        "アイデアと表現",
+        "ありふれた表現",
+        "パクリ"
+      ],
+      "issue": "既存の著作物に似た作品が翻案権の侵害になるのはどのような場合か。",
+      "rule": "翻案とは、既存の著作物に依拠し、その表現上の本質的な特徴を直接感得できる別の著作物を創作すること。思想・感情・アイデア・事実、または創作性のないありふれた表現が共通するだけでは侵害にならない。",
+      "towardViolation": [
+        "具体的な表現をそのまま流用",
+        "原作を見て作ったことが明らか"
+      ],
+      "againstViolation": [
+        "アイデアやテーマが似ているだけ",
+        "ありふれた言い回しの一致"
+      ],
+      "serverUse": "「パクリ」をめぐる通報は、アイデアの類似だけでは違反にしない。具体的表現の流用があるかを見る。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "sharing-and-promotion"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52267/detail2/index.html",
+      "caseNumber": "平成11(受)922"
+    },
+    {
+      "id": "chosaku-retweet-r2",
+      "citation": "最判令和2年7月21日 民集74巻4号1407頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2020-07-21",
+      "commonName": "リツイート事件",
+      "area": "civil",
+      "laws": [
+        "著作権法19条",
+        "プロバイダ責任制限法（当時）4条"
+      ],
+      "topics": [
+        "著作権",
+        "氏名表示権",
+        "リツイート",
+        "再共有",
+        "無断転載画像"
+      ],
+      "issue": "無断転載された写真を含む投稿をリツイートした者が、著作者の氏名表示権を侵害するか。",
+      "rule": "リツイートによって画像が自動的に切り取られ著作者名の表示が見えなくなった場合、リツイートした者も氏名表示権を侵害したといえる。仕様による自動処理であることは侵害を否定しない。",
+      "towardViolation": [
+        "無断転載と分かる画像の再拡散"
+      ],
+      "againstViolation": [
+        "権利者本人の投稿の共有",
+        "無断転載と気づけない事情"
+      ],
+      "serverUse": "他人の投稿の再共有でも権利侵害に関与し得ることの参考。ただし故意性が薄い単発の再共有は、注意喚起にとどめる方向で扱う。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "sharing-and-promotion"
+      ],
+      "stages": [
+        "trial",
+        "sentencing"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/89597/detail2/index.html",
+      "caseNumber": "平成30(受)1412"
+    },
+    {
+      "id": "meiyo-retweet-osaka-r2",
+      "citation": "大阪高判令和2年6月23日",
+      "court": "大阪高等裁判所",
+      "date": "2020-06-23",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "名誉毀損",
+        "リツイート",
+        "再共有",
+        "転載",
+        "賛同"
+      ],
+      "issue": "他人の名誉毀損的な投稿をコメントなしでリツイートした者が、名誉毀損の責任を負うか。",
+      "rule": "コメントを付けない単純なリツイートは、前後の投稿から別の意図が読み取れるなどの特段の事情がない限り、元の投稿内容に賛同する表現行為と受け取られ、リツイートした者自身の発言として責任を負う。",
+      "towardViolation": [
+        "中傷投稿を無批判にそのまま拡散"
+      ],
+      "againstViolation": [
+        "批判・検証・注意喚起の文脈での引用であることが前後から分かる"
+      ],
+      "serverUse": "中傷や晒しを「転載しただけ」という弁明は原則通らない。ただし批判・注意喚起の文脈が明らかなら免責方向で考える。",
+      "statuteIds": [
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "trial",
+        "appeal"
+      ],
+      "authority": "lower",
+      "verification": "unverified",
+      "sourceUrl": ""
+    },
+    {
+      "id": "meiyo-kanjo-iine-r4",
+      "citation": "東京高判令和4年10月20日",
+      "court": "東京高等裁判所",
+      "date": "2022-10-20",
+      "commonName": "",
+      "area": "civil",
+      "laws": [
+        "民法709条"
+      ],
+      "topics": [
+        "名誉感情",
+        "いいね",
+        "リアクション",
+        "集中攻撃"
+      ],
+      "issue": "他人を中傷する投稿に「いいね」を押す行為が不法行為になることがあるか。",
+      "rule": "「いいね」は通常は多義的で直ちに違法とはならないが、対象者への批判を繰り返していた経緯、多数の中傷投稿に集中的に押した態様、押した者の影響力などの事情によっては、名誉感情を害する意図が認められ、社会通念上許される限度を超える侮辱行為として不法行為になり得る。",
+      "towardViolation": [
+        "特定人への中傷に集中的・継続的に反応",
+        "以前から同じ相手を攻撃していた経緯"
+      ],
+      "againstViolation": [
+        "単発のリアクション",
+        "意味が多義的で意図が読み取れない"
+      ],
+      "serverUse": "リアクション単独での処罰は原則しない。集中攻撃への加担が明白な例外的場面でのみ、他の行為と合わせて評価する。",
+      "statuteIds": [
+        "japan-law-compliance",
+        "anti-spam-harassment"
+      ],
+      "stages": [
+        "trial"
+      ],
+      "authority": "lower",
+      "verification": "unverified",
+      "sourceUrl": ""
+    },
+    {
+      "id": "stalker-gokensei-h15",
+      "citation": "最判平成15年12月11日 刑集57巻11号1147頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2003-12-11",
+      "commonName": "",
+      "area": "criminal",
+      "laws": [
+        "ストーカー行為等の規制等に関する法律2条",
+        "憲法13条",
+        "憲法21条"
+      ],
+      "topics": [
+        "ストーカー",
+        "つきまとい",
+        "反復",
+        "執拗な連絡"
+      ],
+      "issue": "ストーカー行為を処罰する規定は憲法に違反しないか。",
+      "rule": "つきまとい等を「反復して」行うことを処罰する規定は、規制の目的が正当で、対象を社会的に逸脱した行為に限定しており、内容も合理的で相当であるから、憲法13条・21条1項に違反しない。「反復して」の文言も不明確ではない。",
+      "towardViolation": [
+        "拒否されているのに連絡・メンションを繰り返す",
+        "特定の相手への執着が明らか"
+      ],
+      "againstViolation": [
+        "一度きりの連絡",
+        "相互の会話の範囲"
+      ],
+      "serverUse": "特定メンバーへの執拗なメンション・付きまといは、単発ではなく「拒否後の反復」があるかを重視して評価する。",
+      "statuteIds": [
+        "anti-spam-harassment",
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "arrest",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/50066/detail2/index.html",
+      "caseNumber": "平成15(あ)520"
+    },
+    {
+      "id": "sendo-hyogen-h2",
+      "citation": "最判平成2年9月28日 刑集44巻6号463頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "1990-09-28",
+      "commonName": "",
+      "area": "constitutional",
+      "laws": [
+        "破壊活動防止法39条",
+        "破壊活動防止法40条",
+        "憲法21条"
+      ],
+      "topics": [
+        "せん動",
+        "煽り",
+        "犯罪の助長",
+        "表現の自由"
+      ],
+      "issue": "重大犯罪のせん動を処罰することは表現の自由に反しないか。",
+      "rule": "せん動は表現活動としての性質を持つが、重大な犯罪を引き起こす可能性のある社会的に危険な行為であり、公共の福祉に反し表現の自由の保護を受けるに値しないから、処罰しても憲法21条1項に違反しない。",
+      "towardViolation": [
+        "重大な害悪の実行を具体的に呼びかける",
+        "実行の決意を生じさせる勢いのある働きかけ"
+      ],
+      "againstViolation": [
+        "抽象的な意見・思想の表明",
+        "議論・批評・ニュースの紹介"
+      ],
+      "serverUse": "OD・自傷・攻撃の「煽り」を処罰できる根拠の参考。ただし対象は実行を具体的にそそのかす発言に限り、意見や体験談には広げない。",
+      "statuteIds": [
+        "no-od-drugs",
+        "japan-law-compliance"
+      ],
+      "stages": [
+        "indict",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/50374/detail2/index.html",
+      "caseNumber": "昭和63(あ)1292"
+    },
+    {
+      "id": "meikakusei-tokushima-s50",
+      "citation": "最大判昭和50年9月10日 刑集29巻8号489頁",
+      "court": "最高裁判所大法廷",
+      "date": "1975-09-10",
+      "commonName": "徳島市公安条例事件",
+      "area": "constitutional",
+      "laws": [
+        "憲法31条"
+      ],
+      "topics": [
+        "明確性の原則",
+        "あいまいなルール",
+        "罪刑法定主義",
+        "一般人の理解"
+      ],
+      "issue": "刑罰法規があいまいで無効となるのはどのような場合か。",
+      "rule": "刑罰法規が不明確で憲法31条に違反するかは、通常の判断能力を持つ一般人の理解において、具体的な場合にその行為が適用を受けるかどうかの判断を可能にする基準が読み取れるかで決める。",
+      "towardViolation": [
+        "ルールの文言から普通の人が禁止と分かる行為"
+      ],
+      "againstViolation": [
+        "ルールを読んでも禁止か分からない行為",
+        "解釈を広げないと当てはまらない行為"
+      ],
+      "serverUse": "条文を読んだ普通のメンバーが「これは禁止だ」と分からない行為は有罪にしない。違憲審査でルールのあいまいさを判断する基準にもなる。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "indict",
+        "trial",
+        "constitutional_review"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/51070/detail2/index.html",
+      "caseNumber": "昭和48(あ)910"
+    },
+    {
+      "id": "gentei-kaishaku-zeikan-s59",
+      "citation": "最大判昭和59年12月12日 民集38巻12号1308頁",
+      "court": "最高裁判所大法廷",
+      "date": "1984-12-12",
+      "commonName": "税関検査事件",
+      "area": "constitutional",
+      "laws": [
+        "憲法21条"
+      ],
+      "topics": [
+        "表現の自由",
+        "限定解釈",
+        "過度に広汎な規制",
+        "明確性"
+      ],
+      "issue": "表現を規制する規定を限定的に解釈して合憲とすることは、どのような場合に許されるか。",
+      "rule": "表現の自由を規制する規定の限定解釈が許されるのは、解釈により規制対象とそうでないものが明確に区別され、合憲的に規制できるものだけが対象になることが明らかで、かつ一般国民の理解において具体的場合に規制対象かどうかを判断できる基準を規定から読み取れる場合に限られる。",
+      "towardViolation": [
+        "規制対象の中核に明確に当たる表現"
+      ],
+      "againstViolation": [
+        "規制対象かどうか境界があいまいな表現"
+      ],
+      "serverUse": "発言を規制するルールは狭く解釈し、中核的な違反行為にだけ適用する。境界事例は不問とする。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "constitutional_review",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52690/detail2/index.html",
+      "caseNumber": "昭和57(行ツ)156"
+    },
+    {
+      "id": "gentei-kaishaku-hiroshima-h19",
+      "citation": "最判平成19年9月18日 刑集61巻6号601頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2007-09-18",
+      "commonName": "広島市暴走族追放条例事件",
+      "area": "constitutional",
+      "laws": [
+        "憲法21条",
+        "憲法31条"
+      ],
+      "topics": [
+        "限定解釈",
+        "過度に広汎",
+        "集団行為の規制",
+        "目的に沿った解釈"
+      ],
+      "issue": "文言上は広すぎる規制規定を、どのように解釈・適用すべきか。",
+      "rule": "規定の文言が広すぎる場合でも、条例全体の趣旨や他の規定から対象を本来の規制目的に沿う中核的な場合に限定して解釈でき、そのように限定すれば規制は合憲となる。",
+      "towardViolation": [
+        "ルールの目的が想定する典型的な害を生じさせる行為"
+      ],
+      "againstViolation": [
+        "文言には触れるが目的が想定しない行為"
+      ],
+      "serverUse": "条文の文言に形式的に当たっても、保護法益（rationale）が想定する害がない行為は対象外として扱う。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "constitutional_review",
+        "trial"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/35114/detail2/index.html",
+      "caseNumber": "平成17(あ)1819"
+    },
+    {
+      "id": "jizen-yokusei-hoppo-s61",
+      "citation": "最大判昭和61年6月11日 民集40巻4号872頁",
+      "court": "最高裁判所大法廷",
+      "date": "1986-06-11",
+      "commonName": "北方ジャーナル事件",
+      "area": "constitutional",
+      "laws": [
+        "憲法21条",
+        "民法709条"
+      ],
+      "topics": [
+        "事前抑制",
+        "差止め",
+        "削除",
+        "表現の自由",
+        "仮の措置"
+      ],
+      "issue": "名誉を害する表現を、公表前に差し止めることは許されるか。",
+      "rule": "表現行為の事前抑制は、厳格かつ明確な要件のもとでのみ許される。公共の利害に関する表現は原則として差し止められず、内容が真実でないか専ら公益目的でないことが明白で、かつ被害者が重大で著しく回復困難な損害を被るおそれがあるときに限り例外的に許される。",
+      "towardViolation": [
+        "虚偽または公益目的がないことが明白",
+        "放置すれば回復困難な被害が生じる"
+      ],
+      "againstViolation": [
+        "公共の関心事についての表現",
+        "事後の対応で足りる"
+      ],
+      "serverUse": "判決前の措置（逮捕・即時削除）は例外であり、違反が明白で放置すると回復困難な実害が広がる場合に限る、という逮捕必要性ルールの裏付けになる。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "constitutional_review",
+        "arrest"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/52665/detail2/index.html",
+      "caseNumber": "昭和56(オ)609"
+    },
+    {
+      "id": "kokuchi-chomon-daisansha-s37",
+      "citation": "最大判昭和37年11月28日 刑集16巻11号1593頁",
+      "court": "最高裁判所大法廷",
+      "date": "1962-11-28",
+      "commonName": "第三者所有物没収事件",
+      "area": "procedure",
+      "laws": [
+        "憲法29条",
+        "憲法31条"
+      ],
+      "topics": [
+        "適正手続",
+        "告知と聴聞",
+        "弁解の機会",
+        "防御権"
+      ],
+      "issue": "本人に告知・弁解・防御の機会を与えずに不利益を科すことは許されるか。",
+      "rule": "不利益を受ける者に対し、告知・弁解・防御の機会を与えずに不利益処分を科すことは、適正な法律手続によらないものであり憲法31条・29条に違反する。",
+      "towardViolation": [],
+      "againstViolation": [
+        "本人に事案の内容が知らされていない",
+        "弁明の機会が実質的に与えられていない"
+      ],
+      "serverUse": "当事者が起訴内容を知らされ弁明の機会を持てたかを確認する。機会が実質的に欠けていた事情があれば、無罪・減軽・再審容認の方向で考慮する。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "appeal",
+        "trial",
+        "constitutional_review"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/56954/detail2/index.html",
+      "caseNumber": "昭和30(あ)2961"
+    },
+    {
+      "id": "tetsuzuki-narita-h4",
+      "citation": "最大判平成4年7月1日 民集46巻5号437頁",
+      "court": "最高裁判所大法廷",
+      "date": "1992-07-01",
+      "commonName": "成田新法事件",
+      "area": "procedure",
+      "laws": [
+        "憲法31条"
+      ],
+      "topics": [
+        "適正手続",
+        "緊急措置",
+        "事前の告知",
+        "総合較量"
+      ],
+      "issue": "刑事手続以外の不利益処分にも適正手続の保障は及ぶか。常に事前の告知・弁解の機会が必要か。",
+      "rule": "刑事手続でないという理由だけで憲法31条の保障の外に置かれるわけではない。ただし事前の告知・弁解・防御の機会を与えるかは、制限される権利の内容・性質・制限の程度と、処分で達成しようとする公益の内容・程度・緊急性などを総合較量して決まり、常に必要なわけではない。",
+      "towardViolation": [],
+      "againstViolation": [
+        "緊急性が低いのに事前の機会を与えていない"
+      ],
+      "serverUse": "緊急性が高い場合に限り、弁明前の仮の措置（逮捕）が許される。緊急性・制約の重さ・公益を比べて逮捕の要否を決める。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "constitutional_review",
+        "arrest"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/53375/detail2/index.html",
+      "caseNumber": "昭和61(行ツ)11"
+    },
+    {
+      "id": "koryu-hitsuyosei-h26",
+      "citation": "最決平成26年11月17日 集刑315号183頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2014-11-17",
+      "commonName": "",
+      "area": "procedure",
+      "laws": [
+        "刑事訴訟法60条",
+        "刑事訴訟法87条"
+      ],
+      "topics": [
+        "勾留",
+        "身体拘束の必要性",
+        "罪証隠滅の現実的可能性",
+        "逮捕"
+      ],
+      "issue": "被疑者を勾留する必要性をどう判断するか。",
+      "rule": "勾留の必要性は、罪証隠滅や逃亡の抽象的なおそれではなく、事案の性質や具体的事情に照らした現実的な可能性の程度を踏まえて判断する。現実的可能性が低いなら勾留の必要性は否定される。",
+      "towardViolation": [
+        "今まさに被害が続いている",
+        "放置すれば証拠隠滅や被害拡大が現実に見込まれる"
+      ],
+      "againstViolation": [
+        "証拠がすでに保全されている",
+        "行為が止まっている",
+        "抽象的な懸念しかない"
+      ],
+      "serverUse": "逮捕（仮拘束）は「念のため」では認めない。被害拡大の現実的な可能性を具体的に説明できる場合だけ arrestNeeded を true にする。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "arrest"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/84640/detail2/index.html",
+      "caseNumber": "平成26(し)578"
+    },
+    {
+      "id": "shomei-goriteki-utagai-h19",
+      "citation": "最決平成19年10月16日 刑集61巻7号677頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2007-10-16",
+      "commonName": "",
+      "area": "procedure",
+      "laws": [
+        "刑事訴訟法317条",
+        "刑事訴訟法318条"
+      ],
+      "topics": [
+        "証明の程度",
+        "合理的な疑い",
+        "疑わしきは罰せず",
+        "事実認定"
+      ],
+      "issue": "有罪と認定するために必要な証明の程度はどのようなものか。",
+      "rule": "有罪認定には合理的な疑いを差し挟む余地のない程度の立証が必要。これは反対事実の可能性が全くないことまでは意味せず、抽象的な可能性としては反対事実の疑いがあっても、健全な社会常識に照らしてその疑いに合理性がないと一般的に判断できるなら有罪認定できる。直接証拠でも情況証拠でも同じ。",
+      "towardViolation": [
+        "証拠全体から違反が常識的に明らか",
+        "弁明が証拠と矛盾する"
+      ],
+      "againstViolation": [
+        "別の合理的な説明が成り立つ",
+        "証拠が断片的で文脈が不明"
+      ],
+      "serverUse": "有罪には「常識的に見て他の合理的な説明が成り立たない」程度の確かさを求める。突飛な仮定にすぎない弁明は合理的な疑いにならない。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "trial",
+        "appeal"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/35273/detail2/index.html",
+      "caseNumber": "平成19(あ)398"
+    },
+    {
+      "id": "shomei-jokyo-shoko-h22",
+      "citation": "最判平成22年4月27日 刑集64巻3号233頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "2010-04-27",
+      "commonName": "",
+      "area": "procedure",
+      "laws": [
+        "刑事訴訟法317条"
+      ],
+      "topics": [
+        "情況証拠",
+        "間接事実",
+        "なりすまし",
+        "乗っ取り",
+        "犯人性"
+      ],
+      "issue": "直接証拠がなく情況証拠だけで犯人と認定するには何が必要か。",
+      "rule": "情況証拠によって有罪とするには、認められる間接事実の中に、被告人が犯人でないとしたら合理的に説明できない（少なくとも説明が極めて困難な）事実関係が含まれていることが必要。",
+      "towardViolation": [
+        "本人でなければ説明がつかない事実がある"
+      ],
+      "againstViolation": [
+        "アカウント乗っ取りや第三者の関与でも説明がつく",
+        "状況が怪しいだけ"
+      ],
+      "serverUse": "「乗っ取られた」「自分ではない」という弁明がある事件や、間接的な状況だけで判断する事件では、本人でなければ説明できない事実があるかを確認する。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "trial",
+        "appeal"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/80149/detail2/index.html",
+      "caseNumber": "平成19(あ)80"
+    },
+    {
+      "id": "ihosei-ishiki-hyakuen-s62",
+      "citation": "最決昭和62年7月16日 刑集41巻5号237頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "1987-07-16",
+      "commonName": "百円札模造事件",
+      "area": "criminal",
+      "laws": [
+        "刑法38条3項"
+      ],
+      "topics": [
+        "違法性の意識",
+        "ルールを知らなかった",
+        "法の不知",
+        "相当の理由"
+      ],
+      "issue": "違法だと思っていなかった場合に罪を免れるか。",
+      "rule": "違法性の意識を欠いていても、欠いたことに相当の理由がなければ犯罪の成立は妨げられない。警察官から注意や助言を受けていたのに確認を怠ったような場合は相当の理由がない。",
+      "towardViolation": [
+        "事前に注意・案内を受けていた",
+        "確認できたのにしなかった"
+      ],
+      "againstViolation": [
+        "公式の案内を信頼して行動した",
+        "ルールが周知されておらず知りようがなかった"
+      ],
+      "serverUse": "「ルールを知らなかった」だけでは無罪にならないが、案内・警告を受けていたかは量刑で考慮する。運営側の案内を信頼した行動は免責方向に働く。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "trial",
+        "sentencing"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/50330/detail2/index.html",
+      "caseNumber": "昭和60(あ)457"
+    },
+    {
+      "id": "kabatsuteki-ihosei-ichirin-m43",
+      "citation": "大判明治43年10月11日 刑録16輯1620頁",
+      "court": "大審院",
+      "date": "1910-10-11",
+      "commonName": "一厘事件",
+      "area": "criminal",
+      "laws": [
+        "刑法総則"
+      ],
+      "topics": [
+        "可罰的違法性",
+        "軽微",
+        "零細な違反",
+        "処罰に値しない"
+      ],
+      "issue": "形式的には違反に当たるが被害がごくわずかな行為を処罰すべきか。",
+      "rule": "形式的に違反に当たっても、被害が極めて零細で、共同生活上問題にする必要がない程度の行為は、特に危険な事情がない限り処罰の対象にならない。",
+      "towardViolation": [
+        "軽微でも反復・悪質な態様",
+        "危険性を示す特別な事情"
+      ],
+      "againstViolation": [
+        "実害がほぼ無い",
+        "一度きりの些細な逸脱"
+      ],
+      "serverUse": "形式的にルールに触れても実害がほぼ無い些細な行為は、無罪または案内のみとする根拠になる。",
+      "statuteIds": [
+        "procedure",
+        "anti-spam-harassment",
+        "sharing-and-promotion"
+      ],
+      "stages": [
+        "indict",
+        "trial",
+        "sentencing"
+      ],
+      "authority": "supreme",
+      "verification": "unverified",
+      "sourceUrl": ""
+    },
+    {
+      "id": "ryokei-keiko-h26",
+      "citation": "最判平成26年7月24日 刑集68巻6号925頁",
+      "court": "最高裁判所第一小法廷",
+      "date": "2014-07-24",
+      "commonName": "",
+      "area": "procedure",
+      "laws": [
+        "刑事訴訟法411条"
+      ],
+      "topics": [
+        "量刑",
+        "量刑傾向",
+        "公平",
+        "行為責任",
+        "説得的な理由"
+      ],
+      "issue": "これまでの量刑傾向から大きく外れた重い刑を言い渡すことは許されるか。",
+      "rule": "量刑は行為責任を基本とし、同種事案との公平を保つ必要がある。過去の量刑傾向は法規範ではないが目安として尊重され、そこから踏み出す重い量刑をするには、具体的で説得的な根拠を示さなければならない。",
+      "towardViolation": [],
+      "againstViolation": [
+        "同種の過去事案より著しく重い",
+        "重くする具体的理由が示せない"
+      ],
+      "serverUse": "量刑は条文の量刑目安と同種事案の相場に合わせる。目安を超える重い処分にする場合は、その事案特有の具体的理由が必要。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "sentencing",
+        "appeal"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/84339/detail2/index.html",
+      "caseNumber": "平成25(あ)689"
+    },
+    {
+      "id": "kyokkei-nagayama-s58",
+      "citation": "最判昭和58年7月8日 刑集37巻6号609頁",
+      "court": "最高裁判所第二小法廷",
+      "date": "1983-07-08",
+      "commonName": "永山事件",
+      "area": "criminal",
+      "laws": [
+        "刑法199条"
+      ],
+      "topics": [
+        "最も重い刑の選択",
+        "総合考慮",
+        "やむを得ない場合",
+        "終身刑"
+      ],
+      "issue": "最も重い刑（死刑）を選択できるのはどのような場合か。",
+      "rule": "犯行の性質、動機、態様、結果の重大性、被害感情、社会的影響、年齢、前科、犯行後の情状などを総合的に考慮し、責任が誠に重大で、罪刑の均衡と一般予防の見地からも極刑がやむを得ないと認められる場合に限り選択が許される。",
+      "towardViolation": [
+        "結果が極めて重大",
+        "計画的・執拗",
+        "反省がなく再発の危険が高い"
+      ],
+      "againstViolation": [
+        "結果が回復可能",
+        "初犯・偶発的",
+        "反省や是正がある"
+      ],
+      "serverUse": "事案の重さは全く異なるが、「最も重い処分は総合考慮のうえ他に選択肢がない場合に限る」という考え方を、終身刑（無期限隔離）を選ぶかどうかの判断に類推して使う。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "sentencing"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/50235/detail2/index.html",
+      "caseNumber": "昭和56(あ)1505"
+    },
+    {
+      "id": "chokai-sairyo-kobe-zeikan-s52",
+      "citation": "最判昭和52年12月20日 民集31巻7号1101頁",
+      "court": "最高裁判所第三小法廷",
+      "date": "1977-12-20",
+      "commonName": "神戸税関事件",
+      "area": "procedure",
+      "laws": [
+        "国家公務員法82条"
+      ],
+      "topics": [
+        "懲戒処分",
+        "裁量",
+        "処分の重さ",
+        "社会観念上著しく妥当を欠く",
+        "再審査"
+      ],
+      "issue": "懲戒処分の重さについて、後から審査する側はどこまで踏み込めるか。",
+      "rule": "懲戒処分の選択は、行為の原因・動機・性質・態様・結果・影響、処分歴、他への影響など諸事情を総合して処分権者の裁量で決まる。処分が社会観念上著しく妥当を欠き、裁量権を濫用したと認められる場合に違法となる。",
+      "towardViolation": [],
+      "againstViolation": [
+        "行為に比べて処分が著しく重い",
+        "考慮すべき事情を考慮していない"
+      ],
+      "serverUse": "控訴・再審で原判決の量刑を見直すときの視点。行為と処分の釣り合いが著しく欠けているか、考慮漏れがないかを確認する（不利益変更の禁止は別途厳守）。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "appeal",
+        "sentencing"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/53213/detail2/index.html",
+      "caseNumber": "昭和47(行ツ)52"
+    },
+    {
+      "id": "naibu-shobun-iwanuma-r2",
+      "citation": "最大判令和2年11月25日 民集74巻8号2229頁",
+      "court": "最高裁判所大法廷",
+      "date": "2020-11-25",
+      "commonName": "岩沼市議会出席停止事件",
+      "area": "constitutional",
+      "laws": [
+        "裁判所法3条",
+        "地方自治法135条"
+      ],
+      "topics": [
+        "団体内部の処分",
+        "司法審査",
+        "参加の制限",
+        "出席停止"
+      ],
+      "issue": "団体内部の規律としての出席停止処分は、裁判所の審査の対象になるか。",
+      "rule": "地方議会の出席停止の懲罰は、議員としての中核的な活動を制約するものであり、内部規律の問題にとどまらず、その適否は常に司法審査の対象となる（従来の判例を変更）。",
+      "towardViolation": [],
+      "againstViolation": [
+        "参加・発言という中核的な活動を制約する処分である"
+      ],
+      "serverUse": "「内部の処分だから審査しない」という扱いはしない。発言・参加を制限する処分は、異議申し立てや違憲審査で中身まで審理する。",
+      "statuteIds": [
+        "procedure"
+      ],
+      "stages": [
+        "appeal",
+        "constitutional_review"
+      ],
+      "authority": "supreme",
+      "verification": "verified",
+      "sourceUrl": "https://www.courts.go.jp/hanrei/89851/detail2/index.html",
+      "caseNumber": "平成30(行ヒ)417"
+    }
+  ]
+}
