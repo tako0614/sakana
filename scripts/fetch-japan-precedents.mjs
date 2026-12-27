@@ -11,7 +11,7 @@
  *     For each new decision it reads the official detail page (判示事項・裁判要旨・参照法条) and, because lower-court
  *     pages usually carry no summary, extracts 主文 / 事案の概要 / 罪となるべき事実 / 量刑の理由 and keyword passages
  *     from the full-text PDF (needs `pdftotext` from poppler-utils; without it only pages with an official summary
- *     are stored). Run weekly by `.github/workflows/japan-precedents.yml`, which opens a pull request on change.
+ *     are stored). Run weekly by `.github/workflows/japan-precedents.yml`, which commits the result to main on change.
  *
  *   node scripts/fetch-japan-precedents.mjs --verify-curated
  *     Looks up every Supreme Court entry of the curated registry (`laws/shared/japan-precedents.json`)

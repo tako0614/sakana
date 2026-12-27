@@ -18,7 +18,7 @@
 - `rules.ts`：決定論的リアルタイム検知エンジン（`$0`・`<1ms`）と量刑ラダー
 - `signals.ts` / `triage.ts`：高リスクシグナル検知と非同期のリアルタイム文脈審査（誤貼付保護・非処罰案内・起訴）
 - `../shared/japan-precedents.json`：整理済み判例（判断基準・違反を肯定／否定する事情・サーバーでの使い方・公式サイトとの照合状況）
-- `../shared/japan-precedents-synced.json`：裁判所公式サイトから週次取得した最高裁・高裁・地裁などの裁判例（`scripts/fetch-japan-precedents.mjs` と `.github/workflows/japan-precedents.yml` が Pull Request で更新）
+- `../shared/japan-precedents-synced.json`：裁判所公式サイトから週次取得した最高裁・高裁・地裁などの裁判例（`scripts/fetch-japan-precedents.mjs` と `.github/workflows/japan-precedents.yml` が main へ直接コミットして更新）
 - `../shared/japan-precedent-tools.ts`：判例の検索・閲覧ツールと、プロンプトへ載せる参考判例ダイジェスト
 - `patrol.ts`：30分ごとの定期巡回（新着が少ないときはスキップ）
 - `cases.ts` / `court-channel.ts`：起訴・裁判・再審・ロール復元・`#裁判所` スレッド管理

@@ -1,11 +1,9 @@
 name: Sync Japanese court precedents
 
 # 週1回、裁判所公式サイト（裁判例検索）から最高裁・高裁・地裁などの裁判例を取得し、
-# laws/shared/japan-precedents-synced.json に差分があれば Pull Request を作る。
-# main へ直接は書き込まない（判決 AI のプロンプトに入るデータなので、人が確認してからマージする）。
-#
-# 必要なリポジトリ設定: Settings > Actions > General > Workflow permissions で
-# 「Allow GitHub Actions to create and approve pull requests」を有効にする。
+# laws/shared/japan-precedents-synced.json に差分があれば既定ブランチ（main）へ直接コミットする。
+# 取得元は裁判所公式サイトのみで、コミット前に scripts/check-japan-precedents.mjs で形式を検査する。
+# main にブランチ保護（直接 push 禁止）を掛ける場合は、このワークフローを PR 作成方式に戻すこと。
 
 on:
   schedule:
@@ -21,7 +19,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: japan-precedents-sync
@@ -32,7 +29,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      SYNC_BRANCH: chore/japan-precedents-sync
       SYNC_FILE: laws/shared/japan-precedents-synced.json
     steps:
       - uses: actions/checkout@v4
@@ -53,9 +49,7 @@ jobs:
       - name: Validate registry
         run: node scripts/check-japan-precedents.mjs
 
-      - name: Open or update pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Commit to the default branch
         run: |
           if git diff --quiet -- "$SYNC_FILE"; then
             echo "変更なし"
@@ -63,23 +57,8 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$SYNC_BRANCH"
           git add "$SYNC_FILE"
-          git commit -m "chore(precedents): sync Japanese court precedents ($(date -u +%Y-%m-%d))"
-          git push --force origin "$SYNC_BRANCH"
-          {
-            echo "裁判所公式サイト（裁判例検索）から週次取得した裁判例の更新です。"
-            echo
-            echo '```'
-            grep -E '^(\+ |更新:)' sync.log | head -60 || true
-            echo '```'
-            echo
-            echo "- 取得元: https://www.courts.go.jp/hanrei/search1/index.html"
-            echo "- 主文・事案の概要・抜粋は判決全文 PDF からの機械抽出です。マージ前に内容をざっと確認してください。"
-          } > pr-body.md
-          if gh pr view "$SYNC_BRANCH" --json state --jq .state 2>/dev/null | grep -q OPEN; then
-            gh pr edit "$SYNC_BRANCH" --body-file pr-body.md
-          else
-            gh pr create --base "${{ github.event.repository.default_branch }}" --head "$SYNC_BRANCH" \
-              --title "chore(precedents): 日本の裁判例を週次同期" --body-file pr-body.md
-          fi
+          git commit -m "chore(precedents): sync Japanese court precedents ($(date -u +%Y-%m-%d))" \
+            -m "$(grep -E '^(\+ |更新:)' sync.log | head -60 || true)"
+          git pull --rebase origin "${{ github.event.repository.default_branch }}"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"
