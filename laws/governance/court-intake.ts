@@ -27,6 +27,13 @@ import {
   safeSearchPublicRepoCode,
 } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
+import {
+  executeJapanPrecedentTool,
+  formatPrecedentDigestForPrompt,
+  isJapanPrecedentToolName,
+  JAPAN_PRECEDENT_TOOLS,
+  JAPAN_PRECEDENT_USAGE_RULE,
+} from '../shared/japan-precedent-tools.js';
 import { formatCaseStatusJa, formatRuleNameJa, parseJsonFromLlm, sha256Short } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
@@ -316,6 +323,7 @@ export async function adjudicateCitizenConstitutionalPetition(
         },
       },
       ...JAPAN_LAW_TOOLS,
+      ...JAPAN_PRECEDENT_TOOLS,
       {
         type: 'function' as const,
         function: {
@@ -390,6 +398,8 @@ export async function adjudicateCitizenConstitutionalPetition(
         '- "dismissed"（棄却）: 具体的な憲法上の争点や根拠がない、単なる雑談・スパム、または裁判所の管轄外（政策の好みはコンテキスト編集や #議会 の議論で扱うべきもの）。',
         '- "indeterminate"（判断不能）: 事実関係や対象箇所の特定が不足しており追加情報なしでは合憲・違憲を断定できない。',
         'summary と notes はそのまま公開スレッドに載るため、確認した具体的なファイルや条文に触れつつ簡潔で読みやすい自然な日本語で書いてください。',
+        formatPrecedentDigestForPrompt({ stages: ['constitutional_review'], limit: 8 }),
+        JAPAN_PRECEDENT_USAGE_RULE,
       ].join('\n'),
       userPrompt: [
         `【現行憲法（constitution/charter.ts）】\n${articlesText}`,
@@ -447,6 +457,9 @@ export async function adjudicateCitizenConstitutionalPetition(
           default:
             if (isJapanLawToolName(name)) {
               return { output: await executeJapanLawTool(ctx, name, args) };
+            }
+            if (isJapanPrecedentToolName(name)) {
+              return { output: executeJapanPrecedentTool(name, args) };
             }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }

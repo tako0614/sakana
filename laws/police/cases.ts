@@ -12,6 +12,13 @@ import {
   safeReadPublicRepoFile,
 } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
+import {
+  executeJapanPrecedentTool,
+  formatPrecedentDigestForPrompt,
+  isJapanPrecedentToolName,
+  JAPAN_PRECEDENT_TOOLS,
+  JAPAN_PRECEDENT_USAGE_RULE,
+} from '../shared/japan-precedent-tools.js';
 import { formatRuleNameJa, parseJsonFromLlm } from '../shared/polity-utils.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
@@ -460,6 +467,7 @@ const SHARED_CASE_INVESTIGATION_TOOLS: readonly AiToolDefinition[] = [
     },
   },
   ...JAPAN_LAW_TOOLS,
+  ...JAPAN_PRECEDENT_TOOLS,
 ];
 
 /** Prosecution stage ONLY decides whether to indict and whether pre-trial arrest is strictly necessary (never sentences!). */
@@ -646,6 +654,8 @@ export async function adjudicateInitialReport(
         `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
         NULLA_POENA_SINE_LEGE_RULE,
         ARREST_NECESSITY_RULE,
+        formatPrecedentDigestForPrompt({ stages: ['indict', 'arrest'], limit: 6 }),
+        JAPAN_PRECEDENT_USAGE_RULE,
         '捜査原則：前後文脈が不明な場合は必ず `read_message_context` や `get_user_case_history` で周囲の会話と履歴を確認すること。明文ルールに該当しない発言・誤通報・実害や具体的手配のない冗談/悪ノリ・口論・技術解説・被害相談・救助相談・証拠不十分な場合は「疑わしきは罰せず」で `guilty: false`（不起訴・不問）とします。明白な違反の嫌疑があり裁判で審理すべき事案のみ `guilty: true`（起訴）とし、原則 `arrestNeeded: false`（在宅起訴・逮捕なし）を選び、進行中の実害を今すぐ止める必要がある場合のみ `arrestNeeded: true` としてください。実際の処罰（刑務所・終身刑）は裁判の有罪判決後に行われます。',
         'reason は公開されるため簡潔で事実ベースな日本語にしてください。',
       ].join('\n\n'),
@@ -715,6 +725,9 @@ export async function adjudicateInitialReport(
           default:
             if (isJapanLawToolName(name)) {
               return { output: await executeJapanLawTool(ctx, name, args) };
+            }
+            if (isJapanPrecedentToolName(name)) {
+              return { output: executeJapanPrecedentTool(name, args) };
             }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
         }
@@ -1912,6 +1925,12 @@ async function runCaseTrialAdjudication(
             : 'あなたは独立司法の再審エージェントです。有罪判決済みの事案・直近30日の有罪前歴・当事者の異議申し立てを現行サーバールールに照らして公平に審査し、`deliver_trial_verdict` で判決を確定してください。',
           `【現行サーバールール】\n${formatLiveServerRulesForPrompt()}`,
           NULLA_POENA_SINE_LEGE_RULE,
+          formatPrecedentDigestForPrompt({
+            statuteId: resolveStatuteForRuleId(String(row.rule_id))?.id ?? null,
+            stages: wasPreTrial ? ['trial', 'sentencing'] : ['appeal', 'sentencing'],
+            limit: 8,
+          }),
+          JAPAN_PRECEDENT_USAGE_RULE,
           '捜査・判断原則：前後文脈や誤検知・冗談の主張がある場合は、必ず `read_message_context`（対象発言の前後会話）・`get_user_case_history`・`read_rule_code`・`search_archive` で裏取りしてから判断すること。明文ルールに該当しない拡大解釈・実害や具体的手配のない冗談/悪ノリ・誤検知・正当な事情・証拠不十分は「疑わしきは罰せず」で guilty: false（無罪）として即時釈放・解除します。本物の Discord BAN やタイムアウトは使用しません。',
           stageGuidance,
           'reason は #裁判所 にそのまま公開されるため、簡潔で事実ベースな日本語にしてください。',
@@ -1989,6 +2008,9 @@ async function runCaseTrialAdjudication(
             default:
               if (isJapanLawToolName(name)) {
                 return { output: await executeJapanLawTool(ctx, name, args) };
+              }
+              if (isJapanPrecedentToolName(name)) {
+                return { output: executeJapanPrecedentTool(name, args) };
               }
               return { output: { ok: false, error: `Unknown tool: ${name}` } };
           }

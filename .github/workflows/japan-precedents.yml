@@ -1,0 +1,64 @@
+name: Sync Japanese court precedents
+
+# 週1回、裁判所公式サイト（裁判例検索）から最高裁・高裁・地裁などの裁判例を取得し、
+# laws/shared/japan-precedents-synced.json に差分があれば既定ブランチ（main）へ直接コミットする。
+# 取得元は裁判所公式サイトのみで、コミット前に scripts/check-japan-precedents.mjs で形式を検査する。
+# main にブランチ保護（直接 push 禁止）を掛ける場合は、このワークフローを PR 作成方式に戻すこと。
+
+on:
+  schedule:
+    - cron: '0 20 * * 0' # 毎週月曜 05:00 JST
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: 論点ごとに遡る検索結果ページ数（1ページ30件。初回の取り込みは 3〜5）
+        default: '1'
+      max_new:
+        description: 論点ごとに1回の実行で追加する最大件数
+        default: '8'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: japan-precedents-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SYNC_FILE: laws/shared/japan-precedents-synced.json
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pdftotext (判決全文 PDF の本文抽出)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils poppler-data
+
+      - name: Fetch precedents from courts.go.jp
+        env:
+          PAGES: ${{ inputs.pages || '1' }}
+          MAX_NEW: ${{ inputs.max_new || '8' }}
+        run: node scripts/fetch-japan-precedents.mjs --pages "$PAGES" --max-new "$MAX_NEW" | tee sync.log
+
+      - name: Validate registry
+        run: node scripts/check-japan-precedents.mjs
+
+      - name: Commit to the default branch
+        run: |
+          if git diff --quiet -- "$SYNC_FILE"; then
+            echo "変更なし"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$SYNC_FILE"
+          git commit -m "chore(precedents): sync Japanese court precedents ($(date -u +%Y-%m-%d))" \
+            -m "$(grep -E '^(\+ |更新:)' sync.log | head -60 || true)"
+          git pull --rebase origin "${{ github.event.repository.default_branch }}"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"
