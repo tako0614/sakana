@@ -27,7 +27,7 @@ import {
   safeJsonParse,
   sha256Short,
 } from '../shared/polity-utils.js';
-import { proposalDetailButton, proposalListButton } from './proposal-panel.js';
+import { observerVoteRule, proposalDetailButton, proposalListButton } from './proposal-panel.js';
 import type { PublicDeliberationRecord } from './api.js';
 import { formatAggregateApproval } from './approval-display.js';
 
@@ -266,7 +266,7 @@ export function buildVoteCardEmbed(input: {
       ? '[要承認]'
       : '[確認中]'
     : isPostVeto
-      ? '[反映済み]'
+      ? input.tier === 'constitutional' || input.tier === 'restricted' ? '[先行適用中]' : '[反映済み]'
       : `[${statusBadgeLabel(input.status, input.tier)}]`;
 
   const relDeadline = input.deadlineMs > 0 ? `<t:${Math.floor(input.deadlineMs / 1000)}:R>` : '';
@@ -277,13 +277,10 @@ export function buildVoteCardEmbed(input: {
       ? '審査が未完了です。再試行可能で、承認されるまで投票は始まりません。'
       : input.status === 'stale_conflict'
         ? '基点の変更と競合しました。この案は終了しており、再試行や投票はありません。'
-        : input.deadlinePassed ? '投票は終了しました。結果を確認しています。' : isVotingWindow
-    ? input.tier === 'constitutional'
-      ? `${relDeadline ? `${relDeadline} まで` : '投票中'}（賛成過半数で成立）`
-      : `${relDeadline ? `${relDeadline} に自動反映` : '確認中'}（反対多数で中止）`
-    : isPostVeto
-      ? `反映済み${relDeadline ? `・${relDeadline} に確定` : ''}（反対多数で戻す）`
-      : `${statusBadgeLabel(input.status, input.tier)}${input.cleanNote ? `\n${input.cleanNote.slice(0, 140)}` : ''}`;
+        : input.deadlinePassed ? '投票は終了しました。結果を確認しています。'
+          : isOpen
+            ? `${relDeadline ? `締切 ${relDeadline}\n` : ''}${observerVoteRule(input.tier, input.status)}`
+            : `${statusBadgeLabel(input.status, input.tier)}${input.cleanNote ? `\n${input.cleanNote.slice(0, 140)}` : ''}`;
 
   const ballotStatus = formatBallotSummaryLine(input.socialScoreJson) || '平均適合度: 集計なし';
 
@@ -307,7 +304,7 @@ export function buildVoteCardEmbed(input: {
   const description = whatChangesParts.join('\n');
 
   const footerParts = [formatTierJa(input.tier)];
-  if (isOpen) footerParts.push('投票ボタンは管理者専用です。一般メンバーの操作は不要です。');
+  if (isOpen) footerParts.push('投票ボタンはObserver専用です。一般メンバーの操作は不要です。');
   const footerText = footerParts.join(' ｜ ');
 
   const embed = new EmbedBuilder()
@@ -477,10 +474,10 @@ export async function syncProposalPublicChannels(
             if (existingParl.lastStatus !== status) {
               const replyLines = isVotingOpen
                 ? [
-                    `**改正案が提出されました（${statusBadgeLabel(status, tier)}）**`,
+                    `**議案の状況（${statusBadgeLabel(status, tier)}）**`,
                     summary ? summary.slice(0, 320) : '',
                     ballotLine,
-                    `管理者は ${voteMention} で投票できます。`,
+                    `Observer は ${voteMention} で投票・変更できます。`,
                   ]
                 : status === 'mandate_held'
                   ? [

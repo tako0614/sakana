@@ -152,6 +152,7 @@ export function tallyVerifiedObserverVotes(
   const latestByUser = new Map<string, { choice: 'approve' | 'reject'; timestampMs: number }>();
 
   for (const action of actions) {
+    if (typeof action.actorUserId !== 'string' || !action.actorUserId.trim() || !Number.isSafeInteger(action.timestampMs)) continue;
     if (action.guildId !== options.guildId || action.targetId !== options.proposalId) continue;
     if (
       action.kind !== 'observer_vote_approve' &&
@@ -197,7 +198,7 @@ export function evaluateGateRequest(
     typeof evidence.postVetoDeadlineMs === 'number' &&
     Number.isFinite(evidence.postVetoDeadlineMs) &&
     evidence.postVetoDeadlineMs > 0
-      ? evidence.postVetoDeadlineMs
+      ? request.earlyTier ? Math.min(evidence.evaluatedAtMs, evidence.postVetoDeadlineMs) : evidence.postVetoDeadlineMs
       : null;
 
   let tally = tallyVerifiedObserverVotes(evidence.signedActions, {
@@ -209,16 +210,18 @@ export function evaluateGateRequest(
   });
 
   if (evidence.mode === 'post_veto_check') {
-    const rollbackTriggered = tally.reject > tally.approve;
+    const expiredTie = request.earlyTier === 'constitutional' &&
+      evidence.evaluatedAtMs >= (evidence.postVetoDeadlineMs ?? Infinity) && tally.approve === tally.reject;
+    const rollbackTriggered = tally.reject > tally.approve || expiredTie;
     checks.push({
       name: 'observer_post_veto_majority',
       passed: !rollbackTriggered,
-      detail: `approve=${tally.approve}, reject=${tally.reject} (${rollbackTriggered ? 'majority rejected -> rollback' : 'stands enacted'})`,
+      detail: `approve=${tally.approve}, reject=${tally.reject} (${rollbackTriggered ? 'rollback' : 'stands enacted'})`,
     });
     return {
       approved: !rollbackTriggered,
-      tier: 'ordinary',
-      reason: rollbackTriggered
+      tier: request.earlyTier ?? 'ordinary',
+      reason: expiredTie ? '憲法改正は期限までに賛成多数が得られなかったため、先行適用を取り消します。' : rollbackTriggered
         ? `Observer post-veto majority rejected (${tally.reject} reject vs ${tally.approve} approve)`
         : `Post-veto check passed (${tally.approve} approve vs ${tally.reject} reject)`,
       changedFiles: [],
@@ -412,6 +415,16 @@ export function evaluateGateRequest(
       detail: `mean=${b.approvalRatePct}% (members=${b.totalActiveCitizens})`,
     });
     if (!approvedOk) return reject(`Context Democracy ballot rejected patch (approval=${b.approvalRatePct}% <= 50%)`);
+  }
+
+  // Early application shortens only the wait to run the reviewed code.
+  // The original absolute deadline and votes survive the slot switch.
+  if (request.earlyApplication === true && evidence.reviewId &&
+      (tier === 'restricted' || tier === 'constitutional') && elapsedMs < preWindowMs &&
+      tally.approve >= 2 && tally.approve > tally.reject) {
+    checks.push({ name: 'early_observer_majority', passed: true, detail: 'Two distinct approvals and a current majority' });
+    return { approved: true, tier, reason: 'Observer 2人以上の賛成多数で先行適用しました。当初の締切まで投票を変更できます。',
+      changedFiles, tally, checks, requiresPostVetoWindowMs: preWindowMs - elapsedMs };
   }
 
   if (tier === 'constitutional') {

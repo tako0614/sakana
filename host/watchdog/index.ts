@@ -497,7 +497,7 @@ export class PolityWatchdog {
     };
 
     const verdict = runIsolatedConstitutionalGate({
-      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence },
+      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence, earlyApplication: true },
       signingKey: this.signingKey,
     });
     if (!verdict.approved) {
@@ -592,9 +592,12 @@ export class PolityWatchdog {
     const period = this.reviews.postVetoWindow(evidence.proposalId, evidence.guildId, targetCommit);
     if (period) {
       evidence = { ...evidence, postVetoDeadlineMs: period.end,
-        signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) && action.timestampMs >= period.start) };
+        signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) &&
+          action.timestampMs >= period.start && (action.kind !== 'observer_rollback' || !period.earlyTier || action.timestampMs >= period.enactedAt)) };
     } else if (current.activeProposalId !== evidence.proposalId || targetCommit !== current.activeCommit || !current.postVetoDeadlineMs) {
       throw new Error('Unregistered post-veto target');
+    } else {
+      evidence = { ...evidence, postVetoDeadlineMs: current.postVetoDeadlineMs };
     }
     const isLatestCommit = targetCommit === current.activeCommit;
     const targetPrev = current.previousCommit ?? current.commitHistory?.[0] ?? null;
@@ -619,12 +622,14 @@ export class PolityWatchdog {
     const verdict = runIsolatedConstitutionalGate({
       request: {
         repoDir: this.repoDir,
-        oldCommit: current.activeCommit,
+        earlyTier: period?.earlyTier,
+        oldCommit: period?.earlyTier ? period.base : current.activeCommit,
         newCommit: targetPrev ?? current.activeCommit,
         evidence: { ...evidence, mode: 'post_veto_check' },
       },
       signingKey: this.signingKey,
     });
+    if (!verdict.approved && !verdict.rollbackTriggered) throw new Error("Could not verify veto result");
     if (!verdict.rollbackTriggered) return { rolledBack: false, verdict, state: current };
 
     if (isLatestCommit && targetPrev) {

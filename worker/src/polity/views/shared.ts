@@ -390,6 +390,9 @@ export function tierPill(tier: string): string {
 export function statusPill(status: string, tier?: string): string {
   const s = String(status || '').toLowerCase();
   if (s === 'finalized' || s === 'enacted') return '<span class="pill pill-ok">成立</span>';
+  if (s === 'enacted_post_veto' && (tier === 'restricted' || tier === 'constitutional')) {
+    return '<span class="pill pill-ok">先行適用中</span>';
+  }
   if (s === 'enacted_post_veto' || s === 'objection_window') return '<span class="pill pill-ok">施行中</span>';
   if (s === 'voting_window' || s === 'voting' || s === 'awaiting_observer') {
     return tier === 'constitutional'
