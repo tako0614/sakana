@@ -211,6 +211,11 @@ try {
       signedActions:ballots,postVetoDeadlineMs:start+1,earlyTier:'restricted',
     });
     const tied=[a,b,vote('b',200,reject)];
+    const journal = join(config.runtimeRootDir,'reviews',evidence.reviewId);
+    const intact = readFileSync(journal);
+    rmSync(journal);
+    try { assert.throws(() => check(day,tied), /review|post-veto|ENOENT/i); }
+    finally { writeFileSync(journal,intact,{mode:0o600}); }
     const interim=check(300,tied);
     assert.equal(interim.rolledBack,false);
     assert.equal(interim.verdict.tally.approve,1);

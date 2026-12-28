@@ -594,14 +594,11 @@ export class PolityWatchdog {
       evidence = { ...evidence, postVetoDeadlineMs: period.end,
         signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) &&
           action.timestampMs >= period.start && (action.kind !== 'observer_rollback' || !period.earlyTier || action.timestampMs >= period.enactedAt)) };
-    } else if (current.activeProposalId !== evidence.proposalId || targetCommit !== current.activeCommit || !current.postVetoDeadlineMs) {
-      throw new Error('Unregistered post-veto target');
-    } else {
-      evidence = { ...evidence, postVetoDeadlineMs: current.postVetoDeadlineMs };
-    }
+    } else throw new Error('Unregistered post-veto target');
     const isLatestCommit = targetCommit === current.activeCommit;
     const targetPrev = current.previousCommit ?? current.commitHistory?.[0] ?? null;
 
+    if (period.earlyTier && isLatestCommit && targetPrev !== period.base) throw new Error('Missing rollback base');
     if (isLatestCommit && !targetPrev) {
       return {
         rolledBack: false,

@@ -471,6 +471,7 @@ export class ReviewBook {
     if (!journal.consumed || journal.binding.candidateCommit !== commit || journal.binding.guildId !== guildId ||
         !journal.vetoDeadlineMs || journal.enactedAtMs === undefined) throw new Error('Unregistered post-veto target');
     const tier = journal.activation?.verdict.tier;
+    if (!tier || tier !== journal.result?.tier) throw new Error('Missing activation tier');
     if (tier === 'restricted' || tier === 'constitutional') {
       const start = journal.result?.reviewedAtMs;
       if (start === undefined || start > journal.enactedAtMs) throw new Error('Invalid vote window');
