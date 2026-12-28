@@ -35,6 +35,7 @@ import { getReadyDiscordClient, isPublicTextChannel } from '../shared/discord.js
 import { allowedGuilds, isAllowedGuild } from '../../engines/shared/guilds.js';
 import { formatRuleNameJa } from '../shared/polity-utils.js';
 import type { PoliceLawApi } from './api.js';
+import { retryPoliceReleases } from './sanctions.js';
 import { publicCaseNotice } from './case-notifications.js';
 import { casePicker, pendingTrialNotice } from './case-picker.js';
 import {
@@ -582,6 +583,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       ctxRef = ctx;
 
       if (event.type === 'ready') {
+        await retryPoliceReleases(ctx, getStorage());
         if (resolvePoliceDryRun()) {
           ctx.log('info', 'Police dry-run enforcement mode ACTIVE (POLITY_POLICE_DRY_RUN=1): actual role/delete/VC enforcement suspended for testing');
         }

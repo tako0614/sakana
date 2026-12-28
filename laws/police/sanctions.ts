@@ -11,7 +11,7 @@ import type { PoliceCase, PoliceSanction, PoliceSanctionTier } from './api.js';
 import { syncPoliceCaseCourtThread } from './court-channel.js';
 import { canAssignRestriction, resolveConfiguredSanctionRoleId, resolveSanctionRoleIdForGuild } from './roles-sync.js';
 import { holdDurationMs, permitsSentence, resolveStatuteForRuleId } from '../conduct/index.js';
-import { activeSanctionRoles, unsupportedSanctions, pickHighestPrioritySanctionRoleId, stripAndSaveOtherMemberRoles, restoreStrippedMemberRolesIfClear, reconcileDiscordSanctionOnClear } from './role-state.js';
+import { activeSanctionRoles, unsupportedSanctions, pickHighestPrioritySanctionRoleId, stripAndSaveOtherMemberRoles, hasStrippedRoles, reconcileDiscordSanctionOnClear } from './role-state.js';
 import { syncPoliceCaseToWeb } from './case-notifications.js';
 
 const MAX_FINITE_SANCTION_MS = 365 * 24 * 60 * 60 * 1000;
@@ -209,7 +209,8 @@ async function applyRole(
   const client = getReadyDiscordClient(ctx);
   let resolvedRoleId = configuredRoleId;
   let finalStatus: PoliceSanction['status'] = 'active';
-  let applied = !client; // offline tests without Discord client record active directly
+  // Only an explicitly absent gateway denotes an offline simulation.
+  let applied = ctx.host.discord === null;
 
   if (client) {
     try {
@@ -219,7 +220,7 @@ async function applyRole(
       if (!current()) return refuse('revoked');
       const concurrent = activeForCase();
       if (concurrent) return concurrent;
-      if (guild && member && resolvedRoleId) {
+      if (guild && member && resolvedRoleId && !resolvePoliceDryRun() && getReadyDiscordClient(ctx) === client) {
         // Security invariant: never downgrade a member already serving `刑務所` / `終身刑` to `逮捕`!
         const activeRows = storage.polityDb
           .prepare(
@@ -238,7 +239,7 @@ async function applyRole(
 
         if (!alreadyHigherSentence) {
           await member.roles.add(resolvedRoleId, `Lexernel (${input.caseId}): ${input.reason.slice(0, 200)}`);
-          if (current()) await stripAndSaveOtherMemberRoles(
+          if (current() && !resolvePoliceDryRun()) await stripAndSaveOtherMemberRoles(
             storage,
             input.guildId,
             input.targetUserId,
@@ -249,7 +250,7 @@ async function applyRole(
             `Lexernel (${input.caseId}): ${tier === 'arrest' ? '逮捕ロール適用に伴う他ロール一時剥奪' : '制裁ロール適用に伴う他ロール全剥奪'}`,
           );
         }
-        if (current() && member.voice?.channelId && typeof member.voice.disconnect === 'function') {
+        if (current() && !resolvePoliceDryRun() && member.voice?.channelId && typeof member.voice.disconnect === 'function') {
           await member.voice.disconnect(`Lexernel (${input.caseId}): 制裁ロール適用`).catch(() => {});
         }
         applied = true;
@@ -263,16 +264,14 @@ async function applyRole(
         error: String(error),
       });
     }
-    if (!applied) {
-      finalStatus = 'failed';
-    }
   }
+  if (!applied) finalStatus = 'failed';
 
   // A lift or a new judgment can arrive while Discord is applying the role.
   if (!current()) {
     if (client && resolvedRoleId) {
-      await reconcileDiscordSanctionOnClear(client, storage, input.guildId, input.targetUserId,
-        resolvedRoleId, ctx.now(), '処分変更に伴うロールの再確認');
+      const key = queueRelease(storage, input.guildId, input.targetUserId, resolvedRoleId, ctx.now());
+      await flushRelease(ctx, storage, key, '処分変更に伴うロールの再確認');
     }
     return refuse('revoked');
   }
@@ -329,35 +328,70 @@ async function applyRole(
   return record;
 }
 
+// Commit the release request with the legal state change, before any Discord I/O.
+// A fresh key prevents an old acknowledgement from deleting a newer request.
+function queueRelease(storage: PolityStorage, guildId: string, userId: string, roleId: string | null, now: number) {
+  const key = 'release:' + randomUUID();
+  storage.setLawKv('police', key, { guildId, userId, roleId }, now);
+  return key;
+}
+
+export function endPoliceSanction(storage: PolityStorage, sanctionId: string, status: 'expired' | 'revoked', now: number, dueOnly = false) {
+  const db = storage.polityDb;
+  return db.transaction(() => {
+    const row = db.prepare(
+      `UPDATE law_sanctions SET status=?, updated_at_ms=? WHERE sanction_id=? AND status='active'
+       AND (?=0 OR (expires_at_ms>0 AND expires_at_ms<=?)) RETURNING guild_id, target_user_id, role_id, case_id`,
+    ).get(status, now, sanctionId, Number(dueOnly), now) as { guild_id: string; target_user_id: string; role_id: string | null; case_id: string } | undefined;
+    if (!row) return null;
+    const key = row.role_id ? queueRelease(storage, row.guild_id, row.target_user_id, row.role_id, now) : null;
+    return { ...row, key };
+  })();
+}
+
+const releasing = new WeakMap<PolityStorage, Set<string>>();
+export async function flushRelease(ctx: LawExecutionContext | null, storage: PolityStorage, key: string | null, reason: string) {
+  const client = ctx && getReadyDiscordClient(ctx);
+  if (!client || !key) return;
+  const work = storage.getLawKv<{ guildId: string; userId: string; roleId: string | null }>('police', key);
+  if (!work) return;
+  const busy = releasing.get(storage) ?? new Set<string>();
+  const member = JSON.stringify([work.guildId, work.userId]);
+  if (busy.has(member)) return;
+  releasing.set(storage, busy);
+  busy.add(member);
+  try {
+    const done = await reconcileDiscordSanctionOnClear(client, storage, work.guildId, work.userId,
+      work.roleId, () => ctx.now(), reason);
+    if (done) storage.polityDb.prepare("DELETE FROM law_kv WHERE domain='police' AND key=?").run(key);
+    else ctx.log('warn', 'Discord sanction release pending', { key });
+  } catch (error) {
+    ctx.log('warn', 'Discord sanction release pending', { key, error: String(error) });
+  } finally {
+    busy.delete(member);
+  }
+}
+
+function pendingReleases(storage: PolityStorage) {
+  return storage.polityDb.prepare(
+    "SELECT key FROM law_kv WHERE domain='police' AND key GLOB 'release:*' ORDER BY updated_at_ms",
+  ).all() as Array<{ key: string }>;
+}
+
+export async function retryPoliceReleases(ctx: LawExecutionContext | null, storage: PolityStorage, pending = pendingReleases(storage)) {
+  if (!ctx || !getReadyDiscordClient(ctx)) return;
+  for (const { key } of pending) await flushRelease(ctx, storage, key, '未完了の制限解除を再確認');
+}
+
 export async function revokePoliceSanction(
   ctx: LawExecutionContext | null,
   storage: PolityStorage,
   sanctionId: string,
   reason = '再審・取消により解除',
 ): Promise<boolean> {
-  const row = storage.polityDb
-    .prepare(`SELECT * FROM law_sanctions WHERE sanction_id = ? AND status = 'active'`)
-    .get(sanctionId) as Record<string, unknown> | undefined;
+  const row = endPoliceSanction(storage, sanctionId, 'revoked', ctx?.now() ?? Date.now());
   if (!row) return false;
-
-  const now = ctx?.now() ?? Date.now();
-  const changed = storage.polityDb
-    .prepare(`UPDATE law_sanctions SET status = 'revoked', updated_at_ms = ? WHERE sanction_id = ? AND status = 'active'`)
-    .run(now, sanctionId);
-  if (!changed.changes) return false;
-
-  const client = ctx ? getReadyDiscordClient(ctx) : null;
-  if (client && row.role_id) {
-    await reconcileDiscordSanctionOnClear(
-      client,
-      storage,
-      String(row.guild_id),
-      String(row.target_user_id),
-      String(row.role_id),
-      now,
-      reason,
-    );
-  }
+  await flushRelease(ctx, storage, row.key, reason);
 
   ctx?.host.auditAppend?.({
     eventType: 'sanction_revoked',
@@ -443,32 +477,22 @@ export async function expireDuePoliceSanctions(ctx: LawExecutionContext | null, 
   const rows = storage.polityDb
     .prepare(`SELECT * FROM law_sanctions WHERE status = 'active' AND expires_at_ms > 0 AND expires_at_ms <= ?`)
     .all(now) as Array<Record<string, unknown>>;
-  const client = ctx ? getReadyDiscordClient(ctx) : null;
+  // Process newly due cases first and retry each earlier request at most once per sweep.
+  const pending = pendingReleases(storage);
   let expiredCount = 0;
   for (const id of unsupportedSanctions(storage, now)) {
     if (await revokePoliceSanction(ctx, storage, id, effectRule.release)) expiredCount++;
   }
 
   for (const row of rows) {
-    const changed = storage.polityDb
-      .prepare(`UPDATE law_sanctions SET status = 'expired', updated_at_ms = ? WHERE sanction_id = ? AND status = 'active' AND expires_at_ms > 0 AND expires_at_ms <= ?`)
-      .run(now, String(row.sanction_id), now);
-    if (!changed.changes) continue;
-    if (client && row.role_id) {
-      await reconcileDiscordSanctionOnClear(
-        client,
-        storage,
-        String(row.guild_id),
-        String(row.target_user_id),
-        String(row.role_id),
-        now,
-        'Sanction expired',
-      );
-    }
+    const ended = endPoliceSanction(storage, String(row.sanction_id), 'expired', now, true);
+    if (!ended) continue;
+    await flushRelease(ctx, storage, ended.key, 'Sanction expired');
     expiredCount += 1;
     syncPoliceCaseToWeb(ctx, storage, String(row.case_id));
   }
 
+  await retryPoliceReleases(ctx, storage, pending);
   return expiredCount;
 }
 
@@ -482,22 +506,9 @@ export async function restorePoliceSanctionsOnJoin(
   const activeRoles = () => activeSanctionRoles(storage, guildId, userId, ctx?.now() ?? now);
   const rows = activeRoles();
   if (rows.length === 0) {
-    // If the member left while sanctioned and rejoined AFTER their sentence expired, restore their saved original roles!
-    const client = ctx ? getReadyDiscordClient(ctx) : null;
-    if (client) {
-      const guild = await client.guilds.fetch(guildId).catch(() => null);
-      const member = guild ? await guild.members.fetch(userId).catch(() => null) : null;
-      if (guild && member) {
-        await restoreStrippedMemberRolesIfClear(
-          storage,
-          guildId,
-          userId,
-          guild,
-          member,
-          now,
-          'Restore original roles on rejoin after sentence expired',
-        );
-      }
+    if (hasStrippedRoles(storage, guildId, userId)) {
+      const key = queueRelease(storage, guildId, userId, null, now);
+      await flushRelease(ctx, storage, key, 'Restore original roles on rejoin after sentence expired');
     }
     return 0;
   }
@@ -507,7 +518,7 @@ export async function restorePoliceSanctionsOnJoin(
   const highestRoleId = pickHighestPrioritySanctionRoleId(rows);
   if (!highestRoleId) return 0;
   const client = ctx ? getReadyDiscordClient(ctx) : null;
-  if (!client) return 1;
+  if (!client) return ctx?.host.discord === null ? 1 : 0;
   const guild = await client.guilds.fetch(guildId).catch(() => null);
   const member = guild ? await guild.members.fetch(userId).catch(() => null) : null;
   if (!guild || !member) return 0;
@@ -518,12 +529,12 @@ export async function restorePoliceSanctionsOnJoin(
     .then(() => true).catch(() => false);
   if (!applied) return 0;
   const stillActive = () => pickHighestPrioritySanctionRoleId(activeRoles()) === roleId;
-  if (stillActive()) {
+  if (stillActive() && !resolvePoliceDryRun()) {
     await stripAndSaveOtherMemberRoles(storage, guildId, userId, guild, member, new Set([roleId]),
       ctx?.now() ?? now, 'Strip other roles on rejoin while sanction role is active');
   }
   if (stillActive()) return 1;
-  await reconcileDiscordSanctionOnClear(client, storage, guildId, userId, roleId,
-    ctx?.now() ?? now, '再参加中の処分変更に伴うロールの再確認');
+  const key = queueRelease(storage, guildId, userId, roleId, ctx?.now() ?? now);
+  await flushRelease(ctx, storage, key, '再参加中の処分変更に伴うロールの再確認');
   return 0;
 }

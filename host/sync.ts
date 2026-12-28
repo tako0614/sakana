@@ -11,11 +11,10 @@ import type { ConstitutionalRuntime } from '../constitution/runtime.js';
 import { listPublicDeliberations } from '../laws/governance/channels.js';
 import { effectiveDates, effectRule } from '../laws/conduct/effect.js';
 import { INITIAL_SERVER_STATUTES, publicRule } from '../laws/conduct/index.js';
-import type { CloudflarePhysicsBridge } from './physics/cloudflare.js';
+import type { CloudflarePhysicsBridge, WebActionPage, WebActionPosition } from './physics/cloudflare.js';
 import type { DiscordPhysicsGateway } from './physics/discord.js';
 import { listAllowedPublicLawFiles, listPublicGitCommits, readPublicGitHeadInfo } from './physics/public-code.js';
 import type { PolityStorage } from './physics/storage.js';
-import type { SignedHumanAction } from './physics/types.js';
 
 /**
  * Host Audit Chain, Slash-Command Hash Sync & Cloudflare Portal Sync (`host/sync.ts`).
@@ -151,49 +150,47 @@ export async function pollAndDispatchWebActions(options: {
   readonly storage: PolityStorage;
   readonly runtime: ConstitutionalRuntime;
 }): Promise<number> {
-  const persistedCursor = options.storage.getLastProcessedWebActionTs(options.guildId);
-  let maxTs = Math.max(options.sinceMs, persistedCursor);
-  let retryableFailureFloor: number | null = null;
+  const { storage, guildId, cloudflare } = options;
+  const key = `web-action-scan:${guildId}`;
+  type Scan = { sinceMs: number; after?: WebActionPosition; retryTs?: number };
+  // MAX(timestamp_ms) can jump over unverified votes. Save the scan start before
+  // dispatch, so a crash between individual acknowledgements cannot hide a gap.
+  const saved = storage.getLawKv<Scan>('host', key);
+  const sinceMs = saved?.sinceMs ?? Math.max(options.sinceMs, storage.getLastProcessedWebActionTs(guildId));
+  let after = saved?.after;
+  let retryTs = saved?.retryTs;
+  if (!saved) storage.setLawKv('host', key, { sinceMs });
 
   for (let page = 0; page < 5; page++) {
-    const querySince = maxTs > 0 ? maxTs - 1 : 0;
-    const pullRes =
-      typeof options.cloudflare.pullPendingWebActionsWithFailures === 'function'
-        ? await options.cloudflare
-            .pullPendingWebActionsWithFailures(options.guildId, querySince)
-            .catch(() => ({ actions: [] as SignedHumanAction[], rawCount: 0, minRetryableFailureTs: null }))
-        : await options.cloudflare
-            .pullPendingWebActions(options.guildId, querySince)
+    const querySince = Math.max(0, (after?.timestampMs ?? sinceMs) - 1);
+    const result: WebActionPage | null = await (
+      typeof cloudflare.pullPendingWebActionsWithFailures === 'function'
+        ? cloudflare.pullPendingWebActionsWithFailures(guildId, querySince, undefined,
+            (id) => storage.hasProcessedWebAction(id), after)
+        : cloudflare.pullPendingWebActions(guildId, querySince)
             .then((actions) => ({ actions, rawCount: actions.length, minRetryableFailureTs: null }))
-            .catch(() => ({ actions: [] as SignedHumanAction[], rawCount: 0, minRetryableFailureTs: null }));
-    const pulled = pullRes.actions;
-    if (pullRes.minRetryableFailureTs !== null) {
-      retryableFailureFloor =
-        retryableFailureFloor === null
-          ? pullRes.minRetryableFailureTs
-          : Math.min(retryableFailureFloor, pullRes.minRetryableFailureTs);
+    ).catch(() => null);
+    if (!result || result.unavailable) return sinceMs;
+    if (result.minRetryableFailureTs !== null) {
+      retryTs = Math.min(retryTs ?? Infinity, result.minRetryableFailureTs);
     }
-    if (pulled.length === 0) break;
-
-    let dispatchedThisPage = 0;
-    for (const action of pulled) {
-      if (options.storage.hasProcessedWebAction(action.actionId)) {
-        if (retryableFailureFloor === null || action.timestampMs < retryableFailureFloor) {
-          maxTs = Math.max(maxTs, action.timestampMs);
-        }
-        continue;
-      }
+    for (const action of result.actions) {
+      if (storage.hasProcessedWebAction(action.actionId)) continue;
       await options.runtime.dispatchEvent({ type: 'webAction', action });
-      options.storage.markWebActionProcessed(action.actionId, action.guildId, action.timestampMs);
-      if (retryableFailureFloor === null || action.timestampMs < retryableFailureFloor) {
-        maxTs = Math.max(maxTs, action.timestampMs);
-      }
-      dispatchedThisPage += 1;
+      storage.markWebActionProcessed(action.actionId, action.guildId, action.timestampMs);
     }
-
-    if (pullRes.rawCount < 200 || dispatchedThisPage === 0) break;
+    if (!result.next) {
+      // Revisit the last millisecond to include late arrivals with the same timestamp.
+      const nextMs = Math.min(retryTs ?? Infinity, Math.max(sinceMs, storage.getLastProcessedWebActionTs(guildId)));
+      if (nextMs !== sinceMs || after) storage.setLawKv('host', key, { sinceMs: nextMs });
+      return nextMs;
+    }
+    // Only use raw row positions within this pass. Never promote an invalid
+    // signature's timestamp to the next poll's verified high-water mark.
+    after = result.next;
+    storage.setLawKv('host', key, { sinceMs, after, retryTs });
   }
-  return retryableFailureFloor !== null ? Math.min(maxTs, Math.max(0, retryableFailureFloor - 1)) : maxTs;
+  return sinceMs;
 }
 
 export async function syncWebPortalMetadata(options: {

@@ -19,9 +19,8 @@ import { resolveConfiguredSanctionRoleId } from './roles-sync.js';
 import { decideSentence, REPEAT_DAYS, REPEAT_WINDOW_MS } from '../conduct/penalties.js';
 import { computeEscalatedSanction, INITIAL_SERVER_STATUTES, resolveStatuteForRuleId } from '../conduct/index.js';
 import { TRIAL_ADJUDICATION_TOOLS } from './investigation.js';
-import { reconcileDiscordSanctionOnClear } from './role-state.js';
 import { syncPoliceCaseToWeb, notifyExceptionalDecision } from './case-notifications.js';
-import { applyPoliceSanction, revokePoliceSanction } from './sanctions.js';
+import { applyPoliceSanction, endPoliceSanction, flushRelease, revokePoliceSanction } from './sanctions.js';
 
 
 // Recheck visibility and ownership at trial. The report is not a permanent
@@ -343,11 +342,9 @@ async function runCaseTrialAdjudication(
   } else if (status === 'sanctioned') {
     // End any pre-trial `逮捕` or superseded sanction rows for this case before executing the final sentence.
     const priorForCase = storage.polityDb
-      .prepare(`SELECT sanction_id, role_id FROM law_sanctions WHERE case_id = ? AND status = 'active'`)
-      .all(caseId) as Array<{ sanction_id: string; role_id: string | null }>;
-    storage.polityDb
-      .prepare(`UPDATE law_sanctions SET status = 'expired', updated_at_ms = ? WHERE case_id = ? AND status = 'active'`)
-      .run(now, caseId);
+      .prepare(`SELECT sanction_id FROM law_sanctions WHERE case_id = ? AND status = 'active'`)
+      .all(caseId) as Array<{ sanction_id: string }>;
+    const ended = priorForCase.map(old => endPoliceSanction(storage, old.sanction_id, 'expired', now));
 
     const replacement = indefiniteBanRole || effectiveFiniteDurationMs > 0
       ? await applyPoliceSanction(ctx, storage, {
@@ -357,13 +354,8 @@ async function runCaseTrialAdjudication(
         }, indefiniteBanRole ? undefined : now + effectiveFiniteDurationMs)
       : null;
     enforcement = replacement?.status;
-    const client = getReadyDiscordClient(ctx);
-    if (client) {
-      for (const old of priorForCase) {
-        if (!old.role_id || (replacement?.status === 'active' && old.role_id === replacement.roleId)) continue;
-        await reconcileDiscordSanctionOnClear(client, storage, row.guild_id, userId, old.role_id, now,
-          '判決に合わせて制限を更新');
-      }
+    for (const old of ended) {
+      if (old) await flushRelease(ctx, storage, old.key, '判決に合わせて制限を更新');
     }
   }
 

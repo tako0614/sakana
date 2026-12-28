@@ -445,10 +445,13 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
   if (request.method === 'GET' && url.pathname === '/api/polity/actions') {
     const targetGuild = url.searchParams.get('guildId') || resolveDefaultGuildId(env);
     const since = Number(url.searchParams.get('since') || 0);
+    const afterTs = Number(url.searchParams.get('afterTs') || since);
+    const afterId = url.searchParams.get('afterId') || '';
     const { results } = await env.LAWS.prepare(
-      `SELECT * FROM polity_signed_web_actions WHERE guild_id = ?1 AND timestamp_ms > ?2 ORDER BY timestamp_ms ASC, action_id ASC LIMIT 200`,
+      `SELECT * FROM polity_signed_web_actions WHERE guild_id = ?1 AND timestamp_ms > ?2
+         AND (timestamp_ms, action_id) > (?3, ?4) ORDER BY timestamp_ms ASC, action_id ASC LIMIT 200`,
     )
-      .bind(targetGuild, since)
+      .bind(targetGuild, since, afterTs, afterId)
       .all<Record<string, unknown>>();
     return jsonResponse({
       actions: (results ?? []).map((r) => ({

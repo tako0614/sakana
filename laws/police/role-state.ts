@@ -34,6 +34,10 @@ function strippedRolesKvKey(guildId: string, userId: string): string {
   return `stripped_roles:${guildId}:${userId}`;
 }
 
+export function hasStrippedRoles(storage: PolityStorage, guildId: string, userId: string): boolean {
+  return Boolean(storage.getLawKv<{ roleIds: string[] }>('police', strippedRolesKvKey(guildId, userId))?.roleIds?.length);
+}
+
 export function clearStrippedRolesRecord(storage: PolityStorage, guildId: string, userId: string, nowMs: number): void {
   storage.setLawKv('police', strippedRolesKvKey(guildId, userId), null, nowMs);
 }
@@ -165,38 +169,40 @@ export async function restoreStrippedMemberRolesIfClear(
   const savedIds = Array.isArray(saved?.roleIds) ? saved.roleIds.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
   if (savedIds.length === 0) return [];
 
-  storage.setLawKv('police', kvKey, null, now);
   if (typeof member.roles?.add !== 'function') return [];
 
   const sanctionIds = getAllSanctionRoleIdSet();
   const botHighestPos = guild.members?.me?.roles?.highest?.position;
   const hasRoleCache = Boolean(guild.roles?.cache && Number(guild.roles.cache.size ?? 0) > 0 && typeof guild.roles.cache.get === 'function');
+  const pending: string[] = [];
   const restorable = savedIds.filter((rid) => {
     if (rid === guildId || sanctionIds.has(rid)) return false;
     if (hasRoleCache) {
       const r = guild.roles!.cache!.get!(rid);
       if (!r || r.managed) return false;
       if (typeof botHighestPos === 'number' && typeof r.position === 'number' && r.position >= botHighestPos) {
+        pending.push(rid);
         return false;
       }
     }
     return true;
   });
-  if (restorable.length === 0) return [];
-
+  // Single-role PUTs are idempotent. Bulk add replaces the entire role set
+  // from a potentially stale cache and can put the just-removed role back.
   const restored: string[] = [];
-  try {
-    await member.roles.add(restorable, reason);
-    restored.push(...restorable);
-  } catch {
-    for (const rid of restorable) {
-      const ok = await member.roles
-        .add(rid, reason)
-        .then(() => true)
-        .catch(() => false);
-      if (ok) restored.push(rid);
+  for (const rid of restorable) {
+    if (activeSanctionRoles(storage, guildId, targetUserId, now).length) return restored;
+    try {
+      await member.roles.add(rid, reason);
+      restored.push(rid);
+    } catch {
+      pending.push(rid);
     }
   }
+  // Never overwrite a snapshot saved by a concurrent sanction.
+  storage.polityDb.prepare(
+    "UPDATE law_kv SET value_json=?, updated_at_ms=? WHERE domain='police' AND key=? AND value_json=?",
+  ).run(JSON.stringify(pending.length ? { ...saved, roleIds: pending } : null), now, kvKey, JSON.stringify(saved));
   return restored;
 }
 
@@ -212,26 +218,29 @@ export async function reconcileDiscordSanctionOnClear(
   guildId: string,
   targetUserId: string,
   roleId: string | null,
-  now: number,
+  now: () => number,
   reason: string,
-): Promise<void> {
-  // Expiry and acquittal must still release people during a pause. Only new
-  // restrictions are suspended. Otherwise a real role can outlive its DB row.
-  if (!roleId) return;
-  const guild = await client.guilds.fetch(guildId).catch(() => null);
-  const member = guild ? await guild.members.fetch(targetUserId).catch(() => null) : null;
-  if (!guild || !member) return;
-
-  if (!activeSanctionRoles(storage, guildId, targetUserId, now).some(row => row.role_id === roleId)) {
-    await member.roles.remove(roleId, reason).catch(() => {});
-  }
-  const remainingOther = activeSanctionRoles(storage, guildId, targetUserId, now);
-  if (remainingOther.length > 0) {
-    const activeRoleId = pickHighestPrioritySanctionRoleId(remainingOther);
-    if (!resolvePoliceDryRun() && activeRoleId && activeRoleId !== roleId && canAssignRestriction(guild, activeRoleId) && typeof member.roles?.add === 'function') {
-      await member.roles.add(activeRoleId, reason).catch(() => {});
+): Promise<boolean> {
+  // Expiry and acquittal still release people during a pause.
+  const guild = await client.guilds.fetch(guildId);
+  const member = guild && await guild.members.fetch(targetUserId);
+  if (!guild || !member) return false;
+  const active = () => activeSanctionRoles(storage, guildId, targetUserId, now());
+  const removing = roleId && !active().some(row => row.role_id === roleId);
+  if (removing) await member.roles.remove(roleId, reason);
+  const remaining = active();
+  if (remaining.length) {
+    const desired = pickHighestPrioritySanctionRoleId(remaining);
+    if (!roleId || !desired) return true;
+    // Another case may have acquired the same role while removal was in flight.
+    if (desired === roleId ? !removing : member.roles.cache?.has(desired)) return true;
+    if (resolvePoliceDryRun() || !canAssignRestriction(guild, desired)) return false;
+    await member.roles.add(desired, reason);
+    if (!active().some(row => row.role_id === desired)) {
+      await member.roles.remove(desired, reason);
     }
-    return;
+    return true;
   }
-  await restoreStrippedMemberRolesIfClear(storage, guildId, targetUserId, guild, member, now, reason);
+  await restoreStrippedMemberRolesIfClear(storage, guildId, targetUserId, guild, member, now(), reason);
+  return !hasStrippedRoles(storage, guildId, targetUserId);
 }
