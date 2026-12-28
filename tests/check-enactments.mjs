@@ -1,3 +1,5 @@
+import { evaluateGateRequest } from '../constitution/amendment.ts';
+import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -194,6 +196,11 @@ try {
       assert.equal(denied.ok,false);
       assert.equal(wd.readState().activeCommit,legalGenesis);
     }
+    const gate = { repoDir:legalRepo, oldCommit:legalGenesis, newCommit:candidate,
+      evidence:{ ...evidence, signedActions:[a,b] }, earlyApplicationBase:legalGenesis };
+    assert.equal(evaluateGateRequest(gate,legalKey).approved,true);
+    assert.equal(evaluateGateRequest(gate,legalKey,{...INITIAL_CONSTITUTION,earlyApprovals:undefined}).approved,false);
+    assert.equal(evaluateGateRequest({...gate,earlyApplicationBase:candidate},legalKey).approved,false);
     const applied=wd.activateProposal(candidate,{...evidence,signedActions:[a,b]});
     assert.equal(applied.ok,true,applied.error);
     assert.equal(applied.verdict.tier,tier);

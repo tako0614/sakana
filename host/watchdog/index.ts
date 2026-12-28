@@ -497,7 +497,7 @@ export class PolityWatchdog {
     };
 
     const verdict = runIsolatedConstitutionalGate({
-      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence, earlyApplication: true },
+      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence, earlyApplicationBase: current.activeCommit },
       signingKey: this.signingKey,
     });
     if (!verdict.approved) {

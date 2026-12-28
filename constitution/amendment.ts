@@ -419,11 +419,11 @@ export function evaluateGateRequest(
 
   // Early application shortens only the wait to run the reviewed code.
   // The original absolute deadline and votes survive the slot switch.
-  if (request.earlyApplication === true && evidence.reviewId &&
+  if (request.earlyApplicationBase === request.oldCommit && evidence.reviewId &&
       (tier === 'restricted' || tier === 'constitutional') && elapsedMs < preWindowMs &&
-      tally.approve >= 2 && tally.approve > tally.reject) {
-    checks.push({ name: 'early_observer_majority', passed: true, detail: 'Two distinct approvals and a current majority' });
-    return { approved: true, tier, reason: 'Observer 2人以上の賛成多数で先行適用しました。当初の締切まで投票を変更できます。',
+      tally.approve >= (policy.earlyApprovals ?? Infinity) && tally.approve > tally.reject) {
+    checks.push({ name: 'early_observer_majority', passed: true, detail: 'Observer majority' });
+    return { approved: true, tier, reason: '先行適用。元の締切まで投票変更可。',
       changedFiles, tally, checks, requiresPostVetoWindowMs: preWindowMs - elapsedMs };
   }
 
