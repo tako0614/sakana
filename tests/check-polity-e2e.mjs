@@ -127,7 +127,7 @@ function makeMockD1() {
 }
 
 async function runE2E() {
-  console.log('=== Sakana Polity OS Full E2E Verification ===');
+  console.log('=== Lexernel Full E2E Verification ===');
 
   const tmpDir = mkdtempSync(join(tmpdir(), 'polity-e2e-db-'));
   const { dir: repoDir, genesisCommit } = makeMiniPolityRepo();

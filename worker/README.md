@@ -1,4 +1,4 @@
-# sakana-laws Worker
+# Lexernel Web
 
 法令集の公開正本です。Discordの`法令集`Forumを廃止し、成立した憲法・法律をここへ集めます。
 botは差分だけをHTTPで押し込み、公開ページとJSONはこのWorkerがD1から返します。

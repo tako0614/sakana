@@ -19,7 +19,7 @@ let societyAiBridge: UnifiedSocietyAiBridge | null = null;
 
 /**
  * Allows `laws/society/vex-bot` to unify Vexちゃん's chat LLM transport onto
- * Polity OS's `host/physics/ai.ts` (supporting OpenAI, DeepSeek, OpenRouter, local-mimic)
+ * Lexernel's `host/physics/ai.ts` (supporting OpenAI, DeepSeek, OpenRouter, local-mimic)
  * while preserving fallback compatibility for standalone legacy scripts.
  */
 export function setUnifiedSocietyAiBridge(bridge: UnifiedSocietyAiBridge | null): void {

@@ -401,7 +401,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         if (hasActivePoliceSanction(getStorage(), guildId, userId, ctx.now())) {
           const raw = event.raw as { newState?: VoiceState } | undefined;
           if (raw?.newState && typeof raw.newState.disconnect === 'function') {
-            await raw.newState.disconnect('Polity OS: 制裁ロール適用中のため通話に参加できません').catch(() => {});
+            await raw.newState.disconnect('Lexernel: 制裁ロール適用中のため通話に参加できません').catch(() => {});
           }
         }
         return;

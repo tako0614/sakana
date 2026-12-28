@@ -1,7 +1,8 @@
 {
-  "name": "sakana-discord-bot",
+  "name": "lexernel-bot",
   "version": "1.0.0",
-  "description": "Constitutional AI governance bot for Discord communities.",
+  "description": "Discord bot for Lexernel, a system that defines governance through executable law.",
+  "repository": "github:tako0614/lexernel-bot",
   "main": "host/boot.ts",
   "type": "module",
   "scripts": {

@@ -287,7 +287,7 @@ export async function triageRealtimeSignal(
       maxToolOutputChars: 5000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS 警察のリアルタイム一次審査（文脈トリアージ）エージェントです。',
+        'あなたは Lexernel 警察のリアルタイム一次審査（文脈トリアージ）エージェントです。',
         '決定論的シグナル検知器が拾った発言を、前後会話と該当条文の詳細定義（特に「対象外・明示的免責」）に照らして精査し、`decide_realtime_triage` で即座に判断してください。',
         `【審査対象の条文定義】\n${formatSingleStatuteForPrompt(statute)}`,
         ARREST_NECESSITY_RULE,

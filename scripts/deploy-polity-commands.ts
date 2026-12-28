@@ -27,7 +27,7 @@ async function main(): Promise<void> {
   const { runtime } = createHostPolityStack({ storage, discord, cloudflare: null, ipcClient: null });
   const commands = runtime.getCommandJsonList() as unknown as RESTPostAPIChatInputApplicationCommandsJSONBody[];
   await discord.syncSlashCommands(commands, guildId);
-  console.log(`Deployed ${commands.length} Polity OS slash commands (${commands.map((c) => '/' + c.name).join(', ')})`);
+  console.log(`Deployed ${commands.length} Lexernel slash commands (${commands.map((c) => '/' + c.name).join(', ')})`);
   storage.close();
 }
 

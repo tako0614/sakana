@@ -986,7 +986,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
 }
 
 async function main() {
-  console.log('=== Sakana Polity OS Complete Feature Verification ===');
+  console.log('=== Lexernel Complete Feature Verification ===');
   await testLiveWatchdogHotReloadAndMirror();
   await testSelfHealingParliamentAndSocietyFeatures();
   console.log('ALL COMPLETE POLITY OS TESTS PASSED!');

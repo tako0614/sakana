@@ -171,7 +171,7 @@ export interface VersionedMirrorSyncResult {
 export function syncVersionedPublicGitMirror(options: VersionedMirrorSyncOptions): VersionedMirrorSyncResult {
   const { repoDir, publicMirrorRemote, commit, version, tagMessage, archivedCommit, archiveTagName } = options;
   const branch = (options.publicMirrorBranch ?? 'main').trim() || 'main';
-  const tagArgs = ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local'];
+  const tagArgs = ['-c', 'user.name=Lexernel Watchdog', '-c', 'user.email=watchdog@lexernel.local'];
 
   try {
     runGit(repoDir, ['update-ref', 'refs/heads/polity-active', commit]);
@@ -355,7 +355,7 @@ export function rebaseCommitOntoActive(
     const rebasedMsg = `${origMsg}\n\nRebased-From: ${staleCommit}\nRebased-Onto: ${activeCommit}`;
     execFileSync(
       'git',
-      ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local', 'commit', '-m', rebasedMsg],
+      ['-c', 'user.name=Lexernel Watchdog', '-c', 'user.email=watchdog@lexernel.local', 'commit', '-m', rebasedMsg],
       { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     const rebasedCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -407,16 +407,16 @@ export function revertCommitOnTop(
     });
     execFileSync(
       'git',
-      ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local', 'revert', '--no-edit', targetCommit],
+      ['-c', 'user.name=Lexernel Watchdog', '-c', 'user.email=watchdog@lexernel.local', 'revert', '--no-edit', targetCommit],
       { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     execFileSync(
       'git',
       [
         '-c',
-        'user.name=Sakana Polity Watchdog',
+        'user.name=Lexernel Watchdog',
         '-c',
-        'user.email=watchdog@sakana.local',
+        'user.email=watchdog@lexernel.local',
         'commit',
         '--amend',
         '-m',

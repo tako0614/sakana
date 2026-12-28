@@ -1,4 +1,4 @@
-# Sakana 憲法（Executable Constitution Kernel）
+# Lexernel 憲法（Executable Constitution Kernel）
 
 このリポジトリにおける「憲法」は、自然言語の作文ではなく **`constitution/` ディレクトリ内の実行可能コード一式** そのものです。
 本ファイルは人間・市民が憲法の構造と条文を素早く読むための解説であり、法的拘束力の正本は [charter.ts](charter.ts)・[amendment.ts](amendment.ts)・[capabilities.ts](capabilities.ts)・[runtime.ts](runtime.ts)・[audit.ts](audit.ts)・[types.ts](types.ts) にあります。

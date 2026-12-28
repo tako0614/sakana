@@ -1,6 +1,8 @@
-# Sakana Polity OS
+# Lexernel
 
-Discord コミュニティのための **自己改正型・立憲 AI 統治 OS（法 = 決定論的コード × 単一の正本 AI 重み `W`）** です。
+Lexernel（レクサーネル）は、統治の権限、判断、執行、法改正の手続きを、実行可能なコードとして定義するソフトウェアです。
+
+このリポジトリ `lexernel-bot` は、Lexernel を Discord で運用するための Bot です。
 
 ## 構成
 

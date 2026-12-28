@@ -1,4 +1,4 @@
-// Vexちゃんエージェントから Polity OS（稼働中コード [constitution/**, laws/**, worker/src/polity/**]・改正・白書・監査）を読む読取専用境界。
+// Vexちゃんエージェントから Lexernel（稼働中コード [constitution/**, laws/**, worker/src/polity/**]・改正・白書・監査）を読む読取専用境界。
 //  - `host/**`, `.env`, 秘密鍵は閲覧不可
 //  - 個別の違反事件の当事者ID・非公開DM弁明・他人の未公開 C(u) 原文は返さない
 
@@ -56,7 +56,7 @@ export class GovernanceHistoryReader {
   }
 
   assertCurrent(): void {
-    // Polity OS records are append-only/snapshot-safe.
+    // Lexernel records are append-only/snapshot-safe.
   }
 }
 
@@ -213,7 +213,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         : 0;
       return JSON.stringify(
         {
-          system: 'Sakana Polity OS (Unified Code-is-Constitution / Code-is-Law)',
+          system: 'Lexernel (Unified Code-is-Constitution / Code-is-Law)',
           activeCommit: getLivePolityInspector()?.activeCommit ?? null,
           constitutionVersion: INITIAL_CONSTITUTION.version,
           canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,

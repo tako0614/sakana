@@ -293,7 +293,7 @@ async function runSecurityAndMinimalConsoleTests() {
 
     const constMdOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'constitution/CONSTITUTION.md' }));
     assert.equal(constMdOk.tier, 'constitutional');
-    assert.match(constMdOk.content, /Sakana 憲法/);
+    assert.match(constMdOk.content, /Lexernel 憲法/);
 
     const webCodeOk = JSON.parse(queryPolityGovernanceInfo(GUILD_ID, { action: 'code', path: 'worker/src/polity/router.ts' }));
     assert.equal(webCodeOk.tier, 'restricted');
@@ -353,6 +353,8 @@ async function runSecurityAndMinimalConsoleTests() {
     assert.match(csp, /script-src 'self'/);
     assert.equal(csp.includes('unsafe-inline'), false);
     const homeHtml = await homeRes.text();
+    assert.match(homeHtml, /<title>[^<]* — Lexernel<\/title>/);
+    assert.match(homeHtml, /<a class="brand"[^>]*>Lexernel<\/a>/);
     assert.equal(homeHtml.includes('style="'), false, 'HTML must contain zero inline style attributes');
     assert.match(homeHtml, /現在、審議中の議案はありません/);
     assert.match(homeHtml, /\/assets\/polity\.css\?v=\d+/);

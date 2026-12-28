@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 /**
- * Sakana Polity OS — Central Non-Secret Configuration (`config.ts`).
+ * Lexernel — Central Non-Secret Configuration (`config.ts`).
  *
  * SINGLE SOURCE OF TRUTH for all non-secret operational settings so `.env` / systemd
  * credentials ONLY need actual secrets (`OPENAI_API_KEY`, `DISCORD_TOKEN`,

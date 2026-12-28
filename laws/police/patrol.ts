@@ -226,7 +226,7 @@ export async function runPolicePatrol(
       maxToolOutputChars: 6000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS の静かな巡回パトロール隊（laws/police/patrol）です。',
+        'あなたは Lexernel の静かな巡回パトロール隊（laws/police/patrol）です。',
         '直近の公開チャンネル発言を確認し、即時ルールをすり抜けた明白なルール違反のみ `#裁判所` へ起訴します。**処罰（刑務所・終身刑）は必ず裁判の有罪判決後にのみ科され、パトロール隊が勝手に処罰してはなりません。**',
         `【現行サーバールール】\n${liveRulesBlock}`,
         NULLA_POENA_SINE_LEGE_RULE,

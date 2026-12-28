@@ -4025,7 +4025,7 @@ async function main() {
             tagName: 'v2.14.0',
             subject: 'release(v2.14.0): git-native law & web ui',
             body: 'Detailed release notes',
-            authorName: 'Sakana Polity',
+            authorName: 'Lexernel',
             committedAtMs: Date.now(),
             files: ['laws/police/rules.ts', 'host/secret-must-be-filtered.ts'],
             diffText: '+export const a = 2;',

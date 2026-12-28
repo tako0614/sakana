@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
 /**
- * Defense-in-Depth Prompt Injection Guard for Sakana Polity OS.
+ * Defense-in-Depth Prompt Injection Guard for Lexernel.
  *
  * Threat Model:
  * Untrusted text enters canonical LLM calls from:

@@ -1,4 +1,4 @@
-import type { KernelMeta } from '../layout.ts';
+import { PRODUCT_NAME, type KernelMeta } from '../layout.ts';
 import { esc, formatJst, renderSafeMarkdown, renderSafeMarkdownWithToc, safeJsonParse } from '../security.ts';
 import {
   auditEventLabel,
@@ -445,7 +445,7 @@ export function renderGitCommitsView(input: {
                   </div>
                 </div>
                 <div class="prop-meta">
-                  <span>${esc(c.author_name || 'Sakana Polity')}</span>
+                  <span>${esc(c.author_name || PRODUCT_NAME)}</span>
                   <span class="num">${files.length} ファイル</span>
                   <span>${formatJst(c.committed_at_ms)}</span>
                   ${c.proposal_id ? `<a class="quiet-link" href="${base}/parliament/${esc(c.proposal_id)}">関連議案を見る →</a>` : ''}
@@ -513,7 +513,7 @@ export function renderGitCommitDetailView(input: {
       <div class="prop-meta">
         <span class="mono">commit ${esc(c.sha.slice(0, 12))}</span>
         ${c.parent_sha ? `<a class="mono quiet-link" href="${base}/commit/${esc(c.parent_sha)}">parent ${esc(c.parent_sha.slice(0, 7))}</a>` : ''}
-        <span>${esc(c.author_name || 'Sakana Polity')}</span>
+        <span>${esc(c.author_name || PRODUCT_NAME)}</span>
         <span>${formatJst(c.committed_at_ms)}</span>
         <span class="num">${files.length} ファイル変更</span>
       </div>

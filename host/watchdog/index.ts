@@ -289,7 +289,7 @@ export class PolityWatchdog {
     const synced = this.pushMirrorOrQueue(baseState, {
       commit,
       version: activeVersion,
-      tagMessage: `Polity OS Genesis ${activeVersion}\nCommit: ${commit}\nSeeded from upstream ideal genesis template.`,
+      tagMessage: `Lexernel Genesis ${activeVersion}\nCommit: ${commit}\nSeeded from upstream ideal genesis template.`,
     });
     return synced.state;
   }

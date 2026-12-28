@@ -151,7 +151,7 @@ export async function runGovernancePlanner(
       maxToolOutputChars: 11_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana コミュニティの立法府（自律型議会）です。',
+        'あなたはこのコミュニティの立法府（自律型議会）です。',
         '目的は、全アクティブ市民の民意 `{C(u)}` とサーバー現場の実態を土台に、このコミュニティに必要な**基礎法体系の整備**と**市民の役に立つ社会機能の育成**を一貫して自律推進することです。',
         `憲法: ${articlesSummary}`,
         '',

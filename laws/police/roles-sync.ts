@@ -165,7 +165,7 @@ async function syncArrestOverwriteOnCourtChannel(
   if (Object.keys(combined).length === 0) return 'skipped';
   try {
     await gch.permissionOverwrites.edit(roleId, combined, {
-      reason: 'Polity OS: allow 逮捕 role to view #裁判所 and submit defense in trial thread only',
+      reason: 'Lexernel: allow 逮捕 role to view #裁判所 and submit defense in trial thread only',
     });
     return 'updated';
   } catch {
@@ -195,7 +195,7 @@ async function syncRoleOverwriteOnChannel(
   if (fullTarget.mask !== 0n) {
     try {
       await gch.permissionOverwrites.edit(roleId, fullTarget.obj, {
-        reason: `Polity OS: sync ${roleLabel} full-isolation overwrites (ViewChannel hidden)`,
+        reason: `Lexernel: sync ${roleLabel} full-isolation overwrites (ViewChannel hidden)`,
       });
       return 'updated';
     } catch {
@@ -207,7 +207,7 @@ async function syncRoleOverwriteOnChannel(
   if (silenceTarget.mask !== 0n && (existingDeny & silenceTarget.mask) !== silenceTarget.mask) {
     try {
       await gch.permissionOverwrites.edit(roleId, silenceTarget.obj, {
-        reason: `Polity OS: sync ${roleLabel} silence overwrites`,
+        reason: `Lexernel: sync ${roleLabel} silence overwrites`,
       });
       return 'updated';
     } catch {

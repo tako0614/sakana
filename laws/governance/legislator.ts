@@ -268,7 +268,7 @@ export async function legislatePlanInSandbox(
       maxToolOutputChars: 12_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS の立法起草エンジニアです。与えられた改正計画を最小限でクリーンな TypeScript パッチとして実装し、検証して提出してください。',
+        'あなたは Lexernel の立法起草エンジニアです。与えられた改正計画を最小限でクリーンな TypeScript パッチとして実装し、検証して提出してください。',
         '制約:',
         '- 編集可: `constitution/**` / `laws/**` / `worker/src/polity/**` / `tests/**`（`host/**`・`config.ts`・秘密ファイルは不可）。',
         '- `constitution/**` は外部 import 禁止（閉包厳守）＋ `CONSTITUTION.md` 同期。`laws/<domain>/**` の仕様変更は同ドメインの `LAW.md` も同時更新。`worker/src/polity/**` はインライン `style="` 禁止。',

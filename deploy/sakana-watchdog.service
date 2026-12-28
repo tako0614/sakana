@@ -1,5 +1,5 @@
 [Unit]
-Description=Sakana Polity OS A/B Watchdog
+Description=Lexernel A/B Watchdog
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=300

@@ -560,9 +560,9 @@ export class ProposalSandboxSession {
         'git',
         [
           '-c',
-          `user.name=${options.authorName ?? 'Sakana Polity Parliament'}`,
+          `user.name=${options.authorName ?? 'Lexernel Governance'}`,
           '-c',
-          `user.email=${options.authorEmail ?? 'parliament@sakana.local'}`,
+          `user.email=${options.authorEmail ?? 'governance@lexernel.local'}`,
           'commit',
           '-m',
           options.commitMessage,

@@ -1,6 +1,8 @@
 import type { Session } from './auth.ts';
 import { esc } from './security.ts';
 
+export const PRODUCT_NAME = 'Lexernel';
+
 export type ActiveTab = 'rules' | 'parliament' | 'court' | 'context' | 'code';
 
 export interface KernelMeta {
@@ -73,7 +75,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>${esc(opts.title)} — Sakana</title>
+  <title>${esc(opts.title)} — ${PRODUCT_NAME}</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <script src="/assets/theme-init.js?v=2"></script>
   <link rel="stylesheet" href="/assets/polity.css?v=17">
@@ -81,7 +83,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 <body data-guild-id="${esc(opts.guildId)}" data-logged-in="${opts.session ? '1' : '0'}">
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="${base}">Sakana</a>
+      <a class="brand" href="${base}">${PRODUCT_NAME}</a>
       <nav class="nav" aria-label="メインナビゲーション">${navHtml}</nav>
       <div class="top-right">
         ${authHtml}

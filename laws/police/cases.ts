@@ -1389,7 +1389,7 @@ export async function applyPoliceSanction(
           (existingHighest === banRoleId || existingHighest === muteRoleId);
 
         if (!alreadyHigherSentence) {
-          await member.roles.add(resolvedRoleId, `Polity OS (${input.caseId}): ${input.reason.slice(0, 200)}`);
+          await member.roles.add(resolvedRoleId, `Lexernel (${input.caseId}): ${input.reason.slice(0, 200)}`);
           await stripAndSaveOtherMemberRoles(
             storage,
             input.guildId,
@@ -1398,11 +1398,11 @@ export async function applyPoliceSanction(
             member,
             new Set([resolvedRoleId]),
             now,
-            `Polity OS (${input.caseId}): ${tier === 'arrest' ? '逮捕ロール適用に伴う他ロール一時剥奪' : '制裁ロール適用に伴う他ロール全剥奪'}`,
+            `Lexernel (${input.caseId}): ${tier === 'arrest' ? '逮捕ロール適用に伴う他ロール一時剥奪' : '制裁ロール適用に伴う他ロール全剥奪'}`,
           );
         }
         if (member.voice?.channelId && typeof member.voice.disconnect === 'function') {
-          await member.voice.disconnect(`Polity OS (${input.caseId}): 制裁ロール適用`).catch(() => {});
+          await member.voice.disconnect(`Lexernel (${input.caseId}): 制裁ロール適用`).catch(() => {});
         }
         applied = true;
       }

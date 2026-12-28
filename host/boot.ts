@@ -305,7 +305,7 @@ async function main(): Promise<void> {
   await discord.connect();
   runtime.startSchedules();
   console.log(
-    `[host:boot] Sakana Polity OS online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length}, ipcConnected=${Boolean(ipcClient)})`,
+    `[host:boot] Lexernel online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length}, ipcConnected=${Boolean(ipcClient)})`,
   );
 }
 

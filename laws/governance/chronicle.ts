@@ -668,7 +668,7 @@ export async function compileGovernanceChronicle(
         maxToolOutputChars: 8000,
         systemPrompt: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたは Sakana コミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人や議会が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
+          'あなたはこのコミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人や議会が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
           '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・マイ方針があれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で一次データを裏取りしてから `publish_whitepaper` を呼ぶこと。',
           '',
           '【whitepaperMd の書き方】',

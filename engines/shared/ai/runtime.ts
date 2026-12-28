@@ -463,7 +463,7 @@ export async function runAgent({ guildId, system, userContent, toolset = { defin
     const response = state.pendingResponse;
     if (!response || response.memoryUseAcknowledged) return;
     // On restart this validates the saved delivery against the new auth handle
-    // and current Sakana source/batch state before any usage is credited.
+    // and current Lexernel source/batch state before any usage is credited.
     await assertCurrent(response.memoryDelivery);
     if (response.memoryDelivery.refs.length) {
       if (typeof memory?.recordUse !== 'function') throw new Error('Memory delivery has no host usage recorder');
