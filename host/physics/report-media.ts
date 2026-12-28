@@ -14,7 +14,6 @@ function discordMediaUrl(value: string): URL | null {
   if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
   if (url.hostname === 'cdn.discordapp.com' || url.hostname === 'media.discordapp.net') {
     if (!/^\/attachments\/\d+\/\d+\/[^/]+$/i.test(url.pathname)) return null;
-    url.hostname = 'cdn.discordapp.com';
   } else if (!/^images-ext-\d{1,2}\.discordapp\.net$/.test(url.hostname) || !url.pathname.startsWith('/external/')) {
     return null;
   }
@@ -30,7 +29,7 @@ function discordPreview(value: string): URL | null {
   if (!url) return null;
   if (url.hostname === 'cdn.discordapp.com') url.hostname = 'media.discordapp.net';
   url.searchParams.set('width', '1024');
-  url.searchParams.set('format', 'png');
+  url.searchParams.set('format', 'webp');
   url.searchParams.set('animated', 'false');
   return url;
 }
@@ -38,7 +37,11 @@ function discordPreview(value: string): URL | null {
 async function readBoundedResponse(url: URL, types: readonly string[], limit: number): Promise<{ mime: string; bytes: Buffer }> {
   const res = await fetch(url, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(6000) });
   const mime = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-  if (!res.ok || !res.body || !mime || !types.includes(mime) || Number(res.headers.get('content-length')) > limit) {
+  if (Number(res.headers.get('content-length')) > limit) {
+    await res.body?.cancel();
+    throw new Error('Discord media too large');
+  }
+  if (!res.ok || !res.body || !mime || !types.includes(mime)) {
     await res.body?.cancel();
     throw new Error('Discord media unavailable');
   }
@@ -131,30 +134,47 @@ function motionType(path: string, declared?: string): string | null {
 }
 
 export async function readReportMedia(message: Message, visionEnabled: boolean) {
-  const urls = new Map<string, { preview: URL | null; motionMime: string | null }>();
+  const urls = new Map<string, { sources: URL[]; previews: URL[]; motionMime: string | null }>();
   let incomplete = false;
   let animated = false;
   let gifFrames = 0;
   let videoFrames = 0;
-  const add = (source?: string | null, knownMotionMime?: string | null) => {
-    const mediaUrl = source && discordMediaUrl(source);
-    if (!mediaUrl) { incomplete = true; return; }
-    const mime = knownMotionMime || motionType(mediaUrl.pathname);
+  const failureCodes = new Set<string>();
+  const add = (source?: string | null, knownMotionMime?: string | null, fallback?: string | null) => {
+    const mediaUrl = source ? discordMediaUrl(source) : null;
+    const fallbackUrl = fallback ? discordMediaUrl(fallback) : null;
+    if (!mediaUrl && !fallbackUrl) { incomplete = true; failureCodes.add('unsupported_or_unapproved_media'); return; }
+    const selected = mediaUrl ?? fallbackUrl!;
+    const mime = knownMotionMime || motionType(selected.pathname);
     animated ||= mime === 'image/gif';
-    urls.set(mediaUrl.href, { preview: !mime || mime === 'image/gif' ? discordPreview(source) : null, motionMime: mime });
+    const key = selected.href;
+    const entry = urls.get(key) ?? { sources: [], previews: [], motionMime: mime };
+    for (const candidate of [mediaUrl, fallbackUrl]) {
+      if (candidate && !entry.sources.some(existing => existing.href === candidate.href)) entry.sources.push(candidate);
+      if (candidate && !mime && !entry.previews.some(existing => existing.href === candidate.href)) entry.previews.push(candidate);
+      const preview = candidate && (!mime || mime === 'image/gif') ? discordPreview(candidate.href) : null;
+      if (preview && !entry.previews.some(existing => existing.href === preview.href)) entry.previews.push(preview);
+    }
+    urls.set(key, entry);
   };
   for (const item of message.attachments?.values?.() ?? []) {
     const mime = item.contentType?.split(';')[0]?.toLowerCase();
     const motion = motionType(item.name ?? '', mime);
-    if (motion) add(item.proxyURL || item.url, motion);
-    else if (mime?.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(item.name ?? '')) add(item.proxyURL || item.url);
-    else incomplete = true;
+    if (motion) add(item.proxyURL || item.url, motion, item.url);
+    else if (mime?.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(item.name ?? '')) add(item.proxyURL || item.url, null, item.url);
+    else { incomplete = true; failureCodes.add('unsupported_or_unapproved_media'); }
   }
   if ((message.attachments?.size ?? 0) > 0 && !urls.size) incomplete = true;
   for (const embed of message.embeds ?? []) {
-    if (embed.image) add(embed.image.proxyURL || embed.image.url);
-    else if (embed.thumbnail && (embed.data?.type === 'gifv' || embed.data?.type === 'image')) {
-      add(embed.thumbnail.proxyURL || embed.thumbnail.url, embed.data.type === 'gifv' ? 'video/mp4' : null);
+    if (embed.image) add(embed.image.proxyURL || embed.image.url, null, embed.image.url);
+    else if (embed.data?.type === 'gifv') {
+      const video = embed.data.video as { url?: string; proxy_url?: string } | undefined;
+      const videoUrl = video?.proxy_url || video?.url;
+      if (videoUrl) add(videoUrl, 'video/mp4', video?.url);
+      else if (embed.thumbnail) add(embed.thumbnail.proxyURL || embed.thumbnail.url, 'image/gif', embed.thumbnail.url);
+      else incomplete = true;
+    } else if (embed.thumbnail && embed.data?.type === 'image') {
+      add(embed.thumbnail.proxyURL || embed.thumbnail.url, null, embed.thumbnail.url);
     }
   }
   for (const link of (message.content ?? '').match(/https?:\/\/[^\s<>]+/gi) ?? []) {
@@ -162,31 +182,53 @@ export async function readReportMedia(message: Message, visionEnabled: boolean) 
   }
   const images: string[] = [];
   if (visionEnabled) {
-    for (const [source, entry] of [...urls].slice(0, MAX_IMAGES)) {
+    const allEntries = [...urls.values()];
+    const entries = allEntries.slice(0, MAX_IMAGES);
+    if (allEntries.length > MAX_IMAGES) failureCodes.add('media_limit_exceeded');
+    for (const entry of entries) {
       if (images.length >= MAX_IMAGES) { incomplete = true; break; }
       try {
         if (entry.motionMime) {
-          const { mime, bytes } = await readBoundedResponse(new URL(source), [entry.motionMime], MAX_MOTION_BYTES);
-          if (!validMotionSignature(mime, bytes)) throw new Error('Invalid motion signature');
+          let loaded: { mime: string; bytes: Buffer } | null = null;
+          for (const source of entry.sources) {
+            try { loaded = await readBoundedResponse(source, [entry.motionMime], MAX_MOTION_BYTES); break; } catch { /* try the other approved Discord URL */ }
+          }
+          if (!loaded) { failureCodes.add('media_fetch_failed'); throw new Error('Discord media unavailable'); }
+          const { mime, bytes } = loaded;
+          if (!validMotionSignature(mime, bytes)) { failureCodes.add('invalid_media_signature'); throw new Error('Invalid motion signature'); }
           const frames = await extractFrames(bytes, mime);
-          if (!frames.length) throw new Error('No frames');
-          const accepted = frames.slice(0, MAX_IMAGES - images.length);
+          if (!frames.length) { failureCodes.add('frame_extraction_failed'); throw new Error('No frames'); }
+          const accepted = frames.slice(0, entries.length > 1 ? 1 : MAX_IMAGES - images.length);
           images.push(...accepted);
           if (mime === 'image/gif') gifFrames += accepted.length;
           else videoFrames += accepted.length;
-        } else if (entry.preview) images.push(await loadPreview(entry.preview));
-        else incomplete = true;
+        } else if (entry.previews.length) {
+          let loaded: string | null = null;
+          const failures = new Set<string>();
+          for (const preview of entry.previews) {
+            try { loaded = await loadPreview(preview); break; }
+            catch (error) {
+              const reason = error instanceof Error ? error.message : '';
+              failures.add(reason === 'Discord media too large' ? 'media_too_large'
+                : reason === 'Invalid image signature' ? 'invalid_media_signature' : 'media_fetch_failed');
+            }
+          }
+          if (loaded) images.push(loaded);
+          else { for (const code of failures) failureCodes.add(code); incomplete = true; }
+        } else incomplete = true;
       } catch {
         // The Discord proxy can still supply a static GIF preview when decoding is unavailable.
-        if (entry.motionMime === 'image/gif' && entry.preview) {
-          const still = await loadPreview(entry.preview).catch(() => null);
+        if (entry.motionMime === 'image/gif' && entry.previews.length) {
+          let still: string | null = null;
+          for (const preview of entry.previews) { still = await loadPreview(preview).catch(() => null); if (still) break; }
           if (still) { images.push(still); continue; }
         }
         incomplete = true;
       }
     }
   }
-  return { images, animated, gifFrames, videoFrames, incomplete: incomplete || images.length < urls.size };
+  if (!visionEnabled && urls.size) failureCodes.add('vision_unavailable');
+  return { images, animated, gifFrames, videoFrames, incomplete: incomplete || images.length < urls.size, failureCodes: [...failureCodes] };
 }
 
 export const REPORT_MEDIA_MARKER = '【通報画像】';

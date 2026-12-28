@@ -291,6 +291,9 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       const media = reportedRawMsg && reportedRawMsg.id === targetMsgId && reportedRawMsg.author.id === targetUserId
         ? await readReportMedia(reportedRawMsg, INITIAL_CONSTITUTION.canonicalLawModel.provider === 'openai')
         : undefined;
+      if (media?.incomplete) ctx.log('warn', 'Report media incomplete', {
+        stage: 'intake', images: media.images.length, failures: media.failureCodes,
+      });
       const mediaStatus = describeReportMedia(media);
       const unavailable = '画像をすべて確認できませんでした。違反なしとは確定していません。対象の投稿に返信して再度通報できます。';
       if (media?.incomplete && !media.images.length && !reportedRawMsg?.content?.replace(/https?:\/\/\S+/gi, '').trim()) {
