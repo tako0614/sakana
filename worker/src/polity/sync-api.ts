@@ -1,3 +1,4 @@
+import { publicBallot } from '../../../laws/governance/approval-display.ts';
 import {
   isHostApiAuthorized,
   jsonResponse,
@@ -27,9 +28,11 @@ export async function handleHostSyncApi(request: Request, env: PolityEnv, url: U
 async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL): Promise<Response> {
   if (request.method === 'PUT' && url.pathname === '/api/polity/proposal') {
     const body = (await request.json()) as Record<string, unknown>;
-    const hasSocialScore =
-      body.socialScore && typeof body.socialScore === 'object' && Object.keys(body.socialScore as Record<string, unknown>).length > 0;
-    const hasTally = body.tally && typeof body.tally === 'object' && Object.keys(body.tally as Record<string, unknown>).length > 0;
+    const publicScore = publicBallot(body.socialScore);
+    const hasSocialScore = Object.keys(publicScore).length > 0;
+    const supplied = body.tally as { approve?: number; reject?: number } | undefined;
+    const counts = { approve: supplied?.approve, reject: supplied?.reject };
+    const hasTally = Object.values(counts).some(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
     const hasDiscordLinks =
       body.discordLinks && typeof body.discordLinks === 'object' && Object.keys(body.discordLinks as Record<string, unknown>).length > 0;
     const hasWindowEnd = typeof body.windowEndsAtMs === 'number' && Number.isFinite(body.windowEndsAtMs) && body.windowEndsAtMs > 0;
@@ -66,8 +69,8 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
         String(body.testSummary ?? ''),
         body.courtApproved ? 1 : 0,
         String(body.courtNotes ?? ''),
-        JSON.stringify(body.socialScore ?? {}),
-        JSON.stringify(body.tally ?? {}),
+        JSON.stringify(publicScore),
+        JSON.stringify(counts),
         hasWindowEnd ? Number(body.windowEndsAtMs) : null,
         JSON.stringify(body.discordLinks ?? {}),
         Number(body.createdAtMs ?? Date.now()),
@@ -81,55 +84,8 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     return jsonResponse({ ok: true });
   }
 
-  if (request.method === 'PUT' && url.pathname === '/api/polity/proposal-evals') {
-    const body = (await request.json()) as {
-      guildId?: string;
-      proposalId?: string;
-      entries?: Array<{
-        userId: string;
-        relevant?: boolean;
-        approvalPct?: number | null;
-        weight?: number | null;
-        score?: number;
-        reason: string;
-        updatedAtMs?: number;
-      }>;
-    };
-    const guildId = String(body.guildId ?? '');
-    const proposalId = String(body.proposalId ?? '');
-    const entries = Array.isArray(body.entries) ? body.entries : [];
-    const now = Date.now();
-    if (guildId && proposalId && entries.length > 0) {
-      for (let i = 0; i < entries.length; i += 50) {
-        const chunk = entries.slice(i, i + 50);
-        await env.LAWS.batch(
-          chunk.map((e) => {
-            const entryTs = Number.isFinite(Number(e.updatedAtMs)) && Number(e.updatedAtMs) > 0 ? Number(e.updatedAtMs) : now;
-            let storedPct = -1;
-            if (e.relevant === false || e.approvalPct === null) {
-              storedPct = -1;
-            } else if (typeof e.approvalPct === 'number' && Number.isFinite(e.approvalPct)) {
-              storedPct = Math.round(Math.max(0, Math.min(100, e.approvalPct)) * 10) / 10;
-            } else if (typeof e.score === 'number' && Number.isFinite(e.score)) {
-              storedPct = e.score < 0 ? -1 : Math.round(Math.max(0, Math.min(100, e.score)) * 10) / 10;
-            }
-            const storedWeight =
-              typeof e.weight === 'number' && Number.isFinite(e.weight)
-                ? Math.round(Math.max(0, Math.min(1, e.weight)) * 1000) / 1000
-                : null;
-            return env.LAWS.prepare(`
-              INSERT INTO polity_proposal_citizen_evals (guild_id, proposal_id, user_id, score, weight, reason, overridden_by_human, updated_at_ms)
-              VALUES (?1,?2,?3,?4,?5,?6,0,?7)
-              ON CONFLICT(guild_id, proposal_id, user_id) DO UPDATE SET
-                score=excluded.score, weight=COALESCE(excluded.weight, polity_proposal_citizen_evals.weight),
-                reason=excluded.reason, overridden_by_human=0, updated_at_ms=excluded.updated_at_ms
-              WHERE excluded.updated_at_ms >= polity_proposal_citizen_evals.updated_at_ms
-            `).bind(guildId, proposalId, String(e.userId), storedPct, storedWeight, String(e.reason ?? '').slice(0, 300), entryTs);
-          }),
-        );
-      }
-    }
-    return jsonResponse({ ok: true, synced: entries.length });
+  if (url.pathname === '/api/polity/proposal-evals') {
+    return jsonResponse({ error: 'Personal assessments are available only in Discord' }, 410);
   }
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/code-snapshot') {
@@ -266,46 +222,8 @@ async function handleHostSyncApiInner(request: Request, env: PolityEnv, url: URL
     return jsonResponse({ ok: true, synced: blocks.length });
   }
 
-  if (request.method === 'PUT' && url.pathname === '/api/polity/context') {
-    const body = (await request.json()) as Record<string, unknown>;
-    const humanText = String(body.humanText ?? '');
-    const autoDraft = String(body.autoDraft ?? '');
-    const effectiveText =
-      typeof body.effectiveText === 'string'
-        ? body.effectiveText
-        : humanText.trim().length > 0
-          ? humanText
-          : autoDraft;
-    const autoUpdateEnabled = body.autoUpdateEnabled === false || body.autoUpdateEnabled === 0 ? 0 : 1;
-    const isActiveVoter = body.isActiveVoter === false || body.isActiveVoter === 0 ? 0 : 1;
-    const activeVoterReason = String(body.activeVoterReason ?? '').slice(0, 60);
-    await env.LAWS.prepare(`
-      INSERT INTO polity_citizen_contexts (
-        guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled,
-        is_active_voter, active_voter_reason, max_chars, updated_at_ms
-      )
-      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-      ON CONFLICT(guild_id, user_id) DO UPDATE SET
-        human_text=excluded.human_text, auto_draft=excluded.auto_draft,
-        effective_text=excluded.effective_text, auto_update_enabled=excluded.auto_update_enabled,
-        is_active_voter=excluded.is_active_voter, active_voter_reason=excluded.active_voter_reason,
-        max_chars=excluded.max_chars, updated_at_ms=excluded.updated_at_ms
-      WHERE excluded.updated_at_ms >= polity_citizen_contexts.updated_at_ms
-    `)
-      .bind(
-        String(body.guildId),
-        String(body.userId),
-        humanText,
-        autoDraft,
-        effectiveText,
-        autoUpdateEnabled,
-        isActiveVoter,
-        activeVoterReason,
-        Number(body.maxChars ?? 2000),
-        Number(body.updatedAtMs ?? Date.now()),
-      )
-      .run();
-    return jsonResponse({ ok: true });
+  if (url.pathname === '/api/polity/context') {
+    return jsonResponse({ error: 'profile sync endpoint retired' }, 410);
   }
 
   if (request.method === 'PUT' && url.pathname === '/api/polity/police-case') {

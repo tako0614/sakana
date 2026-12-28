@@ -1,3 +1,5 @@
+import { searchEvidencePage } from '../../../host/physics/public-search.js';
+import { resolveCourtChannelId, resolveInternalChannelId } from '../../../config.js';
 import type { ButtonInteraction, Client, GuildBasedChannel, Message, PartialMessage } from 'discord.js';
 import type { LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import type { PolityStorage } from '../../../host/physics/storage.js';
@@ -22,6 +24,8 @@ import type {
   AuthorPublicMessageSample,
   ChannelActivityBucket,
   HistoricalStratumSample,
+  PublicHistoryCoverage,
+  PublicSearch,
 } from './api.js';
 
 function toLawCommands(): LawCommandSpec[] {
@@ -48,8 +52,11 @@ interface ArchiveSchemaInfo {
   readonly idCol: 'message_id' | 'id';
   readonly botCol: 'is_bot' | 'author_bot' | null;
   readonly hasReplyTo: boolean;
+  readonly hasEditedAt: boolean;
   readonly hasChannels: boolean;
   readonly hasChannelParentId: boolean;
+  readonly hasCoverageColumns: boolean;
+  readonly hasPublicMemoryChannelSchema: boolean;
 }
 
 const schemaCache = new WeakMap<object, ArchiveSchemaInfo>();
@@ -64,15 +71,74 @@ function inspectSchema(db: NonNullable<ReturnType<typeof openMessagesDb>>): Arch
   const hasChannelParentId = hasChannels
     ? (db.prepare(`PRAGMA table_info(channels)`).all() as Array<{ name: string }>).some((c) => c.name === 'parent_id')
     : false;
+  const channelCols = hasChannels
+    ? new Set((db.prepare(`PRAGMA table_info(channels)`).all() as Array<{ name: string }>).map((c) => c.name))
+    : new Set<string>();
   const info: ArchiveSchemaInfo = {
     idCol: cols.has('message_id') ? 'message_id' : 'id',
     botCol: cols.has('is_bot') ? 'is_bot' : cols.has('author_bot') ? 'author_bot' : null,
     hasReplyTo: cols.has('reply_to'),
+    hasEditedAt: cols.has('edited_at'),
     hasChannels,
     hasChannelParentId,
+    hasCoverageColumns: ['guild_id', 'channel_id', 'author_id', 'created_at', 'deleted'].every((name) => cols.has(name)),
+    hasPublicMemoryChannelSchema: ['guild_id', 'channel_id', 'parent_id', 'is_thread', 'is_private'].every((name) => channelCols.has(name)),
   };
   schemaCache.set(db, info);
   return info;
+}
+
+/** Return complete aggregate coverage without exposing message text, channel IDs, or message IDs. */
+function queryPublicHistoryCoverage(storage: PolityStorage | null, guildId: string): PublicHistoryCoverage | null {
+  const db = openMessagesDb(storage);
+  if (!db || !guildId) return null;
+  try {
+    const schema = inspectSchema(db);
+    // If the archive cannot establish bot status, fail closed instead of misreporting public-human coverage.
+    if (!schema.hasCoverageColumns || !schema.botCol) return null;
+    const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
+    if (pub.impossible) return null;
+    const filter = `m.guild_id = ? AND m.deleted = 0 AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0) AND ${pub.whereClause}`;
+    const params = [guildId, ...pub.params];
+    const stats = db.prepare(
+      `SELECT COUNT(*) AS message_count, COUNT(DISTINCT m.author_id) AS unique_authors,
+              MIN(m.created_at) AS earliest_at, MAX(m.created_at) AS latest_at
+       FROM messages m ${pub.joinClause} WHERE ${filter}`,
+    ).get(...params) as Record<string, unknown> | undefined;
+    if (!stats) return null;
+    const messageCount = Number(stats.message_count ?? 0);
+    const uniqueAuthors = Number(stats.unique_authors ?? 0);
+    if (messageCount === 0) {
+      return { messageCount: 0, uniqueAuthors: 0, earliestAtMs: null, latestAtMs: null, buckets: [] };
+    }
+    const earliestAtMs = Number(stats.earliest_at);
+    const latestAtMs = Number(stats.latest_at);
+    if (!Number.isFinite(earliestAtMs) || !Number.isFinite(latestAtMs)) return null;
+    const bucketCount = 120;
+    const bucketWidthMs = Math.max(1, Math.ceil((latestAtMs - earliestAtMs + 1) / bucketCount));
+    const rows = db.prepare(
+      `SELECT CAST((m.created_at - ?) / ? AS INTEGER) AS bucket_index,
+              COUNT(*) AS message_count, COUNT(DISTINCT m.author_id) AS unique_authors
+       FROM messages m ${pub.joinClause}
+       WHERE ${filter}
+       GROUP BY bucket_index ORDER BY bucket_index ASC`,
+    ).all(earliestAtMs, bucketWidthMs, ...params) as Array<Record<string, unknown>>;
+    const byIndex = new Map(rows.map((row) => [Number(row.bucket_index), row]));
+    const buckets = Array.from({ length: bucketCount }, (_, index) => {
+      const startMs = earliestAtMs + index * bucketWidthMs;
+      const endMs = Math.min(latestAtMs, startMs + bucketWidthMs - 1);
+      const row = byIndex.get(index);
+      return {
+        startMs,
+        endMs,
+        messageCount: Number(row?.message_count ?? 0),
+        uniqueAuthors: Number(row?.unique_authors ?? 0),
+      };
+    }).filter((bucket) => bucket.startMs <= latestAtMs);
+    return { messageCount, uniqueAuthors, earliestAtMs, latestAtMs, buckets };
+  } catch {
+    return null;
+  }
 }
 
 function mapRows(rows: Array<Record<string, unknown>>): ArchivedPublicMessage[] {
@@ -176,6 +242,53 @@ function setArchiveKv(storage: PolityStorage | null, key: string, value: string,
   }
 }
 
+// Every evidentiary read (including a cursor's next page) is authorized from
+// current visibility and archive metadata. The court and internal channels
+// are never a public source. Unknown parents cannot authorize a thread.
+function evidenceScope(guildId: string, schema: ArchiveSchemaInfo): PublicChannelSqlFilter {
+  const closed = { impossible: true, joinClause: '', whereClause: '0', params: [] } as const;
+  if (!guildId || !schema.hasChannels || !schema.hasCoverageColumns) return closed;
+  const visible = hasVisibilityClient() ? publicChannels(guildId) : undefined;
+  if (visible?.length === 0) return closed;
+  const excluded = [resolveCourtChannelId() ?? '', resolveInternalChannelId() ?? ''];
+  let joinClause = 'JOIN channels c ON m.guild_id=c.guild_id AND m.channel_id=c.channel_id';
+  let whereClause = 'c.is_private=0 AND c.channel_id NOT IN (?,?)';
+  const params = [...excluded];
+  if (schema.hasChannelParentId) {
+    joinClause += ' LEFT JOIN channels pc ON c.guild_id=pc.guild_id AND pc.channel_id=c.parent_id';
+    whereClause += " AND COALESCE(c.parent_id, '-') NOT IN (?,?)";
+    params.push(...excluded);
+    whereClause += schema.hasPublicMemoryChannelSchema
+      ? ' AND (c.is_thread=0 OR (c.is_thread=1 AND pc.is_private=0 AND pc.is_thread=0))'
+      : ' AND (c.parent_id IS NULL OR pc.is_private=0)';
+  }
+  if (visible) {
+    whereClause += ' AND m.channel_id IN (SELECT value FROM json_each(?))';
+    params.push(JSON.stringify(visible));
+    if (schema.hasPublicMemoryChannelSchema) {
+      whereClause += ' AND (c.is_thread=0 OR c.parent_id IN (SELECT value FROM json_each(?)))';
+      params.push(JSON.stringify(visible));
+    }
+  }
+  return { impossible: false, joinClause, whereClause, params };
+}
+
+function queryPublicEvidence(storage: PolityStorage | null, guildId: string, options: PublicSearch) {
+  const db = openMessagesDb(storage);
+  if (!db || !guildId) throw new Error('公開ログの保存先を確認できません。');
+  const schema = inspectSchema(db);
+  if (!schema.botCol || !schema.hasPublicMemoryChannelSchema || !schema.hasCoverageColumns) {
+    throw new Error('公開ログの閲覧範囲を確認できません。');
+  }
+  const pub = evidenceScope(guildId, schema);
+  const base = 'SELECT m.' + schema.idCol + ' AS message_id,m.guild_id,m.channel_id,m.author_id,m.content,m.created_at,' +
+    (schema.hasReplyTo ? 'm.reply_to' : 'NULL') + ' AS reply_to FROM messages m ' + pub.joinClause +
+    ' WHERE m.guild_id=? AND m.deleted=0 AND m.' + schema.botCol + '=0 AND ' + pub.whereClause;
+  return searchEvidencePage(options, schema.idCol, schema.hasReplyTo, (where, args, limit) =>
+    pub.impossible ? [] : mapRows(db.prepare(base + where + ' ORDER BY m.created_at DESC,m.' + schema.idCol + ' DESC LIMIT ?')
+      .all(guildId, ...pub.params, ...args, limit) as Array<Record<string, unknown>>));
+}
+
 function queryArchiveMessages(
   storage: PolityStorage | null,
   guildId: string,
@@ -235,10 +348,10 @@ function queryPublicMessagesAround(
   if (!db || !guildId || !anchorId) return [];
   try {
     const schema = inspectSchema(db);
-    const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
+    const pub = evidenceScope(guildId, schema);
     if (pub.impossible) return [];
     const replySelect = schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to';
-    const botClause = options.excludeBots && schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
+    const botClause = options.excludeBots && schema.botCol ? `AND m.${schema.botCol} = 0` : '';
     const select = `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, ${replySelect}
       FROM messages m ${pub.joinClause}
       WHERE m.guild_id = ? AND m.${schema.idCol} = ? AND m.deleted = 0 ${botClause} AND ${pub.whereClause}`;
@@ -290,7 +403,7 @@ function queryPublicMessagesAfter(
   if (!db || !guildId || !Number.isFinite(options.sinceMs)) return [];
   try {
     const schema = inspectSchema(db);
-    const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
+    const pub = evidenceScope(guildId, schema);
     if (pub.impossible) return [];
     const where = ['m.guild_id = ?', 'm.deleted = 0', 'm.created_at >= ?', pub.whereClause];
     const params: unknown[] = [guildId, options.sinceMs, ...pub.params];
@@ -303,7 +416,7 @@ function queryPublicMessagesAfter(
       where.push('(m.created_at > ? OR (m.created_at = ? AND m.' + schema.idCol + ' > ?))');
       params.push(options.sinceMs, options.sinceMs, afterId);
     }
-    if (options.excludeBots && schema.botCol) where.push(`(m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)`);
+    if (options.excludeBots && schema.botCol) where.push(`m.${schema.botCol} = 0`);
     const limit = Math.max(1, Math.min(500, Math.floor(options.limit)));
     const rows = db.prepare(
       `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at, ${schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to'}
@@ -314,6 +427,64 @@ function queryPublicMessagesAfter(
     return mapRows(rows);
   } catch {
     return [];
+  }
+}
+
+/**
+ * Lazily stream original public messages for memory/evidence synthesis. This path is deliberately
+ * stricter than the general archive search API: missing schema, bot classification, or ACL
+ * evidence is an error so callers cannot confuse an outage with an empty history.
+ */
+function* streamPublicMemory(
+  storage: PolityStorage | null,
+  guildId: string,
+  options: { sinceMs: number; untilMs: number },
+  selection?: { authorId: string; ids: readonly string[] },
+): Iterable<ArchivedPublicMessage> {
+  if (!guildId || !Number.isFinite(options.sinceMs) || !Number.isFinite(options.untilMs) || options.untilMs < options.sinceMs) {
+    throw new Error('Public memory archive requires a guild and a valid time range');
+  }
+  const db = openMessagesDb(storage);
+  if (!db) throw new Error('Public memory archive database or messages table is unavailable');
+  const schema = inspectSchema(db);
+  if (!schema.hasCoverageColumns || !schema.botCol || !schema.hasPublicMemoryChannelSchema) {
+    throw new Error('Public memory archive schema or ACL evidence is unavailable');
+  }
+
+  const liveIds = hasVisibilityClient() ? publicChannels(guildId) : null;
+  // A connected visibility source that reports no public channels is a verified empty scope.
+  if (liveIds && liveIds.length === 0) return;
+
+  if (selection && (!schema.hasEditedAt || !selection.authorId || !selection.ids.length ||
+      selection.ids.length > 512)) return;
+  const publicScope = liveIds
+    ? `m.channel_id IN (${liveIds.map(() => '?').join(',')})`
+    : `c.is_private = 0 AND (c.is_thread = 0 OR (c.parent_id IS NOT NULL AND pc.channel_id IS NOT NULL AND pc.is_private = 0))`;
+  // The legal boundary follows configured channel IDs, never names or keywords.
+  const excluded = [resolveCourtChannelId() ?? '', resolveInternalChannelId() ?? ''];
+  // Drive the lookup from the bounded ID set, not an entire guild history.
+  const from = selection ? 'json_each(?) ids CROSS JOIN messages m ON m.' + schema.idCol + '=ids.value' : 'messages m';
+  const selected = selection ? 'AND m.author_id = ? AND (m.edited_at IS NULL OR m.edited_at <= ?) AND c.is_private = 0' : '';
+  const sql = `SELECT m.${schema.idCol} AS message_id, m.guild_id, m.channel_id, m.author_id, m.content, m.created_at,
+                      ${schema.hasReplyTo ? 'm.reply_to' : 'NULL AS reply_to'}
+               FROM ${from}
+               INNER JOIN channels c ON c.channel_id = m.channel_id AND c.guild_id = m.guild_id
+               LEFT JOIN channels pc ON pc.channel_id = c.parent_id AND pc.guild_id = c.guild_id
+               WHERE m.guild_id = ? AND m.deleted = 0 AND m.${schema.botCol} = 0
+                 AND m.created_at >= ? AND m.created_at <= ?
+                 ${selected}
+                 AND length(trim(m.content)) > 0 AND ${publicScope}
+                 AND c.channel_id NOT IN (?, ?) AND COALESCE(c.parent_id, '-') NOT IN (?, ?)
+               ORDER BY m.created_at ASC, m.${schema.idCol} ASC`;
+  const params = [...(selection ? [JSON.stringify(selection.ids)] : []), guildId, options.sinceMs, options.untilMs,
+    ...(selection ? [selection.authorId, options.untilMs] : []), ...(liveIds ?? []), ...excluded, ...excluded];
+  // Keep the SQLite iterator lazy. Errors raised while advancing it intentionally propagate.
+  const rows = db.prepare(sql).iterate(...params) as Iterable<Record<string, unknown>>;
+  for (const row of rows) {
+    const mapped = mapRows([row])[0]!;
+    // SQLite trim() does not recognize every Unicode whitespace character.
+    if (mapped.content.trim().length === 0) continue;
+    yield mapped;
   }
 }
 
@@ -466,7 +637,7 @@ function queryHistoricalStrata(
      LIMIT 1`,
   );
   const countStmt = db.prepare(
-    `SELECT COUNT(*) AS cnt FROM messages m
+    `SELECT COUNT(*) AS cnt, COUNT(DISTINCT m.author_id) AS authors FROM messages m
      ${pub.joinClause}
      WHERE m.guild_id = ? AND m.created_at >= ? AND m.created_at <= ?
        AND m.deleted = 0 ${botClause} AND ${pub.whereClause}`,
@@ -477,7 +648,7 @@ function queryHistoricalStrata(
     const startMs = atlas.earliestAtMs + idx * bucketWidth;
     const endMs = idx === totalEpochs - 1 ? atlas.latestAtMs : startMs + bucketWidth - 1;
     try {
-      const cntRow = countStmt.get(guildId, startMs, endMs, ...pub.params) as { cnt?: number } | undefined;
+      const cntRow = countStmt.get(guildId, startMs, endMs, ...pub.params) as { cnt: number; authors: number };
       const cnt = Number(cntRow?.cnt ?? 0);
       if (cnt === 0) {
         results.push({ epochIndex: idx, totalEpochs, startMs, endMs, messageCountInEpoch: 0, uniqueAuthorsInEpoch: 0, sampledMessages: [] });
@@ -511,6 +682,7 @@ function queryHistoricalStrata(
           )
           .all(guildId, startMs, endMs, ...pub.params, samplesPerEpoch) as Array<Record<string, unknown>>;
         for (const row of fallbackRows) {
+          if (sampledRows.length >= samplesPerEpoch) break;
           const mid = String(row.message_id ?? row.id);
           if (seenIds.has(mid)) continue;
           seenIds.add(mid);
@@ -519,7 +691,6 @@ function queryHistoricalStrata(
       }
       sampledRows.sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
       const sampled = mapRows(sampledRows);
-      const uniqueSampledAuthors = new Set(sampled.map((m) => m.authorId)).size;
 
       results.push({
         epochIndex: idx,
@@ -527,7 +698,7 @@ function queryHistoricalStrata(
         startMs,
         endMs,
         messageCountInEpoch: cnt,
-        uniqueAuthorsInEpoch: uniqueSampledAuthors,
+        uniqueAuthorsInEpoch: Number(cntRow.authors),
         sampledMessages: sampled,
       });
     } catch {
@@ -544,7 +715,7 @@ function queryHistoricalStrata(
 function queryActivePublicAuthors(
   storage: PolityStorage | null,
   guildId: string,
-  options: { readonly sinceMs: number; readonly minMessages?: number; readonly maxAuthors?: number },
+  options: { readonly sinceMs: number; readonly minMessages?: number; readonly maxAuthors?: number | 'all' },
 ): ActivePublicAuthorSummary[] {
   const db = openMessagesDb(storage);
   if (!db) return [];
@@ -553,7 +724,8 @@ function queryActivePublicAuthors(
     const pub = buildPublicChannelSql(guildId, schema, 'm.channel_id');
     if (pub.impossible) return [];
     const minMessages = Math.max(1, Math.min(50, options.minMessages ?? 3));
-    const maxAuthors = Math.max(1, Math.min(1000, options.maxAuthors ?? 500));
+    // SQLite LIMIT -1 returns the complete eligibility list, independent of recency.
+    const maxAuthors = options.maxAuthors === 'all' ? -1 : Math.max(1, Math.min(1000, options.maxAuthors ?? 500));
     const sinceMs = Math.max(0, options.sinceMs);
     const botClause = schema.botCol ? `AND (m.${schema.botCol} IS NULL OR m.${schema.botCol} = 0)` : '';
     const timeClause = sinceMs > 0 ? 'AND m.created_at >= ?' : '';
@@ -816,11 +988,16 @@ export function createArchiveLaw(): LawModule<ArchiveLawApi> {
 
   const api: ArchiveLawApi = {
     getArchiveDbPath: () => storageRef?.paths.archiveDbPath ?? (process.env.ARCHIVE_DB_PATH ?? 'archive.sqlite'),
+    streamPublicMemory: (guildId, options) => streamPublicMemory(storageRef, guildId, options),
+    getAssessmentOriginals: (guildId, authorId, ids, asOfMs = Date.now()) =>
+      [...streamPublicMemory(storageRef, guildId, { sinceMs: 0, untilMs: asOfMs }, { authorId, ids })],
+    getPublicHistoryCoverage: (guildId) => queryPublicHistoryCoverage(storageRef, guildId),
     getRecentPublicMessages: (guildId, options) => queryArchiveMessages(storageRef, guildId, options),
     getPublicMessagesAround: (guildId, messageId, options) => queryPublicMessagesAround(storageRef, guildId, messageId, options),
     getPublicMessagesAfter: (guildId, options) => queryPublicMessagesAfter(storageRef, guildId, options),
     getMessagesInWindow: (guildId, startMs, endMs, options) =>
       queryArchiveMessages(storageRef, guildId, { sinceMs: startMs, untilMs: endMs, ...options }),
+    searchPublicEvidence: (guildId, options) => queryPublicEvidence(storageRef, guildId, options),
     searchPublicMessages: (guildId, keyword, limit = 50) =>
       queryArchiveMessages(storageRef, guildId, { keyword, limit, excludeBots: true }),
     getChannelActivity: (guildId, sinceMs, limit = 20) => queryChannelActivity(storageRef, guildId, sinceMs, limit),

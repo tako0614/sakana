@@ -1,23 +1,27 @@
+import { POLICY_RECORD_TOOL, readPolicyRecordTool } from './policy-record-tool.js';
+import { policyRationaleField, sourceMessageIds, sourceMessagesField, validatePolicyRationale, type PolicyContext } from './policy-context.js';
 import { readPublicMessageContext } from '../shared/investigate-tools.js';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Guild } from 'discord.js';
+import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import { isProposalDirectory, isProposalPath, PROPOSAL_FILES, PROPOSAL_ROOTS } from '../../constitution/source-scope.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { detectPromptInjection, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
 import type { PoliceLawApi } from '../police/api.js';
-import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_SANCTION_LADDER, POLICE_THRESHOLDS, PROMO_CHANNEL_IDS } from '../police/rules.js';
-import { INITIAL_SERVER_STATUTES } from '../police/statutes.js';
+import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS, PROMO_CHANNEL_IDS } from '../conduct/rules.js';
+import { INITIAL_SERVER_STATUTES } from '../conduct/index.js';
 import { isPrivilegedRole, isPublicTextChannel } from '../shared/discord.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa, safeJsonParse } from '../shared/polity-utils.js';
 import { quarantineReadUntrustedItems, readQuarantinedPage } from '../shared/quarantine-reader.js';
-import type { ArchiveLawApi } from '../society/archive/api.js';
+import type { ArchiveLawApi, PublicSearch } from '../society/archive/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
-import { observerRoleIdFor } from './brake.js';
+import { observerRoleIdFor, reviewUsingBase } from './brake.js';
 import {
   closePublicDeliberationThread,
   listPublicDeliberations,
@@ -25,8 +29,9 @@ import {
   readPublicDeliberationMessages,
 } from './channels.js';
 import { listChronicleDocs } from './chronicle.js';
-import { listCitizenCourtPetitions } from './court-intake.js';
+import { reviewRulings } from './petition-visibility.js';
 import { SERVER_RULE_GUIDE_ITEMS } from './rule-guide.js';
+import { currentApprovalRate } from './approval-display.js';
 
 /**
  * Governance Planner Tool Definitions & Execution Handlers (`laws/governance/planner-tools.ts`).
@@ -34,6 +39,7 @@ import { SERVER_RULE_GUIDE_ITEMS } from './rule-guide.js';
  */
 
 export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
+  POLICY_RECORD_TOOL,
   {
     type: 'function',
     function: {
@@ -103,10 +109,15 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_archive',
-      description: '全期間の公開ログアーカイブをキーワード検索する。',
+      description: '公開発言を検索する。次の発言は nextOffset、長い原文は itemIndex を offset にして nextTextOffset を textOffset に渡す。読み終えたページの nextBefore は before に渡す。',
       parameters: {
         type: 'object',
-        properties: { query: { type: 'string' }, limit: { type: 'integer' } },
+        properties: {
+          query: { type: 'string', maxLength: 300 }, limit: { type: 'integer', minimum: 1, maximum: 20 },
+          before: { type: 'object', properties: { createdAtMs: { type: 'integer' }, messageId: { type: 'string' } },
+            required: ['createdAtMs', 'messageId'] },
+          offset: { type: 'integer', minimum: 0 }, textOffset: { type: 'integer', minimum: 0 },
+        },
         required: ['query'],
       },
     },
@@ -192,7 +203,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'queue_amendment',
-      description: 'Tier 1 即時発効でスロット切替が発生した後に残りの追加改正を次スロットへ引き継ぐ。',
+      description: '今の作業と独立した改正を保存する。別の案を進めている間も使え、発効後は最新の法から起草する。',
       parameters: {
         type: 'object',
         properties: {
@@ -200,23 +211,13 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
           title: { type: 'string' },
           problemStatement: { type: 'string' },
           evidenceSummary: { type: 'string' },
+          rationale: policyRationaleField,
+          sourceMessageIds: sourceMessagesField,
           targetPaths: { type: 'array', items: { type: 'string' } },
           deliberationId: { type: 'string' },
           petitionId: { type: 'string' },
         },
-        required: ['kind', 'title', 'problemStatement', 'evidenceSummary', 'targetPaths'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_policy_direction',
-      description: 'Discordコミュニティの向かう先・雰囲気・ルール方針・重視する機能（最大1200字）を策定・更新して次回以降へ引き継ぐ。白書同期や統計セル数などシステム内部の実装仕様・デバッグ手順は書かないこと。',
-      parameters: {
-        type: 'object',
-        properties: { direction: { type: 'string' } },
-        required: ['direction'],
+        required: ['kind', 'title', 'problemStatement', 'evidenceSummary', 'rationale', 'targetPaths'],
       },
     },
   },
@@ -224,7 +225,7 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'finish_cycle',
-      description: '今サイクルの調査・法整備をすべて完了して終了する。',
+      description: '今回進められることが済んだら、結果と残った課題を簡潔に伝えて終了する。改正が不要な場合も使える。',
       parameters: {
         type: 'object',
         properties: {
@@ -239,38 +240,43 @@ export const PLANNER_TOOLS: readonly AiToolDefinition[] = [
   },
 ];
 
-const AMENDABLE_PREFIXES = ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'] as const;
-const FORBIDDEN_PLANNER_PATHS = ['config.ts', 'host/', 'engines/', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars', 'credentials/'] as const;
+export const isAmendableRepoPath = isProposalPath;
 
-export function isAmendableRepoPath(rel: string): boolean {
-  const clean = String(rel ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
-  if (!clean || clean.includes('..') || clean.includes('\0') || isAbsolute(clean)) return false;
-  if (clean.endsWith('.key') || FORBIDDEN_PLANNER_PATHS.some((p) => clean === p || clean.startsWith(p))) return false;
-  return AMENDABLE_PREFIXES.some((p) => clean.startsWith(p));
+// Check every existing component, including dangling links. Queued drafts may
+// create files and parent directories which do not exist yet.
+function safeEntry(repoDir: string, rel: string): 'file' | 'directory' | 'missing' | 'denied' {
+  if (!isProposalPath(rel) && !isProposalDirectory(rel)) return 'denied';
+  let current = repoDir;
+  const parts = rel.split('/');
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    const entry = lstatSync(current, { throwIfNoEntry: false });
+    if (!entry) return 'missing';
+    if (index < parts.length - 1 && !entry.isDirectory()) return 'denied';
+    if (index === parts.length - 1) {
+      if (entry.isFile() && isProposalPath(rel)) return 'file';
+      if (entry.isDirectory() && isProposalDirectory(rel)) return 'directory';
+    }
+  }
+  return 'denied';
 }
 
-function resolveEditableCodePath(
-  repoDir: string,
-  requestedPath: string,
-): { readonly ok: boolean; readonly relPath?: string; readonly absPath?: string; readonly error?: string } {
-  const raw = String(requestedPath ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
-  if (!raw || raw.includes('\0') || isAbsolute(raw)) return { ok: false, error: '無効なパスです。' };
-  const abs = resolve(repoDir, raw);
-  const rel = relative(repoDir, abs).replace(/\\/g, '/');
-  if (!rel || rel.startsWith('..') || isAbsolute(rel) || !isAmendableRepoPath(rel)) {
-    return { ok: false, error: `閲覧・改正対象外パスです（constitution/**, laws/**, worker/src/polity/**, tests/** のみ可）: ${rel}` };
+function resolveEditableCodePath(repoDir: string, rel: string) {
+  if (safeEntry(repoDir, rel) !== 'file') {
+    return { ok: false, error: `閲覧できる改正対象ファイルがありません: ${rel}` } as const;
   }
-  if (!/\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) return { ok: false, error: 'テキストコードファイルのみ閲覧できます。' };
-  if (!existsSync(abs)) return { ok: false, error: `ファイルが見つかりません: ${rel}` };
-  const lst = lstatSync(abs);
-  if (lst.isSymbolicLink() || !lst.isFile()) return { ok: false, error: `通常ファイルのみ閲覧できます: ${rel}` };
-  const realRepo = realpathSync(repoDir);
-  const realAbs = realpathSync(abs);
-  const realRel = relative(realRepo, realAbs).replace(/\\/g, '/');
-  if (!isAmendableRepoPath(realRel)) {
-    return { ok: false, error: `改正対象外へのシンボリックリンクは閲覧禁止です: ${rel}` };
+  return { ok: true, relPath: rel, absPath: join(repoDir, rel) } as const;
+}
+
+function partitionTargets(repoDir: string, paths: unknown) {
+  const targetPaths: string[] = [];
+  const forbidden: string[] = [];
+  for (const path of Array.isArray(paths) ? paths : []) {
+    const entry = typeof path === 'string' && isProposalPath(path) ? safeEntry(repoDir, path) : 'denied';
+    if (entry === 'file' || entry === 'missing') targetPaths.push(path);
+    else forbidden.push(String(path));
   }
-  return { ok: true, relPath: rel, absPath: abs };
+  return { targetPaths, forbidden };
 }
 
 function isSafeArchiveRegex(pattern: string): boolean {
@@ -284,41 +290,79 @@ function isSafeArchiveRegex(pattern: string): boolean {
   }
 }
 
-function listEditableRepoFiles(repoDir: string, dirRel = 'laws', maxFiles = 120): string[] {
-  const cleanDir = String(dirRel || 'laws').trim().replace(/^\/+/, '').replace(/\\/g, '/').replace(/\/+$/, '');
-  const roots = cleanDir === '.' || cleanDir === '' ? ['constitution', 'laws', 'worker/src/polity', 'tests'] : [cleanDir];
-  const realRepo = existsSync(repoDir) ? realpathSync(repoDir) : repoDir;
+function listEditableRepoFiles(repoDir: string, dirRel = '.', maxFiles = 120): string[] {
+  const roots = dirRel === '.' || dirRel === ''
+    ? [...PROPOSAL_FILES, ...PROPOSAL_ROOTS.map(root => root.slice(0, -1))]
+    : [dirRel.replace(/\/$/, '')];
   const out: string[] = [];
-  for (const r of roots) {
-    if (FORBIDDEN_PLANNER_PATHS.some((p) => r === p.replace(/\/$/, '') || r.startsWith(p))) continue;
-    const start = resolve(repoDir, r);
-    const relStart = relative(repoDir, start).replace(/\\/g, '/');
-    if (relStart.startsWith('..') || !existsSync(start)) continue;
-    const startLst = lstatSync(start);
-    if (startLst.isSymbolicLink()) continue;
-    const walk = (dir: string) => {
-      if (out.length >= maxFiles) return;
-      for (const entry of readdirSync(dir)) {
-        if (entry === '.git' || entry === 'node_modules' || entry === 'dist') continue;
-        const full = join(dir, entry);
-        const st = lstatSync(full);
-        if (st.isSymbolicLink()) continue;
-        const rel = relative(repoDir, full).replace(/\\/g, '/');
-        if (FORBIDDEN_PLANNER_PATHS.some((p) => rel === p || rel.startsWith(p))) continue;
-        if (st.isDirectory()) walk(full);
-        else if (st.isFile() && isAmendableRepoPath(rel) && /\.(?:tsx?|js|mjs|md|json|sql)$/.test(rel)) {
-          const realRel = relative(realRepo, realpathSync(full)).replace(/\\/g, '/');
-          if (isAmendableRepoPath(realRel)) {
-            out.push(rel);
-            if (out.length >= maxFiles) return;
-          }
-        }
+  const walk = (rel: string, limit: number) => {
+    if (out.length >= limit || (!isProposalDirectory(rel) && !isProposalPath(rel))) return;
+    const abs = join(repoDir, rel);
+    const entry = lstatSync(abs, { throwIfNoEntry: false });
+    if (entry?.isDirectory() && isProposalDirectory(rel)) {
+      for (const child of readdirSync(abs)) {
+        if (out.length >= limit) break;
+        walk(`${rel}/${child}`, limit);
       }
-    };
-    if (statSync(start).isDirectory()) walk(start);
-    else if (isAmendableRepoPath(relStart)) out.push(relStart);
+    } else if (entry?.isFile() && isProposalPath(rel)) out.push(rel);
+  };
+  // Keep each source tree visible even when the first one fills a whole page.
+  for (const [index, root] of roots.entries()) {
+    const entry = safeEntry(repoDir, root);
+    const limit = out.length + Math.ceil((maxFiles - out.length) / (roots.length - index));
+    if (entry === 'directory' || entry === 'file') walk(root, limit);
   }
-  return [...new Set(out)].sort();
+  return out.sort();
+}
+
+// Present the whole institution even when detailed records need paging.
+// This is a view of existing law and work, not an AI-maintained task list.
+export function currentWork(
+  ctx: LawExecutionContext, storage: PolityStorage, guildId: string, pending: readonly AmendmentPlan[],
+  previous: readonly GovernanceActionRecord[],
+) {
+  const laws = listEditableRepoFiles(ctx.host.repoDir, 'laws', 2000)
+    .filter(path => path.endsWith('/LAW.md'))
+    .map(path => {
+      const file = resolveEditableCodePath(ctx.host.repoDir, path);
+      if (!file.ok) return { path };
+      const purpose = readFileSync(file.absPath, 'utf8').split(/\r?\n/)
+        .map(line => line.trim()).find(line => line && !line.startsWith('#'));
+      return { path, purpose: purpose?.slice(0, 140) };
+    });
+  const active = storage.polityDb.prepare(
+    "SELECT proposal_id AS id, title, status, CASE WHEN status='enacted_post_veto' THEN post_veto_ends_at_ms " +
+    "ELSE window_ends_at_ms END AS windowEndsAtMs FROM proposals " +
+    'WHERE guild_id = ? AND status IN (' + OPEN_PROPOSAL_STATUSES_LIST.map(() => '?').join(',') +
+    ') ORDER BY created_at_ms DESC, proposal_id DESC',
+  ).all(guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as { id: string; title: string; status: string }[];
+  const interrupted = storage.polityDb.prepare(
+    "SELECT proposal_id AS id, title FROM proposals WHERE guild_id=? AND status='stale_conflict' AND base_commit<>? " +
+    "ORDER BY resolved_at_ms DESC, proposal_id DESC LIMIT 6",
+  ).all(guildId, ctx.host.activeCommit);
+  const discussions = listPublicDeliberations(storage, guildId)
+    .filter(d => d.guildId === guildId && d.status !== 'closed' && (!d.linkedProposalId || active.some(p => p.id === d.linkedProposalId)))
+    .map(d => ({ id: d.deliberationId, title: d.title, threadId: d.threadId, status: d.status,
+      linkedProposalId: d.linkedProposalId, closesAtMs: d.closesAtMs, readyToConclude: d.status === 'open' && ctx.now() >= d.closesAtMs }));
+  const rulings = reviewRulings(storage, guildId)
+    .filter(r => r.verdict === 'unconstitutional' && r.remediationPending)
+    .map(r => ({ id: r.petitionId, subject: String(r.subject ?? '').slice(0, 100) }));
+  const links = active.map(proposal => {
+    const ref = storage.getLawKv<{ petitionId?: string; discussionId?: string }>(
+      'governance', 'policy_record:' + guildId + ':' + proposal.id,
+    );
+    const petitionId = ref?.petitionId ?? storage.getLawKv<string>('governance', 'proposal_petition:' + guildId + ':' + proposal.id);
+    return { ...proposal,
+      petitionId: rulings.some(r => r.id === petitionId) ? petitionId : undefined,
+      deliberationId: discussions.some(d => d.id === ref?.discussionId) ? ref?.discussionId : undefined };
+  });
+  const queued = pending.map(plan => ({ title: plan.title, issue: plan.problemStatement.slice(0, 160),
+    deliberationId: plan.deliberationId, petitionId: plan.petitionId }));
+  return wrapUntrustedData('CURRENT_WORK', JSON.stringify({
+    laws, discussions, rulings, queued, active: links, interrupted,
+    reviewUsingCurrentBase: reviewUsingBase(storage, guildId, ctx.host.activeCommit),
+    thisCycle: previous.map(a => ({ tool: a.tool, target: a.target, ok: a.ok, detail: a.detail.slice(0, 160) })),
+  }), Infinity).block;
 }
 
 function offlinePublicChannelSql(db: ReturnType<PolityStorage['getArchiveDb']>): {
@@ -407,16 +451,24 @@ export function createPlannerToolExecutor(input: {
   readonly reason: string;
   readonly actions: GovernanceActionRecord[];
   readonly amendmentPlans: AmendmentPlan[];
-}): (name: string, args: Record<string, unknown>) => Promise<string> {
+  readonly previousActions?: readonly GovernanceActionRecord[];
+  readonly frame?: PolicyContext;
+  readonly enqueue?: (plan: AmendmentPlan) => void;
+}): (name: string, args: Record<string, unknown>, draftChange?: string) => Promise<string> {
   const { ctx, storage, guildId, guild, reason, actions, amendmentPlans } = input;
-  let sliceWillCalls = 0;
-  let deliberationsOpened = 0;
+  const countPrevious = (tool: string) => input.previousActions?.filter(a => a.tool === tool).length ?? 0;
+  let sliceWillCalls = countPrevious('slice_will');
+  let deliberationsOpened = countPrevious('open_public_deliberation');
 
-  return async (name: string, args: Record<string, unknown>): Promise<string> => {
+  return async (name: string, args: Record<string, unknown>, draftChange?: string): Promise<string> => {
     const now = ctx.now();
     const democracy = ctx.services.get<DemocracyLawApi>('democracy');
     const police = ctx.services.get<PoliceLawApi>('police');
     const obsRoleId = observerRoleIdFor();
+
+    if (name === 'read_policy_record') {
+      return readPolicyRecordTool(ctx, storage, guildId, args, input.frame);
+    }
 
     if (name === 'inspect_state') {
       const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
@@ -447,15 +499,7 @@ export function createPlannerToolExecutor(input: {
       const whitepaper = listChronicleDocs(storage, guildId, 'whitepaper')[0];
       const epochDocs = listChronicleDocs(storage, guildId, 'epoch');
       const dossierDocs = listChronicleDocs(storage, guildId, 'dossier');
-      const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
-      const ctxStatsRow = storage.polityDb
-        .prepare(
-          `SELECT
-             SUM(CASE WHEN deleted_at_ms IS NULL AND (LENGTH(TRIM(human_text)) > 0 OR LENGTH(TRIM(auto_draft)) > 0) THEN 1 ELSE 0 END) AS totalActiveOrDormantRows,
-             SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedCount
-           FROM citizen_contexts WHERE guild_id = ?`,
-        )
-        .get(guildId) as { totalActiveOrDormantRows?: number; deletedCount?: number } | undefined;
+      const activeSlots = democracy ? democracy.listActiveContexts(guildId, Infinity) : [];
       const openDeliberations = listPublicDeliberations(storage, guildId)
         .filter((d) => d.status === 'open')
         .map((d) => ({
@@ -474,7 +518,7 @@ export function createPlannerToolExecutor(input: {
           return ref?.threadId ? { proposalId: p.proposalId, title: p.title, status: p.status, threadId: ref.threadId } : null;
         })
         .filter(Boolean);
-      const courtRulingsRequiringRemediation = listCitizenCourtPetitions(storage, guildId)
+      const courtRulingsRequiringRemediation = reviewRulings(storage, guildId)
         .filter((p) => p.verdict === 'unconstitutional' && p.remediationPending)
         .slice(-10)
         .map((p) => ({
@@ -501,8 +545,6 @@ export function createPlannerToolExecutor(input: {
           citizenContextStats: {
             activeEqualWeightVoters: activeSlots.length,
             ballotWeightRule: '全アクティブ市民（1人1票）',
-            dormantCount: Math.max(0, Number(ctxStatsRow?.totalActiveOrDormantRows ?? 0) - activeSlots.length),
-            deletedCount: Number(ctxStatsRow?.deletedCount ?? 0),
           },
           openDeliberations,
           openProposalThreads,
@@ -531,17 +573,10 @@ export function createPlannerToolExecutor(input: {
         },
         8000,
       );
-      return wrapUntrustedData('GUILD_GOVERNANCE_STATE', boundedJson, 9000).block;
+      return wrapUntrustedData('GUILD_GOVERNANCE_STATE', boundedJson, Infinity).block;
     }
 
     if (name === 'inspect_legal_landscape') {
-      const scrubMemberIds = (raw: string): string =>
-        String(raw ?? '')
-          .replace(/<@!?\d{15,22}>/g, '[member]')
-          .replace(/<@&\d{15,22}>/g, '[role]')
-          .replace(/\s+/g, ' ')
-          .trim();
-
       const since30d = now - 30 * 24 * 60 * 60 * 1000;
       const caseCounts30d = storage.polityDb
         .prepare(
@@ -552,7 +587,7 @@ export function createPlannerToolExecutor(input: {
 
       const recentCaseRows = storage.polityDb
         .prepare(
-          `SELECT rule_id, status, severity, evidence_summary, verdict_json, created_at_ms
+          `SELECT rule_id, status, severity, created_at_ms
            FROM law_cases
            WHERE guild_id = ?
            ORDER BY created_at_ms DESC LIMIT 18`,
@@ -560,16 +595,12 @@ export function createPlannerToolExecutor(input: {
         .all(guildId) as Array<Record<string, unknown>>;
 
       const recentCasesAnonymized = recentCaseRows.map((r) => {
-        const verdictObj = safeJsonParse<{ reason?: unknown }>(String(r.verdict_json ?? ''), {});
-        const verdictReason = typeof verdictObj.reason === 'string' ? scrubMemberIds(verdictObj.reason).slice(0, 140) : '';
         return {
           ruleId: String(r.rule_id),
           ruleName: formatRuleNameJa(String(r.rule_id)),
           status: String(r.status),
           severity: String(r.severity),
           date: new Date(Number(r.created_at_ms ?? 0)).toISOString().slice(0, 10),
-          evidenceExcerpt: scrubMemberIds(String(r.evidence_summary ?? '')).slice(0, 110),
-          ...(verdictReason ? { verdictReason } : {}),
         };
       });
 
@@ -584,11 +615,11 @@ export function createPlannerToolExecutor(input: {
         societyDomainMap.set(dom, list);
       }
       const societyModules = [...societyDomainMap.entries()].map(([domainDir, files]) => {
-        const lawMdPath = resolve(ctx.host.repoDir, domainDir, 'LAW.md');
+        const lawMd = resolveEditableCodePath(ctx.host.repoDir, `${domainDir}/LAW.md`);
         let lawMdSummary = '';
-        if (existsSync(lawMdPath)) {
+        if (lawMd.ok) {
           try {
-            lawMdSummary = readFileSync(lawMdPath, 'utf8')
+            lawMdSummary = readFileSync(lawMd.absPath, 'utf8')
               .split('\n')
               .map((l) => l.trim())
               .filter((l) => l && !l.startsWith('#'))
@@ -614,7 +645,7 @@ export function createPlannerToolExecutor(input: {
         )
         .all(guildId) as Array<Record<string, unknown>>;
       const recentProposalsDetailed = recentProposalRows.map((p) => {
-        const score = safeJsonParse<{ totalActiveCitizens?: number; approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
+        const score = safeJsonParse<Record<string, unknown>>(
           String(p.social_score_json ?? ''),
           {},
         );
@@ -624,9 +655,7 @@ export function createPlannerToolExecutor(input: {
           status: String(p.status),
           title: String(p.title),
           courtApproved: Boolean(p.court_approved),
-          approvalRatePct: score.totalActiveCitizens !== 0 && typeof score.approvalRatePct === 'number' ? score.approvalRatePct : null,
-          supportCount: typeof score.supportCount === 'number' ? score.supportCount : null,
-          opposeCount: typeof score.opposeCount === 'number' ? score.opposeCount : null,
+          approvalRatePct: currentApprovalRate(score),
           courtNotes: String(p.court_notes ?? '').slice(0, 140),
         };
       });
@@ -641,8 +670,8 @@ export function createPlannerToolExecutor(input: {
           enforcementPosture: statute.enforcementPosture,
           elementsCount: statute.elements.length,
           exemptionsCount: statute.explicitExemptions.length,
-          indefiniteEligible: statute.sanctionGuideline.indefiniteEligible,
-          japanLawVerifyRequired: statute.sanctionGuideline.japanLawVerifyRequired,
+          sanctionGuideline: statute.sanctionGuideline,
+          arrestCriteria: statute.arrestCriteria,
           detectorRuleIds: statute.detectorRuleIds,
         })),
         policeCodeConfig: {
@@ -650,13 +679,6 @@ export function createPlannerToolExecutor(input: {
           bannedWords: BANNED_WORDS.slice(0, 40),
           thresholds: POLICE_THRESHOLDS,
           promoChannelIds: PROMO_CHANNEL_IDS,
-          sanctionLadder: {
-            firstMediumMinutes: Math.round(POLICE_SANCTION_LADDER.firstMediumMs / 60_000),
-            firstHighMinutes: Math.round(POLICE_SANCTION_LADDER.firstHighMs / 60_000),
-            secondOffenseHours: Math.round(POLICE_SANCTION_LADDER.secondOffenseMs / 3_600_000),
-            thirdOffenseDays: Math.round(POLICE_SANCTION_LADDER.thirdOffenseMs / 86_400_000),
-            fourthPlusStrike: '終身刑（無期限隔離ロール）',
-          },
           floodExemptChannelCount: FLOOD_EXEMPT_CHANNEL_IDS.length,
         },
         policeCaseCountsLast30d: Object.fromEntries(caseCounts30d.map((r) => [r.status, Number(r.cnt)])),
@@ -671,7 +693,7 @@ export function createPlannerToolExecutor(input: {
             title: d.title,
             readyToConclude: now >= d.closesAtMs,
           })),
-        unremediatedCourtPetitions: listCitizenCourtPetitions(storage, guildId)
+        unremediatedCourtPetitions: reviewRulings(storage, guildId)
           .filter((p) => p.verdict === 'unconstitutional' && p.remediationPending)
           .map((p) => ({
             petitionId: p.petitionId,
@@ -681,27 +703,18 @@ export function createPlannerToolExecutor(input: {
           })),
       };
 
-      const fitLandscapeJson = (maxChars = 10_400): string => {
-        const s0 = JSON.stringify(payload);
-        if (s0.length <= maxChars) return s0;
-        const p1 = {
-          ...payload,
-          recentPoliceCasesAnonymized: recentCasesAnonymized.slice(0, 10),
-          recentProposalsDetailed: recentProposalsDetailed.slice(0, 8),
-          societyModules: societyModules.map((m) => ({ ...m, files: m.files.slice(0, 5) })),
-        };
-        const s1 = JSON.stringify(p1);
-        if (s1.length <= maxChars) return s1;
-        const p2 = {
-          ...p1,
+      // The initial view always includes each statute. Full details are
+      // available with inspect_legal_landscape via the loop's result paging.
+      if (args.overview === true) {
+        return wrapUntrustedData('LEGAL_LANDSCAPE', JSON.stringify({
+          currentServerRules: payload.currentServerRules.map(({ id, articleNo, title, lines }) => ({ id, articleNo, title, lines })),
+          policeCaseCountsLast30d: payload.policeCaseCountsLast30d,
           recentPoliceCasesAnonymized: recentCasesAnonymized.slice(0, 5),
-          recentProposalsDetailed: recentProposalsDetailed.slice(0, 5),
-          societyModules: societyModules.map((m) => ({ domain: m.domain, fileCount: m.fileCount, summary: m.summary })),
-        };
-        return JSON.stringify(p2);
-      };
+          societyModules: societyModules.map(({ domain }) => domain),
+        }), Infinity).block;
+      }
 
-      return wrapUntrustedData('LEGAL_LANDSCAPE', fitLandscapeJson(10_400), Infinity).block;
+      return wrapUntrustedData('LEGAL_LANDSCAPE', JSON.stringify(payload), Infinity).block;
     }
 
     if (isJapanLawToolName(name)) {
@@ -738,7 +751,7 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'read_citizen_contexts') {
-      const allActive = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
+      const allActive = democracy ? democracy.listActiveContexts(guildId, Infinity) : [];
       const offset = Math.max(0, Math.floor(Number(args.offset ?? 0) || 0));
       const limit = Math.max(1, Math.min(40, Math.floor(Number(args.limit ?? 20) || 20)));
       const filtered = await readQuarantinedPage({
@@ -757,8 +770,10 @@ export function createPlannerToolExecutor(input: {
 
     if (name === 'search_will') {
       const query = String(args.query ?? '');
-      const hits = democracy ? await democracy.searchWill(guildId, query, typeof args.limit === 'number' ? args.limit : 20) : [];
-      return await quarantineReadUntrustedItems({
+      if (!democracy) return JSON.stringify({ ok: false, error: '話題検索を利用できません。' });
+      const limit = typeof args.limit === 'number' ? Math.min(200, Math.max(1, Math.floor(args.limit))) : 20;
+      const hits = await democracy.searchWill(guildId, query, limit);
+      const evidence = await quarantineReadUntrustedItems({
         ctx,
         guildId,
         label: 'WILL_SEARCH',
@@ -766,6 +781,8 @@ export function createPlannerToolExecutor(input: {
         items: hits.map((h) => ({ sourceId: h.userId, text: h.text })),
         maxOutputChars: 6000,
       });
+      return 'WILL_SEARCH_SCOPE ' + JSON.stringify({ scope: 'topic_search_hits', returned: hits.length,
+        hitCap: limit, mayBeTruncated: hits.length >= limit }) + '\n' + evidence;
     }
 
     if (name === 'slice_will') {
@@ -775,8 +792,9 @@ export function createPlannerToolExecutor(input: {
       sliceWillCalls += 1;
       const cats = Array.isArray(args.categories) ? args.categories.map(String) : [];
       const res = democracy ? await democracy.sliceWill(guildId, String(args.query ?? ''), cats) : null;
+      actions.push({ tool: name, ok: !!res, detail: '民意の分布を調査', atMs: now });
       if (res && Array.isArray(res.rawEntries) && res.rawEntries.length > 0) {
-        return await quarantineReadUntrustedItems({
+        const evidence = await quarantineReadUntrustedItems({
           ctx,
           guildId,
           label: 'WILL_SLICE',
@@ -784,16 +802,30 @@ export function createPlannerToolExecutor(input: {
           items: res.rawEntries.map((e) => ({ sourceId: e.userId, text: e.text })),
           maxOutputChars: 6000,
         });
+        return `WILL_SLICE_SCOPE ${JSON.stringify({
+          scope: res.scope, eligibleCitizens: res.eligibleCitizens, totalHits: res.totalHits,
+          hitCap: res.hitCap, mayBeTruncated: res.mayBeTruncated,
+          classifiedHits: res.classifiedHits, unclassifiedHits: res.unclassifiedHits,
+          classificationComplete: res.classificationComplete,
+        })}\n${evidence}`;
       }
       const sanitizedBuckets = res
         ? {
             query: res.query,
+            scope: res.scope,
+            eligibleCitizens: res.eligibleCitizens,
             totalHits: res.totalHits,
+            hitCap: res.hitCap,
+            mayBeTruncated: res.mayBeTruncated,
+            classifiedHits: res.classifiedHits,
+            unclassifiedHits: res.unclassifiedHits,
+            classificationComplete: res.classificationComplete,
             usedOracle: res.usedOracle,
             buckets: res.buckets.map((b) => ({
               category: b.category,
               citizenCount: b.citizenCount,
-              sharePercent: b.sharePercent,
+              shareOfHitsPercent: b.shareOfHitsPercent,
+              shareOfClassifiedPercent: b.shareOfClassifiedPercent,
               sampleContexts: b.sampleContexts.filter((s) => !detectPromptInjection(s.text).flagged).map((s) => s.text.slice(0, 180)),
             })),
           }
@@ -862,52 +894,27 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'search_archive') {
-      const query = String(args.query ?? '').trim().slice(0, 80);
-      const limit = Math.max(1, Math.min(25, Number(args.limit ?? 12)));
-      if (!query) return '（検索語なし）';
+      const query = String(args.query ?? '').trim();
+      const limit = Math.max(1, Math.min(20, Math.floor(Number(args.limit ?? 12))));
+      if (!query || query.length > 300) return JSON.stringify({ ok: false, error: '検索語を1〜300文字で指定してください。' });
+      const archive = ctx.services.get<ArchiveLawApi>('society/archive');
+      if (!archive?.searchPublicEvidence) return JSON.stringify({ ok: false, error: '公開ログを検索できません。' });
       try {
-        const archiveApi = ctx.services.get<ArchiveLawApi>('society/archive');
-        if (archiveApi && typeof archiveApi.searchPublicMessages === 'function') {
-          const hits = archiveApi.searchPublicMessages(guildId, query, limit);
-          return await quarantineReadUntrustedItems({
-            ctx,
-            guildId,
-            label: 'ARCHIVE_SEARCH',
-            topicHint: query,
-            items: hits.map((r) => ({ sourceId: r.authorId, meta: `ch:${r.channelId} id=${r.id}`, text: r.content.slice(0, 220) })),
-            maxOutputChars: 5000,
-          });
-        }
-        const livePubIds = resolveLivePublicChannelIds(ctx, guildId, guild);
-        if (livePubIds && livePubIds.length === 0) return '（一致なし）';
-        const archDb = storage.getArchiveDb(true);
-        const pub = offlinePublicChannelSql(archDb);
-        const rows = livePubIds
-          ? (archDb
-              .prepare(
-                `SELECT m.message_id, m.channel_id, m.author_id, m.content FROM messages m
-                 WHERE m.guild_id = ? AND m.deleted = 0 AND m.is_bot = 0 AND m.channel_id IN (${livePubIds.map(() => '?').join(',')}) AND m.content LIKE ?
-                 ORDER BY m.created_at DESC LIMIT ?`,
-              )
-              .all(guildId, ...livePubIds, `%${query}%`, limit) as Array<Record<string, unknown>>)
-          : (archDb
-              .prepare(
-                `SELECT m.message_id, m.channel_id, m.author_id, m.content FROM messages m
-                 ${pub.join}
-                 WHERE m.guild_id = ? AND m.deleted = 0 AND ${pub.where} AND m.is_bot = 0 AND m.content LIKE ?
-                 ORDER BY m.created_at DESC LIMIT ?`,
-              )
-              .all(guildId, `%${query}%`, limit) as Array<Record<string, unknown>>);
-        return await quarantineReadUntrustedItems({
-          ctx,
-          guildId,
-          label: 'ARCHIVE_SEARCH',
-          topicHint: query,
-          items: rows.map((r) => ({ sourceId: String(r.author_id), meta: `ch:${String(r.channel_id)} id=${r.message_id}`, text: String(r.content ?? '').slice(0, 220) })),
+        const page = archive.searchPublicEvidence(guildId, {
+          query, limit, before: args.before as PublicSearch['before'],
+        });
+        const filtered = await readQuarantinedPage({
+          ctx, guildId, label: 'ARCHIVE_SEARCH', topicHint: query.slice(0, 80),
+          items: page.messages.map(m => ({
+            sourceId: m.authorId, meta: new Date(m.createdAtMs).toISOString() + ' ch=' + m.channelId + ' id=' + m.id, text: m.content,
+          })),
+          offset: Math.max(0, Math.floor(Number(args.offset) || 0)),
+          textOffset: Math.max(0, Math.floor(Number(args.textOffset) || 0)),
           maxOutputChars: 5000,
         });
+        return JSON.stringify({ nextBefore: filtered.hasMore ? null : page.nextBefore }) + '\n' + filtered.block;
       } catch {
-        return '（アーカイブ検索不可）';
+        return JSON.stringify({ ok: false, error: '公開ログの検索を完了できません。検索条件とページ指定を確認してください。' });
       }
     }
 
@@ -985,19 +992,6 @@ export function createPlannerToolExecutor(input: {
       return JSON.stringify({ files: listEditableRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') });
     }
 
-    if (name === 'set_policy_direction') {
-      const direction = String(args.direction ?? '').trim().slice(0, 1800);
-      if (!direction) return JSON.stringify({ ok: false, error: 'direction を空にはできません。' });
-      storage.setLawKv('governance', `policy_direction:${guildId}`, { direction, updatedAtMs: now }, now);
-      ctx.host.auditAppend?.({
-        eventType: 'policy_direction_updated',
-        guildId,
-        payload: { length: direction.length, preview: direction.slice(0, 180) },
-      });
-      actions.push({ tool: name, target: 'policy_direction', ok: true, detail: '基本方針・向かう先を更新', atMs: now });
-      return JSON.stringify({ ok: true, savedChars: direction.length });
-    }
-
     if (name === 'open_public_deliberation') {
       if (deliberationsOpened >= 3) {
         return JSON.stringify({ ok: false, error: '1ループあたりの新規公開議論スレッド作成上限（3件）に達しました。' });
@@ -1011,8 +1005,7 @@ export function createPlannerToolExecutor(input: {
       const questions = Array.isArray(args.questionsForCitizens)
         ? args.questionsForCitizens.map((q) => String(q ?? '').trim()).filter(Boolean).slice(0, 5)
         : [];
-      const rawPaths = Array.isArray(args.targetPaths) ? args.targetPaths.map((p) => String(p).trim().replace(/^\/+/, '')) : [];
-      const targetPaths = rawPaths.filter((p) => isAmendableRepoPath(p));
+      const { targetPaths } = partitionTargets(ctx.host.repoDir, args.targetPaths);
       if (!title || !topicSummary || questions.length === 0) {
         return JSON.stringify({ ok: false, error: 'title, topicSummary, questionsForCitizens（1件以上）を指定してください。' });
       }
@@ -1071,42 +1064,49 @@ export function createPlannerToolExecutor(input: {
     }
 
     if (name === 'queue_amendment') {
-      if (amendmentPlans.length >= 15) {
+      if (countPrevious('queue_amendment') + amendmentPlans.length >= 15) {
         return JSON.stringify({ ok: false, error: '1ループあたりの改正登録上限（15件）に達しました。関連変更を1件に束ねてください。' });
       }
       const kind = args.kind === 'protect' || args.kind === 'coordinate' || args.kind === 'repeal' ? args.kind : 'build';
-      const rawPaths = Array.isArray(args.targetPaths) ? args.targetPaths.map((p) => String(p).trim().replace(/^\/+/, '')) : [];
-      const forbidden = rawPaths.filter((p) => !isAmendableRepoPath(p));
-      const targetPaths = rawPaths.filter((p) => isAmendableRepoPath(p));
+      const rationale = validatePolicyRationale(args.rationale);
+      if (!rationale) return JSON.stringify({ ok: false, error: 'rationale に issue/currentState/proposedChange/expectedBurden/observableResult を各500字以内で指定してください。' });
+      const { targetPaths, forbidden } = partitionTargets(ctx.host.repoDir, args.targetPaths);
       if (targetPaths.length === 0) {
         return JSON.stringify({
           ok: false,
-          error: `有効な改正対象パスを指定してください（constitution/**, laws/**, worker/src/polity/**, tests/**）${forbidden.length ? ` / 改正禁止パス: ${forbidden.join(', ')}` : ''}`,
+          error: `有効な改正対象パスを指定してください（list_files で対象を確認）${forbidden.length ? ` / 改正禁止パス: ${forbidden.join(', ')}` : ''}`,
         });
       }
       const requestedDelibId = typeof args.deliberationId === 'string' ? args.deliberationId.trim() : '';
       const matchedDelib = requestedDelibId
         ? listPublicDeliberations(storage, guildId).find((d) => d.deliberationId === requestedDelibId && d.status !== 'closed')
         : undefined;
-      if (matchedDelib) {
-        await closePublicDeliberationThread(ctx, storage, guildId, matchedDelib.deliberationId, 'drafting', `議論を踏まえて改正案「${String(args.title ?? matchedDelib.title)}」の起草へ進みます。`);
-      }
       const requestedPetitionId = typeof args.petitionId === 'string' ? args.petitionId.trim() : '';
       const linkedPetition = requestedPetitionId
-        ? listCitizenCourtPetitions(storage, guildId).find(
+        ? reviewRulings(storage, guildId).find(
             (petition) => petition.petitionId === requestedPetitionId && petition.verdict === 'unconstitutional' && petition.remediationPending,
           )
         : undefined;
+      if ((requestedDelibId && !matchedDelib) || (requestedPetitionId && !linkedPetition)) {
+        return JSON.stringify({ ok: false, error: '参照した話し合いまたは是正待ちの判決を確認してください。' });
+      }
       const plan: AmendmentPlan = {
         kind,
         title: String(args.title ?? '定期法改正').slice(0, 120),
         problemStatement: String(args.problemStatement ?? '').slice(0, 600),
         evidenceSummary: String(args.evidenceSummary ?? reason).slice(0, 600),
+        rationale,
         targetPaths,
+        ...(draftChange ? { draftChange } : {}),
+        sourceMessageIds: sourceMessageIds(args.sourceMessageIds),
         ...(matchedDelib ? { deliberationId: matchedDelib.deliberationId, deliberationThreadId: matchedDelib.threadId } : {}),
         ...(linkedPetition ? { petitionId: requestedPetitionId } : {}),
       };
+      input.enqueue?.(plan);
       amendmentPlans.push(plan);
+      if (matchedDelib) {
+        await closePublicDeliberationThread(ctx, storage, guildId, matchedDelib.deliberationId, 'drafting', `議論を踏まえて改正案「${String(args.title ?? matchedDelib.title)}」の起草へ進みます。`).catch(err => ctx.log('warn', String(err)));
+      }
       actions.push({
         tool: name,
         target: plan.title,

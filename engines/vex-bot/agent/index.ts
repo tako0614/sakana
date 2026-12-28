@@ -37,7 +37,6 @@ import { softenUnverifiedQuotes } from './quotes.js';
 import { dropRestartedAnswer } from './repeat.js';
 import { agentConfig, agentEnabled } from './config.js';
 import {
-  CHAT_REPLY_CHARS,
   RefTable,
   chunkForDiscord,
   clipChatReply,
@@ -45,7 +44,7 @@ import {
   fromDiscordMessage
 } from './format.js';
 import { hasUnifiedSocietyAiBridge, runAgent } from './llm.js';
-import { buildSystemPrompt, buildUserContent } from './prompt.js';
+import { buildSystemPrompt, buildUserContent, currentVexReplyPolicy } from './prompt.js';
 import {
   finalizeCall,
   getTunable,
@@ -607,7 +606,8 @@ export async function handleAgentRequest(
       requestMessage,
       refs
     });
-    const system = buildSystemPrompt(runContext, toolset);
+    const replyPolicy = currentVexReplyPolicy();
+    const system = buildSystemPrompt(runContext, toolset, replyPolicy);
 
     let toolUsed = false;
     const callTool = toolset.call.bind(toolset);
@@ -724,12 +724,12 @@ export async function handleAgentRequest(
       rememberOwnReply(sent.id, reservation.id);
     };
     const full = renderReply(body);
-    const long = full.content.length > CHAT_REPLY_CHARS;
+    const long = full.content.length > replyPolicy.maxReplyChars;
     const attachments = files.length ? { files } : {};
     const beforeSend = toolset.assertCurrent ? () => { toolset.assertCurrent!(); } : undefined;
     if (!long || ambient || !(await sendLongReply(message, me, { ...full, ...attachments }, onSent, beforeSend))) {
       const footerOverhead = label ? `\n\n-# ${label}`.length : 0;
-      const reply = long ? renderReply(clipChatReply(body, footerOverhead + imageNotice.length)) : full;
+      const reply = long ? renderReply(clipChatReply(body, footerOverhead + imageNotice.length, replyPolicy.maxReplyChars)) : full;
       const sent = await replyOrSend(message, { ...reply, ...attachments, allowedMentions: ambient ? NO_MENTIONS : PING_ASKER }, beforeSend);
       if (sent) onSent(sent);
     }

@@ -48,7 +48,7 @@ export function migrateComponents(components: readonly Component[], guildId: str
       const proposalId = proposalIdFromLegacyUrl(component.url, guildId, publicUrl);
       if (proposalId) return native(DETAIL_PREFIX + proposalId, '議案の詳細');
       const base = publicUrl.replace(/\/$/, '') + '/' + guildId;
-      if (component.url === base + '/context') return native(`polity:context:btn:panel:${guildId}`, 'マイ方針');
+      if (component.url === base + '/context') return native(`polity:participation:${guildId}`, '自動投票');
       if (component.url === base + '/parliament') return native('polity:bills:browse:0', '議案を見る');
       if (component.url === base + '/court' || (component.url.startsWith(base + '/court#case-') && /^#case-[\w-]+$/.test(component.url.slice((base + '/court').length))))
         return native(`polity:court:mycases:${guildId}`, '自分の案件');
@@ -80,7 +80,7 @@ async function migrate() {
   }
   const rest = new REST({ version: '10' }).setToken(token);
   const me = await rest.get(Routes.user()) as APIUser;
-  if (me.id !== POLITY_CONFIG.discord.clientId) throw new Error('Unexpected bot');
+  if (me.id !== process.env.DISCORD_CLIENT_ID?.trim()) throw new Error('Unexpected bot');
   const forums = [resolveCourtChannelId(), resolveParliamentChannelId()].filter((v): v is string => Boolean(v));
   const active = await rest.get(Routes.guildActiveThreads(guildId)) as { threads: APIThreadChannel[]; has_more?: boolean };
   for (const t of active.threads) if (forums.includes(t.parent_id ?? '')) channelIds.push(t.id);

@@ -94,12 +94,18 @@ export function retryAfterMsFrom(response: Response): number {
   return Number.isFinite(parsed) ? Math.max(0, parsed - Date.now()) : 0;
 }
 
+// USD per million standard short-context tokens. The cache fields are input subsets.
+// https://developers.openai.com/api/docs/models/gpt-6-luna
+export const LUNA_USD_PER_MILLION = { input: 0.10, read: 0.01, write: 0.125, output: 0.50 } as const;
+
 export function estimateCostUsd(
   provider: AiProviderKind,
   model: string,
   promptTokens: number,
   completionTokens: number,
   cachedTokens: number,
+  cacheWriteTokens = 0,
+  serviceTier?: AiModelSpec['serviceTier'],
 ): number {
   const uncached = Math.max(0, promptTokens - cachedTokens);
   if (provider === 'local-mimic') return 0;
@@ -110,6 +116,13 @@ export function estimateCostUsd(
   }
   if (provider === 'openai') {
     const isLong = promptTokens > 272_000;
+    if (model === 'gpt-6-luna') {
+      const rates = LUNA_USD_PER_MILLION;
+      const written = Math.max(0, Math.min(uncached, cacheWriteTokens));
+      const input = (uncached - written) * rates.input + written * rates.write + cachedTokens * rates.read;
+      const standard = (input * (isLong ? 2 : 1) + completionTokens * rates.output * (isLong ? 1.5 : 1)) / 1e6;
+      return serviceTier === 'flex' ? standard / 2 : standard;
+    }
     return (uncached * (isLong ? 0.25 : 0.125) + cachedTokens * (isLong ? 0.02 : 0.01) + completionTokens * (isLong ? 0.75 : 0.50)) / 1e6;
   }
   return (uncached * 0.50 + cachedTokens * 0.10 + completionTokens * 1.50) / 1e6;
@@ -167,6 +180,7 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
   const url = `${(spec.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '')}/responses`;
   const cleanMessages = sanitizeToolConversation(req.messages);
   const input: Array<Record<string, unknown>> = [];
+  let explicitCache = false;
 
   for (const msg of cleanMessages) {
     if (msg.role === 'tool') {
@@ -185,7 +199,30 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
       }
     }
     const role = msg.role === 'system' ? 'developer' : msg.role;
-    if (msg.content !== null && msg.content !== '') input.push({ role, content: msg.content });
+    if (msg.cachePrefixChars !== undefined) {
+      const end = msg.cachePrefixChars;
+      if (explicitCache || msg.role !== 'user' || !msg.content || msg.reportImages?.length ||
+          !Number.isSafeInteger(end) || end <= 0 || end >= msg.content.length ||
+          input.some(item => item.role !== 'developer')) throw new Error('Invalid shared input boundary');
+      // No implicit writes after the shared part, including on subsequent tool turns.
+      explicitCache = true;
+      input.push({ role, content: [
+        { type: 'input_text', text: msg.content.slice(0, end), prompt_cache_breakpoint: { mode: 'explicit' } },
+        { type: 'input_text', text: msg.content.slice(end) },
+      ] });
+      continue;
+    }
+    if (msg.role === 'user' && msg.reportImages?.length) {
+      if (req.domain !== 'police' || !['report_initial_adjudication', 'case_adjudication'].includes(req.role) ||
+          msg.reportImages.length > 3 || msg.reportImages.some(image =>
+            image.length > 3_000_000 || !/^data:image\/(png|jpeg|webp);base64,/.test(image))) {
+        throw new Error('Invalid report image input');
+      }
+      input.push({ role, content: [
+        { type: 'input_text', text: msg.content ?? '' },
+        ...msg.reportImages.map(image_url => ({ type: 'input_image', image_url })),
+      ] });
+    } else if (msg.content !== null && msg.content !== '') input.push({ role, content: msg.content });
     if (msg.role === 'assistant' && msg.tool_calls?.length) {
       for (const call of msg.tool_calls) {
         input.push({ type: 'function_call', call_id: call.id, name: call.function.name, arguments: call.function.arguments });
@@ -203,6 +240,12 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
     ...(t.function.description ? { description: t.function.description } : {}),
     parameters: t.function.parameters,
   }));
+
+  if (req.requiredTool !== undefined && !tools.some(tool => tool.name === req.requiredTool)) {
+    throw new PhysicsAiError('Required function missing from the request', {
+      provider: 'openai', model: spec.model, retryable: false,
+    });
+  }
 
   // OpenAI Responses API shares `max_output_tokens` across hidden reasoning tokens AND visible output.
   // Pad automatically when `reasoningEffort` is set so JSON/tool calls never starve into empty output.
@@ -229,9 +272,12 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
           model: spec.model,
           input,
           store: false,
+          ...(spec.serviceTier === 'flex' ? { service_tier: 'flex' } : {}),
+          ...(explicitCache ? { prompt_cache_options: { mode: 'explicit' } } : {}),
           include: ['reasoning.encrypted_content'],
           max_output_tokens: maxOutputTokens,
-          ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
+          ...(tools.length ? { tools, tool_choice: req.requiredTool ? { type: 'function', name: req.requiredTool } : 'auto',
+            ...(req.parallelToolCalls === false ? { parallel_tool_calls: false } : {}) } : {}),
           ...(req.jsonOnly ? { text: { format: { type: 'json_object' } } } : {}),
           ...(spec.reasoningEffort ? { reasoning: { effort: spec.reasoningEffort } } : {}),
         }),
@@ -295,7 +341,7 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
     }
     return false;
   };
-  if (needsIncompleteRetry() && initialMaxOutputTokens < 32_768 && !signal.aborted) {
+  if (req.retries !== 0 && needsIncompleteRetry() && initialMaxOutputTokens < 32_768 && !signal.aborted) {
     attempt = await executeOnce(Math.min(32_768, initialMaxOutputTokens * 2));
   }
 
@@ -305,14 +351,17 @@ export async function callOpenAIResponses(req: AiRequest, spec: AiModelSpec, sig
   const completionTokens = typeof rawUsage.output_tokens === 'number' ? rawUsage.output_tokens : 0;
   const details = isRecord(rawUsage.input_tokens_details) ? rawUsage.input_tokens_details : {};
   const cachedTokens = typeof details.cached_tokens === 'number' ? details.cached_tokens : 0;
+  const writes = typeof details.cache_write_tokens === 'number' ? details.cache_write_tokens : 0;
+  // Only book a discount if the provider confirms the actual processing tier.
+  const tier = raw.service_tier === 'flex' ? 'flex' : undefined;
   return {
     id: typeof raw.id === 'string' ? raw.id : undefined,
     provider: 'openai',
     model: spec.model,
     text,
-    toolCalls,
-    finishReason: toolCalls.length > 0 ? 'tool_calls' : raw.status === 'incomplete' ? 'length' : 'stop',
-    usage: { promptTokens, completionTokens, cachedTokens, estimatedUsd: estimateCostUsd('openai', spec.model, promptTokens, completionTokens, cachedTokens) },
+    toolCalls: raw.status === 'incomplete' ? [] : toolCalls,
+    finishReason: raw.status === 'incomplete' ? 'length' : toolCalls.length > 0 ? 'tool_calls' : 'stop',
+    usage: { promptTokens, completionTokens, cachedTokens, estimatedUsd: estimateCostUsd('openai', spec.model, promptTokens, completionTokens, cachedTokens, writes, tier) },
     reasoningDetails: [{ type: 'openai.responses.output', items: raw.output }],
   };
 }
@@ -483,6 +532,10 @@ export async function callOpenRouterDecisions(req: DecisionRequest): Promise<Dec
   const answers: Record<string, DecisionAnswer> = {};
   for (const [qId, qSpec] of Object.entries(req.questions)) {
     const ans = raw.answers?.[qId];
+    if ((req.role === 'citizen_ballot_jev' || req.role === 'citizen_ballot_jev_b') && qSpec.type === 'noul' &&
+        (typeof ans?.noul !== 'number' || !Number.isFinite(ans.noul) || ans.noul < 0 || ans.noul > 1)) {
+      throw new PhysicsAiError('Invalid citizen percentage', { provider: req.spec.provider, model: req.spec.model, retryable: false });
+    }
     if (!ans) {
       if (qSpec.type === 'noul') {
         answers[qId] = { type: 'noul', noul: 0.5 };

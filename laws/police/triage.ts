@@ -1,17 +1,19 @@
-import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readAnchoredPublicMessageContext, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
+import { lawAtEvent } from '../conduct/effect.js';
+import { assessCharge, independentArticle, offenseField, type Offense } from '../conduct/complaints.js';
+import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readAnchoredPublicMessageContext, readRuleFile, reviewPrompt, ruleFileParameters } from '../conduct/procedure.js';
 import type { Message } from 'discord.js';
 import { resolvePoliceDryRun } from '../../config.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { runAgentLoop } from '../shared/agent-loop.js';
+import { EVIDENCE_TOOLS, runPoliceReview } from './evidence.js';
 import { NO_MENTIONS } from '../shared/discord.js';
 import { readUserCaseHistory } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS, verifiedArticleCitations } from '../shared/japan-law-tools.js';
 import type { ArchiveLawApi } from '../society/archive/api.js';
 import type { PoliceLawApi } from './api.js';
-import type { RealtimeRiskSignal } from './signals.js';
-import { resolveStatuteForRuleId } from './statutes.js';
+import type { RealtimeRiskSignal } from '../conduct/signals.js';
+import { holdDurationMs, resolveStatuteForRuleId } from '../conduct/index.js';
 
 /**
  * Real-Time Contextual AI Triage (`laws/police/triage.ts`).
@@ -61,20 +63,7 @@ export interface RealtimeTriageOutcome {
 }
 
 const BASE_TRIAGE_TOOLS: readonly AiToolDefinition[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'read_message_context',
-      description: '公開チャンネルで対象発言の前後の会話を読む。',
-      parameters: {
-        type: 'object',
-        properties: {
-          messageId: { type: 'string' },
-          limit: { type: 'integer', description: '前後合計の取得件数（最大24）' },
-        },
-      },
-    },
-  },
+  ...EVIDENCE_TOOLS,
   {
     type: 'function',
     function: {
@@ -108,17 +97,18 @@ const BASE_TRIAGE_TOOLS: readonly AiToolDefinition[] = [
             description: 'dismiss=不問（静かに終了）, soft_nudge=非処罰の案内・誤貼付保護のみ, indict=明白な違反として裁判へ起訴',
           },
           severity: { type: 'string', enum: ['low', 'medium', 'high'] },
+          ...offenseField,
           ...detentionFields,
           nudgeMessage: {
             type: 'string',
-            description: 'soft_nudge 時に本人に伝える簡潔で丁寧な1〜2文の案内（例: 秘密鍵の再発行案内や #宣伝 チャンネル案内）',
+            description: 'soft_nudge 時に本人に伝える簡潔で丁寧な1〜2文の案内（例: 秘密鍵の再発行案内や設定済みの宣伝先の案内）',
           },
           reason: {
             type: 'string',
             description: '判断理由（一般メンバーに分かる平易な日本語1〜2文・最大160文字）。法曹調の前置き禁止。',
           },
         },
-        required: ['decision', 'reason'],
+        required: ['decision', 'reason', 'offense'],
       },
     },
   },
@@ -170,6 +160,7 @@ export async function triageRealtimeSignal(
     readonly channelId: string;
     readonly messageId: string;
     readonly authorId: string;
+    readonly occurredAtMs?: number;
     readonly content: string;
     readonly signal: RealtimeRiskSignal;
     readonly rawMessage?: Message;
@@ -185,6 +176,9 @@ export async function triageRealtimeSignal(
   }
 
   const now = ctx.now();
+  const source = { messageId: input.messageId, occurredAtMs: input.occurredAtMs ?? input.rawMessage?.createdTimestamp };
+  const timing = lawAtEvent(storage, source, statute.id, now);
+  if (!timing) return { ran: false, decision: 'skipped', reason: 'law_not_in_force' };
   const cooldownKey = `${input.guildId}:${input.authorId}:${input.signal.signalKind}`;
   const lastAt = lastTriageByKey.get(cooldownKey) ?? 0;
   if (now - lastAt < TRIAGE_COOLDOWN_MS) {
@@ -245,10 +239,10 @@ export async function triageRealtimeSignal(
       });
     }
 
-    const priorCases = readUserCaseHistory(storage, input.guildId, input.authorId, 5);
+    const priorCases = readUserCaseHistory(storage, input.guildId, input.authorId, 5, timing.occurredAtMs);
     const priorNudgeKey = `${input.guildId}:${input.authorId}:${input.signal.signalKind}`;
     const lastNudgedAt = lastSoftNudgeByKey.get(priorNudgeKey) ?? 0;
-    const hadRecentNudge = lastNudgedAt > 0 && now - lastNudgedAt < 24 * 60 * 60_000;
+    const hadRecentNudge = lastNudgedAt > 0 && lastNudgedAt < timing.occurredAtMs && timing.occurredAtMs - lastNudgedAt < 24 * 60 * 60_000;
 
     const tools: readonly AiToolDefinition[] = statute.sanctionGuideline.japanLawVerifyRequired
       ? [...BASE_TRIAGE_TOOLS, ...JAPAN_LAW_TOOLS]
@@ -256,6 +250,7 @@ export async function triageRealtimeSignal(
     let verifiedJapanLawArticle = false;
 
     interface TriageToolDecision {
+      readonly offense?: Offense;
       readonly decision: 'dismiss' | 'soft_nudge' | 'indict';
       readonly severity: 'low' | 'medium' | 'high';
       readonly arrestNeeded: boolean;
@@ -265,11 +260,12 @@ export async function triageRealtimeSignal(
       readonly reason: string;
     }
 
-    const outcome = await runAgentLoop<TriageToolDecision>({
+    const outcome = await runPoliceReview<TriageToolDecision>({
       ctx,
       guildId: input.guildId,
       domain: 'police',
       role: 'realtime_signal_triage',
+      anchor: input.messageId,
       tools,
       decisionTools: ['decide_realtime_triage'],
       maxTurns: MAX_TRIAGE_TURNS,
@@ -279,7 +275,7 @@ export async function triageRealtimeSignal(
       userPrompt: [
         `検知シグナル: ${input.signal.signalKind}（信頼度: ${input.signal.confidence} / 手掛かり: ${input.signal.matchedCues.join(', ')}）`,
         `概要: ${input.signal.summary}`,
-        `対象ユーザーの直近案件歴: ${priorCases.cases.length}件（うち30日以内有罪 ${priorCases.priorSanctionedLast30d}件） / 直近24時間の同種案内歴: ${hadRecentNudge ? 'あり' : 'なし'}`,
+        `直近の表示案件 ${priorCases.cases.length}件 / 投稿前30日間の有罪確定 ${priorCases.priorSanctionedLast30d}件 / 直近24時間の同種案内歴: ${hadRecentNudge ? 'あり' : 'なし'}`,
         `対象メッセージ（ch=${input.channelId} msgId=${input.messageId}）:\n${wrappedTarget.block}`,
         `対象投稿IDに固定した公開前後文脈（返信元を含む。取得不能・対象なしの場合は明示。別投稿で代用しない）:\n${anchoredContext.block}`,
         wrappedContext ? `周囲の会話:\n${wrappedContext.block}` : '',
@@ -288,24 +284,11 @@ export async function triageRealtimeSignal(
         .join('\n\n'),
       executeTool: async (name, args) => {
         switch (name) {
-          case 'read_message_context':
-            return {
-              output: wrapUntrustedData(
-                'MESSAGE_CONTEXT',
-                JSON.stringify(
-                  readAnchoredPublicMessageContext(ctx, input.guildId,
-                    typeof args.messageId === 'string' ? args.messageId : input.messageId,
-                    { before: typeof args.limit === 'number' ? Math.floor(args.limit / 2) : 5,
-                      after: typeof args.limit === 'number' ? Math.ceil(args.limit / 2) : 5 }),
-                ),
-                Infinity,
-              ).block,
-            };
           case 'get_user_case_history':
             return {
               output: wrapUntrustedData(
                 'USER_CASE_HISTORY',
-                JSON.stringify(readUserCaseHistory(storage, input.guildId, typeof args.userId === 'string' ? args.userId : input.authorId, 10)),
+                JSON.stringify(readUserCaseHistory(storage, input.guildId, typeof args.userId === 'string' ? args.userId : input.authorId, 10, timing.occurredAtMs)),
                 3500,
               ).block,
             };
@@ -316,6 +299,11 @@ export async function triageRealtimeSignal(
             if (rawDec !== 'dismiss' && rawDec !== 'soft_nudge' && rawDec !== 'indict') {
               return { output: { ok: false, error: 'decision は dismiss / soft_nudge / indict のいずれかを指定してください。' } };
             }
+            const charge = assessCharge(args);
+            if (charge.needsComplaint) {
+              return { output: { ok: true, recorded: false }, done: true,
+                result: { decision: 'dismiss', severity: 'low', arrestNeeded: false, nudgeMessage: '', reason: 'complaint_required' } };
+            }
             const reason = String(args.reason ?? '').trim().slice(0, 220) || '文脈確認を完了しました。';
             const severity: 'low' | 'medium' | 'high' =
               args.severity === 'high' || args.severity === 'low' ? args.severity : 'medium';
@@ -323,7 +311,7 @@ export async function triageRealtimeSignal(
               output: { ok: true, recorded: true },
               done: true,
               result: {
-                decision: rawDec,
+                decision: rawDec, offense: charge.offense,
                 severity,
                 arrestNeeded: args.arrestNeeded === true,
                 arrestCriterionIndex: Number.isSafeInteger(args.arrestCriterionIndex) ? Number(args.arrestCriterionIndex) : undefined,
@@ -337,7 +325,7 @@ export async function triageRealtimeSignal(
             if (isJapanLawToolName(name)) {
               const result = await executeJapanLawTool(ctx, name, args);
               return { output: result, onPresented: () => {
-                verifiedJapanLawArticle ||= verifiedArticleCitations(name, result).length > 0;
+                verifiedJapanLawArticle ||= verifiedArticleCitations(name, result).some(independentArticle);
               } };
             }
             return { output: { ok: false, error: `Unknown tool: ${name}` } };
@@ -345,6 +333,9 @@ export async function triageRealtimeSignal(
       },
     });
 
+    if (!lawAtEvent(storage, source, statute.id, ctx.now())) {
+      return { ran: true, decision: 'dismiss', reason: 'law_not_in_force' };
+    }
     const decisionObj = outcome.result;
     if (!decisionObj) {
       lastTriageByKey.delete(cooldownKey);
@@ -388,11 +379,8 @@ export async function triageRealtimeSignal(
       lastSoftNudgeByKey.set(priorNudgeKey, now);
       pruneMap(lastSoftNudgeByKey, now, SOFT_NUDGE_COOLDOWN_MS * 4);
 
-      const defaultNudge =
-        input.signal.signalKind === 'credential-leak'
-          ? 'トークンや API キーに見える文字列を検知しました。誤貼付の場合はメッセージを削除し、念のためキーを再発行してください（処罰対象ではありません）。'
-          : statute.publicLines.join(' ');
-      const nudgeText = decisionObj.nudgeMessage || defaultNudge;
+      const protection = statute.protectiveGuidance?.[input.signal.signalKind];
+      const nudgeText = decisionObj.nudgeMessage || protection?.text || statute.publicLines.join(' ');
 
       if (resolvePoliceDryRun()) {
         ctx.host.auditAppend?.({
@@ -409,7 +397,7 @@ export async function triageRealtimeSignal(
       } else {
         // Protect accidental live token leaks by deleting the exposed secret message before notifying.
         if (
-          input.signal.signalKind === 'credential-leak' &&
+          protection?.removeExposedPost &&
           input.rawMessage &&
           typeof input.rawMessage.delete === 'function'
         ) {
@@ -445,11 +433,6 @@ export async function triageRealtimeSignal(
     }
 
     // Formal indictment (`awaiting_defense`) -> mandatory trial in `#裁判所`!
-    if (finalArrest && !resolvePoliceDryRun() && input.rawMessage && typeof input.rawMessage.delete === 'function') {
-      await input.rawMessage.delete().catch(() => {});
-    }
-
-
     const evidenceSummary = `${decisionObj.reason}\n検知シグナル: ${input.signal.signalKind}\n対象発言: ${input.content.trim().slice(0, 500)}`.slice(0, 950);
 
     const filed = await input.api.fileCase({
@@ -457,11 +440,11 @@ export async function triageRealtimeSignal(
       ruleId: `police/${statute.id}`,
       targetUserId: input.authorId,
       channelId: input.channelId,
-      messageId: input.messageId,
+      messageId: input.messageId, occurredAtMs: timing.occurredAtMs,
       severity: decisionObj.severity,
       evidenceSummary,
       initialStatus: 'awaiting_defense',
-      initialVerdictReason: decisionObj.reason,
+      initialVerdictReason: decisionObj.reason, offense: decisionObj.offense,
       arrested: finalArrest,
       arrestReason,
       arrestCriterionIndex: decisionObj.arrestCriterionIndex,
@@ -470,6 +453,12 @@ export async function triageRealtimeSignal(
       defenseDeadlineMs: now + TRIAL_DEFENSE_WINDOW_MS,
     });
 
+    if (filed.duplicate) return { ran: false, decision: 'skipped', reason: 'duplicate_message' };
+    if (finalArrest && lawAtEvent(storage, source, statute.id, ctx.now()) && !resolvePoliceDryRun() && input.rawMessage && typeof input.rawMessage.delete === 'function') {
+      await input.rawMessage.delete().catch(() => {});
+    }
+
+
     if (finalArrest) {
       await input.api.applySanction({
         guildId: input.guildId,
@@ -477,7 +466,7 @@ export async function triageRealtimeSignal(
         targetUserId: input.authorId,
         kind: 'role',
         sanctionTier: 'arrest',
-        durationMs: TRIAL_DEFENSE_WINDOW_MS,
+        durationMs: holdDurationMs(statute.id),
         reason: arrestReason ?? `${statute.title}による仮拘束`,
       });
     }

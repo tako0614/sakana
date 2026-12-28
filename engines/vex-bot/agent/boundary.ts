@@ -1,6 +1,6 @@
-// Vexちゃんエージェントから Polity OS（稼働中コード [constitution/**, laws/**, worker/src/polity/**]・改正・白書・監査）を読む読取専用境界。
+// Vexちゃんエージェントから Lexernel（稼働中コード [constitution/**, laws/**, worker/src/polity/**]・改正・白書・監査）を読む読取専用境界。
 //  - `host/**`, `.env`, 秘密鍵は閲覧不可
-//  - 個別の違反事件の当事者ID・非公開DM弁明・他人の未公開 C(u) 原文は返さない
+//  - 個別の違反事件の当事者ID・個別の弁明・他人の未公開 C(u) 原文は返さない
 
 import Database from 'better-sqlite3';
 import { existsSync, readFileSync } from 'node:fs';
@@ -56,7 +56,7 @@ export class GovernanceHistoryReader {
   }
 
   assertCurrent(): void {
-    // Polity OS records are append-only/snapshot-safe.
+    // Lexernel records are append-only/snapshot-safe.
   }
 }
 
@@ -97,6 +97,7 @@ function safeClean(text: unknown, maxChars = 600): string {
 export function queryPolityGovernanceInfo(guildId: string, args: Record<string, unknown>): string {
   const action = String(args.action ?? 'status');
   const repoDir = getRepoDir();
+  const gitRepoDir = getLivePolityInspector()?.gitRepoDir ?? repoDir;
   const manifests = getLiveManifests();
   const offset = typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0 ? Math.floor(args.offset) : 0;
 
@@ -157,8 +158,8 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
   if (action === 'git_log' || action === 'commits') {
     const pathFilter = typeof args.path === 'string' ? args.path.trim() : '';
     const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.min(20, Math.max(1, Math.floor(args.limit))) : 10;
-    const head = readPublicGitHeadInfo(repoDir);
-    const commits = listPublicGitCommits(repoDir, { limit, ...(pathFilter ? { path: pathFilter } : {}) });
+    const head = readPublicGitHeadInfo(gitRepoDir);
+    const commits = listPublicGitCommits(gitRepoDir, { limit, ...(pathFilter ? { path: pathFilter } : {}) });
     return JSON.stringify(
       {
         head,
@@ -187,7 +188,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
     if (!/^[0-9a-f]{7,40}$/i.test(sha)) {
       return JSON.stringify({ error: '有効なコミットSHA（7〜40桁の16進数）を指定してください。' });
     }
-    const diff = readPublicGitCommitDiff(repoDir, sha, 7500);
+    const diff = readPublicGitCommitDiff(gitRepoDir, sha, 7500);
     if (!diff) {
       return JSON.stringify({ error: `公開コード範囲（constitution/**, laws/**, worker/src/polity/**）の変更を含むコミットが見つかりません: ${sha}` });
     }
@@ -213,7 +214,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         : 0;
       return JSON.stringify(
         {
-          system: 'Sakana Polity OS (Unified Code-is-Constitution / Code-is-Law)',
+          system: 'Lexernel (Unified Code-is-Constitution / Code-is-Law)',
           activeCommit: getLivePolityInspector()?.activeCommit ?? null,
           constitutionVersion: INITIAL_CONSTITUTION.version,
           canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
@@ -395,7 +396,7 @@ export function queryPolityGovernanceInfo(guildId: string, args: Record<string, 
         .all(guildId);
       return JSON.stringify(
         {
-          privacyNotice: '個別の違反事件の当事者ID・非公開DM弁明内容は非公開保護されます。匿名件数のみ返します。',
+          privacyNotice: '個別の違反事件の当事者ID・個別の弁明内容は非公開保護されます。匿名件数のみ返します。',
           anonymizedStats: stats,
         },
         null,

@@ -30,13 +30,13 @@ import {
  *   1. Observer A runs `/ban user:<target> reason:<reason> [delete_hours:<0..168, default 24>]`:
  *      - Watchdog verifies Observer A -> emits `dualObserverBanRegistered`.
  *      - This module IMMEDIATELY applies provisional 24h `刑務所` role + strips ALL other
- *        removable roles (zero DM sent to target!) and posts the approval card into `#internal`.
+ *        removable roles and posts the approval card into `#internal`.
  *   2. Observer B (`B !== A`) clicks `承認して BAN＋削除を確定` in `#internal`:
  *      - Watchdog independently verifies Observer B + `#internal` channel -> executes real Discord
  *        BAN with `delete_message_seconds = deleteHours * 3600` (atomically deletes target's
  *        messages across the entire guild) -> emits `dualObserverBanExecuted`.
  *      - This module updates `#internal` card, clears provisional `刑務所` DB state, and logs a
- *        public `#裁判所` record with `suppressDm: true` (ZERO DM sent to target!).
+ *        public `#裁判所` record.
  *   3. Observer A or B clicks `却下 / 取消` in `#internal` (or request expires after 24h):
  *      - Watchdog marks request rejected/expired -> emits `dualObserverBanRejected`.
  *      - This module IMMEDIATELY lifts provisional `刑務所` role AND restores all stripped roles!
@@ -136,7 +136,6 @@ export function buildObserverBanCard(req: ObserverBanRequestRecord): {
     `メッセージ削除: ${formatDeleteHoursLabel(deleteHours)}`,
     ...(req.status === 'pending' ? [provisionalLine] : []),
     statusLine,
-    '-# 対象者への DM は送信しません。',
   ].join('\n');
 
   const disabled = req.status !== 'pending';
@@ -194,7 +193,7 @@ async function editCardMessage(
 
 /**
  * Step 1 (post-Watchdog registration): immediately apply provisional 24h `刑務所` role +
- * strip all other removable roles (NO DM!), then post the `#internal` approval card.
+ * strip all other removable roles, then post the `#internal` approval card.
  */
 export async function handleDualObserverBanRegistered(
   ctx: LawExecutionContext,
@@ -217,7 +216,7 @@ export async function handleDualObserverBanRegistered(
   const internalChannelId = resolveInternalChannelId();
   const client = getReadyDiscordClient(ctx);
 
-  // Immediately isolate target with provisional `刑務所` role + strip ALL other removable roles (NO DM!)
+  // Immediately isolate target with provisional `刑務所` role + strip ALL other removable roles
   const provisional = await holdPendingObserverBan(ctx, storage, ev);
   const provisionalApplied = provisional.status === 'active';
 
@@ -271,7 +270,7 @@ export async function handleDualObserverBanRegistered(
 
   if (ev.replyEdit) {
     const provisionalLine = provisionalApplied
-      ? '仮措置として刑務所ロール（他ロール剥奪・DMなし）を適用しました。'
+      ? '仮措置として刑務所ロール（他ロール剥奪）を適用しました。'
       : '※ 対象不在または権限不足のため仮制限ロールは未適用です。';
     if (internalChannelId && sentId) {
       const cardUrl = `https://discord.com/channels/${encodeURIComponent(ev.guildId)}/${encodeURIComponent(internalChannelId)}/${encodeURIComponent(sentId)}`;
@@ -293,7 +292,7 @@ export async function handleDualObserverBanRegistered(
 /**
  * Step 2a (post-Watchdog real Discord BAN execution):
  * Clear provisional `刑務所` DB state & stripped-role record, file public `#裁判所` record
- * with `suppressDm: true` (ZERO DM!), update `#internal` card, and notify Observers.
+ * then update `#internal` card, and notify Observers.
  */
 export async function handleDualObserverBanExecuted(
   ctx: LawExecutionContext,
@@ -337,7 +336,6 @@ export async function handleDualObserverBanExecuted(
     initialVerdictReason: `Observer 2名の承認により BAN を執行しました（${formatDeleteHoursLabel(deleteHours)}）。理由: ${ev.reason}`,
     plannedDurationMs: 0,
     plannedIndefinite: true,
-    suppressDm: true, // NEVER send DM to banned user!
   });
 
   const updated: ObserverBanRequestRecord = {

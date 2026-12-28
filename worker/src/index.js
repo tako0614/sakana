@@ -1,7 +1,7 @@
 import { handlePolityNativeRequest } from './polity/router.ts';
 
 /**
- * Sakana Polity OS Cloudflare Worker Entrypoint.
+ * Lexernel Cloudflare Worker Entrypoint.
  * Single unified entry handling Discord OAuth (`/auth/*`), public Code/Parliament/Court/Context UI,
  * and Host Sync APIs (`/api/polity/*`).
  */

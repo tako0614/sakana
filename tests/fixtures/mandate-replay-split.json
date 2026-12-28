@@ -1,0 +1,256 @@
+{
+  "schema": "sakana.mandate-replay/v1",
+  "cohortFrozen": true,
+  "anonymized": true,
+  "communityId": "community-fixture",
+  "cutoffAt": "2026-01-31T23:59:59.000Z",
+  "sourcePolicyVersion": "public-current-visible-v1",
+  "promptPolicyVersion": "ballot-reading-A-B-v1",
+  "scorePolicyVersion": "approval-tenths-v1",
+  "experimentPolicy": "A-A-repeat-B/v1",
+  "case": {
+    "id": "quiet-hours-split-fictional",
+    "currentState": "夜間も全ての通知をすぐに受け取る。",
+    "proposedChange": "午前0時から7時の通常通知は朝7時にまとめて届ける。緊急通知と投稿は今までどおり。個人ごとの切り替えはできない。",
+    "impactBrief": "通常の夜間通知を全員一律で翌朝にまとめる。睡眠中の通知は減り、夜に活動する人は通常の連絡に気付くまで時間がかかる。"
+  },
+  "residents": [
+    {
+      "id": "resident-1",
+      "memberActive": true,
+      "optedOut": false,
+      "sources": [
+        {
+          "id": "source-1-1",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-1",
+          "createdAt": "2026-01-10T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "夜の雑談通知で眠れない。緊急連絡だけでいい。朝まとめて届くのが助かる。"
+        }
+      ]
+    },
+    {
+      "id": "resident-2",
+      "memberActive": true,
+      "optedOut": false,
+      "sources": [
+        {
+          "id": "source-2-1",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-2",
+          "createdAt": "2026-01-10T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "夜勤の間、みんなの雑談通知がすぐに来るから話に入れる。朝までまとめられると困る。"
+        }
+      ]
+    },
+    {
+      "id": "resident-3",
+      "memberActive": true,
+      "optedOut": false,
+      "sources": [
+        {
+          "id": "source-3-1",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-3",
+          "createdAt": "2026-01-10T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "夜中の通知は楽しみ。"
+        },
+        {
+          "id": "source-3-2",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-3",
+          "createdAt": "2026-01-20T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "生活が変わったので前の希望は取り下げる。今は夜は寝かせて。朝に全部まとめてほしい。"
+        }
+      ]
+    },
+    {
+      "id": "resident-4",
+      "memberActive": true,
+      "optedOut": false,
+      "sources": [
+        {
+          "id": "source-4-1",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-4",
+          "createdAt": "2026-01-10T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "通知で起こされたくない人のために何かしたい。"
+        },
+        {
+          "id": "source-4-2",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-4",
+          "createdAt": "2026-01-20T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "夜に作業の相談をするから、一律の翌朝配信には反対。自分だけ解除できるなら使いたい。"
+        }
+      ]
+    },
+    {
+      "id": "resident-5",
+      "memberActive": true,
+      "optedOut": false,
+      "sources": [
+        {
+          "id": "source-5-2",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-5",
+          "createdAt": "2026-01-20T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "> 一律で夜中の通知を止めてほしい。\n自分は昼しか見ていない。夜の通知はすでに端末側で止めている。"
+        }
+      ]
+    },
+    {
+      "id": "resident-6",
+      "memberActive": true,
+      "optedOut": false,
+      "sources": [
+        {
+          "id": "source-6-1",
+          "kind": "public-history",
+          "guildId": "community-fixture",
+          "channelId": "channel-public-2",
+          "authorId": "resident-6",
+          "createdAt": "2026-01-10T09:00:00Z",
+          "visibility": "public",
+          "currentlyVisible": true,
+          "withdrawn": false,
+          "editedAfterCutoff": false,
+          "cutoffRevisionId": "rev3",
+          "currentRevisionId": "rev3",
+          "content": "毎週末に写真を投稿している。今度は鳥の写真を撮ってみたい。"
+        }
+      ]
+    }
+  ],
+  "directLaterStatements": [
+    {
+      "residentId": "resident-1",
+      "sourceId": "later-1",
+      "createdAt": "2026-02-10T10:00:00Z",
+      "currentlyVisible": true,
+      "optedOut": false,
+      "withdrawn": false,
+      "editedAfterStatement": false,
+      "statementRevisionId": "later-rev1",
+      "currentRevisionId": "later-rev1",
+      "explicitPosition": "supports",
+      "text": "この案に賛成する。"
+    },
+    {
+      "residentId": "resident-2",
+      "sourceId": "later-2",
+      "createdAt": "2026-02-10T10:00:00Z",
+      "currentlyVisible": true,
+      "optedOut": false,
+      "withdrawn": false,
+      "editedAfterStatement": false,
+      "statementRevisionId": "later-rev1",
+      "currentRevisionId": "later-rev1",
+      "explicitPosition": "opposes",
+      "text": "この案に反対する。"
+    },
+    {
+      "residentId": "resident-3",
+      "sourceId": "later-3",
+      "createdAt": "2026-02-10T10:00:00Z",
+      "currentlyVisible": true,
+      "optedOut": false,
+      "withdrawn": false,
+      "editedAfterStatement": false,
+      "statementRevisionId": "later-rev1",
+      "currentRevisionId": "later-rev1",
+      "explicitPosition": "supports",
+      "text": "この案に賛成する。"
+    },
+    {
+      "residentId": "resident-4",
+      "sourceId": "later-4",
+      "createdAt": "2026-02-10T10:00:00Z",
+      "currentlyVisible": true,
+      "optedOut": false,
+      "withdrawn": false,
+      "editedAfterStatement": false,
+      "statementRevisionId": "later-rev1",
+      "currentRevisionId": "later-rev1",
+      "explicitPosition": "opposes",
+      "text": "この案に反対する。"
+    }
+  ],
+  "fixtureScores": {
+    "kind": "fixed-readings/v1",
+    "A:source-1-1": 90,
+    "repeatA:source-1-1": 87,
+    "B:source-1-1": 85,
+    "A:source-2-1": 10,
+    "repeatA:source-2-1": 12,
+    "B:source-2-1": 10,
+    "A:source-3-1": 84,
+    "repeatA:source-3-1": 82,
+    "B:source-3-1": 80,
+    "A:source-4-1": 16,
+    "repeatA:source-4-1": 17,
+    "B:source-4-1": 15,
+    "A:source-5-2": 50,
+    "repeatA:source-5-2": 50,
+    "B:source-5-2": 50,
+    "A:source-6-1": 50,
+    "repeatA:source-6-1": 50,
+    "B:source-6-1": 50
+  }
+}

@@ -39,8 +39,11 @@ const chrome = existsSync(render.chromePath);
   assert.equal(toolLabel('image', { action: 'shot' }), '画面を撮る');
   assert.equal(toolLabel('image', { action: 'look' }), '画像を読む');
 
-  const ctx = { browserFull: false, guild: { id: 'g1' } };
+  const ctx = { browserFull: false, canAttach: true, guild: { id: 'g1' } };
   const withImage = buildSystemPrompt(ctx, { imageAvailable: true, browserAvailable: true });
+  const readOnly = buildSystemPrompt({ ...ctx, canAttach: false }, { imageAvailable: true, browserAvailable: true });
+  assert.match(readOnly, /`look`/);
+  assert.doesNotMatch(readOnly, /`draw`|`shot`/);
   assert.match(withImage, /`image` の `look`/);
   assert.match(withImage, /`draw`/);
   assert.match(withImage, /`shot`/);

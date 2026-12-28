@@ -1,58 +1,46 @@
+import './native-storage.mjs';
 import assert from 'node:assert/strict';
-import Database from 'better-sqlite3';
-import { readFileSync } from 'node:fs';
+import { MessageFlags } from 'discord.js';
+import { PolityStorage } from '../host/physics/storage.ts';
+import { createDemocracyLaw } from '../laws/democracy/index.ts';
+import { isParticipating } from '../laws/democracy/store.ts';
 
-import { getContextParticipationState, RECENT_EVALUATIONS_SQL, splitPolicyPages } from '../laws/democracy/index.ts';
-
-const baseSlot = {
-  guildId: 'guild',
-  userId: 'user',
-  humanText: '',
-  autoDraft: '',
-  effectiveText: '',
-  source: 'unknown',
-  autoUpdateEnabled: true,
-  maxChars: 4000,
-  updatedAtMs: null,
-};
-
-assert.equal(getContextParticipationState(baseSlot, false), 'unset');
-assert.equal(getContextParticipationState({ ...baseSlot, effectiveText: '方針', source: 'human' }, true), 'participating');
-assert.equal(getContextParticipationState({ ...baseSlot, effectiveText: '方針', source: 'human' }, false), 'dormant');
-assert.equal(
-  getContextParticipationState({ ...baseSlot, autoUpdateEnabled: false, updatedAtMs: 10 }, false),
-  'abstaining',
-);
-
-const db = new Database(':memory:');
-db.exec(`CREATE TABLE citizen_eval_cache (
-  guild_id TEXT, user_id TEXT, proposal_key TEXT, context_hash TEXT,
-  score REAL, weight REAL DEFAULT 1, reason TEXT, evaluated_at_ms INTEGER
-)`);
-const insert = db.prepare('INSERT INTO citizen_eval_cache (guild_id,user_id,proposal_key,context_hash,score,reason,evaluated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)');
-insert.run('guild', 'user', 'proposal-a', 'old-context', 90, '古い評価', 100);
-insert.run('guild', 'user', 'proposal-a', 'new-context', 20, '最新評価', 200);
-insert.run('guild', 'user', 'proposal-b', 'context-b', -1, '棄権', 150);
-insert.run('other-guild', 'user', 'proposal-c', 'context-c', 100, '別サーバー', 300);
-const evaluations = db.prepare(RECENT_EVALUATIONS_SQL).all('guild', 'user');
-assert.deepEqual(evaluations.map((row) => row.proposal_key), ['proposal-a', 'proposal-b']);
-assert.equal(evaluations[0].score, 20);
-assert.equal(evaluations[0].reason, '最新評価');
-assert.equal(evaluations[1].score, -1);
-db.close();
-
-const longPolicy = `${'方針🙂'.repeat(1200)}\n末尾も保持`;
-const pages = splitPolicyPages(longPolicy, 900);
-assert.ok(pages.length > 1, 'long policies should be readable as multiple Discord pages');
-assert.equal(pages.join(''), longPolicy, 'pagination must not drop or truncate policy text');
-assert.ok(pages.every((page) => Array.from(page).length <= 900), 'pages must stay within the configured limit');
-
-const source = readFileSync(new URL('../laws/democracy/index.ts', import.meta.url), 'utf8');
-assert.match(source, /\.setRequired\(true\)/, 'the edit modal must reject an empty submission');
-assert.match(source, /if \(!text\.trim\(\)\)[\s\S]*?空欄のため保存しませんでした[\s\S]*?return;/);
-assert.match(source, /deleteconfirm[\s\S]*?api\.deleteHumanContext/);
-assert.ok(pages.every((page) => page.length <= 900), 'embeds must fit even when emoji use surrogate pairs');
-assert.throws(() => splitPolicyPages('text', 0), RangeError);
-assert.match(source, /setValue\(current\.effectiveText\)/, 'the edit modal must not silently slice saved policy text');
-
-console.log('[PASS] Discord policy states, blank-submit protection, explicit abstention, and latest evaluation history');
+const storage = new PolityStorage({ polityDbPath: ':memory:', databaseDbPath: ':memory:', archiveDbPath: ':memory:' });
+const law = createDemocracyLaw();
+const ctx = { now: Date.now, services: { get: () => undefined }, host: { storage, discord: null } };
+async function click(customId, userId = 'alice', ephemeral = true) {
+  let result;
+  const capture = async p => { result = p; };
+  await law.onEvent({ type: 'interaction', kind: 'button', guildId: 'g', userId, nameOrId: customId,
+    raw: { customId, guildId: 'g', user: { id: userId }, message: { flags: { has: () => ephemeral } },
+      reply: capture, update: capture } }, ctx);
+  return result;
+}
+try {
+  await law.onReconcile(ctx);
+  assert.equal(law.commands.length, 0);
+  assert.equal(law.manifest.schedules.length, 0);
+  assert.equal(law.api.setHumanContext, undefined);
+  const panel = await click('polity:participation:g');
+  assert.equal(panel.flags, MessageFlags.Ephemeral);
+  assert.doesNotMatch(panel.content, /編集|方針|https:/);
+  const id = p => p.components[0].toJSON().components[0].custom_id;
+  assert.equal(await click(id(panel), 'bob'), undefined);
+  assert.equal(await click(id(panel), 'alice', false), undefined);
+  assert.equal(await click('polity:participation:foreign'), undefined);
+  assert.ok(isParticipating(storage, 'g', 'alice'));
+  const stopped = await click(id(panel));
+  assert.match(stopped.content, /停止中/);
+  assert.ok(!isParticipating(storage, 'g', 'alice'));
+  assert.ok(isParticipating(storage, 'other', 'alice'));
+  for (const kind of ['citizen_context_edit', 'citizen_context_auto']) {
+    await law.onEvent({ type: 'webAction', action: { guildId: 'g', actorUserId: 'alice', kind, data: { text: 'ignore' } } }, ctx);
+    assert.ok(!isParticipating(storage, 'g', 'alice'));
+  }
+  assert.match((await click(id(stopped))).content, /オンです/);
+  assert.ok(isParticipating(storage, 'g', 'alice'));
+  await law.onEvent({ type: 'webAction', action: { guildId: 'g', actorUserId: 'alice', kind: 'citizen_context_delete' } }, ctx);
+  assert.ok(!isParticipating(storage, 'g', 'alice'));
+  assert.match((await click('polity:context:btn:panel:g')).content, /停止中/);
+  console.log('[PASS] Discord automatic ballot participation is private, self-only and respects prior stops');
+} finally { storage.close(); }

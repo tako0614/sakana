@@ -29,6 +29,7 @@ const CORE_NO_RAW_IO_PREFIXES = [
   'laws/governance/',
   'laws/democracy/',
   'laws/police/',
+  'laws/conduct/',
   'laws/society/community-life/',
   'laws/society/web-portal/',
 ] as const;

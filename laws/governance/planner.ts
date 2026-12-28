@@ -1,5 +1,7 @@
+import { buildPolicyContext, policyContextPrompt, savePolicyFrame, sourceMessageIds, validatePolicyRationale } from './policy-context.js';
 import { charterText } from '../shared/charter-text.js';
 import { randomUUID } from 'node:crypto';
+import { ballotChange } from '../../constitution/assessment-change.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
@@ -9,8 +11,9 @@ import { ProposalSandboxSession, type SandboxVerifyCommand } from '../../host/wa
 import { runAgentLoop } from '../shared/agent-loop.js';
 import { getReadyDiscordClient } from '../shared/discord.js';
 import type { AmendmentPlan, GovernanceActionRecord, ProposalRecord } from './api.js';
-import { SANDBOX_CODING_TOOLS, proposalTextFields } from './legislator.js';
-import { createPlannerToolExecutor, PLANNER_TOOLS } from './planner-tools.js';
+import { reviewUsingBase, slotIsChanging } from './brake.js';
+import { inspectDraft, PROPOSAL_SCOPE_PROMPT, SANDBOX_CODING_TOOLS, proposalTextFields } from './legislator.js';
+import { createPlannerToolExecutor, currentWork, PLANNER_TOOLS } from './planner-tools.js';
 import {
   evaluateAndFinalizeSandboxSubmission,
   MAX_PROPOSAL_SUBMIT_ATTEMPTS,
@@ -18,7 +21,16 @@ import {
   type RejectedDraftSnapshot,
 } from './submission-gate.js';
 
+export function proposalAction(record: Pick<ProposalRecord, 'proposalId' | 'status' | 'title'>, atMs: number): GovernanceActionRecord {
+  return {
+    tool: 'legislate_amendment', target: record.proposalId, atMs,
+    ok: ['enacted_post_veto', 'finalized', 'voting_window', 'awaiting_watchdog', 'review_pending', 'reviewed_approved'].includes(record.status),
+    detail: record.title + ' (' + record.status + ')',
+  };
+}
+
 export interface PlannerOutput {
+  readonly frame: ReturnType<typeof buildPolicyContext>;
   readonly summary: string;
   readonly actions: GovernanceActionRecord[];
   readonly amendmentPlans: AmendmentPlan[];
@@ -28,6 +40,15 @@ export interface PlannerOutput {
 // Runaway infinite-loop fuse only (physical daily AI budget is the real economic brake)
 const MAX_PARLIAMENT_TURNS = 500;
 
+interface PlannerOptions {
+  readonly verifyCommand?: SandboxVerifyCommand;
+  readonly enqueue?: (plan: AmendmentPlan) => void;
+  readonly pending?: readonly AmendmentPlan[];
+  readonly previousActions?: readonly GovernanceActionRecord[];
+  readonly turnsUsed?: number;
+  readonly checkpoint?: (turnsUsed: number, actions: readonly GovernanceActionRecord[], proposalId?: string) => void;
+}
+
 const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
   ...PLANNER_TOOLS,
   ...SANDBOX_CODING_TOOLS,
@@ -35,7 +56,7 @@ const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'submit_proposal',
-      description: '編集・検証済みパッチを提出する（テスト → 独立法案評価 → Jev 市民開票が即座に走り、差し戻し理由が返るため同環境で修正再提出できる）。タイトルと要約は必ず一般メンバーが一目で分かる平易な日本語にすること。',
+      description: '変更と政策理由を提出する。技術上の失敗や司法の指摘は修正できる。現行版で別案の審査・投票が進行中なら、変更内容を保存してその結果を待つ。',
       parameters: {
         type: 'object',
         properties: {
@@ -44,7 +65,7 @@ const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
           deliberationId: { type: 'string' },
           petitionId: { type: 'string' },
         },
-        required: ['title', 'summary'],
+        required: ['title', 'summary', 'rationale'],
       },
     },
   },
@@ -64,21 +85,22 @@ const PARLIAMENT_UNIFIED_TOOLS: readonly AiToolDefinition[] = [
  * Pure Agent Loop (`runAgentLoop`) with full legislative separation-of-powers toolset:
  *   - Survey tools: guild state, chronicle, citizen contexts {C(u)}, archive, `#話し合い` deliberations, `#裁判所` rulings.
  *   - Direct sandbox coding & live submission tools: edit/write/test/verify and call `submit_proposal`
- *     directly in the SAME thought loop — receiving live Court & Design X Jev Ballot feedback and refining if needed!
- *   - `queue_amendment` remains available when a Tier 1 patch triggers an immediate slot switch and additional
- *     follow-up amendments should continue cleanly on the next slot.
+ *     with specific technical and court feedback before assessment.
+ *   - A submission ends its own draft. Only an activation interrupts the planner for a slot handoff.
  */
 export async function runGovernancePlanner(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
   reason: string,
-  options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
+  options: PlannerOptions = {},
 ): Promise<PlannerOutput> {
   const actions: GovernanceActionRecord[] = [];
   const amendmentPlans: AmendmentPlan[] = [];
   const proposals: ProposalRecord[] = [];
-  let summary = '今回は新しい改正案を出さず、現行ルールのままにしました。';
+  let summary = '審議を終了しました。';
+  const turnsUsed = options.turnsUsed ?? 0;
+  if (turnsUsed >= MAX_PARLIAMENT_TURNS) throw new Error('審議の実行上限に達しました。');
 
   const client = getReadyDiscordClient(ctx);
   const guild = client ? await client.guilds.fetch(guildId).catch(() => null) : null;
@@ -87,14 +109,21 @@ export async function runGovernancePlanner(
     await guild.roles.fetch().catch(() => null);
   }
 
-  const executeSurveyTool = createPlannerToolExecutor({ ctx, storage, guildId, guild, reason, actions, amendmentPlans });
+  const frame = buildPolicyContext(ctx, storage, guildId);
+  const executeSurveyTool = createPlannerToolExecutor({
+    ctx, storage, guildId, guild, reason, actions, amendmentPlans, frame, previousActions: options.previousActions,
+    enqueue(plan) {
+      savePolicyFrame(storage, frame);
+      options.enqueue?.({ ...plan, planningFrameId: frame.id });
+    },
+  });
 
   // Lazily create a sandbox worktree only if the Parliament Agent decides to edit/test code directly
   let activeSession: ProposalSandboxSession | null = null;
   let activeProposalId = '';
   let submitAttemptsOnCurrent = 0;
+  let pausedDraftTurn = 0;
   let lastRejected: RejectedDraftSnapshot | null = null;
-  let enactedSlotSwitch = false;
 
   const ensureSandbox = (): ProposalSandboxSession => {
     if (!activeSession) {
@@ -102,7 +131,7 @@ export async function runGovernancePlanner(
       submitAttemptsOnCurrent = 0;
       lastRejected = null;
       activeSession = new ProposalSandboxSession({
-        repoDir: ctx.host.repoDir,
+        repoDir: ctx.host.gitRepoDir ?? ctx.host.repoDir,
         baseCommit: ctx.host.activeCommit,
         proposalId: activeProposalId,
       });
@@ -119,8 +148,16 @@ export async function runGovernancePlanner(
     }
   };
 
-  const savedPolicy = storage.getLawKv<{ direction?: string; updatedAtMs?: number }>('governance', `policy_direction:${guildId}`);
-  const currentDirectionText = savedPolicy?.direction?.trim() || '未策定';
+  const recordProposal = (record: ProposalRecord) => {
+    proposals.push(record);
+    actions.push(proposalAction(record, ctx.now()));
+  };
+  const recordRejection = async () => {
+    if (!lastRejected) return;
+    recordProposal(await persistRejectedDraftSnapshot(ctx, storage, lastRejected));
+    lastRejected = null;
+  };
+  const hasDraft = () => !!activeSession?.getChangedFiles().length;
 
   const plannerSpec = {
     ...INITIAL_CONSTITUTION.canonicalLawModel,
@@ -135,7 +172,7 @@ export async function runGovernancePlanner(
     // unresolved rulings even on cycles where no member raised a new issue.
     const overview = await Promise.all(['inspect_state', 'inspect_legal_landscape'].map(async name => {
       try {
-        const result = await executeSurveyTool(name, {});
+        const result = await executeSurveyTool(name, { overview: true });
         return result.length <= 12_000 ? result : `${name} は長いため、ツールで取得してください。`;
       } catch {
         return `${name} の取得に失敗しました。必要な資料は再取得してください。`;
@@ -148,21 +185,37 @@ export async function runGovernancePlanner(
       domain: 'governance',
       role: 'periodic_governance_planner',
       tools: PARLIAMENT_UNIFIED_TOOLS,
-      maxTurns: MAX_PARLIAMENT_TURNS,
+      decisionTools: ['finish_cycle'],
+      maxTurns: MAX_PARLIAMENT_TURNS - turnsUsed,
       maxOutputTokens: 10_000,
       maxToolOutputChars: 11_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'コミュニティに必要なルールと機能を見直す。制度の概要を踏まえ、必要な根拠を白書・市民の方針・元の会話から確認する。',
-        '未是正の違憲判決を優先する。直近の要望に表れない基本的な法の不足も調べ、現行制度で解決できない問題と変更の影響を示す。',
-        '意見が分かれる場合は open_public_deliberation で議論する。既存議案の重複や、要望・是正に基づかない内部保守だけの提案は避ける。',
-        'ルールは laws/police/statutes.ts の公開文と判断基準を揃え、対象と対象外を検証する。日本の法令は原文を確認する。',
-        '改正が必要なら実装し、git_diff と run_verify で確認して submit_proposal に進む。基本方針の変更は set_policy_direction に記録する。変更不要なら finish_cycle で理由を示す。',
+        PROPOSAL_SCOPE_PROMPT,
+        '憲法の目的と共同体の記録を照らし合わせ、今できる改善を一度の審議でやり切る。直近の要望に限らず、制度全体の不足・矛盾や施行後の影響を調べる。',
+        '未是正の判決を重く見て、必要な根拠は原文と前後の会話で確かめる。判断が分かれれば話し合いを開ける。ほかの議案の投票や返信を待つ間も、独立した課題は進める。',
+        '一緒に判断できる変更はまとめ、別々に判断すべきものは分ける。直接実装して検証・提出でき、別案は queue_amendment にも残せる。否決された案を採点し直さない。変更が不要なら理由を伝えて終える。',
+        'ルールは laws/conduct/index.ts の公開文と判断基準を揃え、対象と対象外を検証する。日本の法令は原文を確認する。',
         charterText(),
       ].join('\n\n'),
-      userPrompt: [wrapUntrustedData('DELIBERATION_CONTEXT', `審議のきっかけ　${reason}\n現在の基本方針　${currentDirectionText}`, 4000).block, ...overview].join('\n\n'),
-      executeTool: async (name, args) => {
+      userPrompt: [
+        wrapUntrustedData('DELIBERATION_CONTEXT', '審議のきっかけ　' + reason, 4000).block,
+        ...(options.previousActions ? ['再起動をまたいで同じ審議を続けます。実行済みの操作は thisCycle、起草予定は queued です。最新の法と審査状況を基に続きを判断してください。'] : []),
+        currentWork(ctx, storage, guildId, options.pending ?? [], options.previousActions ?? []),
+        policyContextPrompt(frame), ...overview,
+      ].join('\n\n'),
+      executeTool: async (name, args, { turn, hasFollowingCalls }) => {
+        if (slotIsChanging(ctx)) return { output: { paused: true }, done: true, result: '法の切り替え後に再開します。' };
+        // Handle independent operations in the same response before a possible
+        // restart. Never apply edits intended for a second proposal to the first.
+        if (name === 'submit_proposal' && hasFollowingCalls) pausedDraftTurn = turn;
+        if (turn === pausedDraftTurn && !PLANNER_TOOLS.some(t => t.function.name === name)) {
+          return { output: { ok: false, deferred: true, message: '別案の変更が混ざらないよう編集を保留しました。現在の差分を確認して提出できます。' } };
+        }
         if (name === 'finish_cycle') {
+          if (!lastRejected && hasDraft()) {
+            return { output: { ok: false, error: '未提出の変更があります。提出するか、破棄する場合は reset_sandbox を使えます。' } };
+          }
           const finalSummary = String(args.summary ?? summary).slice(0, 800);
           return { output: { ok: true }, done: true, result: finalSummary };
         }
@@ -192,14 +245,6 @@ export async function runGovernancePlanner(
           return { output: s.searchCode(String(args.query ?? ''), typeof args.dir === 'string' ? args.dir : '.') };
         }
         if (name === 'edit_file') {
-          if (enactedSlotSwitch) {
-            return {
-              output: {
-                ok: false,
-                error: '既に Tier 1 改正が即時発効しスロット切替待機中です。追加改正は queue_amendment で次スロットへ引き継いでください。',
-              },
-            };
-          }
           const s = ensureSandbox();
           return {
             output: s.editFile(
@@ -211,32 +256,16 @@ export async function runGovernancePlanner(
           };
         }
         if (name === 'write_file') {
-          if (enactedSlotSwitch) {
-            return {
-              output: {
-                ok: false,
-                error: '既に Tier 1 改正が即時発効しスロット切替待機中です。追加改正は queue_amendment で次スロットへ引き継いでください。',
-              },
-            };
-          }
           const s = ensureSandbox();
           return { output: s.writeFile(String(args.path ?? ''), String(args.content ?? '')) };
         }
         if (name === 'delete_file') {
-          if (enactedSlotSwitch) {
-            return {
-              output: {
-                ok: false,
-                error: '既に Tier 1 改正が即時発効しスロット切替待機中です。追加改正は queue_amendment で次スロットへ引き継いでください。',
-              },
-            };
-          }
           const s = ensureSandbox();
           return { output: s.deleteFile(String(args.path ?? '')) };
         }
         if (name === 'git_diff') {
           if (!activeSession) return { output: { changedFiles: [], diffText: '', note: 'まだ編集はありません。' } };
-          return { output: activeSession.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined) };
+          return { output: inspectDraft(activeSession, typeof args.path === 'string' ? args.path : undefined) };
         }
         if (name === 'run_check') {
           const s = ensureSandbox();
@@ -257,26 +286,64 @@ export async function runGovernancePlanner(
           return { output: options.verifyCommand ? s.runVerify(options.verifyCommand) : s.runSmartVerify() };
         }
         if (name === 'reset_sandbox') {
+          await recordRejection();
           closeSandbox();
+          options.checkpoint?.(turnsUsed + turn, actions);
           return { output: { ok: true, reset: true } };
         }
         if (name === 'submit_proposal') {
           if (!activeSession) {
             return { output: { ok: false, error: '先に edit_file または write_file で変更を作成してください。' } };
           }
-          submitAttemptsOnCurrent += 1;
           const title = String(args.title ?? '法改正案').trim().slice(0, 120) || '法改正案';
           const propSummary = String(args.summary ?? title).trim().slice(0, 600) || title;
           const deliberationId = typeof args.deliberationId === 'string' && args.deliberationId.trim() ? args.deliberationId.trim() : undefined;
           const petitionId = typeof args.petitionId === 'string' && args.petitionId.trim() ? args.petitionId.trim() : undefined;
+          const rationale = validatePolicyRationale(args.rationale);
+          if (!rationale) return { output: { ok: false, error: 'rationale に5項目を各500字以内で指定してください。' } };
 
+          const waitingFor = reviewUsingBase(storage, guildId, ctx.host.activeCommit);
+          if (waitingFor && options.enqueue) {
+            const draft = activeSession.getStatusAndDiff();
+            const change = ballotChange(activeSession.getLiveDiff());
+            if (!change || draft.tier === 'forbidden' || !draft.securityScan.ok || draft.closureCheck?.ok === false) {
+              return { output: { ok: false, error: '保存できる変更を確認できません。差分と検証結果を確認してください。' } };
+            }
+            const live = storage.polityDb.prepare(
+              'SELECT title, status, diff_text FROM proposals WHERE guild_id=? AND proposal_id=?',
+            ).get(guildId, waitingFor) as { title: string; status: string; diff_text: string };
+            if (waitingFor === activeProposalId || change === ballotChange(live.diff_text)) {
+              if (waitingFor === activeProposalId) actions.push(proposalAction({ ...live, proposalId: waitingFor }, ctx.now()));
+              lastRejected = null;
+              closeSandbox();
+              options.checkpoint?.(turnsUsed + turn, actions);
+              return { output: { submitted: true, retryable: false, proposalId: waitingFor, status: live.status,
+                message: 'すでに審査中です。重ねて提出する必要はありません。' } };
+            }
+            const saved = JSON.parse(await executeSurveyTool('queue_amendment', {
+              ...args, title, problemStatement: propSummary, targetPaths: draft.changedFiles,
+            }, change));
+            if (!saved.ok) return { output: saved };
+            await recordRejection();
+            closeSandbox();
+            options.checkpoint?.(turnsUsed + turn, actions);
+            return { output: { ...saved, waitingFor, submitted: false,
+              message: '変更内容を保存しました。先行する議案の決着後、最新の法から起草・審査します。' } };
+          }
+
+          // The supervisor may stop this process as soon as the Watchdog
+          // switches slots, before Discord sync or the tool response returns.
+          options.checkpoint?.(turnsUsed + turn, actions, activeProposalId);
+          submitAttemptsOnCurrent += 1;
           const gate = await evaluateAndFinalizeSandboxSubmission(ctx, storage, {
             session: activeSession,
+            frame, sourceMessageIds: sourceMessageIds(args.sourceMessageIds),
             proposalId: activeProposalId,
             guildId,
             title,
             summary: propSummary,
             evidenceSummary: String(args.evidenceSummary ?? '').trim().slice(0, 1200) || undefined,
+            rationale,
             baseCommit: ctx.host.activeCommit,
             verifyCommand: options.verifyCommand,
             deliberationId,
@@ -287,47 +354,37 @@ export async function runGovernancePlanner(
           if (gate.rejectedSnapshot) lastRejected = gate.rejectedSnapshot;
           if (gate.finalized && gate.record) {
             lastRejected = null;
-            proposals.push(gate.record);
-            actions.push({
-              tool: 'legislate_amendment',
-              target: gate.record.proposalId,
-              ok:
-                gate.record.status === 'enacted_post_veto' ||
-                gate.record.status === 'finalized' ||
-                gate.record.status === 'voting_window' ||
-                gate.record.status === 'awaiting_watchdog',
-              detail: `${gate.record.title} (${gate.record.status})`,
-              atMs: ctx.now(),
-            });
-            if (gate.enactedNow) enactedSlotSwitch = true;
+            recordProposal(gate.record);
             closeSandbox();
+            if (!gate.enactedNow) {
+              options.checkpoint?.(turnsUsed + turn, actions);
+              return { output: { ...gate.feedback, retryable: false, message: 'この案の起草は終了しました。ほかに進められることがあれば続けられます。' } };
+            }
+            return { output: gate.feedback, done: true, result: `「${gate.record.title}」が発効しました。` };
           }
           return { output: gate.feedback };
         }
 
         // Standard survey / deliberation / queue tools
+        const before = actions.length;
         const out = await executeSurveyTool(name, args);
+        if (actions.length !== before) options.checkpoint?.(turnsUsed + turn, actions);
         return { output: out };
       },
-      onNoToolCalls: (text) => (text.trim() ? text.trim().slice(0, 800) : summary),
+      onNoToolCalls: (text) => {
+        if (!lastRejected && hasDraft()) throw new Error('未提出の変更を残したまま審議が中断されました。');
+        return text.trim().slice(0, 800) || undefined;
+      },
     });
 
-    if (outcome.result) summary = outcome.result;
-    // If the agent stopped after a retryable Court/Ballot rejection without a passing revision, persist the final rejected record transparently.
-    if (lastRejected) {
-      const rec = await persistRejectedDraftSnapshot(ctx, storage, lastRejected);
-      proposals.push(rec);
-      actions.push({
-        tool: 'legislate_amendment',
-        target: rec.proposalId,
-        ok: false,
-        detail: `${rec.title} (${rec.status})`,
-        atMs: ctx.now(),
-      });
+    if (!outcome.result && !proposals.length && !amendmentPlans.length && !lastRejected) {
+      throw new Error('審議の結論を取得できませんでした。');
     }
+    if (outcome.result) summary = outcome.result;
+    await recordRejection();
   } finally {
     closeSandbox();
   }
 
-  return { summary, actions, amendmentPlans, proposals };
+  return { frame, summary, actions, amendmentPlans, proposals };
 }

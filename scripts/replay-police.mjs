@@ -5,10 +5,12 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { PoliceRuleEngine } from '../laws/police/rules.ts';
 import { scanRealtimeRiskSignals } from '../laws/police/signals.ts';
-import { POLITY_CONFIG } from '../config.ts';
+import { resolvePrimaryGuildId } from '../config.ts';
 
 const { REPLAY_ARCHIVE, REPLAY_CHANNELS, REPLAY_UNTIL } = process.env;
-const guild = POLITY_CONFIG.discord.primaryGuildId;
+const guild = resolvePrimaryGuildId();
+assert.ok(guild, 'Set DISCORD_GUILD_ID to the replay server');
+const reportRole = process.env.POLITY_REPORT_ROLE_ID?.trim();
 const ids = JSON.parse(REPLAY_CHANNELS || '[]');
 assert.ok(ids.length && ids.every(id => /^\d{17,20}$/.test(id)));
 const end = Number(REPLAY_UNTIL);
@@ -37,7 +39,7 @@ for (const m of rows) {
   counts.messages++;
   const hit = engine.evaluate({ ...m, guildId:guild, messageId:m.id, nowMs:m.createdAtMs });
   const sig = scanRealtimeRiskSignals(m);
-  const report = /^(@通報|通報:)/.test(m.content.trim()) || m.content.includes('<@&'+POLITY_CONFIG.discord.reportRoleId+'>');
+  const report = /^(@通報|通報:)/.test(m.content.trim()) || Boolean(reportRole && m.content.includes('<@&'+reportRole+'>'));
   if (hit) {
     inc(counts.detected,hit.ruleId);
     if (hit.suppressCase) counts.repeated++;
@@ -138,7 +140,7 @@ if (process.argv.includes('--review-sample')) {
         host:{discord:null,cloudflare:null,watchdog:null,repoDir:process.cwd(),japanLaw:new JapanLawPhysicsClient(),
           canonicalAi:async req=>{try{assert.ok(++calls<=16);return await ai.complete({...req,strictCanonical:true})}
             catch(e){errors++;throw e}}}};
-      const fileCase=input=>filePoliceCase(ctx,storage,{...input,suppressDm:true});
+      const fileCase=input=>filePoliceCase(ctx,storage,input);
       const base={guildId:'offline',messageId:item.id,channelId:item.channelId};
       let decision='detector',arrested=false;
       if(kind==='patrol') {

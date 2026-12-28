@@ -44,14 +44,18 @@ export function setPhysicsDecisionRequesterForTests(fn: TestDecisionRequester | 
 
 /**
  * Physical-Layer AI Orchestrator (`host/physics/ai.ts`).
- * Enforces canonical model pinning, daily spend budget (+20% reserve for citizen DM defense),
+ * Enforces canonical model pinning, daily spend budget (+20% reserve for citizen defense),
  * exponential backoff retries, spend ledger accounting, and deterministic test hooks.
  */
+export type AiBudgetLedger = {
+  getDailyNonOpenAiSpendUsd: OmitThisParameter<PolityStorage['getDailyNonOpenAiSpendUsd']>;
+  recordAiSpend: OmitThisParameter<PolityStorage['recordAiSpend']>;
+};
 export class PhysicsAiClient {
-  private readonly storage: PolityStorage | null;
+  private readonly storage: AiBudgetLedger | null;
   private readonly dailyBudgetUsd: number;
 
-  constructor(options: { storage?: PolityStorage | null; dailyBudgetUsd?: number } = {}) {
+  constructor(options: { storage?: AiBudgetLedger | null; dailyBudgetUsd?: number } = {}) {
     this.storage = options.storage ?? null;
     const rawEnv = process.env.POLITY_DAILY_AI_BUDGET_USD?.trim();
     const parsedEnv = rawEnv ? Number(rawEnv) : NaN;
@@ -126,7 +130,8 @@ export class PhysicsAiClient {
     const strictCanonical = req.strictCanonical ?? true;
     const routes: readonly AiModelSpec[] = strictCanonical ? [req.spec] : [req.spec, ...(req.fallbackSpecs ?? [])];
     const maxRetries = Math.max(0, req.retries ?? 1);
-    const timeoutMs = Math.max(1000, req.timeoutMs ?? 90_000);
+    // Leave enough time for all three turns within the 25-minute review worker.
+    const timeoutMs = Math.max(1000, req.timeoutMs ?? (req.spec.serviceTier === 'flex' ? 5 * 60_000 : 90_000));
 
     let lastError: unknown;
     for (const spec of routes) {
@@ -293,7 +298,10 @@ export class PhysicsAiClient {
           answers[qId] = { type: 'choice', probabilities: probs };
         }
       } else {
-        const p = typeof val === 'number' ? val : isRecord(val) && typeof val.noul === 'number' ? val.noul : 0.5;
+        const p = typeof val === 'number' ? val : isRecord(val) && typeof val.noul === 'number' ? val.noul : NaN;
+        if ((req.role === 'citizen_ballot_jev' || req.role === 'citizen_ballot_jev_b') && (!Number.isFinite(p) || p < 0 || p > 1)) {
+          throw new PhysicsAiError('Invalid citizen percentage', { provider: req.spec.provider, model: req.spec.model, retryable: false });
+        }
         answers[qId] = { type: 'noul', noul: Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0.5)) };
       }
     }

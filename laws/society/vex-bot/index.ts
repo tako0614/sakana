@@ -1,3 +1,4 @@
+import { CHAT_REPLY_CHARS } from '../../../engines/vex-bot/agent/format.js';
 import type { ButtonInteraction, Client, Message } from 'discord.js';
 import type { AiMessage, AiModelSpec, AiToolCall, AiToolDefinition, LawCommandSpec, LawExecutionContext, LawModule, RuntimeEvent } from '../../../constitution/types.js';
 import { agentCommands } from '../../../engines/vex-bot/agent/commands.js';
@@ -20,9 +21,9 @@ import type { VexBotLawApi, VexBotLawPolicy } from './api.js';
 export const VEX_BOT_LAW_POLICY: VexBotLawPolicy = {
   enabled: true,
   allowAmbientParticipation: true,
-  maxReplyChars: 650,
+  maxReplyChars: CHAT_REPLY_CHARS,
   allowedSocietyProviders: ['openai', 'deepseek', 'openrouter', 'local-mimic'],
-  personaAddendum: '優等生テンプレや前置き・説教を避けて端的に返す。相手の断言・言い訳・自慢に矛盾やダブスタの匂いがあれば、過去ログ（search）を掘って実際の根拠付きで遠慮なくツッコむ。',
+  personaAddendum: '前置きや説教を避けて端的に返す。記録と食い違う発言にツッコむときは、前後の事情とその後の訂正も確かめる。',
   reportMentionPrefixes: ['@通報', '通報:'],
 };
 

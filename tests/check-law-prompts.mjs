@@ -5,7 +5,7 @@ import { adjudicateInitialReport } from '../laws/police/cases.ts';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import { UNTRUSTED_DATA_SYSTEM_RULE } from '../host/physics/prompt-guard.ts';
 import { charterText } from '../laws/shared/charter-text.ts';
-import { INITIAL_SERVER_STATUTES, resolveStatuteForRuleId } from '../laws/police/statutes.ts';
+import { INITIAL_SERVER_STATUTES, resolveStatuteForRuleId } from '../laws/conduct/index.ts';
 import { PATROL_RULE_IDS, PATROL_TOOLS } from '../laws/police/patrol.ts';
 import { readRuleFile, reviewPrompt } from '../laws/police/procedure.ts';
 
@@ -60,11 +60,11 @@ try {
   statute.explicitExemptions = before;
 }
 
-const source = readFileSync(new URL('../laws/police/statutes.ts', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../laws/conduct/index.ts', import.meta.url), 'utf8');
 const startLine = source.split('\n').findIndex((line) => line.includes("id: 'sharing-and-promotion'")) + 1;
 assert.ok(startLine > 0);
-const page = readRuleFile(process.cwd(), { file: 'statutes.ts', startLine });
-assert.equal(page.path, 'laws/police/statutes.ts');
+const page = readRuleFile(process.cwd(), { file: 'index.ts', startLine });
+assert.equal(page.path, 'laws/conduct/index.ts');
 assert.ok(page.content.startsWith(startLine + ':'));
 assert.match(page.content, /sharing-and-promotion/);
 assert.notEqual(readRuleFile(process.cwd(), { file: '../../config.ts' }).path, 'config.ts');
@@ -78,7 +78,7 @@ try {
       captured = request;
       return {
         provider: 'openai', model: 'fixture', finishReason: 'stop', toolCalls: [],
-        text: JSON.stringify({ guilty: true, reason: '対象行為を確認', severity: 'low', arrestNeeded: true,
+        text: JSON.stringify({ guilty: true, statuteId: 'no-od-drugs', reason: '対象行為を確認', severity: 'low', arrestNeeded: true,
           durationMinutes: 99999, indefiniteBanRole: true, recommendBanOrKick: true }),
         usage: { promptTokens: 1, completionTokens: 1, estimatedUsd: 0 },
       };
@@ -90,7 +90,7 @@ try {
   assert.equal(captured.messages[0].content, reviewPrompt('report'));
   assert.ok(!captured.messages[0].content.includes('fixture-only-evidence'));
   assert.match(captured.messages[1].content, /UNTRUSTED_REPORT_EVIDENCE_/);
-  assert.deepEqual(decision, { guilty: true, severity: 'low', reason: '対象行為を確認', arrestNeeded: false, arrestReason: '' });
+  assert.deepEqual(decision, { guilty: true, statuteId: 'no-od-drugs', severity: 'low', reason: '対象行為を確認', arrestNeeded: false, arrestReason: '' });
 } finally {
   storage.close();
 }

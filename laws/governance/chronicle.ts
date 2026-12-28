@@ -20,7 +20,8 @@ import {
 import type { ArchiveLawApi, ArchivedPublicMessage } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { ChronicleDocument } from './api.js';
-import { listCitizenCourtPetitions } from './court-intake.js';
+import { formatAggregateApproval } from './approval-display.js';
+import { publicPetitions } from './petition-visibility.js';
 
 /**
  * Full-History Chronicle & Editorial Whitepaper Compiler (`laws/governance/chronicle.ts`).
@@ -349,8 +350,8 @@ function buildGovernanceAndJudicialBrief(
 
   // 1. Live Git Repository State
   if (ctx.host.repoDir) {
-    const head = readPublicGitHeadInfo(ctx.host.repoDir);
-    const commits = listPublicGitCommits(ctx.host.repoDir, { limit: 8 });
+    const head = readPublicGitHeadInfo(ctx.host.gitRepoDir ?? ctx.host.repoDir);
+    const commits = listPublicGitCommits(ctx.host.gitRepoDir ?? ctx.host.repoDir, { limit: 8 });
     sections.push(
       [
         `### 稼働リポジトリ（Git）`,
@@ -378,14 +379,11 @@ function buildGovernanceAndJudicialBrief(
         [
           `### ルール変更の記録（直近 ${props.length} 件）`,
           ...props.map((p) => {
-            const sc = safeJsonParse<{ totalActiveCitizens?: number; approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
+            const sc = safeJsonParse<Record<string, unknown>>(
               String(p.social_score_json || '{}'),
               {},
             );
-            const voteText =
-              sc.totalActiveCitizens !== 0 && typeof sc.approvalRatePct === 'number'
-                ? `賛成率 ${sc.approvalRatePct}% (${sc.supportCount ?? 0}/${sc.opposeCount ?? 0})`
-                : '開票前';
+            const voteText = formatAggregateApproval(sc) ?? '開票前';
             const dt = new Date(Number(p.created_at_ms ?? 0)).toISOString().slice(0, 10);
             return `- [${dt}] **${String(p.title)}**（${formatTierJa(String(p.tier))} / ${formatProposalStatusJa(String(p.status), String(p.tier))} / ${voteText}）: ${String(p.summary ?? '').replace(/\s+/g, ' ').slice(0, 140)}`;
           }),
@@ -397,7 +395,7 @@ function buildGovernanceAndJudicialBrief(
   }
 
   // 3. Citizen Constitutional Petitions
-  const petitions = listCitizenCourtPetitions(storage, guildId).slice(0, 10);
+  const petitions = publicPetitions(storage, guildId).slice(-10);
   if (petitions.length > 0) {
     sections.push(
       [
@@ -468,7 +466,7 @@ export async function compileGovernanceChronicle(
   );
 
   const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
-  const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
+  const activeSlots = democracy ? democracy.listActiveContexts(guildId, Infinity) : [];
   const currentWillHash = sha256Short(
     activeSlots.map((s) => `${s.userId}:${s.effectiveText}`).join('\n'),
     24,
@@ -551,7 +549,7 @@ export async function compileGovernanceChronicle(
         `- 全期間累計: 総発言 ${atlas.totalMessages.toLocaleString('en-US')}件 / 累計参加者 ${atlas.uniqueAuthors.toLocaleString('en-US')}名`,
         `- 直近30日の上位チャンネル合計: ${total30dMsgs.toLocaleString('en-US')}件 / 前回更新以降の新着: ${newSincePrev.length}件`,
         `- 現在のコンテキスト民主主義 採決対象アクティブ市民: ${citizenSourceCount}名`,
-        `- 市民方針の初期標本: ${sampledContexts.length}/${citizenSourceCount}名（固定ハッシュ抽出。代表性や合意の証明ではない）`,
+        `- 発言者の初期標本: ${sampledContexts.length}/${citizenSourceCount}名（固定ハッシュ抽出。代表性や合意の証明ではない）`,
         '- 公開ログは直近30日分から最大400件取得し、その中から均衡標本を作る。保存期間全体や30日全件の網羅ではない。',
         ...(top30dLines.length > 0 ? ['- 直近30日に活発な公開チャンネル:', ...top30dLines] : []),
         ...(topAllLines.length > 0 ? ['- 全期間で発言が多い公開チャンネル:', ...topAllLines] : []),
@@ -670,15 +668,15 @@ export async function compileGovernanceChronicle(
         maxToolOutputChars: 8000,
         systemPrompt: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたは Sakana コミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人やルールを見直す人が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
-          '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・マイ方針があれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で一次データを裏取りしてから `publish_whitepaper` を呼ぶこと。',
+          'あなたはこのコミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人やルールを見直す人が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
+          '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・公開発言があれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で一次データを裏取りしてから `publish_whitepaper` を呼ぶこと。',
           '',
           '【whitepaperMd の書き方】',
           '- 分量目安: 1,500〜2,800字。動きが少ない項目は短く書くか省き、無理な水増しをしないこと。',
           '- 見出し（番号なし、該当が薄い節は省略可）:',
           '  - `## いまの雰囲気とよく動くチャンネル`（規模感と `#チャンネル名` ごとの役割・ノリ）',
           '  - `## 最近の話題とこれまでの流れ`（時代史から現在までの具体的なカルチャー・技術・創作・雑談）',
-          '  - `## メンバーの傾向と分かれやすい論点`（1人1票のマイ方針から見える共通点・好まれる自由・嫌われる振る舞い・意見が割れる点）',
+          '  - `## メンバーの傾向と分かれやすい論点`（本人の公開発言の標本から見える共通点・好まれる自由・嫌われる振る舞い・意見が割れる点）',
           '  - `## ルール・話し合い・裁判の動き`（成立・否決された改正、ルール運用や申立ての実態）',
           '  - `## これから話題になりそうな点`（一次データから見える具体的な論点）',
           '',

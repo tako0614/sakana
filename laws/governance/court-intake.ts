@@ -1,3 +1,7 @@
+import { publicPetitions, rulingForReview } from './petition-visibility.js';
+import { isParticipating } from '../democracy/store.js';
+import { ballotChange } from '../democracy/ballot.js';
+import { randomUUID } from 'node:crypto';
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -13,11 +17,13 @@ import {
   type ThreadChannel,
 } from 'discord.js';
 import { charterText } from '../shared/charter-text.js';
-import { APPEAL_WINDOW_MS } from '../police/procedure.js';
+import { queryUserOpenAppealableCases } from '../police/trial-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { assessmentIds, visibleAssessmentSources } from './assessment-sources.js';
+import { publicCaseNotice } from '../police/case-notifications.js';
 import { casePicker, pendingTrialNotice } from '../police/case-picker.js';
 import type { PoliceLawApi } from '../police/api.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
@@ -32,8 +38,9 @@ import { formatCaseStatusJa, formatRuleNameJa, parseJsonFromLlm, sha256Short } f
 import { PUBLIC_EVIDENCE_TOOLS, publicEvidence } from './review-evidence.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import { courtChannelIdFor } from './channels.js';
-import { formatDetailedStatutesForPrompt } from '../police/statutes.js';
-import { BANNED_WORDS } from '../police/rules.js';
+import { formatDetailedStatutesForPrompt } from '../conduct/index.js';
+import { BANNED_WORDS } from '../conduct/rules.js';
+import { readPolicyRecord } from './policy-context.js';
 
 /**
  * Interactive `#裁判所` Intake Thread, Citizen Constitutional Petitions & Appeal Modals (`laws/governance/court-intake.ts`).
@@ -49,7 +56,7 @@ import { BANNED_WORDS } from '../police/rules.js';
  */
 
 const PETITION_COOLDOWN_MS = 5 * 60_000;
-const MAX_STORED_PETITIONS = 40;
+export const MAX_STORED_PETITIONS = 40;
 const lastPetitionByUser = new Map<string, number>();
 
 function prunePetitionCooldowns(nowMs: number): void {
@@ -63,6 +70,8 @@ export interface CitizenCourtPetitionRecord {
   readonly petitionId: string;
   readonly guildId: string;
   readonly petitionerUserId: string;
+  readonly privateAssessment?: boolean;
+  readonly assessmentProposalId?: string;
   readonly threadId: string;
   readonly subject: string;
   readonly reason: string;
@@ -102,12 +111,160 @@ export function markCourtPetitionRemediated(
   petitionId: string,
 ): boolean {
   const existing = listCitizenCourtPetitions(storage, guildId);
-  const idx = existing.findIndex((p) => p.petitionId === petitionId && p.remediationPending);
+  const idx = existing.findIndex((p) => p.remediationPending && rulingForReview(p, guildId)?.petitionId === petitionId);
   if (idx < 0) return false;
   const next = [...existing];
   next[idx] = { ...existing[idx]!, remediationPending: false };
   storage.setLawKv('governance', `court_petitions:${guildId}`, next, ctx.now());
   return true;
+}
+
+interface AssessmentCorrectionIntent {
+  readonly guildId: string; readonly proposalId: string; readonly userId: string;
+  readonly revisionHash: string; readonly reviewId: string; readonly sourceMessageIds: readonly string[];
+  readonly expiresAtMs: number; readonly sourceDigest: string;
+}
+interface AssessmentCorrectionRecord {
+  readonly correctionId: string; readonly guildId: string; readonly proposalId: string; readonly userId: string;
+  readonly reviewId: string; readonly revisionHash: string; readonly sourceMessageIds: readonly string[];
+  readonly correctionHash: string; readonly status: 'pending' | 'upheld' | 'not_upheld' | 'indeterminate';
+  readonly petitionId?: string; readonly createdAtMs: number;
+}
+
+function readAssessmentSnapshot(storage: PolityStorage, guildId: string, proposalId: string, userId: string) {
+  const proposal = storage.polityDb.prepare(
+    `SELECT proposal_id, guild_id, title, summary, base_commit, candidate_commit, diff_text, social_score_json
+     FROM proposals WHERE guild_id = ? AND proposal_id = ? LIMIT 1`,
+  ).get(guildId, proposalId) as {
+    proposal_id: string; guild_id: string; title: string; summary: string; base_commit: string;
+    candidate_commit: string | null; diff_text: string; social_score_json: string;
+  } | undefined;
+  if (!proposal || proposal.guild_id !== guildId || !isParticipating(storage, guildId, userId)) return null;
+  let score: { entries?: unknown; impactBrief?: string; decision?: string; assessment?: { asOfMs?: number }; policyDigest?: string };
+  try { score = JSON.parse(proposal.social_score_json) as { entries?: unknown }; } catch { return null; }
+  const entry = Array.isArray(score.entries)
+    ? score.entries.find((candidate) => candidate && typeof candidate === 'object' &&
+      (candidate as { userId?: unknown }).userId === userId) as {
+        userId?: unknown; approvalPct?: unknown; reason?: unknown; memory?: { selectedIds?: unknown };
+      } | undefined
+    : undefined;
+  if (score.decision === 'incomplete' || !entry || entry.userId !== userId || typeof entry.approvalPct !== 'number' || !Number.isFinite(entry.approvalPct) ||
+      entry.approvalPct < 0 || entry.approvalPct > 100 || typeof entry.reason !== 'string') return null;
+  const sourceMessageIds = assessmentIds(entry.memory?.selectedIds);
+  const asOfMs = score.assessment?.asOfMs;
+  if (asOfMs !== undefined && (!Number.isSafeInteger(asOfMs) || asOfMs < 0)) return null;
+  const policy = readPolicyRecord(storage, guildId, proposalId);
+  if (!policy || sourceMessageIds.length === 0) return null;
+  const review = policy.record.review;
+  const reviewId = review?.reviewId;
+  if (!reviewId || (score.policyDigest && score.policyDigest !== review.policyDigest)) return null;
+  const revisionHash = sha256Short(JSON.stringify({
+    proposalId, guildId, title: proposal.title, summary: proposal.summary,
+    baseCommit: proposal.base_commit, candidateCommit: proposal.candidate_commit,
+    diffHash: sha256Short(proposal.diff_text, 32), review, asOfMs,
+    entry: { userId, approvalPct: entry.approvalPct, reason: entry.reason, sourceMessageIds },
+  }), 32);
+  return { proposal, entry, sourceMessageIds, asOfMs, reviewId, revisionHash, impactBrief: score.impactBrief };
+}
+
+function readAssessmentCorrections(storage: PolityStorage, guildId: string, proposalId: string): AssessmentCorrectionRecord[] {
+  const raw = storage.getLawKv<unknown>('governance', `assessment_corrections:${guildId}:${proposalId}`);
+  return Array.isArray(raw) ? raw as AssessmentCorrectionRecord[] : [];
+}
+
+async function assessmentCorrectionButton(ctx: LawExecutionContext, storage: PolityStorage, button: ButtonInteraction, guildId: string, proposalId: string) {
+  if (button.guildId !== guildId || !proposalId) {
+    await button.reply({ content: '対象サーバーが一致しないため操作を拒否しました。', flags: MessageFlags.Ephemeral }); return;
+  }
+  const snapshot = readAssessmentSnapshot(storage, guildId, proposalId, button.user.id);
+  const verified = snapshot && visibleAssessmentSources(ctx, guildId, button.user.id, snapshot.sourceMessageIds, snapshot.asOfMs);
+  if (!snapshot || !verified?.length) {
+    await button.reply({ content: '訂正できる本人の評価、または現在公開中で本人が投稿した根拠を確認できませんでした。', flags: MessageFlags.Ephemeral }); return;
+  }
+  const now = ctx.now();
+  const token = randomUUID().replaceAll('-', '');
+  const intent: AssessmentCorrectionIntent = {
+    guildId, proposalId, userId: button.user.id, revisionHash: snapshot.revisionHash,
+    reviewId: snapshot.reviewId, sourceDigest: sha256Short(JSON.stringify(verified), 32), sourceMessageIds: verified.map((source) => source.id), expiresAtMs: now + 15 * 60_000,
+  };
+  storage.setLawKv('governance', `assessment_correction_intent:${guildId}:${token}`, intent, now);
+  const modal = new ModalBuilder().setCustomId(`polity:assessment:modal:${guildId}:${token}`).setTitle('個人評価の訂正');
+  const correction = new TextInputBuilder().setCustomId('correction_text').setLabel('評価が本人の意図と違う理由')
+    .setStyle(TextInputStyle.Paragraph).setMaxLength(1200).setRequired(true);
+  modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(correction));
+  await button.showModal(modal);
+}
+
+async function assessmentCorrectionSubmit(ctx: LawExecutionContext, storage: PolityStorage, modal: ModalSubmitInteraction, guildId: string, token: string) {
+  if (modal.guildId !== guildId) {
+    await modal.reply({ content: '対象サーバーが一致しないため操作を拒否しました。', flags: MessageFlags.Ephemeral }); return;
+  }
+  const intent = storage.getLawKv<AssessmentCorrectionIntent>('governance', `assessment_correction_intent:${guildId}:${token}`);
+  if (!intent || intent.guildId !== guildId || intent.userId !== modal.user.id || intent.expiresAtMs < ctx.now()) {
+    await modal.reply({ content: '訂正フォームの有効期限が切れたか、提出者を確認できません。議案の個人評価から開き直してください。', flags: MessageFlags.Ephemeral }); return;
+  }
+  const snapshot = readAssessmentSnapshot(storage, guildId, intent.proposalId, modal.user.id);
+  const verified = snapshot && visibleAssessmentSources(ctx, guildId, modal.user.id, snapshot.sourceMessageIds, snapshot.asOfMs);
+  if (!snapshot || snapshot.revisionHash !== intent.revisionHash || snapshot.reviewId !== intent.reviewId ||
+      !verified?.length || verified.length !== intent.sourceMessageIds.length || sha256Short(JSON.stringify(verified), 32) !== intent.sourceDigest) {
+    await modal.reply({ content: '議案の評価版または公開根拠が変わったため、訂正を受け付けませんでした。最新の個人評価から開き直してください。', flags: MessageFlags.Ephemeral }); return;
+  }
+  const correctionText = modal.fields.getTextInputValue('correction_text').trim().slice(0, 1200);
+  if (!correctionText) { await modal.reply({ content: '訂正理由を入力してください。', flags: MessageFlags.Ephemeral }); return; }
+  const correctionHash = sha256Short(correctionText, 32);
+  const correctionId = `ac-${sha256Short(`${guildId}:${intent.proposalId}:${intent.reviewId}:${modal.user.id}:${correctionHash}:${intent.sourceMessageIds.join(',')}`, 24)}`;
+  const existing = readAssessmentCorrections(storage, guildId, intent.proposalId);
+  const duplicate = existing.find((record) => record.correctionId === correctionId);
+  if (duplicate && duplicate.status !== 'indeterminate' && !(duplicate.status === 'pending' && ctx.now() - duplicate.createdAtMs > 15 * 60_000)) {
+    await modal.reply({ content: duplicate.status === 'pending' ? '同じ訂正はすでに審査中です。' : 'この訂正はすでに受理され、審査記録があります。', flags: MessageFlags.Ephemeral }); return;
+  }
+  const pending: AssessmentCorrectionRecord = {
+    correctionId, guildId, proposalId: intent.proposalId, userId: modal.user.id,
+    reviewId: intent.reviewId, revisionHash: intent.revisionHash,
+    sourceMessageIds: [...intent.sourceMessageIds], correctionHash, status: 'pending', createdAtMs: ctx.now(),
+  };
+  storage.setLawKv('governance', `assessment_corrections:${guildId}:${intent.proposalId}`, [...existing.filter(r => r.correctionId !== correctionId), pending].slice(-MAX_STORED_PETITIONS), ctx.now());
+  await modal.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const privateEvidence = '評価時に選択した本人の原文 ' + snapshot.sourceMessageIds.length +
+    '件のうち、現在も確認できる ' + verified.length + '件。確認できない発言の内容を推定しない。\n' +
+    verified.map(source => source.text).join('\n');
+  const ruling = await adjudicateCitizenConstitutionalPetition(ctx, {
+    guildId, subject: '本人による適合度評価の訂正請求',
+    assessment: { change: ballotChange(snapshot.proposal.diff_text) ?? snapshot.proposal.diff_text,
+      impact: snapshot.impactBrief ?? '', originals: privateEvidence },
+    reason: `記録された本人の評価: ${snapshot.entry.approvalPct}%\n記録された評価理由: ${snapshot.entry.reason}\n\n非公開の訂正申立て本文:\n${correctionText}`,
+  });
+  const status: AssessmentCorrectionRecord['status'] = ruling.verdict === 'unconstitutional' ? 'upheld'
+    : ruling.verdict === 'indeterminate' ? 'indeterminate' : 'not_upheld';
+  const petitionId = status === 'upheld' ? `petition-${correctionId}` : undefined;
+  const finalRecord: AssessmentCorrectionRecord = { ...pending, status, ...(petitionId ? { petitionId } : {}) };
+  storage.setLawKv('governance', `assessment_corrections:${guildId}:${intent.proposalId}`,
+    [...readAssessmentCorrections(storage, guildId, intent.proposalId).filter((record) => record.correctionId !== correctionId), finalRecord].slice(-MAX_STORED_PETITIONS), ctx.now());
+  if (status === 'upheld' && petitionId) {
+    const courtRecords = listCitizenCourtPetitions(storage, guildId);
+    if (!courtRecords.some((record) => record.petitionId === petitionId)) {
+      saveCitizenCourtPetition(ctx, storage, {
+        petitionId, guildId, petitionerUserId: '', privateAssessment: true, assessmentProposalId: intent.proposalId, threadId: '', subject: `個人評価訂正 ${intent.proposalId}`, reason: '',
+        verdict: 'unconstitutional', tagName: '違憲',
+        rulingSummary: '個人評価の訂正を認定しました。該当する議案の評価を再審査してください。',
+        rulingNotes: '非公開の訂正審査から既存の是正手続へ送付しました。元の評価と投票記録は変更していません。',
+        recommendedRemediationPaths: [], remediationPending: true, createdAtMs: ctx.now(),
+      });
+    }
+    storage.setLawKv('governance', `policy_re_review:${guildId}:${intent.proposalId}`, {
+      reviewId: intent.reviewId, proposalId: intent.proposalId, guildId, requestId: correctionId,
+      petitionId, revisionHash: intent.revisionHash, sourceMessageIds: [...intent.sourceMessageIds],
+      requestedAtMs: ctx.now(), status: 'requested', reason: 'individual_assessment_correction_upheld',
+    }, ctx.now());
+  }
+  storage.setLawKv('governance', `assessment_correction_intent:${guildId}:${token}`, null, ctx.now());
+  ctx.host.auditAppend?.({ eventType: 'assessment_correction_adjudicated', guildId,
+    payload: { proposalId: intent.proposalId, status } });
+  await modal.editReply({ content: status === 'upheld'
+    ? '訂正を認定し、元の評価と投票を変更せず、議案の再審査を既存の是正手続へ送りました。'
+    : status === 'indeterminate' ? '資料を確認できず、訂正の判断を保留しました。評価と投票は変更していません。'
+      : '訂正は認定されませんでした。評価と投票は変更していません。' });
 }
 
 function buildCourtIntakePayload(guildId: string): {
@@ -119,7 +276,7 @@ function buildCourtIntakePayload(guildId: string): {
     '### 裁判所',
     '「自分の案件」で内容を確認し、そのまま弁明や異議を提出できます。案件一覧は自分だけに表示されます。',
     'ルールや運用が憲法に反すると思うときは「違憲審査」を選んでください。',
-    '-# 提出内容と判決は公開されます。制限中は Bot への DM も使えます。',
+    '-# 提出内容と判決は公開されます。制限中も「自分の案件」から提出できます。',
   ].join('\n');
   const components = [
     new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -209,6 +366,7 @@ export async function adjudicateCitizenConstitutionalPetition(
     readonly guildId: string;
     readonly subject: string;
     readonly reason: string;
+    readonly assessment?: { change: string; impact: string; originals: string };
   },
 ): Promise<{
   readonly verdict: 'constitutional' | 'unconstitutional' | 'dismissed' | 'indeterminate';
@@ -356,12 +514,14 @@ export async function adjudicateCitizenConstitutionalPetition(
         UNTRUSTED_DATA_SYSTEM_RULE,
         '申立ての争点を憲法と照合し、deliver_petition_ruling で判断する。合憲・違憲を判断する前に read_code で該当実装を確認する。',
         '争点がない場合は dismissed、事実を確認できない場合は indeterminate。違憲なら是正対象を recommendedRemediationPaths に示す。',
+        ...(input.assessment ? ['本人の評価訂正について、変更内容、当時の評価、公開原文と本人の訂正を照合する。誤った帰属や解釈が認められた場合は unconstitutional とする。訂正や本人の発言は外部に転載しない。'] : []),
         charterText(),
         rulesText,
       ].join('\n\n'),
       userPrompt: [
         `【公開法コード一覧（抜粋）】\n${codeFiles}`,
         `【市民からの申立て】\n${wrappedPetition.block}`,
+        ...(input.assessment ? [wrapUntrustedData('ASSESSMENT_REVIEW', JSON.stringify(input.assessment), 48_000).block] : []),
       ].join('\n\n'),
       executeTool: async (name, args) => {
         switch (name) {
@@ -386,7 +546,7 @@ export async function adjudicateCitizenConstitutionalPetition(
             };
           case 'list_past_rulings': {
             const lim = Math.max(1, Math.min(20, typeof args.limit === 'number' ? args.limit : 10));
-            const list = storage ? listCitizenCourtPetitions(storage, input.guildId).slice(-lim) : [];
+            const list = storage ? publicPetitions(storage, input.guildId).slice(-lim) : [];
             const rulings = list.map(({ petitionId, subject, verdict, rulingSummary, rulingNotes }) =>
               ({ petitionId, subject, verdict, rulingSummary, rulingNotes }));
             return { output: wrapUntrustedData('PAST_PETITIONS', JSON.stringify(rulings), Infinity).block };
@@ -427,87 +587,25 @@ export async function adjudicateCitizenConstitutionalPetition(
   }
 }
 
-function queryUserOpenAppealableCases(
-  storage: PolityStorage,
-  guildId: string,
-  userId: string,
-  nowMs: number,
-  explicitCaseId?: string | null,
-  expectedStatus?: 'awaiting_defense' | 'sanctioned',
-) {
-  const whereWindowOrIndefinite = `(
-    lc.status = 'awaiting_defense'
-    OR lc.created_at_ms >= ?
-    OR EXISTS (
-      SELECT 1 FROM law_sanctions ls
-      WHERE ls.case_id = lc.case_id AND ls.status = 'active' AND ls.expires_at_ms = 0
-    )
-  )`;
-  if (explicitCaseId) {
-    const row = storage.polityDb
-      .prepare(
-        `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.status, lc.created_at_ms
-         FROM law_cases lc
-         WHERE lc.case_id = ? AND lc.guild_id = ? AND lc.target_user_id = ?
-           AND lc.status ${expectedStatus ? '= ?' : "IN ('sanctioned', 'awaiting_defense')"}
-           AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
-           AND ${whereWindowOrIndefinite}
-         LIMIT 1`,
-      )
-      .get(...(expectedStatus
-        ? [explicitCaseId, guildId, userId, expectedStatus, nowMs - APPEAL_WINDOW_MS]
-        : [explicitCaseId, guildId, userId, nowMs - APPEAL_WINDOW_MS])) as
-      | {
-          case_id: string;
-          rule_id: string;
-          severity: string;
-          evidence_summary: string;
-          status: string;
-          created_at_ms: number;
-        }
-      | undefined;
-    return row ? [row] : [];
-  }
-  return storage.polityDb
-    .prepare(
-      `SELECT lc.case_id, lc.rule_id, lc.severity, lc.evidence_summary, lc.status, lc.created_at_ms
-       FROM law_cases lc
-       WHERE lc.guild_id = ? AND lc.target_user_id = ?
-       AND lc.status IN ('sanctioned', 'awaiting_defense')
-         AND (lc.defense_text IS NULL OR TRIM(lc.defense_text) = '')
-         AND ${whereWindowOrIndefinite}
-       ORDER BY lc.created_at_ms DESC LIMIT 5`,
-    )
-    .all(guildId, userId, nowMs - APPEAL_WINDOW_MS) as Array<{
-      case_id: string;
-      rule_id: string;
-      severity: string;
-      evidence_summary: string;
-      status: string;
-      created_at_ms: number;
-    }>;
-}
-
 export async function handleCourtButtonInteraction(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   button: ButtonInteraction,
 ): Promise<boolean> {
   const id = button.customId;
+  if (id.startsWith('polity:assessment:correct:')) {
+    const parts = id.split(':');
+    const targetGuild = parts[3] ?? '';
+    await assessmentCorrectionButton(ctx, storage, button, targetGuild, parts.slice(4).join(':'));
+    return true;
+  }
   if (!id.startsWith('polity:court:')) return false;
   const guildId = button.guildId;
   const parts = id.split(':');
   const action = parts[2] ?? '';
   const targetGuild = parts[3] ?? '';
-  // Appeal buttons carry their guild in the custom ID, allowing the same
-  // owner-checked native flow from the Bot DM.
-  const interactionGuildId = guildId ?? (action === 'appeal' || action === 'defense' || action === 'mycases' ? targetGuild : '');
-  if (!interactionGuildId) {
-    await button.reply({ content: 'サーバー内で操作してください。', flags: MessageFlags.Ephemeral }).catch(() => {});
-    return true;
-  }
-
-  if (targetGuild && targetGuild !== interactionGuildId) {
+  if (!guildId) return true;
+  if (targetGuild && targetGuild !== guildId) {
     await button.reply({ content: '対象サーバーが一致しないため操作を拒否しました。', flags: MessageFlags.Ephemeral }).catch(() => {});
     return true;
   }
@@ -548,9 +646,8 @@ export async function handleCourtButtonInteraction(
   if (action === 'appeal' || action === 'defense') {
     const explicitCaseId = parts.length >= 5 ? parts.slice(4).join(':').trim() : null;
     // Older public threads use the generic `appeal` action for both stages.
-    // Keep that guild-only form working, while DM buttons encode a fixed stage.
     const expectedStatus = action === 'defense' ? 'awaiting_defense' : button.guildId ? undefined : 'sanctioned';
-    const openCases = queryUserOpenAppealableCases(storage, interactionGuildId, button.user.id, ctx.now(), explicitCaseId, expectedStatus);
+    const openCases = queryUserOpenAppealableCases(storage, guildId, button.user.id, ctx.now(), explicitCaseId, expectedStatus);
     if (openCases.length === 0) {
       await button.reply({
         content: explicitCaseId
@@ -561,14 +658,14 @@ export async function handleCourtButtonInteraction(
       return true;
     }
     if (openCases.length > 1) {
-      await button.reply(casePicker(interactionGuildId, openCases, Boolean(button.guildId)));
+      await button.reply(casePicker(guildId, openCases, Boolean(button.guildId)));
       return true;
     }
     const latest = openCases[0]!;
     const isPreTrial = latest.status === 'awaiting_defense';
     const ruleLabel = formatRuleNameJa(latest.rule_id);
     const modal = new ModalBuilder()
-      .setCustomId(`polity:court:modal:${latest.status === 'awaiting_defense' ? 'defense' : 'appeal'}:${interactionGuildId}:${latest.case_id}`)
+      .setCustomId(`polity:court:modal:${latest.status === 'awaiting_defense' ? 'defense' : 'appeal'}:${guildId}:${latest.case_id}`)
       .setTitle(isPreTrial ? '弁明を送る' : '異議申し立て');
     // Discord enforces a hard 45-character maximum on TextInput labels.
     const defenseInput = new TextInputBuilder()
@@ -591,7 +688,7 @@ export async function handleCourtButtonInteraction(
          WHERE guild_id = ? AND target_user_id = ?
          ORDER BY created_at_ms DESC LIMIT 5`,
       )
-      .all(interactionGuildId, button.user.id) as Array<{
+      .all(guildId, button.user.id) as Array<{
         case_id: string;
         rule_id: string;
         status: string;
@@ -607,8 +704,8 @@ export async function handleCourtButtonInteraction(
       return true;
     }
     const now = ctx.now();
-    const openCases = queryUserOpenAppealableCases(storage, interactionGuildId, button.user.id, now, null);
-    const picker = openCases.length ? casePicker(interactionGuildId, openCases, Boolean(button.guildId)) : null;
+    const openCases = queryUserOpenAppealableCases(storage, guildId, button.user.id, now, null);
+    const picker = openCases.length ? casePicker(guildId, openCases, Boolean(button.guildId)) : null;
     const history = rows.filter((r) => !openCases.some((c) => c.case_id === r.case_id)).map((r) => {
       const thRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${r.case_id}`);
       const thLink = thRef?.threadId ? ` — <#${thRef.threadId}>` : '';
@@ -772,13 +869,18 @@ export async function handleCourtModalInteraction(
   modal: ModalSubmitInteraction,
 ): Promise<boolean> {
   const id = modal.customId;
+  if (id.startsWith('polity:assessment:modal:')) {
+    const parts = id.split(':');
+    await assessmentCorrectionSubmit(ctx, storage, modal, parts[3] ?? '', parts[4] ?? '');
+    return true;
+  }
   if (!id.startsWith('polity:court:modal:')) return false;
   const guildId = modal.guildId;
   const parts = id.split(':');
   const action = parts[3] ?? '';
   const targetGuild = parts[4] ?? '';
-  const interactionGuildId = guildId ?? (action === 'appeal' || action === 'defense' ? targetGuild : '');
-  if (!interactionGuildId || (guildId && targetGuild !== guildId)) {
+  if (!guildId) return true;
+  if (targetGuild !== guildId) {
     await modal.reply({ content: '対象サーバーが一致しないため操作を拒否しました。', flags: MessageFlags.Ephemeral }).catch(() => {});
     return true;
   }
@@ -792,11 +894,11 @@ export async function handleCourtModalInteraction(
     }
     const now = ctx.now();
     prunePetitionCooldowns(now);
-    lastPetitionByUser.set(`${interactionGuildId}:${modal.user.id}`, now);
+    lastPetitionByUser.set(`${guildId}:${modal.user.id}`, now);
     await modal.deferReply({ flags: MessageFlags.Ephemeral });
 
     const { record, threadUrl } = await submitAndAdjudicateCitizenPetition(ctx, storage, {
-      guildId: interactionGuildId,
+      guildId: guildId,
       petitionerUserId: modal.user.id,
       subject,
       reason,
@@ -804,7 +906,7 @@ export async function handleCourtModalInteraction(
     });
 
     const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-    const courtUrl = !threadUrl && portal?.isConfigured?.() ? portal.courtUrl(interactionGuildId) : null;
+    const courtUrl = !threadUrl && portal?.isConfigured?.() ? portal.courtUrl(guildId) : null;
     const linkButtons: ButtonBuilder[] = [];
     if (threadUrl) linkButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判スレッドを見る').setURL(threadUrl));
     else if (courtUrl) linkButtons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web裁判所で見る').setURL(courtUrl));
@@ -829,7 +931,7 @@ export async function handleCourtModalInteraction(
       return true;
     }
     const expectedStatus = action === 'defense' ? 'awaiting_defense' : 'sanctioned';
-    const current = queryUserOpenAppealableCases(storage, interactionGuildId, modal.user.id, ctx.now(), caseId, expectedStatus);
+    const current = queryUserOpenAppealableCases(storage, guildId, modal.user.id, ctx.now(), caseId, expectedStatus);
     if (!current.length) {
       await modal.editReply({ content: 'この案件はすでに受付を終了しています。' });
       return true;
@@ -839,11 +941,11 @@ export async function handleCourtModalInteraction(
       await modal.editReply({ content: pendingTrialNotice(storage, caseId, modal.user.id) ?? 'この案件は対象外です（審理済み・期限切れ）。' });
       return true;
     }
-    const verdictLabel = result.status === 'acquitted' ? '無罪（解除）' : '有罪確定';
+    const verdictLabel = result.status === 'acquitted' ? '無罪（解除）' : result.warningOnly ? '注意のみ' : '有罪確定';
     const thRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
-    const thUrl = thRef?.threadId ? `https://discord.com/channels/${encodeURIComponent(interactionGuildId)}/${encodeURIComponent(thRef.threadId)}` : null;
+    const thUrl = thRef?.threadId ? `https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(thRef.threadId)}` : null;
     await modal.editReply({
-      content: `**判決：${verdictLabel}**\n${result.verdictReason ?? ''}`.trim(),
+      content: `**判決：${verdictLabel}**\n${publicCaseNotice(result.ruleId, result.evidenceSummary, result.verdictReason ?? '').verdictReason}`.trim(),
       ...(thUrl
         ? {
             components: [
@@ -958,14 +1060,14 @@ export async function handleDirectCourtForumPost(
         return true;
       }
       if (result) {
-        const verdictLabel = result.status === 'acquitted' ? '違反なし（ロール解除・復元）' : '有罪確定';
+        const verdictLabel = result.status === 'acquitted' ? '違反なし（ロール解除・復元）' : result.warningOnly ? '注意のみ' : '有罪確定';
         if (forum && 'setAppliedTags' in thread && typeof thread.setAppliedTags === 'function') {
           const tags = resolveForumTagIds(forum, result.status === 'acquitted' ? ['責任なし', '取消'] : ['処分確定', '棄却']);
           if (tags.length > 0) await thread.setAppliedTags(tags).catch(() => {});
         }
         await thread
           .send({
-            content: `**裁判判決: ${verdictLabel}**\n${result.verdictReason ?? '審理を完了しました。'}`,
+            content: `**裁判判決: ${verdictLabel}**\n${publicCaseNotice(result.ruleId, result.evidenceSummary, result.verdictReason ?? '').verdictReason || '審理を完了しました。'}`,
             allowedMentions: NO_MENTIONS,
           })
           .catch(() => {});
@@ -1003,7 +1105,7 @@ export async function handleDirectCourtForumPost(
   });
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (portal?.isConfigured() && typeof portal.syncCourtPetitions === 'function') {
-    const allPetitions = listCitizenCourtPetitions(storage, snap.guildId);
+    const allPetitions = publicPetitions(storage, snap.guildId);
     void portal
       .syncCourtPetitions({
         guildId: snap.guildId,

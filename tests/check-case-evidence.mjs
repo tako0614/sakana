@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { pendingTrialNotice } from '../laws/police/case-picker.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
+import { activateConduct } from '../laws/conduct/effect.ts';
 import { adjudicatePrivateDefense, filePoliceCase, runDueDefaultTrials, TRIAL_DEFENSE_WINDOW_MS } from '../laws/police/cases.ts';
 import { readAnchoredPublicMessageContext } from '../laws/police/procedure.ts';
 
 const messages = [
   { id: 'parent', guildId: 'g', channelId: 'c', authorId: 'a', content: '質問の文脈', createdAtMs: 1_700_000_000_000 },
-  { id: 'anchor', guildId: 'g', channelId: 'c', authorId: 'b', content: '対象投稿', createdAtMs: 1_700_000_001_000, replyToMessageId: 'parent' },
+  { id: 'anchor', guildId: 'g', channelId: 'c', authorId: 'person', content: '対象投稿', createdAtMs: 1_700_000_001_000, replyToMessageId: 'parent' },
   { id: 'after', guildId: 'g', channelId: 'c', authorId: 'c', content: '訂正', createdAtMs: 1_700_000_002_000 },
 ];
 let call;
@@ -42,6 +43,7 @@ assert.deepEqual(
 );
 
 const storage = new PolityStorage({ polityDbPath: ':memory:', databaseDbPath: ':memory:', archiveDbPath: ':memory:' });
+activateConduct(storage, 1, 'fixture-genesis');
 const start = 1_800_000_000_000;
 let now = start;
 let lastAiInput = '';
@@ -54,7 +56,7 @@ const caseCtx = {
 try {
   const pendingCase = await filePoliceCase(caseCtx, storage, {
     guildId: 'g', targetUserId: 'person', ruleId: 'police/short-burst-flood', severity: 'medium',
-    channelId: 'c', messageId: 'anchor', evidenceSummary: 'saved evidence', suppressDm: true,
+    channelId: 'c', messageId: 'anchor', occurredAtMs: messages[1].createdAtMs, evidenceSummary: 'saved evidence',
   });
   const outcome = await adjudicatePrivateDefense(caseCtx, storage, pendingCase.caseId, 'person', '弁明を保持してください');
   assert.equal(outcome, null);

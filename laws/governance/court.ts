@@ -1,3 +1,5 @@
+import { publicPetitions } from './petition-visibility.js';
+import type { ProposalSandboxSession } from '../../host/watchdog/sandbox.js';
 import { charterText } from '../shared/charter-text.js';
 import type { AiToolDefinition, AmendmentTier, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
@@ -10,10 +12,34 @@ import {
 } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { parseJsonFromLlm } from '../shared/polity-utils.js';
-import { readPublicDeliberationMessages } from './channels.js';
+import { readPublicDeliberationMessages } from './discussion-read.js';
 import { PUBLIC_EVIDENCE_TOOLS, publicEvidence } from './review-evidence.js';
 
+export function recentCourtRulings(storage: PolityStorage | null | undefined, guildId: string, lim: number, excludeId: string) {
+  const recentProps = storage?.polityDb
+    ? (storage.polityDb
+        .prepare(
+          `SELECT proposal_id, tier, status, title, court_approved, court_notes, created_at_ms
+           FROM proposals WHERE guild_id = ? AND proposal_id != ? AND status != 'review_pending' ORDER BY created_at_ms DESC, proposal_id DESC LIMIT ?`,
+        )
+        .all(guildId, excludeId, lim) as Array<Record<string, unknown>>)
+    : [];
+  const petitions = storage ? publicPetitions(storage, guildId) : [];
+  return {
+    recentProposalReviews: recentProps.map((r) => ({
+      proposalId: String(r.proposal_id),
+      tier: String(r.tier),
+      status: String(r.status),
+      title: String(r.title),
+      courtApproved: Boolean(r.court_approved),
+      courtNotes: String(r.court_notes ?? '').slice(0, 220),
+    })),
+    recentCitizenPetitions: petitions.slice(-lim).map(({ subject, verdict, rulingSummary, petitionId }) => ({ subject, verdict, rulingSummary, petitionId })),
+  };
+}
+
 export interface JudicialConstitutionalVerdict {
+  readonly incomplete?: boolean;
   readonly approved: boolean;
   readonly notes: string;
   readonly constitutionalRisk?: 'none' | 'caution' | 'severe';
@@ -87,7 +113,7 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'list_files',
-      description: '公開法リポジトリ（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する（読み取り専用）。',
+      description: '審査する改正案のソース一覧。host/ と engines/ も指定できる。',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -95,7 +121,7 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'read_code',
-      description: '既存の憲法・法・Web UI・LAW.md・テストファイルを読み、変更パッチとの整合性や副作用を裏取りする（読み取り専用）。',
+      description: '改正案のファイルを読み、差分の前後や関連実装を確かめる。',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
@@ -107,7 +133,7 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_code',
-      description: '公開コード全体からシンボル・呼び出し元・定数を検索する（読み取り専用）。',
+      description: '改正案のソースから呼び出し元や定数を検索する。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string' }, dir: { type: 'string' } },
@@ -164,7 +190,7 @@ const COURT_PATCH_TOOLS: readonly AiToolDefinition[] = [
  *
  * Strictly separated from the Judicial Court (`#裁判所` never intervenes before a bill is voted on).
  * Evaluates BOTH constitutional alignment (違憲リスク) AND technical/security quality,
- * attaching an objective report directly into the Jev Citizen Ballot & Observer voting cards.
+ * supplying a judicial report to Observer voting cards. The independent ballot excludes this report.
  * Only severe constitutional destruction or blocking technical/security defects bounce back to Parliament's sandbox.
  */
 export async function reviewPatchConstitutionality(
@@ -175,11 +201,15 @@ export async function reviewPatchConstitutionality(
     readonly tier: AmendmentTier;
     readonly title: string;
     readonly summary: string;
+    readonly readDiscussion?: typeof readPublicDeliberationMessages;
+    readonly onRulings?: (limit: number, data: unknown) => void;
+    readonly candidate?: Pick<ProposalSandboxSession, 'listFiles' | 'readFile' | 'searchCode'>;
     readonly changedFiles: readonly string[];
     readonly diffText: string;
     readonly testPassed: boolean;
     readonly testSummary: string;
     readonly evidenceSummary?: string;
+    readonly policyContext?: Record<string, unknown>;
     readonly discussion?: { id: string; threadId: string; title: string; topic: string; outcome?: string | null };
     readonly ruling?: { id: string; subject: string; verdict: string; summary: string; paths: readonly string[] };
   },
@@ -194,6 +224,7 @@ export async function reviewPatchConstitutionality(
   }
 
   let approved = false;
+  let incomplete = false;
   let notes = '独立評価に接続できないため、再審査が必要です。';
   let finalConstitutionalRisk: JudicialConstitutionalVerdict['constitutionalRisk'];
   let finalTechnicalRisk: JudicialConstitutionalVerdict['technicalRisk'];
@@ -209,7 +240,7 @@ export async function reviewPatchConstitutionality(
         UNTRUSTED_DATA_SYSTEM_RULE,
         '改正案の全差分と関連実装を確認し、憲法との整合性と実装の安全性を deliver_patch_verdict で評価する。',
         input.tier === 'constitutional'
-          ? '憲法改正審査機関（Tier 3）として、現行の権限分離と改正手続の維持、外部依存の禁止、憲法本文と実装の一致も確認する。'
+          ? '憲法改正審査機関（Tier 3）として、現行の権限分離、改正手続、憲法本文と実装の一致を確認する。外部依存を禁止する閉包検証は constitution/ に適用する。host/ と engines/ は基盤としての権限、秘密の保護、復旧への影響を確認する。'
           : '市民の要望や是正判決に根拠がなく、内部の保守だけを目的とする改正は差し戻す。',
         '明白な違憲、情報漏洩や機能停止などの重大な欠陥は severe として差し戻す。判断が分かれる点は caution として採決に委ねる。',
         '引用された法令は原文と照合する。',
@@ -221,7 +252,7 @@ export async function reviewPatchConstitutionality(
       const brief = wrapUntrustedData('PROPOSAL_BRIEF', JSON.stringify({
         title: input.title, summary: input.summary, changedFiles: input.changedFiles,
         evidence: input.evidenceSummary || '提案者からの根拠説明なし',
-        discussion: input.discussion, ruling: input.ruling,
+        discussion: input.discussion, ruling: input.ruling, policyContext: input.policyContext,
         tests: input.testSummary.slice(0, 1600), testsTruncated: input.testSummary.length > 1600,
       }), Infinity);
       const wrappedChunk0 = wrapUntrustedData('CANDIDATE_DIFF', chunks[0] ?? '', Infinity);
@@ -263,57 +294,32 @@ export async function reviewPatchConstitutionality(
                 const wrapped = wrapUntrustedData('CANDIDATE_DIFF_CHUNK', chunks[idx] ?? '', Infinity);
                 return { output: `差分 ${idx}（全${chunks.length}件）\n${wrapped.block}`, onPresented: () => { seenChunks.add(idx); } };
               }
-              case 'list_files':
-                return { output: { files: safeListPublicRepoFiles(ctx.host.repoDir, typeof args.dir === 'string' ? args.dir : '.') } };
-              case 'read_code':
-                return {
-                  output: safeReadPublicRepoFile(
-                    ctx.host.repoDir,
-                    String(args.path ?? ''),
-                    typeof args.startLine === 'number' ? args.startLine : 1,
-                    typeof args.endLine === 'number' ? args.endLine : 260,
-                  ),
-                };
-              case 'search_code':
-                return {
-                  output: safeSearchPublicRepoCode(
-                    ctx.host.repoDir,
-                    String(args.query ?? ''),
-                    typeof args.dir === 'string' ? args.dir : '.',
-                  ),
-                };
+              case 'list_files': {
+                const dir = typeof args.dir === 'string' ? args.dir : '.';
+                return { output: { files: input.candidate?.listFiles(dir) ?? safeListPublicRepoFiles(ctx.host.repoDir, dir) } };
+              }
+              case 'read_code': {
+                const path = String(args.path ?? '');
+                const start = typeof args.startLine === 'number' ? args.startLine : 1;
+                const end = typeof args.endLine === 'number' ? args.endLine : 260;
+                return { output: input.candidate?.readFile(path, start, end)
+                  ?? safeReadPublicRepoFile(ctx.host.repoDir, path, start, end) };
+              }
+              case 'search_code': {
+                const query = String(args.query ?? '');
+                const dir = typeof args.dir === 'string' ? args.dir : '.';
+                return { output: input.candidate?.searchCode(query, dir)
+                  ?? safeSearchPublicRepoCode(ctx.host.repoDir, query, dir) };
+              }
               case 'list_past_rulings': {
                 const lim = Math.max(1, Math.min(20, typeof args.limit === 'number' ? args.limit : 10));
-                const recentProps = storage?.polityDb
-                  ? (storage.polityDb
-                      .prepare(
-                        `SELECT proposal_id, tier, status, title, court_approved, court_notes, created_at_ms
-                         FROM proposals WHERE guild_id = ? ORDER BY created_at_ms DESC LIMIT ?`,
-                      )
-                      .all(input.guildId, lim) as Array<Record<string, unknown>>)
-                  : [];
-                const petitions = storage?.getLawKv<Array<{subject:string;verdict:string;rulingSummary:string;petitionId:string}>>('governance', `court_petitions:${input.guildId}`) ?? [];
-                return {
-                  output: wrapUntrustedData(
-                    'PAST_RULINGS',
-                    JSON.stringify({
-                      recentProposalReviews: recentProps.map((r) => ({
-                        proposalId: String(r.proposal_id),
-                        tier: String(r.tier),
-                        status: String(r.status),
-                        title: String(r.title),
-                        courtApproved: Boolean(r.court_approved),
-                        courtNotes: String(r.court_notes ?? '').slice(0, 220),
-                      })),
-                      recentCitizenPetitions: Array.isArray(petitions) ? petitions.slice(-lim).map(({ subject, verdict, rulingSummary, petitionId }) => ({ subject, verdict, rulingSummary, petitionId })) : [],
-                    }),
-                    Infinity,
-                  ).block,
-                };
+                const data = recentCourtRulings(storage, input.guildId, lim, input.proposalId);
+                input.onRulings?.(lim, data);
+                return { output: wrapUntrustedData('PAST_RULINGS', JSON.stringify(data), Infinity).block };
               }
               case 'read_proposal_discussion': {
                 if (!input.discussion) return { output: { ok: false, error: '公開スレッドとの紐づけがありません。' } };
-                const page = await readPublicDeliberationMessages(ctx, input.discussion.threadId, 12,
+                const page = await (input.readDiscussion ?? readPublicDeliberationMessages)(ctx, input.discussion.threadId, 12,
                   typeof args.before === 'string' ? args.before : undefined);
                 if (!page.ok) return { output: { ok: false, error: page.error } };
                 const speakers = new Map<string, number>();
@@ -355,11 +361,13 @@ export async function reviewPatchConstitutionality(
           finalTechnicalRisk = outcome.result.technicalRisk;
         } else {
           approved = false;
+          incomplete = true;
           notes = '評価結果を取得できなかったため安全側で差し戻しました。';
         }
       } catch (error) {
         ctx.log('warn', 'Independent bill evaluation error; rejecting fail-closed', { error: String(error) });
         approved = false;
+        incomplete = true;
         notes = '評価中にエラーが発生したため安全側で差し戻しました。';
       }
     }
@@ -380,6 +388,7 @@ export async function reviewPatchConstitutionality(
   return {
     approved,
     notes,
+    ...(incomplete ? { incomplete: true } : {}),
     ...(finalConstitutionalRisk ? { constitutionalRisk: finalConstitutionalRisk } : {}),
     ...(finalTechnicalRisk ? { technicalRisk: finalTechnicalRisk } : {}),
   };

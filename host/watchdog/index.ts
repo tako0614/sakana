@@ -1,5 +1,8 @@
+import { ReviewBook, validateReviewRequest } from './reviews.js';
+import { createHash } from 'node:crypto';
+import type { IndependentReviewer, ReviewRequest, ReviewResult } from './review-contract.js';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { GateEvidence, GateVerdict, PendingMirrorSync, WatchdogSlotState } from '../physics/types.js';
 import { runIsolatedConstitutionalGate } from './gate.js';
@@ -11,15 +14,24 @@ import {
   isGitAncestor,
   materializeSlotCommit,
   readMirrorToken,
-  rebaseCommitOntoActive,
   revertCommitOnTop,
   runGit,
   syncVersionedPublicGitMirror,
 } from './git-ops.js';
-import { maybeDeployWorkerForSlot, verifySlotBootHealth, verifySlotTypecheck, writeAtomicJsonFile } from './slot-ops.js';
+import { affectsWorker, maybeDeployWorkerForSlot, verifySlotBootHealth, verifySlotTypecheck, writeAtomicJsonFile } from './slot-ops.js';
 import { WatchdogProcessSupervisor, type LiveWatchOptions } from './supervisor.js';
+import { appendEnactment, enactmentRecordForCommit, readEnactmentHistory } from './enactments.js';
 
 export type { LiveWatchOptions } from './supervisor.js';
+
+function retainCommitRef(repoDir: string, ref: string, commit: string): void {
+  let existing: string | null = null;
+  try { existing = runGit(repoDir, ['rev-parse', '--verify', ref]); } catch { /* new ref */ }
+  if (existing && existing.toLowerCase() !== commit.toLowerCase()) {
+    throw new Error(`Enactment retention ref conflicts with ledger: ${ref}`);
+  }
+  if (!existing) runGit(repoDir, ['update-ref', ref, commit, '0'.repeat(commit.length)]);
+}
 
 export interface WatchdogConfig {
   readonly repoDir: string;
@@ -42,7 +54,6 @@ export interface SlotActivationResult {
   readonly state: WatchdogSlotState;
   readonly rolledBack: boolean;
   readonly version?: string;
-  readonly rebasedFromCommit?: string;
   readonly staleConflict?: boolean;
   readonly mirrorPushed?: boolean;
   readonly workerDeployed?: boolean;
@@ -61,6 +72,7 @@ export class PolityWatchdog {
   readonly statePath: string;
   readonly activeLinkPath: string;
   readonly proposalRegistryPath: string;
+  readonly enactmentRefPrefix: string;
   private readonly signingKey: string;
   private readonly healthCheckTimeoutMs: number;
   private readonly entryRelPath: string;
@@ -71,6 +83,9 @@ export class PolityWatchdog {
   private readonly healthChildUid: number | undefined;
   private readonly healthChildGid: number | undefined;
   private readonly supervisor: WatchdogProcessSupervisor;
+  private readonly reviews: ReviewBook;
+  private reviewer?: IndependentReviewer;
+  private revalidateInputs = false;
 
   constructor(config: WatchdogConfig) {
     this.repoDir = resolve(config.repoDir);
@@ -78,6 +93,7 @@ export class PolityWatchdog {
     this.statePath = join(this.runtimeRootDir, 'state.json');
     this.activeLinkPath = join(this.runtimeRootDir, 'active');
     this.proposalRegistryPath = join(this.runtimeRootDir, 'proposal-registry.json');
+    this.enactmentRefPrefix = `refs/polity-enactments/${createHash('sha256').update(this.runtimeRootDir).digest('hex').slice(0, 20)}`;
     this.signingKey = config.signingKey;
     this.healthCheckTimeoutMs = config.healthCheckTimeoutMs ?? 20_000;
     this.entryRelPath = config.entryRelPath ?? 'constitution/runtime.ts';
@@ -90,6 +106,8 @@ export class PolityWatchdog {
     this.healthChildGid = config.childGid;
     mkdirSync(this.runtimeRootDir, { recursive: true });
 
+    this.reviews = new ReviewBook(this.repoDir, this.runtimeRootDir, this.signingKey);
+    this.finishActiveTransition();
     this.supervisor = new WatchdogProcessSupervisor({
       repoDir: this.repoDir,
       entryRelPath: this.entryRelPath,
@@ -118,8 +136,64 @@ export class PolityWatchdog {
     return JSON.parse(readFileSync(this.statePath, 'utf8')) as WatchdogSlotState;
   }
 
+  readEnactmentHistory() {
+    return readEnactmentHistory(this.readState());
+  }
+
+  /** Persist the first trustworthy observation of a pre-ledger installation.
+   * Earlier enactments remain unknown and are never backdated from Git history. */
+  ensureEnactmentBaseline(nowMs = Date.now()): WatchdogSlotState | null {
+    const state = this.readState();
+    if (!state) return null;
+    const history = readEnactmentHistory(state);
+    if (history.length !== 1 || history[0]!.kind !== 'legacy_snapshot' || history[0]!.atMs !== null) return state;
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new Error('Invalid baseline observation time');
+    const baseline: WatchdogSlotState = { ...state, enactmentHistory: [{ ...history[0]!,
+      atMs: nowMs, effectiveAtMs: nowMs,
+      reason: 'First observed by this Watchdog ledger; earlier enactments are unknown.',
+    }] };
+    this.writeState(baseline);
+    return baseline;
+  }
+
+  private finishActiveTransition() {
+    const state = this.readState();
+    if (!state) return;
+    const target = this.slotDir(state.activeSlot);
+    if (state.activeProposalId) {
+      this.reviews.completeActivation(state, () => atomicSymlink(target, this.activeLinkPath));
+    } else if (existsSync(target)) {
+      let linked: string | null = null;
+      try { linked = realpathSync(this.activeLinkPath); } catch { /* repair missing link */ }
+      if (linked !== realpathSync(target)) atomicSymlink(target, this.activeLinkPath);
+    }
+  }
+
   private writeState(state: WatchdogSlotState): void {
-    writeAtomicJsonFile(this.statePath, state);
+    const previous = this.readState();
+    const history = state.enactmentHistory ?? readEnactmentHistory(previous);
+    const durable = { ...state, enactmentHistory: history };
+    readEnactmentHistory(durable);
+    const persistedHistory = previous?.enactmentHistory ?? [];
+    const baselineUpdate = persistedHistory.length === 1 && history.length === 1 &&
+      persistedHistory[0]!.kind === 'legacy_snapshot' && persistedHistory[0]!.atMs === null &&
+      history[0]!.kind === 'legacy_snapshot' && history[0]!.atMs !== null &&
+      JSON.stringify({ ...persistedHistory[0], atMs: null, effectiveAtMs: null, reason: '' }) ===
+        JSON.stringify({ ...history[0], atMs: null, effectiveAtMs: null, reason: '' });
+    if (!baselineUpdate && persistedHistory.some((record, index) => JSON.stringify(record) !== JSON.stringify(history[index]))) {
+      throw new Error('Enactment ledger cannot be rewritten');
+    }
+    // Keep every commit named by the ledger reachable through local refs. The
+    // refs are created before state.json, so a failed ref cannot publish a
+    // ledger entry whose Git object might later be collected.
+    for (const record of history.slice(previous?.enactmentHistory && !baselineUpdate ? persistedHistory.length : 0)) {
+      const prefix = `${this.enactmentRefPrefix}/${String(record.sequence).padStart(12, '0')}`;
+      retainCommitRef(this.repoDir, prefix, record.commit);
+      for (const [i, commit] of (record.knownPriorCommits ?? []).entries()) {
+        retainCommitRef(this.repoDir, `${prefix}-legacy-${i}`, commit);
+      }
+    }
+    writeAtomicJsonFile(this.statePath, durable);
   }
 
   private readProposalRegistry(): Record<string, { firstSeenAtMs: number; baseCommit: string; candidateCommit: string }> {
@@ -266,20 +340,42 @@ export class PolityWatchdog {
     });
   }
 
+  /** A committed Bot slot and publishing its Web companion are separate
+   * operations. Only a previously authorized, still-current release can resume. */
+  resumeWorkerDeployment() {
+    const current = this.readState();
+    const release = current?.workerDeployment;
+    if (!this.autoDeployWorker || !current || !current.previousCommit || release?.status !== 'pending' ||
+        release.commit !== current.activeCommit) return;
+    const files = runGit(this.repoDir, ['diff', '--no-renames', '--name-only', '-z',
+      current.previousCommit, current.activeCommit]).split('\0').filter(Boolean);
+    if (!affectsWorker(files)) throw new Error('Worker release does not match active change');
+    const result = this.deployWorkerIfNeeded(this.slotDir(current.activeSlot), files);
+    this.writeState({ ...current, workerDeployment: { commit: current.activeCommit,
+      status: result.deployed ? 'deployed' : 'failed' } });
+    return result;
+  }
+
   initializeGenesis(genesisCommit?: string): WatchdogSlotState {
+    if (this.readState()) throw new Error('Genesis already initialized');
     const commit = genesisCommit ?? runGit(this.repoDir, ['rev-parse', 'HEAD']);
     const dir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, 'slot-a', this.slotDir('slot-a'), commit);
     const health = this.checkBootHealth(dir);
     if (!health.ok) throw new Error(`Genesis commit ${commit} failed health check: ${health.detail}`);
     atomicSymlink(dir, this.activeLinkPath);
     const activeVersion = detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0';
+    const genesisAtMs = Date.now();
     const baseState: WatchdogSlotState = {
       activeSlot: 'slot-a',
       activeCommit: commit,
       activeVersion,
       previousCommit: null,
       commitHistory: [],
-      enactedAtMs: Date.now(),
+      enactedAtMs: genesisAtMs,
+      enactmentHistory: appendEnactment(null, {
+        kind: 'genesis', effectiveAtMs: genesisAtMs, commit, previousCommit: null,
+        version: activeVersion, reasonType: 'genesis', reason: 'Genesis initialization',
+      }, genesisAtMs),
       activeProposalId: null,
       postVetoDeadlineMs: null,
       lastRollbackReason: null,
@@ -289,7 +385,7 @@ export class PolityWatchdog {
     const synced = this.pushMirrorOrQueue(baseState, {
       commit,
       version: activeVersion,
-      tagMessage: `Polity OS Genesis ${activeVersion}\nCommit: ${commit}\nSeeded from upstream ideal genesis template.`,
+      tagMessage: `Lexernel Genesis ${activeVersion}\nCommit: ${commit}\nSeeded from upstream ideal genesis template.`,
     });
     return synced.state;
   }
@@ -301,72 +397,115 @@ export class PolityWatchdog {
     readonly bundleBase64: string;
     readonly nowMs?: number;
   }): { readonly ok: boolean; readonly branchName: string; readonly candidateCommit: string; readonly firstSeenAtMs: number } {
+    // A proposal's signed votes belong to one candidate. Reject replacement before Git updates its ref.
+    const existing = this.readProposalRegistry()[input.proposalId];
+    if (existing && existing.candidateCommit.toLowerCase() !== input.candidateCommit.toLowerCase()) {
+      throw new Error('Proposal already registered for a different candidate');
+    }
     const imported = importGitProposalBundle(this.repoDir, this.runtimeRootDir, input);
     const firstSeenAtMs = this.recordProposalSeen(input.proposalId, input.baseCommit, imported.candidateCommit, input.nowMs ?? Date.now());
     return { ...imported, firstSeenAtMs };
   }
 
+  /** Installed only by the trusted host, never from an IPC payload. */
+  setReviewer(reviewer: IndependentReviewer, options: { revalidate?: boolean } = {}) {
+    this.reviewer = reviewer;
+    this.revalidateInputs = options.revalidate !== false;
+  }
+
+  async reviewProposal(input: ReviewRequest, now: () => number = Date.now): Promise<ReviewResult> {
+    validateReviewRequest(input);
+    if (!this.reviewer) throw new Error('No independent reviewer attached');
+    if (this.readState()?.activeCommit !== input.baseCommit) throw new Error('Stale review base');
+    const previous = this.readProposalRegistry()[input.proposalId];
+    if (previous && previous.candidateCommit !== input.candidateCommit) throw new Error('Already registered for a different candidate');
+    if (input.bundleBase64) {
+      importGitProposalBundle(this.repoDir, this.runtimeRootDir, {
+        ...input, proposalId: 'review-' + input.candidateCommit, bundleBase64: input.bundleBase64,
+      });
+    }
+    const result = await this.reviews.assess(input, this.reviewer, () => this.readState()?.activeCommit ?? '', now);
+    if (result.status === 'reviewed_approved') {
+      this.recordProposalSeen(input.proposalId, input.baseCommit, result.binding.candidateCommit, result.reviewedAtMs);
+    }
+    const { judicialInputs: _courtReads, ...projection } = result;
+    // Incomplete records and checkpoints remain private to the Watchdog.
+    if (result.status === 'review_pending' || result.status === 'stale_conflict') {
+      const { score: _partial, summary: _partialSummary, ...publicStatus } = projection;
+      return publicStatus;
+    }
+    return projection;
+  }
+
+  async activateFromIpc(newCommit: string, evidence: GateEvidence, refresh: () => GateEvidence): Promise<SlotActivationResult> {
+    const registered = this.readProposalRegistry()[evidence.proposalId];
+    if (this.revalidateInputs && registered?.baseCommit === this.readState()?.activeCommit) {
+      if (!this.reviewer) throw new Error('Independent review unavailable');
+      await this.reviews.revalidate(newCommit, evidence, this.reviewer);
+    }
+    // Take the clock and vote ledger again after the asynchronous readback.
+    return this.activateChecked(newCommit, refresh());
+  }
+
   activateProposal(newCommit: string, evidence: GateEvidence): SlotActivationResult {
+    if (this.revalidateInputs) throw new Error('Activation requires independent review readback');
+    return this.activateChecked(newCommit, evidence);
+  }
+
+  private activateChecked(newCommit: string, evidence: GateEvidence): SlotActivationResult {
     const current = this.readState();
     if (!current) throw new Error('Watchdog is not initialized; call initializeGenesis() first');
 
-    let effectiveCommit = newCommit;
-    let rebasedFromCommit: string | undefined;
-
-    if (!isGitAncestor(this.repoDir, current.activeCommit, newCommit)) {
-      const rebased = rebaseCommitOntoActive(this.repoDir, newCommit, current.activeCommit, evidence.proposalId);
-      if (!rebased.ok) {
-        const conflictVerdict: GateVerdict = {
-          approved: false,
-          tier: 'ordinary',
-          reason: rebased.error,
-          changedFiles: [],
-          tally: { approve: 0, reject: 0, voterIds: [] },
-          checks: [{ name: 'linear_rebase', passed: false, detail: rebased.error }],
-          requiresPostVetoWindowMs: 0,
-        };
-        return { ok: false, verdict: conflictVerdict, state: current, rolledBack: false, staleConflict: rebased.conflict, error: rebased.error };
-      }
-      effectiveCommit = rebased.rebasedCommit;
-      rebasedFromCommit = newCommit;
+    if (evidence.mode === 'enact' && current.activeProposalId && current.activeProposalId === evidence.proposalId &&
+        current.activeCommit === newCommit && (!evidence.targetCommit || evidence.targetCommit === newCommit)) {
+      this.finishActiveTransition();
+      return this.reviews.replayActivation(evidence, current);
+    }
+    if (!this.supervisor.canSwitchFrom(current.activeCommit)) {
+      throw new Error('Runtime handoff in progress. Retry the registered proposal after the active slot is ready.');
+    }
+    if (evidence.mode !== 'enact') throw new Error('Activation requires enact evidence');
+    if (evidence.targetCommit !== undefined && evidence.targetCommit.toLowerCase() !== newCommit.toLowerCase()) {
+      throw new Error('Activation target does not match candidate commit');
+    }
+    const registered = this.readProposalRegistry()[evidence.proposalId];
+    if (registered && registered.candidateCommit.toLowerCase() !== newCommit.toLowerCase()) {
+      throw new Error('Activation does not match registered proposal candidate');
     }
 
-    const firstSeen = this.getProposalFirstSeenAtMs(evidence.proposalId, newCommit);
-    const safeEvidence: GateEvidence =
-      firstSeen !== null && typeof evidence.proposedAtMs === 'number' && Number.isFinite(evidence.proposedAtMs)
-        ? { ...evidence, proposedAtMs: Math.max(firstSeen, evidence.proposedAtMs) }
-        : evidence;
+    if (!registered) throw new Error('Activation requires a matching registered proposal candidate');
+    if (registered.baseCommit !== current.activeCommit) {
+      const detail = 'The base changed after review. A new proposal and approval are required.';
+      return {
+        ok: false, state: current, rolledBack: false, staleConflict: true, error: detail,
+        verdict: { approved: false, tier: 'ordinary', reason: detail, changedFiles: [],
+          tally: { approve: 0, reject: 0, voterIds: [] }, requiresPostVetoWindowMs: 0,
+          checks: [{ name: 'reviewed_base', passed: false, detail }] },
+      };
+    }
+    const reviewed = this.reviews.requireApproval(newCommit, evidence, evidence.evaluatedAtMs);
+    if (reviewed.binding.baseCommit !== current.activeCommit) throw new Error('Review base mismatch');
+    const effectiveCommit = newCommit;
+    const safeEvidence: GateEvidence = {
+      ...evidence,
+      proposedAtMs: Math.max(registered.firstSeenAtMs, reviewed.reviewedAtMs),
+      testsPassed: reviewed.testPassed, testSummary: reviewed.testSummary,
+      courtApproved: reviewed.courtApproved, courtNotes: reviewed.courtNotes,
+      socialBallot: reviewed.summary,
+      signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) &&
+        action.timestampMs >= reviewed.reviewedAtMs && action.timestampMs <= evidence.evaluatedAtMs),
+    };
 
     const verdict = runIsolatedConstitutionalGate({
       request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence },
       signingKey: this.signingKey,
     });
     if (!verdict.approved) {
-      return { ok: false, verdict, state: current, rolledBack: false, rebasedFromCommit, error: verdict.reason };
+      return { ok: false, verdict, state: current, rolledBack: false, error: verdict.reason };
     }
 
     const nextSlot = this.pickSafeNextSlot(current.activeSlot);
     const nextDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, nextSlot, this.slotDir(nextSlot), effectiveCommit);
-    if (rebasedFromCommit) {
-      const tscCheck = this.checkTypecheck(nextDir, verdict.changedFiles);
-      if (!tscCheck.ok) {
-        rmSync(nextDir, { recursive: true, force: true });
-        const updated: WatchdogSlotState = {
-          ...current,
-          lastRollbackReason: `Post-rebase TypeScript check failed for ${effectiveCommit}: ${tscCheck.detail}`,
-        };
-        this.writeState(updated);
-        return {
-          ok: false,
-          verdict,
-          state: updated,
-          rolledBack: true,
-          rebasedFromCommit,
-          staleConflict: true,
-          error: updated.lastRollbackReason ?? 'Post-rebase TypeScript check failed',
-        };
-      }
-    }
     const health = this.checkBootHealth(nextDir);
     if (!health.ok) {
       rmSync(nextDir, { recursive: true, force: true });
@@ -375,11 +514,10 @@ export class PolityWatchdog {
         lastRollbackReason: `Slot boot health check failed for ${effectiveCommit}: ${health.detail}`,
       };
       this.writeState(updated);
-      return { ok: false, verdict, state: updated, rolledBack: true, rebasedFromCommit, error: updated.lastRollbackReason ?? 'Boot health check failed' };
+      return { ok: false, verdict, state: updated, rolledBack: true, error: updated.lastRollbackReason ?? 'Boot health check failed' };
     }
 
-    atomicSymlink(nextDir, this.activeLinkPath);
-    const now = Date.now();
+    const now = evidence.evaluatedAtMs;
     const prevStack = [current.activeCommit, ...(current.commitHistory ?? [])].filter(
       (sha, idx, arr) => Boolean(sha) && arr.indexOf(sha) === idx,
     );
@@ -393,12 +531,21 @@ export class PolityWatchdog {
       previousCommit: current.activeCommit,
       commitHistory: prevStack.slice(0, 20),
       enactedAtMs: now,
+      enactmentHistory: appendEnactment(current, {
+        kind: 'enact', effectiveAtMs: now, commit: effectiveCommit, previousCommit: current.activeCommit,
+        version: nextVersion, reasonType: verdict.tier, reason: verdict.reason,
+        proposalId: evidence.proposalId,
+        ...(evidence.reviewId ? { reviewId: evidence.reviewId } : {}),
+        ...(evidence.reviewRevision !== undefined ? { reviewRevision: evidence.reviewRevision } : {}),
+        ...(evidence.reviewScoreDigest ? { reviewScoreDigest: evidence.reviewScoreDigest } : {}),
+      }),
       activeProposalId: evidence.proposalId,
+      ...(affectsWorker(verdict.changedFiles) ? { workerDeployment: { commit: effectiveCommit,
+        status: this.autoDeployWorker ? 'pending' as const : 'manual' as const } } : {}),
       postVetoDeadlineMs: verdict.requiresPostVetoWindowMs > 0 ? now + verdict.requiresPostVetoWindowMs : null,
       lastRollbackReason: null,
       pendingMirrorSync: null,
     };
-    this.writeState(nextState);
     const tagLines = [
       `${nextVersion}: ${evidence.title || evidence.proposalId}`,
       '',
@@ -407,24 +554,30 @@ export class PolityWatchdog {
       `Commit: ${current.activeCommit.slice(0, 7)} -> ${effectiveCommit.slice(0, 7)}`,
       `Observer Tally: approve=${verdict.tally.approve}, reject=${verdict.tally.reject}`,
       ...(evidence.socialBallot
-        ? [`Citizen Ballot: approval=${evidence.socialBallot.approvalRatePct}% (support=${evidence.socialBallot.supportCount}, oppose=${evidence.socialBallot.opposeCount}, abstain=${evidence.socialBallot.abstainCount})`]
+        ? [`Citizen Ballot: approval=${evidence.socialBallot.approvalRatePct}% (members=${evidence.socialBallot.evaluatedCitizens})`]
         : []),
       ...(evidence.summary ? ['', evidence.summary.slice(0, 600)] : []),
       ...(verdict.changedFiles.length > 0 ? ['', `Files: ${verdict.changedFiles.slice(0, 20).join(', ')}`] : []),
     ];
-    const mirrorRes = this.pushMirrorOrQueue(nextState, { commit: effectiveCommit, version: nextVersion, tagMessage: tagLines.join('\n') });
-    const workerRes = this.deployWorkerIfNeeded(nextDir, verdict.changedFiles);
-    return {
+    const mirror = { commit: effectiveCommit, version: nextVersion, tagMessage: tagLines.join('\n') };
+    const committed = this.publicMirrorRemote ? { ...nextState, pendingMirrorSync: { ...mirror, attempts: 0 } } : nextState;
+    this.reviews.stageActivation(evidence, { ok: true, verdict, state: committed, rolledBack: false, version: nextVersion });
+    this.writeState(committed);
+    this.finishActiveTransition();
+    const mirrorRes = this.pushMirrorOrQueue(committed, mirror);
+    const workerRes = this.resumeWorkerDeployment() ?? { deployed: false, error: undefined };
+    const outcome: SlotActivationResult = {
       ok: true,
       verdict,
-      state: mirrorRes.state,
+      state: this.readState() ?? mirrorRes.state,
       rolledBack: false,
       version: nextVersion,
-      rebasedFromCommit,
       mirrorPushed: mirrorRes.pushed,
       workerDeployed: workerRes.deployed,
       ...(workerRes.error ? { workerDeployError: workerRes.error } : {}),
     };
+    this.reviews.rememberActivation(outcome);
+    return outcome;
   }
 
   evaluatePostVetoAndMaybeRollback(evidence: GateEvidence): {
@@ -436,6 +589,13 @@ export class PolityWatchdog {
     const current = this.readState();
     if (!current) throw new Error('Watchdog is not initialized');
     const targetCommit = evidence.targetCommit?.trim() || current.activeCommit;
+    const period = this.reviews.postVetoWindow(evidence.proposalId, evidence.guildId, targetCommit);
+    if (period) {
+      evidence = { ...evidence, postVetoDeadlineMs: period.end,
+        signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) && action.timestampMs >= period.start) };
+    } else if (current.activeProposalId !== evidence.proposalId || targetCommit !== current.activeCommit || !current.postVetoDeadlineMs) {
+      throw new Error('Unregistered post-veto target');
+    }
     const isLatestCommit = targetCommit === current.activeCommit;
     const targetPrev = current.previousCommit ?? current.commitHistory?.[0] ?? null;
 
@@ -468,7 +628,10 @@ export class PolityWatchdog {
     if (!verdict.rollbackTriggered) return { rolledBack: false, verdict, state: current };
 
     if (isLatestCommit && targetPrev) {
-      const rolledState = this.forceRollback(verdict.reason);
+      const rolledState = this.forceRollback(verdict.reason, undefined, {
+        kind: 'post_veto_rollback', effectiveAtMs: evidence.evaluatedAtMs,
+        proposalId: evidence.proposalId,
+      });
       const nextVersion = rolledState.activeVersion ?? bumpSemVer(current.activeVersion ?? 'v1.0.0', 'rollback');
       const archiveTag = `archive/rollback-${nextVersion}-${current.activeCommit.slice(0, 7)}`;
       const mirrorRes = this.pushMirrorOrQueue(rolledState, {
@@ -496,7 +659,6 @@ export class PolityWatchdog {
         const nextDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, nextSlot, this.slotDir(nextSlot), rev.revertCommit);
         const diffBack = runGit(this.repoDir, ['diff', '--name-only', `${current.activeCommit}..${rev.revertCommit}`]).split('\n').map((s) => s.trim()).filter(Boolean);
         if (this.checkTypecheck(nextDir, diffBack).ok && this.checkBootHealth(nextDir).ok) {
-          atomicSymlink(nextDir, this.activeLinkPath);
           const nextVersion = bumpSemVer(current.activeVersion ?? detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0', 'revert');
           const nextState: WatchdogSlotState = {
             activeSlot: nextSlot,
@@ -505,12 +667,23 @@ export class PolityWatchdog {
             previousCommit: current.activeCommit,
             commitHistory: [current.activeCommit, ...(current.commitHistory ?? [])].slice(0, 20),
             enactedAtMs: Date.now(),
+            enactmentHistory: appendEnactment(current, {
+              kind: 'partial_revert', effectiveAtMs: evidence.evaluatedAtMs,
+              commit: rev.revertCommit, previousCommit: current.activeCommit,
+              version: nextVersion, reasonType: 'post_veto', reason: verdict.reason,
+              proposalId: evidence.proposalId, targetCommit,
+              ...(enactmentRecordForCommit(current, targetCommit, evidence.proposalId)?.reviewId
+                ? { reviewId: enactmentRecordForCommit(current, targetCommit, evidence.proposalId)!.reviewId } : {}),
+              ...(enactmentRecordForCommit(current, targetCommit, evidence.proposalId)?.reviewRevision !== undefined
+                ? { reviewRevision: enactmentRecordForCommit(current, targetCommit, evidence.proposalId)!.reviewRevision } : {}),
+            }),
             activeProposalId: null,
             postVetoDeadlineMs: null,
             lastRollbackReason: verdict.reason,
             pendingMirrorSync: null,
           };
           this.writeState(nextState);
+          this.finishActiveTransition();
           const mirrorRes = this.pushMirrorOrQueue(nextState, {
             commit: rev.revertCommit,
             version: nextVersion,
@@ -532,34 +705,56 @@ export class PolityWatchdog {
     return { rolledBack: false, verdict: { ...verdict, reason: `${verdict.reason} (automatic revert failed; manual resolution required)` }, state: current };
   }
 
-  forceRollback(reason: string): WatchdogSlotState {
+  forceRollback(reason: string, startupRollback?: WatchdogSlotState['startupRollback'], event?: {
+    readonly kind: 'post_veto_rollback' | 'crash_rollback';
+    readonly effectiveAtMs: number;
+    readonly proposalId?: string;
+  }): WatchdogSlotState {
     const current = this.readState();
     const targetPrev = current?.previousCommit ?? current?.commitHistory?.[0] ?? null;
     if (!current || !targetPrev) throw new Error('Cannot roll back: no previousCommit recorded');
     const prevSlot = this.inactiveSlot(current.activeSlot);
-    const prevDir = materializeSlotCommit(this.repoDir, this.runtimeRootDir, prevSlot, this.slotDir(prevSlot), targetPrev);
-    atomicSymlink(prevDir, this.activeLinkPath);
+    materializeSlotCommit(this.repoDir, this.runtimeRootDir, prevSlot, this.slotDir(prevSlot), targetPrev);
     const remainingHistory = (current.commitHistory ?? []).filter((sha) => sha !== targetPrev && sha !== current.activeCommit);
     const nextVersion = bumpSemVer(current.activeVersion ?? detectLatestSemVerTag(this.repoDir) ?? 'v1.0.0', 'rollback');
+    const targetRecord = enactmentRecordForCommit(current, current.activeCommit, event?.proposalId ?? current.activeProposalId ?? undefined);
+    const rollbackAtMs = Date.now();
     const nextState: WatchdogSlotState = {
       activeSlot: prevSlot,
       activeCommit: targetPrev,
       activeVersion: nextVersion,
       previousCommit: remainingHistory[0] ?? null,
       commitHistory: remainingHistory,
-      enactedAtMs: Date.now(),
+      enactedAtMs: rollbackAtMs,
+      enactmentHistory: appendEnactment(current, {
+        kind: event?.kind ?? 'manual_rollback', effectiveAtMs: event?.effectiveAtMs ?? rollbackAtMs,
+        commit: targetPrev, previousCommit: current.activeCommit,
+        version: nextVersion, reasonType: event?.kind === 'post_veto_rollback' ? 'post_veto'
+          : event?.kind === 'crash_rollback' ? 'crash' : 'manual', reason,
+        targetCommit: current.activeCommit,
+        ...(event?.proposalId ?? current.activeProposalId ? { proposalId: (event?.proposalId ?? current.activeProposalId)! } : {}),
+        ...(targetRecord?.reviewId ? { reviewId: targetRecord.reviewId } : {}),
+        ...(targetRecord?.reviewRevision !== undefined ? { reviewRevision: targetRecord.reviewRevision } : {}),
+        ...(targetRecord?.reviewScoreDigest ? { reviewScoreDigest: targetRecord.reviewScoreDigest } : {}),
+      }, rollbackAtMs),
       activeProposalId: null,
       postVetoDeadlineMs: null,
       lastRollbackReason: reason,
+      ...(startupRollback ? { startupRollback } : {}),
       pendingMirrorSync: null,
     };
     this.writeState(nextState);
+    this.finishActiveTransition();
     return nextState;
   }
 
   private handleStartupCrashRollback(crashedState: WatchdogSlotState, reason: string): WatchdogSlotState {
     const crashedCommit = crashedState.activeCommit;
-    const rolled = this.forceRollback(reason);
+    const rolled = this.forceRollback(reason, crashedState.activeProposalId
+      ? { proposalId: crashedState.activeProposalId, commit: crashedCommit } : undefined, {
+      kind: 'crash_rollback', effectiveAtMs: Date.now(),
+      ...(crashedState.activeProposalId ? { proposalId: crashedState.activeProposalId } : {}),
+    });
     const nextVersion = rolled.activeVersion ?? bumpSemVer(crashedState.activeVersion ?? 'v1.0.0', 'crash_rollback');
     this.pushMirrorOrQueue(rolled, {
       commit: rolled.activeCommit,

@@ -1,15 +1,19 @@
+import './configured-server.mjs';
+import { ruleDetailsPanel } from '../laws/governance/rule-guide.ts';
+import { renderRulesView } from '../worker/src/polity/views/rules.ts';
+import { decideSentence } from '../laws/conduct/penalties.ts';
 import assert from 'node:assert/strict';
 
 import { scanRealtimeRiskSignals } from '../laws/police/signals.ts';
 import { BANNED_WORDS, FLOOD_EXEMPT_CHANNEL_IDS, POLICE_THRESHOLDS, computeEscalatedSanction, PoliceRuleEngine } from '../laws/police/rules.ts';
 import {
-  INITIAL_SERVER_STATUTES,
+  INITIAL_SERVER_STATUTES, publicRule, holdDurationMs,
   formatSingleStatuteForPrompt,
   getStatuteById,
   isRequiredArrestCriterionIndex,
   requiredArrestCriterionIndexForRuleId,
   resolveStatuteForRuleId,
-} from '../laws/police/statutes.ts';
+} from '../laws/conduct/index.ts';
 
 for (const statute of INITIAL_SERVER_STATUTES) {
   assert.equal(getStatuteById(statute.id), statute);
@@ -69,15 +73,15 @@ assert.equal(resolveStatuteForRuleId(phishing.ruleId)?.id, phishing.statuteId);
 engine.reset();
 let flood = null;
 for (let i = 0; i < POLICE_THRESHOLDS.shortBurstCount - 1; i += 1) {
-  flood = evaluate(`flood-${i}`, `unique message ${i}`, 10_000 + i);
+  flood = evaluate(`flood-${i}`, '流し', 10_000 + i);
   assert.equal(flood, null, 'short-burst detector must stay below its declared threshold');
 }
-flood = evaluate(`flood-${POLICE_THRESHOLDS.shortBurstCount - 1}`, `unique message ${POLICE_THRESHOLDS.shortBurstCount - 1}`, 10_000 + POLICE_THRESHOLDS.shortBurstCount - 1);
+flood = evaluate(`flood-${POLICE_THRESHOLDS.shortBurstCount - 1}`, '流し', 10_000 + POLICE_THRESHOLDS.shortBurstCount - 1);
 assert.equal(flood?.ruleId, 'police/short-burst-flood');
 assert.equal(resolveStatuteForRuleId(flood.ruleId)?.id, flood.statuteId);
 
 const spamLaw = INITIAL_SERVER_STATUTES.find(({ id }) => id === 'anti-spam-harassment');
-assert.ok(spamLaw.elements.some((element) => element.includes('BANNED_WORDS')));
+assert.ok(spamLaw.elements.some((element) => element.includes('禁止語句')));
 for (const [index, word] of BANNED_WORDS.entries()) {
   const bannedEngine = new PoliceRuleEngine();
   const match = bannedEngine.evaluate({
@@ -117,9 +121,38 @@ for (const [index, criterion] of law.arrestCriteria.allowArrestWhen.entries()) {
 
 const promotionFirst = computeEscalatedSanction('high', 0, 'sharing-and-promotion');
 const promotionRepeat = computeEscalatedSanction('medium', 3, 'police/sharing-and-promotion');
-assert.equal(promotionFirst.durationMs, 3 * 60 * 60_000, 'standalone promotion sanction follows its 3-hour statutory ceiling');
-assert.equal(promotionRepeat.indefinite, false, 'guidance-first promotion cannot receive indefinite isolation');
-assert.equal(promotionRepeat.durationMs, 3 * 60 * 60_000);
-assert.equal(computeEscalatedSanction('medium', 3, 'anti-spam-harassment').indefinite, true, 'Article 3 repeat ladder stays eligible for its stated escalation');
+assert.equal(promotionFirst.durationMs, 0);
+assert.equal(promotionFirst.maxMinutes, 0);
+assert.equal(promotionRepeat.indefinite, false);
+assert.equal(promotionRepeat.durationMs, 15 * 60_000);
+for (const law of INITIAL_SERVER_STATUTES) {
+  const plan = computeEscalatedSanction('high', 100, law.id);
+  assert.equal(plan.indefinite, false);
+  assert.equal(plan.maxMinutes, law.sanctionGuideline.maxFiniteMinutes);
+  assert.ok(plan.durationMs <= plan.maxMinutes * 60_000);
+}
+
+// Simulate an amendment without changing the police, court, Discord or Web code.
+const amended = getStatuteById('anti-spam-harassment');
+const band = amended.sanctionGuideline.bands.medium;
+const hold = amended.arrestCriteria;
+const original = [band.firstLimit, hold.maxMinutes];
+try {
+  band.firstLimit = 23;
+  hold.maxMinutes = 17;
+  const plan = computeEscalatedSanction('medium', 0, 'police/duplicate-spam');
+  assert.equal(decideSentence(plan, { durationMinutes: 120 }, { wasPreTrial: true }).recommendedDurationMinutes, 23);
+  assert.equal(holdDurationMs('police/duplicate-spam'), 17 * 60_000);
+  const discord = ruleDetailsPanel('guild', amended.id, true).embeds[0].toJSON().fields.map(f => f.value).join(' ');
+  const web = renderRulesView({ guildId: 'guild', rules: [publicRule(amended)] });
+  for (const text of [discord, web, formatSingleStatuteForPrompt(amended)]) {
+    assert.match(text, /23分/);
+    assert.match(text, /17分/);
+  }
+  assert.equal(holdDurationMs('police/phishing-scam-link'), 30 * 60_000);
+  assert.equal(holdDurationMs('police/sharing-and-promotion'), 0);
+} finally {
+  [band.firstLimit, hold.maxMinutes] = original;
+}
 
 console.log('[PASS] statute, detector, guide source, and arrest criteria alignment');

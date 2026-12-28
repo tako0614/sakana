@@ -1,0 +1,38 @@
+{
+  "schema": "sakana.mandate-replay/v1",
+  "cohortFrozen": true,
+  "anonymized": true,
+  "communityId": "community-fixture",
+  "cutoffAt": "2026-01-31T23:59:59.000Z",
+  "sourcePolicyVersion": "public-current-visible-v1",
+  "promptPolicyVersion": "ballot-reading-A-B-v1",
+  "scorePolicyVersion": "approval-tenths-v1",
+  "experimentPolicy": "A-A-repeat-B/v1",
+  "case": {
+    "id": "notification-scope-01",
+    "currentState": "通知が既定で全時間帯に届く。",
+    "proposedChange": "深夜の通知を既定で抑え、利用者が個別に解除できる。",
+    "impactBrief": "変更差分: 深夜通知の既定値を抑制へ変更。投稿や発言自体は禁止しない。"
+  },
+  "residents": [
+    { "id": "r01", "memberActive": true, "optedOut": false, "sources": [
+      { "id": "s01", "kind": "public-history", "guildId": "community-fixture", "channelId": "channel-public-1", "authorId": "r01", "replyToMessageId": "other-public-message", "createdAt": "2026-01-10T10:00:00Z", "visibility": "public", "currentlyVisible": true, "withdrawn": false, "editedAfterCutoff": false, "cutoffRevisionId": "rev1", "currentRevisionId": "rev1", "content": "夜の通知を少なくしたい。投稿は禁止しないでほしい。" }
+    ] },
+    { "id": "r02", "memberActive": true, "optedOut": false, "sources": [
+      { "id": "s02", "kind": "opinion-letter", "anonymous": true, "createdAt": "2026-01-15T10:00:00Z", "visibility": "public", "currentlyVisible": true, "withdrawn": false, "editedAfterCutoff": false, "cutoffRevisionId": "rev2", "currentRevisionId": "rev2", "text": "夜間の通知は減ると助かる。必要な連絡は受け取りたい。" }
+    ] },
+    { "id": "r03", "memberActive": true, "optedOut": false, "sources": [
+      { "id": "s03", "kind": "public-history", "guildId": "community-fixture", "channelId": "channel-public-2", "authorId": "r03", "createdAt": "2026-01-20T10:00:00Z", "visibility": "public", "currentlyVisible": true, "withdrawn": false, "editedAfterCutoff": false, "cutoffRevisionId": "rev3", "currentRevisionId": "rev3", "content": "全員に同じ設定を強制するより、選べる方がよい。" }
+    ] }
+  ],
+  "directLaterStatements": [
+    { "residentId": "r01", "sourceId": "later01", "createdAt": "2026-02-10T10:00:00Z", "currentlyVisible": true, "optedOut": false, "withdrawn": false, "editedAfterStatement": false, "statementRevisionId": "later-rev1", "currentRevisionId": "later-rev1", "explicitPosition": "supports", "text": "通知の既定変更に賛成する。" },
+    { "residentId": "r02", "sourceId": "later02", "createdAt": "2026-02-12T10:00:00Z", "currentlyVisible": true, "optedOut": false, "withdrawn": false, "editedAfterStatement": false, "statementRevisionId": "later-rev2", "currentRevisionId": "later-rev2", "explicitPosition": "opposes", "text": "全員共通の設定には反対する。" }
+  ],
+  "fixtureScores": {
+    "kind": "fixed-readings/v1",
+    "A:s01": 80, "A:s02": 60, "A:s03": 40,
+    "B:s01": 40, "B:s02": 60, "B:s03": 40,
+    "repeatA:s01": 75, "repeatA:s02": 60, "repeatA:s03": 40
+  }
+}

@@ -22,23 +22,16 @@ export const CASE_ORDER = `
   updated_at_ms DESC`;
 
 export interface Participation {
-  has_policy: number;
-  auto_update_enabled: number | null;
-  is_active_voter: number | null;
   case_id: string | null;
   status: string | null;
   defense_deadline_ms: number | null;
 }
 
-// Never send case evidence or policy text to the landing page.
+// Only return the public court-case shortcut. Personal voting profiles are not read by Web.
 export async function loadParticipation(env: PolityEnv, guildId: string, userId: string, now: number) {
   return env.LAWS.prepare(`
-    SELECT (LENGTH(TRIM(COALESCE(effective_text, ''))) > 0 OR
-            LENGTH(TRIM(COALESCE(human_text, ''))) > 0 OR
-            LENGTH(TRIM(COALESCE(auto_draft, ''))) > 0) AS has_policy,
-           auto_update_enabled, is_active_voter, c.case_id, c.status, c.defense_deadline_ms
+    SELECT c.case_id, c.status, c.defense_deadline_ms
     FROM (SELECT 1) AS anchor
-    LEFT JOIN polity_citizen_contexts ON guild_id = ?1 AND user_id = ?2
     LEFT JOIN (
       SELECT case_id, status, defense_deadline_ms FROM polity_police_cases
       WHERE guild_id = ?1 AND target_user_id = ?2 AND COALESCE(TRIM(defense_text), '') = ''

@@ -63,6 +63,11 @@ try {
   assert.deepEqual(page1.map((message) => message.id), ['tie-a', 'tie-b']);
   const page2 = api.getPublicMessagesAfter('g', { sinceMs: old + 100_000, afterId: 'tie-b', limit: 2, excludeBots: false });
   assert.deepEqual(page2.map((message) => message.id), ['tie-c']);
+  for (let i = 0; i < 1001; ++i) {
+    insert.run('extra-' + i, 'public', 'member-' + i, 'ordinary message', old + 200_000, 0, null);
+  }
+  const authors = api.listActivePublicAuthors('g', { sinceMs: old + 200_000, minMessages: 1, maxAuthors: 'all' });
+  assert.equal(authors.length, 1001);
 } finally {
   storage.close();
 }

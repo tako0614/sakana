@@ -1,3 +1,4 @@
+import { activateConduct } from '../laws/conduct/effect.ts';
 import assert from 'node:assert/strict';
 import { runPolicePatrol } from '../laws/police/patrol.ts';
 
@@ -12,6 +13,7 @@ const storage = {
   polityDb: { prepare: () => ({ get: () => undefined, all: () => [] }) },
   getLawKv: (_domain, key) => kv.get(key), setLawKv: (_domain, key, value) => kv.set(key, value),
 };
+activateConduct(storage, now - 60_000, 'fixture-genesis');
 const archive = {
   getArchiveDbPath: () => ':memory:',
   getRecentPublicMessages: (_guildId, options = {}) => messages.filter((m) => m.createdAtMs >= (options.sinceMs ?? 0))

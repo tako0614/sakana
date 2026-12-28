@@ -1,5 +1,5 @@
 /**
- * Composed CSP-safe stylesheet for Sakana Polity OS (`worker/src/polity/styles.ts`).
+ * Composed CSP-safe stylesheet for Lexernel (`worker/src/polity/styles.ts`).
  * Split cleanly into modular domain partials under `worker/src/polity/styles/`.
  */
 import { BASE_CSS } from './styles/base.ts';

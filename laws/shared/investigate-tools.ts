@@ -198,6 +198,7 @@ export function readUserCaseHistory(
   guildId: string,
   userId: string,
   limit = 10,
+  beforeMs?: number,
 ): {
   readonly priorSanctionedLast30d: number;
   readonly cases: Array<{
@@ -209,18 +210,20 @@ export function readUserCaseHistory(
     readonly evidenceSummary: string;
   }>;
 } {
-  const now = Date.now();
+  const now = beforeMs ?? Date.now();
   const rows = storage.polityDb
     .prepare(
-      `SELECT case_id, rule_id, status, severity, evidence_summary, created_at_ms
-       FROM law_cases WHERE guild_id = ? AND target_user_id = ?
+      `SELECT case_id, rule_id, status, severity, evidence_summary, created_at_ms, updated_at_ms
+       FROM law_cases WHERE guild_id = ? AND target_user_id = ? AND updated_at_ms < ?
        ORDER BY created_at_ms DESC LIMIT ?`,
     )
-    .all(guildId, userId, Math.max(1, Math.min(20, limit))) as Array<Record<string, unknown>>;
+    .all(guildId, userId, beforeMs ?? Number.MAX_SAFE_INTEGER, Math.max(1, Math.min(20, limit))) as Array<Record<string, unknown>>;
 
-  const prior30d = rows.filter(
-    (r) => String(r.status) === 'sanctioned' && Number(r.created_at_ms ?? 0) >= now - 30 * 24 * 60 * 60_000,
-  ).length;
+  // The history excerpt is paged. The count must be independent of the requested excerpt size.
+  const prior30d = (storage.polityDb.prepare(
+    'SELECT COUNT(*) AS n FROM law_cases WHERE guild_id = ? AND target_user_id = ? ' +
+    "AND status = 'sanctioned' AND updated_at_ms >= ? AND updated_at_ms < ?",
+  ).get(guildId, userId, now - 30 * 24 * 60 * 60_000, now) as { n: number } | undefined)?.n ?? 0;
 
   return {
     priorSanctionedLast30d: prior30d,

@@ -1,26 +1,19 @@
+import { policyDigest } from '../../host/watchdog/review-contract.js';
+import { buildPolicyContext, preparePolicyReview, validatePolicyRationale, type PolicyContext } from './policy-context.js';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AmendmentTier, LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import type { ProposalSandboxSession, SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
-import type { DemocracyLawApi, DeterministicSocialScore } from '../democracy/api.js';
+import type { DeterministicSocialScore } from '../democracy/api.js';
 import type { ProposalRecord } from './api.js';
 import { advanceSingleProposal, persistProposalRecord } from './brake.js';
 import { bindDeliberationThreadToProposal, listPublicDeliberations, syncProposalPublicChannels } from './channels.js';
-import { reviewPatchConstitutionality } from './court.js';
-import { listCitizenCourtPetitions } from './court-intake.js';
+import { clearPendingReview, requestMandateReview, stageReview } from './mandate.js';
+import { reviewRulings } from './petition-visibility.js';
 
-/**
- * Shared Live Proposal Submission Gate (`laws/governance/submission-gate.ts`).
- *
- * Powers `submit_proposal` inside BOTH the Unified Parliament Agent and `legislator.ts`:
- *   Verify/Security/Closure -> Independent Court Agent -> Design X Jev Continuous Ballot
- *   -> Watchdog H_old Bundle Import -> Enact / Open Observer Veto Window.
- *
- * When Court or Ballot rejects on a non-final attempt, returns concrete structured feedback
- * straight back to the calling agent inside the SAME sandbox so it can revise autonomously!
- */
-
+// Only technical and judicial findings can be returned for revision. A
+// submitted citizen assessment ends the drafting cycle, including on failure.
 export const MAX_PROPOSAL_SUBMIT_ATTEMPTS = 3;
 
 export interface RejectedDraftSnapshot {
@@ -120,6 +113,10 @@ export async function evaluateAndFinalizeSandboxSubmission(
     readonly deliberationId?: string;
     readonly petitionId?: string;
     readonly evidenceSummary?: string;
+    readonly rationale?: import('./api.js').PolicyRationale;
+    readonly sourceMessageIds?: readonly string[];
+    readonly frame?: PolicyContext;
+    readonly planningFrameId?: string;
     readonly attemptNumber: number;
     readonly maxAttempts?: number;
   },
@@ -127,6 +124,9 @@ export async function evaluateAndFinalizeSandboxSubmission(
   const maxAttempts = input.maxAttempts ?? MAX_PROPOSAL_SUBMIT_ATTEMPTS;
   const attemptsRemaining = Math.max(0, maxAttempts - input.attemptNumber);
   const { session } = input;
+  const rationale = validatePolicyRationale(input.rationale);
+  if (!rationale) return { ok: false, finalized: false, stage: 'verify', retryable: true,
+    feedback: { ok: false, stage: 'verify', error: '課題・現状・変更・負担・観測したい結果を指定してください。' } };
 
   // 1. Live diff, tier, security & closure check
   const statusAndDiff = session.getStatusAndDiff();
@@ -151,7 +151,7 @@ export async function evaluateAndFinalizeSandboxSubmission(
       feedback: {
         ok: false,
         stage: 'security',
-        error: '編集禁止領域（host/** / config.ts / 秘密ファイル）への変更が含まれています。対象外の変更を取り除いてください。',
+        error: '改正対象外の変更が含まれています。運用設定・秘密ファイル・ローカルデータなど、対象外の変更を取り除いてください。',
       },
     };
   }
@@ -204,271 +204,97 @@ export async function evaluateAndFinalizeSandboxSubmission(
       };
     }
   }
-  const verifyState = session.getLastVerifyState();
-
-  // 3. Independent Judicial Constitutional Review Agent (isolated read-only Agent Loop)
+  let frozen, exported;
+  try {
+    frozen = session.freezeCandidate();
+    exported = session.exportForReview(frozen);
+  } catch {
+    return { ok: false, finalized: false, stage: 'verify', retryable: true,
+      feedback: { ok: false, stage: 'verify', error: '検証した変更を確定できませんでした。再検証してください。' } };
+  }
+  const { guildId, proposalId, baseCommit } = input;
   const discussion = input.deliberationId
-    ? listPublicDeliberations(storage, input.guildId).find(d => d.deliberationId === input.deliberationId && d.guildId === input.guildId)
+    ? listPublicDeliberations(storage, guildId).find(d => d.deliberationId === input.deliberationId && d.guildId === guildId)
     : undefined;
   const ruling = input.petitionId
-    ? listCitizenCourtPetitions(storage, input.guildId).find(p => p.petitionId === input.petitionId && p.guildId === input.guildId)
+    ? reviewRulings(storage, guildId).find(p => p.petitionId === input.petitionId)
     : undefined;
-  const courtVerdict = await reviewPatchConstitutionality(ctx, {
-    evidenceSummary: input.evidenceSummary?.slice(0, 1600),
-    discussion: discussion && { id: discussion.deliberationId, threadId: discussion.threadId,
-      title: discussion.title, topic: discussion.topicSummary, outcome: discussion.closingSummary },
-    ruling: ruling && { id: ruling.petitionId, subject: ruling.subject, verdict: ruling.verdict,
-      summary: ruling.rulingSummary, paths: ruling.recommendedRemediationPaths },
-    proposalId: input.proposalId,
-    guildId: input.guildId,
-    tier,
-    title: input.title,
-    summary: input.summary,
-    changedFiles,
-    diffText: fullDiff,
-    testPassed: verifyState.passed,
-    testSummary: verifyState.summary,
-  });
+  const frame = input.frame ?? buildPolicyContext(ctx, storage, guildId);
 
-  if (!courtVerdict.approved) {
-    const snap: RejectedDraftSnapshot = {
-      proposalId: input.proposalId,
-      guildId: input.guildId,
-      tier,
-      status: 'court_rejected',
-      title: input.title,
-      summary: input.summary,
-      baseCommit: input.baseCommit,
-      diffText: fullDiff,
-      changedFiles,
-      testPassed: verifyState.passed,
-      testSummary: verifyState.summary,
-      courtApproved: false,
-      courtNotes: courtVerdict.notes,
-      rejectionNote: courtVerdict.notes,
-      deliberationId: input.deliberationId,
-    };
-    if (attemptsRemaining > 0) {
-      return {
-        ok: false,
-        finalized: false,
-        stage: 'court',
-        retryable: true,
-        rejectedSnapshot: snap,
-        feedback: {
-          ok: false,
-          stage: 'court',
-          approved: false,
-          courtNotes: courtVerdict.notes,
-          attemptsRemaining,
-          guidance:
-            '独立法案評価（憲法整合性・実装品質）で差し戻されました。指摘内容（明白な憲法違反・実害バグ・セキュリティ欠陥）を修正して run_verify 後に再提出するか、困難なら中止（abort_proposal / finish_cycle）してください。',
-        },
-      };
+  const request = {
+    guildId, proposalId, baseCommit, candidateCommit: exported.candidateCommit,
+    title: input.title.slice(0, 120), summary: input.summary.slice(0, 600),
+    rationale, evidenceSummary: input.evidenceSummary,
+    deliberationId: discussion?.deliberationId, petitionId: ruling?.petitionId,
+  };
+  const draft = {
+    guildId, proposalId, baseCommit, candidateCommit: exported.candidateCommit,
+    title: request.title, summary: request.summary, tier, changedFiles: exported.changedFiles, diffText: exported.diffText,
+  };
+  // No external request until the same candidate can be resumed after a crash.
+  const submitted = storage.polityDb.transaction(() => {
+    if (storage.polityDb.prepare('SELECT 1 FROM proposals WHERE proposal_id=?').get(proposalId)) {
+      throw new Error('Proposal already submitted');
     }
-    const record = await persistRejectedDraftSnapshot(ctx, storage, snap);
-    return {
-      ok: false,
-      finalized: true,
-      stage: 'court',
-      retryable: false,
-      record,
-      feedback: { ok: false, finalized: true, stage: 'court', status: 'court_rejected', courtNotes: courtVerdict.notes },
-    };
+    const prepared = preparePolicyReview(ctx, storage, frame, input, exported.diffText, discussion, ruling);
+    // A missing citation goes back to the drafter. Never silently remove a
+    // reference while leaving a claim in the evidence summary.
+    if (prepared.record.sources.some(s => !s.available) || (input.petitionId && !ruling) ||
+        (input.deliberationId && !discussion)) return null;
+    const payload = { ...request, bundleBase64: exported.bundleBase64,
+      sourceMessageIds: prepared.record.sources.map(s => s.id),
+      policyReference: { frameId: frame.id, planningFrameId: prepared.record.planningFrameId,
+        digest: policyDigest(frame.evidence.visionDigest, prepared.record) } };
+    stageReview(storage, payload, frozen, ctx.now());
+    persistProposalRecord(ctx, storage, {
+      ...draft, status: 'review_pending', branchName: null, testPassed: false, testSummary: '',
+      courtApproved: false, courtNotes: '', createdAtMs: ctx.now(),
+    }, { localOnly: true });
+    return { policy: prepared, payload };
+  })();
+  if (!submitted) return { ok: false, finalized: false, stage: 'verify', retryable: true,
+    feedback: { ok: false, stage: 'verify', error: '根拠の発言、話し合い、判決を確認できません。公開中の資料を確認し、引用と説明を修正してください。' } };
+  const { policy, payload } = submitted;
+  const { record, reason } = await requestMandateReview(ctx, storage, draft, payload, 0, frozen);
+  if (attemptsRemaining && ['sandbox_failed', 'court_rejected'].includes(record.status)) {
+    storage.polityDb.transaction(() => {
+      storage.polityDb.prepare(`DELETE FROM proposals WHERE guild_id=? AND proposal_id=?
+        AND status='review_pending' AND candidate_commit=?`).run(guildId, proposalId, exported.candidateCommit);
+      clearPendingReview(storage, guildId, proposalId);
+    })();
   }
-
-  // 4. Design X Citizen Ballot (System-2 Neutral Impact Brief + Jev 3-way continuous probability)
-  const democracy = ctx.services.get<DemocracyLawApi>('democracy');
-  let socialScore: DeterministicSocialScore | undefined;
-  let ballotRejectionNote = '';
-  if (!democracy) {
-    ballotRejectionNote = '民主主義モジュール未接続のため安全側で不成立としました。';
-  } else {
-    socialScore = await democracy.evaluateProposal(input.guildId, {
-      proposalId: input.proposalId,
-      title: input.title,
-      summary: input.summary,
-      diffText: fullDiff,
-      independentEvaluation: courtVerdict.notes,
-    });
-    if (!socialScore.recommended) {
-      ballotRejectionNote =
-        socialScore.consistencyChecksPassed === false
-          ? '開票の整合性検証でブレを検知したため安全側で不成立としました。'
-          : `市民最終開票で過半数に届きませんでした（連続賛成確率比 ${socialScore.approvalRatePct.toFixed(1)}%）。`;
-    }
+  if (attemptsRemaining && record.status === 'sandbox_failed') {
+    return { ok: false, finalized: false, stage: 'verify', retryable: true, feedback: {
+      ok: false, stage: 'verify', error: reason, summary: record.testSummary.slice(0, 2400), attemptsRemaining,
+    } };
   }
-
-  if (!socialScore || !socialScore.recommended) {
-    const snap: RejectedDraftSnapshot = {
-      proposalId: input.proposalId,
-      guildId: input.guildId,
-      tier,
-      status: 'ballot_rejected',
-      title: input.title,
-      summary: input.summary,
-      baseCommit: input.baseCommit,
-      diffText: fullDiff,
-      changedFiles,
-      testPassed: verifyState.passed,
-      testSummary: verifyState.summary,
-      courtApproved: true,
-      courtNotes: courtVerdict.notes,
-      socialScore,
-      rejectionNote: ballotRejectionNote,
-      deliberationId: input.deliberationId,
-    };
-    if (attemptsRemaining > 0) {
-      const anonymizedOpposeReasons = (socialScore?.entries ?? [])
-        .filter(
-          (e) =>
-            e.relevant &&
-            e.approvalPct !== null &&
-            e.approvalPct < 50 &&
-            e.reason &&
-            !/^(?:賛成 \d+% \/ 反対 \d+%|マイ方針との(?:関連度|関わりが薄い判定))/.test(e.reason),
-        )
-        .slice(0, 5)
-        .map((e) => e.reason.replace(/<@!?\d{15,22}>/g, '[member]').slice(0, 140));
-      return {
-        ok: false,
-        finalized: false,
-        stage: 'ballot',
-        retryable: true,
-        rejectedSnapshot: snap,
-        feedback: {
-          ok: false,
-          stage: 'ballot',
-          approvalRatePct: socialScore?.approvalRatePct ?? 0,
-          supportCount: socialScore?.supportCount ?? 0,
-          neutralCount: socialScore?.neutralCount ?? 0,
-          opposeCount: socialScore?.opposeCount ?? 0,
-          strongOpposeCount: socialScore?.strongOpposeCount ?? 0,
-          abstainCount: socialScore?.abstainCount ?? 0,
-          courtNotes: courtVerdict.notes,
-          ...(anonymizedOpposeReasons.length > 0 ? { sampleOppositionReasons: anonymizedOpposeReasons } : {}),
-          reason: ballotRejectionNote,
-          attemptsRemaining,
-          guidance:
-            '市民開票で過半数に届きませんでした。規制や変更範囲が広すぎないか・通常の雑談や技術交流への免責が明文化されているか・独立評価の懸念点を解消できないかを `search_will` とあわせて確認し、対象を絞って修正再提出するか、`#話し合い` 公開議論に切り替えてください。',
-        },
-      };
-    }
-    const record = await persistRejectedDraftSnapshot(ctx, storage, snap);
-    return {
-      ok: false,
-      finalized: true,
-      stage: 'ballot',
-      retryable: false,
-      record,
-      feedback: {
-        ok: false,
-        finalized: true,
-        stage: 'ballot',
-        status: 'ballot_rejected',
-        approvalRatePct: socialScore?.approvalRatePct ?? 0,
-        reason: ballotRejectionNote,
-      },
-    };
+  if (attemptsRemaining && record.status === 'court_rejected') {
+    return { ok: false, finalized: false, stage: 'court', retryable: true,
+      rejectedSnapshot: { ...record, status: 'court_rejected', rejectionNote: reason, deliberationId: discussion?.deliberationId },
+      feedback: { ok: false, stage: 'court', approved: false, courtNotes: record.courtNotes, attemptsRemaining } };
   }
-
-  // 5. BOTH Court AND Design X Ballot PASSED -> Commit, import bundle to Watchdog H_old, persist & advance!
-  const sandbox = session.commitAndFinalize({
-    commitMessage: `law(${input.proposalId}): ${input.title}`,
-    verifyCommand: input.verifyCommand,
-  });
-  if (!sandbox.ok || !sandbox.candidateCommit) {
-    return {
-      ok: false,
-      finalized: false,
-      stage: 'verify',
-      retryable: true,
-      feedback: { ok: false, stage: 'verify', error: sandbox.error || 'パッチのコミット確定に失敗しました。' },
-    };
-  }
-
-  let effectiveCreatedAtMs = ctx.now();
-  const wd = ctx.host.watchdog as {
-    call?: (op: string, payload: Record<string, unknown>) => Promise<{ firstSeenAtMs?: number }>;
-  } | null | undefined;
-  if (sandbox.bundleBase64 && typeof wd?.call === 'function') {
-    const imported = await wd.call('import_proposal_bundle', {
-      proposalId: input.proposalId,
-      baseCommit: input.baseCommit,
-      candidateCommit: sandbox.candidateCommit,
-      bundleBase64: sandbox.bundleBase64,
-    });
-    if (typeof imported?.firstSeenAtMs === 'number' && Number.isFinite(imported.firstSeenAtMs)) {
-      effectiveCreatedAtMs = Math.max(effectiveCreatedAtMs, imported.firstSeenAtMs);
-    }
-  }
-
-  if (input.deliberationId) {
-    bindDeliberationThreadToProposal(ctx, storage, input.guildId, input.deliberationId, input.proposalId);
-  }
+  if (discussion) bindDeliberationThreadToProposal(ctx, storage, guildId, discussion.deliberationId, proposalId);
   if (ruling?.remediationPending && ruling.verdict === 'unconstitutional') {
-    storage.setLawKv('governance', `proposal_petition:${input.guildId}:${input.proposalId}`, ruling.petitionId, ctx.now());
+    storage.setLawKv('governance', `proposal_petition:${guildId}:${proposalId}`, ruling.petitionId, ctx.now());
   }
-
-  const baseRecord: ProposalRecord = {
-    proposalId: input.proposalId,
-    guildId: input.guildId,
-    tier,
-    status: 'reviewed_approved',
-    title: input.title,
-    summary: input.summary,
-    baseCommit: input.baseCommit,
-    candidateCommit: sandbox.candidateCommit,
-    branchName: sandbox.branchName,
-    diffText: sandbox.diffText,
-    changedFiles: sandbox.changedFiles,
-    testPassed: sandbox.testPassed,
-    testSummary: sandbox.testSummary,
-    courtApproved: true,
-    courtNotes: courtVerdict.notes,
-    socialScore,
-    createdAtMs: effectiveCreatedAtMs,
-  };
-  persistProposalRecord(ctx, storage, baseRecord);
+  persistProposalRecord(ctx, storage, record);
   ctx.host.auditAppend?.({
-    eventType: 'proposal_created',
-    guildId: input.guildId,
-    oldCommit: input.baseCommit,
-    newCommit: sandbox.candidateCommit,
-    payload: {
-      proposalId: input.proposalId,
-      tier,
-      status: 'reviewed_approved',
-      changedFiles: sandbox.changedFiles,
-      testPassed: sandbox.testPassed,
-      courtApproved: true,
-      approvalRatePct: socialScore.approvalRatePct,
-    },
+    eventType: 'proposal_created', guildId, oldCommit: baseCommit, newCommit: record.candidateCommit,
+    payload: { proposalId, tier: record.tier, status: record.status, policyFrameId: frame.id,
+      reviewedDiffHash: policy.record.diffHash, changedFiles: record.changedFiles,
+      testPassed: record.testPassed, courtApproved: record.courtApproved },
   });
-
-  const outcome = await advanceSingleProposal(ctx, storage, input.proposalId);
-  const finalRecord: ProposalRecord = { ...baseRecord, status: outcome.status };
-  const enactedNow = outcome.status === 'enacted_post_veto' || outcome.status === 'finalized';
-
-  return {
-    ok: true,
-    finalized: true,
-    stage: 'enacted',
-    retryable: false,
-    record: finalRecord,
-    enactedNow,
-    feedback: {
-      ok: true,
-      finalized: true,
-      proposalId: finalRecord.proposalId,
-      tier: finalRecord.tier,
-      status: finalRecord.status,
-      approvalRatePct: socialScore.approvalRatePct,
-      courtNotes: courtVerdict.notes,
-      enactedNow,
-      ...(enactedNow
-        ? { note: '即時発効しスロット切替が予約されました。追加の改正がある場合は queue_amendment で次スロットへ引き継いでから finish_cycle を呼んでください。' }
-        : {}),
-    },
-  };
+  const ok = record.status === 'reviewed_approved';
+  let status = record.status;
+  if (ok) {
+    status = (await advanceSingleProposal(ctx, storage, proposalId)).status;
+  } else {
+    const row = storage.polityDb.prepare('SELECT * FROM proposals WHERE proposal_id = ? AND guild_id = ?')
+      .get(proposalId, guildId) as Record<string, unknown> | undefined;
+    if (row) await syncProposalPublicChannels(ctx, storage, row, { eventNote: reason });
+  }
+  const enactedNow = status === 'enacted_post_veto' || status === 'finalized';
+  const stage = ok ? 'enacted' : status === 'court_rejected' ? 'court' : status === 'sandbox_failed' ? 'verify' : 'ballot';
+  return { ok, finalized: true, stage, retryable: false, record: { ...record, status }, enactedNow,
+    feedback: { ok, finalized: true, proposalId, tier: record.tier, status, stage, enactedNow } };
 }

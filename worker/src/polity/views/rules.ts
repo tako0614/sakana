@@ -1,5 +1,5 @@
 import type { KernelMeta } from '../layout.ts';
-import { esc } from '../security.ts';
+import { esc, formatJst } from '../security.ts';
 import {
   renderRepoHeaderBar,
   renderRuleLineHtml,
@@ -20,7 +20,7 @@ function renderRuleDetailFold(item: RuleGuideItemMeta): string {
   }
   const guidance = item.enforcementPosture === 'guidance_first';
   const limits = [
-    guidance ? '初回は案内のみ。このルールだけで仮拘束や無期限の隔離はしません。' : '',
+    guidance ? '初回は案内のみ。このルールだけで一時制限や無期限の隔離はしません。' : '',
     item.firstOffense && `初回の目安　${item.firstOffense}`,
     item.severeOrRepeat && `重大な場合・繰り返した場合　${item.severeOrRepeat}`,
     item.japanLawVerifyRequired && '判断には e-Gov で実際の法令の条文を確認します。',
@@ -28,13 +28,17 @@ function renderRuleDetailFold(item: RuleGuideItemMeta): string {
   for (const [label, lines] of [
     ['対象となる行為', item.elements],
     ['対象外（禁止されないこと）', item.explicitExemptions],
-    ['仮拘束しない場合', item.arrestForbid],
-    ['仮拘束を検討できる場合', guidance ? [] : item.arrestAllow],
-    ['裁判での判断の目安', limits],
+    ['一時制限をしない場合', item.arrestForbid],
+    ['一時制限', item.temporaryRestriction?.split('\n') ?? (guidance ? [] : item.arrestAllow)],
+    ['裁判での判断の目安', limits.flatMap(line => line.split('\n'))],
   ] as const) {
     if (!Array.isArray(lines) || !lines.length) continue;
     rows.push(`<div class="rule-detail-group"><dt>${label}</dt><dd><ul class="rule-detail-list">${lines
       .map((line) => `<li>${renderRuleLineHtml(line)}</li>`).join('')}</ul></dd></div>`);
+  }
+  if (item.effectiveAtMs && Number.isSafeInteger(item.effectiveAtMs)) {
+    rows.push('<div class="rule-detail-group"><dt>現行の基準の施行日時</dt><dd>' +
+      esc(formatJst(item.effectiveAtMs)) + ' JST</dd></div>');
   }
   if (item.detectionSummary) {
     rows.push(`<div class="rule-detail-group"><dt>自動検知</dt><dd>${renderRuleLineHtml(item.detectionSummary)}</dd></div>`);
@@ -52,6 +56,7 @@ export function renderRulesView(input: {
   readonly rules: readonly RuleGuideItemMeta[];
   readonly stale?: boolean;
   readonly dryRun?: boolean;
+  readonly temporalRule?: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
   const items = input.rules;
@@ -86,6 +91,7 @@ export function renderRulesView(input: {
         <h1>ルール</h1>
         <p class="page-lead"><a href="#help">通報のしかた</a> ・ <a href="${base}/court">自分の案件を確認する</a></p>
       </div>
+      ${input.temporalRule ? `<p class="page-lead">${esc(input.temporalRule)}</p>` : ''}
       ${notice ? `<p class="notice" role="status">${notice}</p>` : ''}
       ${items.length ? `<section class="block" aria-label="サーバーのルール">
         <div class="surface list-surface">${rulesListHtml}</div>
@@ -96,14 +102,14 @@ export function renderRulesView(input: {
         <div class="surface surface-pad-sm">
           <ul class="tier-guide-list">
             <li><strong>通報する</strong>　Discord の投稿メニューから「アプリ」→「このメッセージを通報」を選びます。受付結果は自分だけに届きます。<code>@通報</code> と返信する方法もあります。</li>
-            <li><strong>検知されたら</strong>　処罰は裁判で決まります。被害をすぐに止める必要がある場合に限り、裁判前に最大24時間、仮拘束することがあります。</li>
-            <li><strong>事情を伝える</strong>　<a href="${base}/court">裁判所</a>で弁明期限を確認してください。弁明を出さずに処分された場合、原則として案件の作成から7日以内に1回、異議を申し立てられます。無期限の隔離が続く間は7日を過ぎても申立てができます。</li>
-            <li><strong>ルールを変えたい</strong>　<a href="${base}">話し合い</a>で議案を確認できます。<a href="${base}/context">マイ方針</a>に書いた考えは自動投票に使われます。</li>
+            <li><strong>検知されたら</strong>　軽い違反には注意で対応します。被害を止めるための一時制限の条件と上限は、各ルールで確認できます。弁明の時間は24時間あります。</li>
+            <li><strong>事情を伝える</strong>　<a href="${base}/court">裁判所</a>で弁明期限を確認してください。提出する弁明と判決は公開されます。弁明を出さずに処分された場合、原則として案件の作成から7日以内に1回、異議を申し立てられます。無期限の隔離が続く間は7日を過ぎても申立てができます。</li>
+            <li><strong>ルールを変えたい</strong>　<a href="${base}">話し合い</a>で議案を確認できます。自動投票は全員の適合度を単純平均します。50%は中立です。自動投票の停止・再開は Discord の #ルール「自動投票」投稿から切り替えできます。</li>
           </ul>
         </div>
         <div class="repo-meta mt-md">
           <a class="quiet-link" href="${base}/laws">法律一覧</a>
-          <a class="quiet-link" href="${base}/blob/laws/police/statutes.ts">ルールの定義を見る</a>
+          <a class="quiet-link" href="${base}/blob/laws/conduct/index.ts">ルールの定義を見る</a>
         </div>
       </section>
     </div>

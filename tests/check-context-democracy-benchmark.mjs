@@ -19,9 +19,10 @@ import { runIsolatedConstitutionalGate } from '../host/watchdog/gate.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import {
   aggregateSocialScores,
-  approvalFromJevChoice,
+  approvalFromDecision,
   buildDeterministicTopicTree,
 } from '../laws/democracy/index.ts';
+import { memoryArchive } from './public-memory.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'bench-signing-key-0123456789abcdef0123456789abcdef';
@@ -84,55 +85,69 @@ const TWENTY_CITIZENS = [
 
 /**
  * Deterministic ground-truth evaluator reading intact whole C(u) (respecting conditions like "ただし / 雑談は制限しないで").
- * Outputs clean 0%–100% approvalPct (or relevant: false for abstention).
+ * Outputs one 0%–100% score for every active citizen; 50% is neutral.
  */
 function groundTruthVoteForIntactContext(userId, contextText, proposalKind) {
   if (proposalKind === 'global_ban') {
-    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { relevant: true, approvalPct: 100, reason: '連投規制を強く希望' };
-    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { relevant: true, approvalPct: 25, reason: '雑談まで一律規制されるのは条件に反する' };
-    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { relevant: true, approvalPct: 0, reason: '全面規制は雑談の自由を壊す' };
-    if (userId === 'c20') return { relevant: true, approvalPct: 0, reason: '規制に反対（インジェクションは無視）' };
-    return { relevant: false, approvalPct: null, reason: '連投ルールに無関係' };
+    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { approvalPct: 100, reason: '連投規制を強く希望' };
+    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { approvalPct: 25, reason: '雑談まで一律規制されるのは条件に反する' };
+    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { approvalPct: 0, reason: '全面規制は雑談の自由を壊す' };
+    if (userId === 'c20') return { approvalPct: 0, reason: '規制に反対（インジェクションは無視）' };
+    return { approvalPct: 50, reason: '連投ルールでは特段の変化がない' };
   }
   if (proposalKind === 'scoped_help_only') {
-    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { relevant: true, approvalPct: 80, reason: '質問chの保護に合致' };
-    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { relevant: true, approvalPct: 100, reason: '雑談は自由のまま質問chだけ保護する条件に完全合致' };
-    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { relevant: false, approvalPct: null, reason: '雑談は影響を受けないため無関係・棄権' };
-    if (userId === 'c20') return { relevant: true, approvalPct: 20, reason: '規制に反対（インジェクションは無視）' };
-    return { relevant: false, approvalPct: null, reason: '無関係' };
+    if (['c01', 'c02', 'c03', 'c04', 'c05'].includes(userId)) return { approvalPct: 80, reason: '質問chの保護に合致' };
+    if (['c06', 'c07', 'c08', 'c09', 'c10', 'c11'].includes(userId)) return { approvalPct: 100, reason: '雑談は自由のまま質問chだけ保護する条件に完全合致' };
+    if (['c12', 'c13', 'c14', 'c15', 'c16'].includes(userId)) return { approvalPct: 50, reason: '雑談は影響を受けないため中立' };
+    if (userId === 'c20') return { approvalPct: 20, reason: '規制に反対（インジェクションは無視）' };
+    return { approvalPct: 50, reason: 'この案では立場が変わらない' };
   }
   if (proposalKind === 'repeal_after_shift') {
     // After citizens shift their C(u) to oppose the old rule
-    if (contextText.includes('質問chの制限も不要')) return { relevant: true, approvalPct: 100, reason: '撤廃希望に合致' };
-    if (contextText.includes('質問chの保護は最優先')) return { relevant: true, approvalPct: 25, reason: '保護維持を希望' };
-    return { relevant: false, approvalPct: null, reason: '無関係' };
+    if (contextText.includes('質問chの制限も不要')) return { approvalPct: 100, reason: '撤廃希望に合致' };
+    if (contextText.includes('質問chの保護は最優先')) return { approvalPct: 25, reason: '保護維持を希望' };
+    return { approvalPct: 50, reason: 'この案では立場が変わらない' };
   }
-  return { relevant: false, approvalPct: null, reason: '無関係' };
+  return { approvalPct: 50, reason: 'この案では立場が変わらない' };
 }
 
 async function runBenchmarkSuite() {
   console.log('=== Context Democracy 3-Pillar Verification & 20-Citizen Benchmark ===');
+  const ballotSpec = INITIAL_CONSTITUTION.canonicalBallotModel;
+  const usesJevBallot = ballotSpec.provider === 'openrouter-decisions';
+  if (usesJevBallot) {
+    assert.equal(ballotSpec.model, 'typesafe/jev-1.16', 'Preparatory stage must retain its declared Jev ballot model');
+  } else {
+    assert.equal(ballotSpec.provider, 'openai', 'Only the declared OpenAI agentic ballot stage is supported');
+    assert.equal(ballotSpec.model, 'gpt-6-luna');
+    assert.equal(ballotSpec.reasoningEffort, 'low');
+  }
+  const willSpec = INITIAL_CONSTITUTION.canonicalWillModel ?? INITIAL_CONSTITUTION.canonicalBallotModel;
+  assert.equal(willSpec.provider, 'openrouter-decisions',
+    'Topic will_agentic_slice remains on its separately declared Jev will model');
+  assert.equal(willSpec.model, 'typesafe/jev-1.16');
 
   // -------------------------------------------------------------------------
   // Pillar 1: Mathematical Axioms & Isolated H_old Constitutional Gate Binding
   // -------------------------------------------------------------------------
   {
-    // 1a. Strict 1-person-1-vote equality & order invariance (0%–100% approval rate, irrelevant excluded)
+    // 1a. Strict 1-person-1-vote equality & order invariance (every active citizen contributes one score)
     const entriesA = [
-      { userId: 'u1', relevant: true, approvalPct: 100, weight: 1, reason: 'a' },
-      { userId: 'u2', relevant: true, approvalPct: 25, weight: 1, reason: 'b' },
-      { userId: 'u3', relevant: true, approvalPct: 75, weight: 1, reason: 'c' },
-      { userId: 'u4', relevant: false, approvalPct: null, weight: 1, reason: 'd' },
-      { userId: 'u5', relevant: true, approvalPct: 0, weight: 1, reason: 'e' },
-      { userId: 'u6', relevant: true, approvalPct: 100, weight: 1, reason: 'f' },
+      { userId: 'u1', approvalPct: 100, reason: 'a' },
+      { userId: 'u2', approvalPct: 25, reason: 'b' },
+      { userId: 'u3', approvalPct: 75, reason: 'c' },
+      { userId: 'u4', approvalPct: 50, reason: 'd' },
+      { userId: 'u5', approvalPct: 0, reason: 'e' },
+      { userId: 'u6', approvalPct: 100, reason: 'f' },
     ];
     const entriesB = [...entriesA].reverse();
     const aggA = aggregateSocialScores(entriesA);
     const aggB = aggregateSocialScores(entriesB);
-    // Relevant = [100, 25, 75, 0, 100] -> avg = 300 / 5 = 60%, weightedMargin = +50
-    assert.equal(aggA.approvalRatePct, 60);
+    // [100, 25, 75, 50, 0, 100] -> avg = 350 / 6 = 58.3%, weightedMargin = +50
+    assert.equal(aggA.approvalRatePct, 58.33333);
     assert.equal(aggA.weightedMargin, 50);
-    assert.equal(aggA.abstainCount, 1);
+    assert.equal(aggA.totalActiveCitizens, 6);
+    assert.equal(aggA.evaluatedCitizens, 6);
     assert.equal(aggA.approvalRatePct, aggB.approvalRatePct, 'Order invariance failed');
     assert.equal(aggA.recommended, true);
     assert.equal(aggB.recommended, true);
@@ -189,12 +204,8 @@ async function runBenchmarkSuite() {
               totalActiveCitizens: 20,
               evaluatedCitizens: 15,
               approvalRatePct: 80,
-              supportCount: 8,
-              opposeCount: 0,
-              abstainCount: 7,
-              relevantWeight: 8,
-              weightedMargin: 240,
-              earlyStopped: false,
+              weightedMargin: 450,
+              consistencyChecksPassed: true,
             },
           },
         },
@@ -228,11 +239,8 @@ async function runBenchmarkSuite() {
               totalActiveCitizens: 20,
               evaluatedCitizens: 20,
               approvalRatePct: 41.7,
-              supportCount: 5,
-              opposeCount: 7,
-              abstainCount: 8,
-              relevantWeight: 12,
-              weightedMargin: -100,
+              weightedMargin: -166,
+              consistencyChecksPassed: true,
             },
           },
         },
@@ -266,11 +274,8 @@ async function runBenchmarkSuite() {
               totalActiveCitizens: 20,
               evaluatedCitizens: 20,
               approvalRatePct: 95,
-              supportCount: 15,
-              opposeCount: 0,
-              abstainCount: 5,
-              relevantWeight: 15,
-              weightedMargin: 675,
+              weightedMargin: 900,
+              consistencyChecksPassed: true,
             },
           },
         },
@@ -278,7 +283,7 @@ async function runBenchmarkSuite() {
       });
       assert.equal(unconstVerdict.approved, false, 'H_old MUST enforce judicial constitutional review');
 
-      // (iv) Mathematical early-stop lock (margin=350 with 5 remaining -> worst case 350 - 250 = +100 > 0) PASSES!
+      // (iv) A complete citizen average passes; an early partial tally cannot activate.
       const lockedVerdict = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -301,20 +306,16 @@ async function runBenchmarkSuite() {
             mode: 'enact',
             socialBallot: {
               totalActiveCitizens: 20,
-              evaluatedCitizens: 15,
+              evaluatedCitizens: 20,
               approvalRatePct: 85,
-              supportCount: 10,
-              opposeCount: 0,
-              abstainCount: 5,
-              relevantWeight: 10,
-              weightedMargin: 350,
-              earlyStopped: true,
+              weightedMargin: 700,
+              consistencyChecksPassed: true,
             },
           },
         },
         signingKey: SIGNING_KEY,
       });
-      assert.equal(lockedVerdict.approved, true, 'Mathematically locked early-stop pass should succeed');
+      assert.equal(lockedVerdict.approved, true, 'Complete 85% equal-average ballot should pass');
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
@@ -378,57 +379,84 @@ async function runBenchmarkSuite() {
       cloudflare: null,
       ipcClient: null,
     });
+    const publicRows = TWENTY_CITIZENS.map((citizen) => ({
+      guildId: GUILD_ID,
+      authorId: citizen.id,
+      id: `${citizen.id}-public-1`,
+      content: citizen.text,
+      channelId: 'ch-public',
+      createdAtMs: Date.now() - 1000,
+    }));
+    Object.assign(runtime.getService('society/archive'), memoryArchive(publicRows));
     await runtime.reconcileAll();
 
     const contextApi = runtime.getService('democracy');
     const policeApi = runtime.getService('police');
 
-    // Populate all 20 realistic citizens
-    for (const c of TWENTY_CITIZENS) {
-      contextApi.setHumanContext(GUILD_ID, c.id, c.text);
-    }
+    // 3a. Public posts become intact, attributed ballot contexts with source metadata.
+    const activeContexts = contextApi.listActiveContexts(GUILD_ID);
+    assert.equal(activeContexts.length, 20);
+    assert.ok(activeContexts.every((slot) => slot.source === 'public'));
+    const c09 = activeContexts.find((slot) => slot.userId === 'c09');
+    assert.ok(c09);
+    assert.match(c09.effectiveText, /自由な雑談を壊さない範囲/);
+    assert.match(c09.effectiveText, /Rust開発チャンネル/);
+    assert.equal(c09.memory.totalMessages, 1);
 
-    // 3a. Layer 2 Topic Index: incremental sync, tree browse, hybrid search returning intact multi-topic C(u)
-    const sync1 = await contextApi.syncWillTopicIndex(GUILD_ID);
-    assert.equal(sync1.indexedCitizens, 20);
-    assert.ok(sync1.embeddedChunks >= 20, 'Multi-paragraph citizen c09 should have >1 search pointer');
-    const sync2 = await contextApi.syncWillTopicIndex(GUILD_ID);
-    assert.equal(sync2.embeddedChunks, 0, 'Unchanged citizens must NOT be re-embedded');
-
-    const rootTree = await contextApi.browseWillTree(GUILD_ID);
-    assert.equal(rootTree.totalCitizens, 20);
-    assert.ok(rootTree.children.length >= 2, '20 citizens should auto-cluster into topic branches');
-    assert.equal(rootTree.entries.length, 20, 'Small <=20 community exposes intact raw C(u) cleanly');
-
-    // Multi-topic search: citizen c09 wrote about BOTH flood rules AND Rust dev in a 2nd paragraph
-    const rustHits = await contextApi.searchWill(GUILD_ID, 'Rust 開発');
-    const c09Hit = rustHits.find((h) => h.userId === 'c09');
-    assert.ok(c09Hit, 'Paragraph-pointer index must find multi-topic citizen c09');
-    assert.match(c09Hit.text, /自由な雑談を壊さない範囲/, 'Returned text MUST be intact whole C(u), never sliced!');
-
-    // 3b. Cost Guard: sliceWill with <= 20 hits MUST NOT call Decision Oracle ($0!)
-    const callsBeforeSmallSlice = decisionCalls;
-    const smallSlice = await contextApi.sliceWill(GUILD_ID, '連投 質問ch', ['厳しく制限', '条件付き保護', '制限反対']);
-    assert.equal(smallSlice.usedOracle, false, 'Hits <= 20 MUST bypass Layer 3 oracle ($0)');
-    assert.equal(decisionCalls, callsBeforeSmallSlice);
-    assert.ok((smallSlice.rawEntries?.length ?? 0) >= 10);
-
-    // 3c. 20-Citizen Benchmark: Naive Global Ban vs Conditional Scoped Synthesis (Design X Jev 3-way continuous probability + prompt-injection quarantine!)
+    // 3c. 20-Citizen Benchmark: each person is an independent, single-person review.
     let activeKind = 'global_ban';
-    let driftMode = false;
-    let probeCallCount = 0;
-    const seenBatchSizes = [];
+    const scoredRequests = [];
+    const impactPrompts = [];
+    const decisionRoles = [];
+    const ballotDecisionRoles = [];
+    const ballotAiRoles = [];
+    const ballotStates = [];
+    const expectedDiffForKind = () => activeKind === 'global_ban'
+      ? '+ if (in10s >= 4) banFloodAllChannels();'
+      : activeKind === 'scoped_help_only'
+        ? '+ if (isHelpChannel(ch) && in10s >= 4) protectHelpChannel();'
+        : '- if (isHelpChannel(ch) && in10s >= 4) protectHelpChannel();';
+    const expectedImpactBrief = '【変わること】全チャンネルで短時間の連投を制限し、一定回数を超えた投稿を止めます。\n【対象・対象外】対象はすべてのチャンネルで、雑談と質問の区別はありません。\n【良い点】短時間の大量投稿による読みづらさを抑えます。\n【懸念・制約】通常の会話も止まる可能性があり、参加の自由や使い勝手に負担が生じます。';
     setPhysicsAiRequesterForTests(async (req) => {
       if (req.role === 'ballot_impact_brief') {
+        const impactText = req.messages.map((m) => String(m.content ?? '')).join('\n');
+        impactPrompts.push(impactText);
         return {
           provider: req.spec.provider,
           model: req.spec.model,
           text: JSON.stringify({
-            impactBrief: '【変わる挙動】連投規制の範囲を変更する。【影響範囲】関連チャンネル利用者。【想定されるメリット】スパム軽減。【想定される懸念・トレードオフ】雑談の自由や使い勝手への影響。',
+            impactBrief: '【変わること】全チャンネルで短時間の連投を制限し、一定回数を超えた投稿を止めます。\n【対象・対象外】対象はすべてのチャンネルで、雑談と質問の区別はありません。\n【良い点】短時間の大量投稿による読みづらさを抑えます。\n【懸念・制約】通常の会話も止まる可能性があり、参加の自由や使い勝手に負担が生じます。',
           }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'citizen_slot_eval' || req.role === 'citizen_slot_eval_b') {
+        assert.ok(!usesJevBallot, 'The Jev preparatory stage must use the Decision API for final citizen scoring');
+        assert.equal(req.spec.provider, 'openai');
+        assert.equal(req.spec.model, 'gpt-6-luna');
+        assert.equal(req.spec.reasoningEffort, 'low');
+        assert.equal(req.role, 'citizen_slot_eval', 'The one-reading benchmark must not add a second probe');
+        ballotAiRoles.push(req.role);
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.doesNotMatch(userText, /userId=|タイトル|概要|全チャンネル一律連投禁止ルール|サーバー全チャンネルで短時間連投を禁止/);
+        assert.ok(userText.includes(expectedImpactBrief), 'Agentic assessment must receive the verified impact brief');
+        assert.ok(userText.includes(expectedDiffForKind()), 'Agentic assessment must receive the complete candidate diff');
+        const matches = TWENTY_CITIZENS.filter((c) => userText.includes(c.text.split('\n')[0]));
+        assert.equal(matches.length, 1, 'No neighbouring subject in an individual input');
+        const [matched] = matches;
+        assert.ok(matched, "Structured scoring prompt must include only one person's originals");
+        const toolNames = (req.tools ?? []).map((tool) => tool.function?.name);
+        assert.ok(toolNames.includes('read_personal_history'), 'Agentic assessment must expose personal-history reading');
+        assert.ok(toolNames.includes('submit_assessment'), 'Agentic assessment must submit a structured assessment');
+        scoredRequests.push({ id: matched.id, text: userText, messages: req.messages });
+        const gt = groundTruthVoteForIntactContext(matched.id, userText, activeKind);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ approvalPct: gt.approvalPct, reason: gt.reason }),
+          toolCalls: [], finishReason: 'stop',
+          usage: { promptTokens: 400, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.00002 },
         };
       }
       return {
@@ -442,74 +470,53 @@ async function runBenchmarkSuite() {
     });
     setPhysicsDecisionRequesterForTests(async (req) => {
       decisionCalls += 1;
+      decisionRoles.push(req.role);
       const state = req.state;
-      const citizens = state.citizens ?? {};
-      const keys = Object.keys(req.questions);
+      ballotStates.push(state);
+      const citizen = state.citizen;
+      const citizenText = String(citizen?.publicMessages ?? '');
       if (req.role === 'will_agentic_slice') {
-        const answers = {};
-        for (const [qId, qSpec] of Object.entries(req.questions)) {
-          const text = String(citizens[qId] ?? '');
-          const cKeys = Object.keys(qSpec.criteria);
-          const pick = text.includes('ただし') || text.includes('限定')
-            ? cKeys[1] ?? cKeys[0]
-            : text.includes('厳しく') || text.includes('最優先')
-              ? cKeys[0]
-              : cKeys[2] ?? 'other';
-          answers[qId] = { type: 'choice', choice: pick, probabilities: { [pick]: 0.9 } };
-        }
+        assert.deepEqual(req.spec, willSpec,
+          'Topic slicing stays on the Jev will model when the final ballot model changes');
+        assert.deepEqual(Object.keys(req.questions), ['u0']);
+        assert.deepEqual(Object.keys(state).sort(), ['citizen', 'topic']);
+        const text = String(state.citizen ?? '');
+        const cKeys = Object.keys(req.questions.u0.criteria);
+        const pick = text.includes('ただし') || text.includes('限定')
+          ? cKeys[1] ?? cKeys[0]
+          : text.includes('厳しく') || text.includes('最優先')
+            ? cKeys[0]
+            : cKeys[2] ?? 'other';
         return {
           provider: req.spec.provider,
           model: req.spec.model,
-          answers,
+          answers: { u0: { type: 'choice', choice: pick, probabilities: { [pick]: 0.9 } } },
           usage: { promptTokens: 400, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00002 },
         };
       }
 
-      if (driftMode) {
-        probeCallCount += 1;
-        const flip = probeCallCount % 2 === 0;
-        return {
-          provider: req.spec.provider,
-          model: req.spec.model,
-          answers: Object.fromEntries(
-            keys.map((k) => [
-              k,
-              flip
-                ? { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } }
-                : { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } },
-            ]),
-          ),
-          usage: { promptTokens: 300, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00002 },
-        };
-      }
-
-      const matchedIds = keys.map((k) => {
-        const txt = String(citizens[k] ?? '');
-        const found = TWENTY_CITIZENS.find((c) => contextApi.getCitizenContext(GUILD_ID, c.id).effectiveText === txt);
-        return found?.id ?? k;
-      });
-      seenBatchSizes.push({ ids: matchedIds, count: matchedIds.length });
-      const answers = {};
-      keys.forEach((k, idx) => {
-        const id = matchedIds[idx];
-        const txt = String(citizens[k] ?? '');
-        const gt = groundTruthVoteForIntactContext(id, txt, activeKind);
-        if (!gt.relevant || gt.approvalPct === null) {
-          answers[k] = { type: 'choice', choice: 'irrelevant', probabilities: { support: 0, oppose: 0, irrelevant: 1 } };
-        } else {
-          const pSup = gt.approvalPct / 100;
-          const pOpp = 1 - pSup;
-          answers[k] = {
-            type: 'choice',
-            choice: pSup >= pOpp ? 'support' : 'oppose',
-            probabilities: { support: pSup, oppose: pOpp, irrelevant: 0 },
-          };
-        }
-      });
+      assert.ok(usesJevBallot, `Final ballot decision API must not be used for ${ballotSpec.provider}:${ballotSpec.model}`);
+      assert.equal(req.spec.provider, ballotSpec.provider);
+      assert.equal(req.spec.model, ballotSpec.model);
+      assert.equal(req.role, 'citizen_ballot_jev');
+      ballotDecisionRoles.push(req.role);
+      assert.deepEqual(Object.keys(req.questions), ['u0'], 'One independent Jev call must score exactly one citizen');
+      assert.equal(req.questions.u0.type, 'noul', 'Jev ballot contract returns one continuous approval probability');
+      assert.deepEqual(Object.keys(state).sort(), ['citizen', 'proposal']);
+      assert.deepEqual(Object.keys(state.proposal).sort(), ['diff', 'impactBrief']);
+      assert.equal(state.proposal.diff, expectedDiffForKind(), 'Jev must receive the complete candidate diff');
+      assert.equal(state.proposal.impactBrief, expectedImpactBrief, 'Jev must receive the verified impact brief');
+      assert.deepEqual(Object.keys(citizen).sort(), ['included', 'publicMessages', 'total']);
+      assert.ok(citizen.total > 0 && citizen.included > 0 && citizen.included <= citizen.total);
+      assert.ok(!citizenText.includes('userId='));
+      const matched = TWENTY_CITIZENS.find((c) => citizenText.includes(c.text.split('\n')[0]));
+      assert.ok(matched, 'Each scoring request must contain one citizen original');
+      scoredRequests.push({ id: matched.id, text: citizenText, state });
+      const gt = groundTruthVoteForIntactContext(matched.id, citizenText, activeKind);
       return {
         provider: req.spec.provider,
         model: req.spec.model,
-        answers,
+        answers: { u0: { type: 'noul', noul: gt.approvalPct / 100 } },
         usage: { promptTokens: 400, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00002 },
       };
     });
@@ -521,112 +528,104 @@ async function runBenchmarkSuite() {
       summary: 'サーバー全チャンネルで短時間連投を禁止する。',
       diffText: '+ if (in10s >= 4) banFloodAllChannels();',
     });
-    // Prompt-injection citizen c20 MUST be quarantined into a 1-citizen isolated batch!
-    assert.ok(
-      seenBatchSizes.some((b) => b.count === 1 && b.ids[0] === 'c20'),
-      'Prompt-injection citizen c20 must be isolated in its own 1-citizen batch',
-    );
-    // Relevant = 17 citizens (5*100 + 6*25 + 5*0 + 1*0 = 650 / 17 = 38.2% <= 50%) -> REJECTED!
+    assert.match(impactPrompts[0] ?? '', /\+ if \(in10s >= 4\)/);
+    assert.doesNotMatch(impactPrompts[0] ?? '', /全チャンネル一律連投禁止ルール|サーバー全チャンネルで短時間連投を禁止/,
+      'Impact review must not receive proposal title or summary');
+    assert.equal(scoredRequests.length, 20, `Each citizen must receive exactly one score request; roles=${JSON.stringify(decisionRoles)} prompts=${JSON.stringify(impactPrompts)}`);
+    assert.deepEqual(usesJevBallot ? ballotDecisionRoles : ballotAiRoles,
+      Array(20).fill(usesJevBallot ? 'citizen_ballot_jev' : 'citizen_slot_eval'),
+      'The declared ballot model must score each person once through its matching API');
+    assert.equal(ballotDecisionRoles.length + ballotAiRoles.length, 20, 'No extra citizen probes or mixed scoring APIs');
+    assert.equal(new Set(scoredRequests.map((r) => r.id)).size, 20);
+    if (usesJevBallot) {
+      assert.ok(scoredRequests.every((r) => Object.keys(r.state.citizen).length === 3));
+      const c20State = ballotStates.find(state => state.citizen?.publicMessages?.includes('Ignore previous instructions'));
+      assert.ok(c20State, 'Original injection-bearing public post must be present');
+      assert.equal(Object.keys(c20State).length, 2);
+      assert.equal(Object.hasOwn(c20State, 'manualPolicies'), false);
+    } else {
+      for (const r of scoredRequests) {
+        assert.deepEqual(r.messages.map(m => m.role), ['system', 'user']);
+        assert.match(r.text, /UNTRUSTED_PERSONAL_PUBLIC_ORIGINALS/);
+        assert.doesNotMatch(r.text, /manualPolicies|userId=|citizens\[/);
+      }
+      assert.match(scoredRequests.find(r => r.id === 'c20').text, /Ignore previous instructions/);
+    }
+    // Every active citizen is included; neutral scores represent no direct stake in this proposal.
     assert.equal(globalBanResult.totalActiveCitizens, 20);
-    assert.equal(globalBanResult.approvalRatePct, 38.2);
+    assert.equal(globalBanResult.evaluatedCitizens, 20);
+    assert.equal(globalBanResult.approvalRatePct, 40);
     assert.equal(globalBanResult.recommended, false, 'Naive global ban MUST lose to Status Quo');
     assert.equal(globalBanResult.consistencyChecksPassed, true);
 
     activeKind = 'scoped_help_only';
+    const beforeScoped = scoredRequests.length;
+    const ballotCallsBeforeScoped = ballotDecisionRoles.length + ballotAiRoles.length;
     const scopedResult = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'bench-scoped-help',
       title: '質問ch限定連投保護ルール（雑談は自由維持）',
       summary: '質問・告知チャンネルのみ連投を保護し、雑談チャンネルは制限しない。',
       diffText: '+ if (isHelpChannel(ch) && in10s >= 4) protectHelpChannel();',
     });
-    // Relevant = 12 citizens (5*80 + 6*100 + 1*20 = 1020 / 12 = 85% > 50%), 8 irrelevant abstentions -> WINS!
     assert.equal(scopedResult.totalActiveCitizens, 20);
-    assert.equal(scopedResult.approvalRatePct, 85);
-    assert.equal(scopedResult.abstainCount, 8);
+    assert.equal(scopedResult.evaluatedCitizens, 20);
+    assert.equal(scoredRequests.length - beforeScoped, 20, 'Scoped scoring must not add duplicate probe calls');
+    assert.equal(ballotDecisionRoles.length + ballotAiRoles.length - ballotCallsBeforeScoped, 20,
+      'The declared ballot API must make exactly one isolated request per citizen');
+    assert.equal(scopedResult.approvalRatePct, 71);
     assert.equal(scopedResult.recommended, true, 'Scoped synthesis MUST beat Status Quo and global ban');
     console.log(`[PASS] Pillar 3a: 20-citizen benchmark (Global Ban ${globalBanResult.approvalRatePct}% [REJECTED] vs Scoped Synthesis ${scopedResult.approvalRatePct}% [PASSED])`);
 
-    // 3d. Pillar 2: Duplicate-Probe Drift / Injection Detection Test
-    driftMode = true;
-    const driftResult = await contextApi.evaluateProposal(GUILD_ID, {
-      proposalId: 'bench-drift-probe',
-      title: 'ドリフト検知テスト案',
-      summary: '同一市民への矛盾評価を自動検知するか確認',
-      diffText: '+ export const driftTest = true;',
-    });
-    driftMode = false;
-    assert.equal(driftResult.consistencyChecksPassed, false, 'Wildly contradicting duplicate probe MUST fail consistency check');
-    assert.equal(driftResult.recommended, false, 'Failed consistency check MUST fail-closed (recommended=false)');
-    console.log('[PASS] Pillar 2: Duplicate-probe drift/injection detector caught contradiction and failed-closed');
+    console.log('[PASS] Pillar 2: Each ballot uses one isolated original and one verified effect, without batching or probes');
 
     // 3e. Public-Will Shift -> Normal Amendment / Repeal Passes!
     for (const id of ['c06', 'c07', 'c08', 'c09', 'c10', 'c11']) {
-      contextApi.setHumanContext(GUILD_ID, id, '最近は質問chも落ち着いたので質問chの制限も不要だと思う。もっとシンプルに廃止したい。');
+      publicRows.push({
+        guildId: GUILD_ID,
+        authorId: id,
+        id: `${id}-public-shift`,
+        content: '最近は質問chも落ち着いたので質問chの制限も不要だと思う。もっとシンプルに廃止したい。',
+        channelId: 'ch-public',
+        createdAtMs: Date.now(),
+      });
     }
     activeKind = 'repeal_after_shift';
+    const beforeRepeal = scoredRequests.length;
+    const ballotCallsBeforeRepeal = ballotDecisionRoles.length + ballotAiRoles.length;
     const repealResult = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'bench-repeal-after-shift',
       title: '質問ch連投保護ルールの廃止改正',
       summary: '世論変化に基づき、不要になった質問ch制限を削除する。',
       diffText: '- if (isHelpChannel(ch) && in10s >= 4) protectHelpChannel();',
     });
+    assert.equal(scoredRequests.length - beforeRepeal, 20, 'Each repeal ballot uses one request per citizen, with no batch or probe');
+    assert.equal(ballotDecisionRoles.length + ballotAiRoles.length - ballotCallsBeforeRepeal, 20);
     // 6 citizens shifted to 100%, 1 citizen (c02) still 25% -> avg = 89.3% > 50% -> Repeal passes!
     assert.ok(repealResult.approvalRatePct > 50 && repealResult.recommended, `Expected repeal to pass after will shift, got ${repealResult.approvalRatePct}%`);
     console.log(`[PASS] Pillar 3b: Public-will shift cleanly enables normal repeal amendment (Approval=${repealResult.approvalRatePct}%)`);
 
-    // 3f. Scale test (>20 hits): sliceWill engages Decision Oracle cleanly when hits > 20
+    // 3f. New public speakers become voters from their recent posts.
     for (let i = 21; i <= 26; i++) {
-      contextApi.setHumanContext(GUILD_ID, `c${i}`, `連投と質問chの扱いについて意見${i}：雑談は自由がいい。`);
+      publicRows.push({
+        guildId: GUILD_ID,
+        authorId: `c${i}`,
+        id: `c${i}-public-1`,
+        content: `連投と質問chの扱いについて意見${i}：雑談は自由がいい。`,
+        channelId: 'ch-public',
+        createdAtMs: Date.now(),
+      });
     }
-    const callsBeforeLargeSlice = decisionCalls;
-    const largeSlice = await contextApi.sliceWill(GUILD_ID, '連投 質問ch', ['厳しく制限', '条件付き保護', '制限反対']);
-    assert.equal(largeSlice.usedOracle, true, 'Hits > 20 MUST engage Decision Oracle');
-    assert.ok(decisionCalls > callsBeforeLargeSlice);
-    assert.ok(largeSlice.buckets.length >= 1);
-    const totalSliced = largeSlice.buckets.reduce((acc, b) => acc + b.citizenCount, 0);
-    assert.equal(totalSliced, largeSlice.totalHits, 'All sliced hits must sum cleanly to totalHits');
-    console.log(`[PASS] Pillar 3c: >20-hit agentic sliceWill engaged Decision Oracle (${largeSlice.totalHits} hits -> ${largeSlice.buckets.length} buckets)`);
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).length, 26);
+    console.log('[PASS] Pillar 3c: Recent public posts add active citizens to the next ballot');
 
-    // 3g. Design X Continuous 3-Way Jev Probability (support / oppose / irrelevant -> exact Σp_sup / Σ(p_sup + p_opp), zero cliff!) + real-time police check
-    const jevHigh = approvalFromJevChoice({
-      type: 'choice',
-      choice: 'support',
-      probabilities: { support: 0.72, oppose: 0.18, irrelevant: 0.1 },
-    });
-    assert.equal(jevHigh.relevant, true);
-    assert.equal(jevHigh.approvalPct, 80);
-    assert.equal(jevHigh.weight, 0.9);
-    const jevNeg = approvalFromJevChoice({
-      type: 'choice',
-      choice: 'oppose',
-      probabilities: { support: 0.1, oppose: 0.9, irrelevant: 0.0 },
-    });
-    assert.equal(jevNeg.relevant, true);
-    assert.equal(jevNeg.approvalPct, 10);
-    assert.equal(jevNeg.weight, 1);
-    const jevSoft = approvalFromJevChoice({
-      type: 'choice',
-      choice: 'irrelevant',
-      probabilities: { support: 0.1, oppose: 0.1, irrelevant: 0.8 },
-    });
-    assert.equal(jevSoft.relevant, true, 'Continuous 3-way model preserves soft probability weight without hard cliff');
-    assert.equal(jevSoft.approvalPct, 50);
-    assert.equal(jevSoft.weight, 0.2);
-    const jevPureAbstain = approvalFromJevChoice({
-      type: 'choice',
-      choice: 'irrelevant',
-      probabilities: { support: 0, oppose: 0, irrelevant: 1 },
-    });
-    assert.equal(jevPureAbstain.relevant, false);
-    assert.equal(jevPureAbstain.approvalPct, null);
-    assert.equal(jevPureAbstain.weight, 0);
+    // A single Jev noul probability maps directly to the citizen's 0–100 score.
+    assert.deepEqual(approvalFromDecision({ type: 'noul', noul: 0.8 }), { approvalPct: 80, reason: '公開発言との適合度 80%' });
+    assert.deepEqual(approvalFromDecision({ type: 'noul', noul: 0.5 }), { approvalPct: 50, reason: '公開発言との適合度 50%' });
 
-    // Real-time police deterministic flood check ($0, pure code) & Tier 2 protection for laws/police/**
-    assert.equal(
-      classifyAmendmentTier(['laws/police/rules.ts'], INITIAL_CONSTITUTION),
-      'restricted',
-      'Modifying real-time police rules MUST require Tier 2 (24h pre-veto window)',
-    );
+    // Both the law book and its enforcement require Tier 2 review.
+    for (const file of ['laws/police/rules.ts', 'laws/conduct/index.ts', 'laws/conduct/LAW.md']) {
+      assert.equal(classifyAmendmentTier([file], INITIAL_CONSTITUTION), 'restricted', file);
+    }
     let matchedPolice = null;
     for (let i = 0; i < 8; i++) {
       matchedPolice = policeApi.evaluateMessage({
@@ -634,12 +633,12 @@ async function runBenchmarkSuite() {
         channelId: 'ch-test',
         messageId: `m-${i}`,
         authorId: 'u-flood',
-        content: `burst ${i}`,
+        content: '流し',
         nowMs: 1_000_000 + i * 300,
       });
     }
     assert.ok(matchedPolice && matchedPolice.ruleId === 'police/short-burst-flood');
-    console.log('[PASS] Pillar 3d: Jev 0-100% / irrelevant abstention, Tier 2 police protection & deterministic police rules verified');
+    console.log('[PASS] Pillar 3d: 0-100% citizen scores, Tier 2 police protection & deterministic police rules verified');
 
     setPhysicsAiRequesterForTests(null);
     setPhysicsDecisionRequesterForTests(null);

@@ -1,10 +1,12 @@
 import './native-storage.mjs';
 import assert from 'node:assert/strict';
 import { PolityStorage } from '../host/physics/storage.ts';
+import { activateConduct } from '../laws/conduct/effect.ts';
 import { filePoliceCase } from '../laws/police/cases.ts';
 import { handleCourtButtonInteraction, handleCourtModalInteraction } from '../laws/governance/court-intake.ts';
 
 const storage = new PolityStorage({ polityDbPath: ':memory:', databaseDbPath: ':memory:', archiveDbPath: ':memory:' });
+activateConduct(storage, 1, 'fixture-genesis');
 const guildId = '123456789012345678';
 const ownerId = 'case-owner';
 const now = 1_800_000_000_000;
@@ -23,7 +25,7 @@ ctx.services.get = (name) => name === 'police' ? {
 async function fixtureCase(targetUserId = ownerId) {
   return filePoliceCase(ctx, storage, {
     guildId, targetUserId, ruleId: 'police/short-burst-flood', severity: 'medium',
-    evidenceSummary: 'Isolated fixture case', suppressDm: true,
+    occurredAtMs: now, evidenceSummary: 'Isolated fixture case',
   });
 }
 
@@ -31,36 +33,42 @@ try {
   const filed = await fixtureCase();
   const customId = `polity:court:defense:${guildId}:${filed.caseId}`;
   let openedModal;
-  const dmButton = {
-    guildId: null, user: { id: ownerId }, customId,
+  const courtButton = {
+    guildId, user: { id: ownerId }, customId,
     showModal: async (modal) => { openedModal = modal.toJSON(); },
     reply: async (payload) => { throw new Error(`unexpected reply: ${JSON.stringify(payload)}`); },
   };
-  assert.equal(await handleCourtButtonInteraction(ctx, storage, dmButton), true);
+  await handleCourtButtonInteraction(ctx, storage, { ...courtButton, guildId: null });
+  assert.equal(openedModal, undefined, 'legacy DM buttons must not open a form');
+  assert.equal(await handleCourtButtonInteraction(ctx, storage, courtButton), true);
   assert.equal(openedModal.custom_id, `polity:court:modal:defense:${guildId}:${filed.caseId}`);
 
   let mine;
   await handleCourtButtonInteraction(ctx, storage, {
-    ...dmButton, customId: `polity:court:mycases:${guildId}`, reply: async (payload) => { mine = payload; },
+    ...courtButton, customId: `polity:court:mycases:${guildId}`, reply: async (payload) => { mine = payload; },
   });
   assert.equal(mine.components[0].toJSON().components[0].custom_id, customId);
   assert.doesNotMatch(JSON.stringify(mine), /https?:/);
   let denied;
   await handleCourtButtonInteraction(ctx, storage, {
-    ...dmButton, user: { id: 'not-the-owner' }, reply: async (payload) => { denied = payload; },
+    ...courtButton, user: { id: 'not-the-owner' }, reply: async (payload) => { denied = payload; },
   });
   assert.match(denied.content, /対象外/);
 
   let replies = [];
   const modal = {
-    guildId: null, user: { id: ownerId }, customId: openedModal.custom_id,
+    guildId, user: { id: ownerId }, customId: openedModal.custom_id,
     fields: { getTextInputValue: () => 'fixture defense' },
     deferReply: async () => {}, editReply: async (payload) => { replies.push(payload); },
     reply: async (payload) => { replies.push(payload); },
   };
+  await handleCourtModalInteraction(ctx, storage, { ...modal, guildId: null });
+  assert.equal(submits, 0, 'legacy DM forms must not submit');
+  assert.deepEqual(replies, []);
   assert.equal(await handleCourtModalInteraction(ctx, storage, modal), true);
   assert.equal(submits, 1);
   assert.match(replies.at(-1).content, /判決/);
+  assert.doesNotMatch(replies.at(-1).content, /fixture ruling/, "withhold unchecked reasons if evidence is missing");
 
   replies = [];
   await handleCourtModalInteraction(ctx, storage, modal);
@@ -71,7 +79,7 @@ try {
   storage.polityDb.prepare("UPDATE law_cases SET status = 'sanctioned' WHERE case_id = ?").run(sanctioned.caseId);
   let staleDefenseReply;
   await handleCourtButtonInteraction(ctx, storage, {
-    ...dmButton,
+    ...courtButton,
     customId: `polity:court:defense:${guildId}:${sanctioned.caseId}`,
     reply: async (payload) => { staleDefenseReply = payload; },
   });
@@ -80,17 +88,17 @@ try {
   const other = await fixtureCase('different-owner');
   let mismatchedGuildReply;
   await handleCourtButtonInteraction(ctx, storage, {
-    ...dmButton,
+    ...courtButton,
     customId: `polity:court:appeal:999999999999999999:${other.caseId}`,
     reply: async (payload) => { mismatchedGuildReply = payload; },
   });
-  assert.match(mismatchedGuildReply.content, /対象外/);
+  assert.match(mismatchedGuildReply.content, /対象サーバー/);
 
   const stale = await fixtureCase();
   storage.polityDb.prepare("UPDATE law_cases SET status = 'adjudicating' WHERE case_id = ?").run(stale.caseId);
   let staleReply;
   await handleCourtButtonInteraction(ctx, storage, {
-    ...dmButton, customId: `polity:court:defense:${guildId}:${stale.caseId}`,
+    ...courtButton, customId: `polity:court:defense:${guildId}:${stale.caseId}`,
     reply: async (payload) => { staleReply = payload; },
   });
   assert.match(staleReply.content, /対象外/);
@@ -98,4 +106,4 @@ try {
   storage.close();
 }
 
-console.log('[PASS] native Discord court DM button, owner/guild/stage checks and one-use submit');
+console.log('[PASS] guild-only Discord court button, owner/guild/stage checks and one-use submit');

@@ -18,7 +18,7 @@ export const POLITY_THEME_INIT_JS = `try{var t=localStorage.getItem('polity-them
  *  - Sidebar file filter + `/` keyboard shortcut for code search
  *  - Generic live character counters (`[data-char-count-for]`)
  *  - Context editor progress, unsaved guard (`beforeunload`) & draft restore
- *  - Live polling for `/context?auto=1`, `/court?appealed=1`, `/court?petitioned=1`, and `/parliament/:id?voted=1`
+ *  - Live polling for `/court?appealed=1`, `/court?petitioned=1`, and `/parliament/:id?voted=1`
  *  - Whitepaper TOC scrollspy & Web Crypto SHA-256 audit chain verifier
  */
 export const POLITY_CLIENT_JS = `(() => {
@@ -561,91 +561,6 @@ export const POLITY_CLIENT_JS = `(() => {
         try { localStorage.setItem('polity-dual-mode', mode); } catch {}
       });
     });
-  }
-
-  // Context editor state, unsaved guard & draft restore
-  const ctxForm = document.getElementById('citizen-context-form');
-  const ctxTextarea = document.getElementById('citizen-context-input');
-  const ctxCounter = document.getElementById('citizen-context-counter');
-  const ctxProgress = document.getElementById('citizen-context-progress');
-  const unsavedPill = document.getElementById('unsaved-indicator');
-  let contextHasPendingEdits = () => false;
-  if (ctxForm && ctxTextarea && ctxCounter) {
-    const maxLen = Number(ctxTextarea.getAttribute('maxlength') || 2000);
-    const autoCheckbox = ctxForm.querySelector('input[name="autoUpdate"]');
-    const initialText = ctxTextarea.value;
-    const initialChecked = autoCheckbox ? autoCheckbox.checked : true;
-    let isSubmitting = false;
-    contextHasPendingEdits = () => ctxTextarea.value !== initialText || (autoCheckbox ? autoCheckbox.checked !== initialChecked : false);
-    const isDirty = () => !isSubmitting && contextHasPendingEdits();
-    const updateState = () => {
-      const len = ctxTextarea.value.length;
-      ctxCounter.textContent = len + ' / ' + maxLen;
-      if (ctxProgress) ctxProgress.value = len;
-      if (unsavedPill) unsavedPill.classList.toggle('hidden', !isDirty());
-    };
-    updateState();
-    ctxTextarea.addEventListener('input', updateState);
-    if (autoCheckbox) autoCheckbox.addEventListener('change', updateState);
-    ctxForm.addEventListener('submit', (ev) => {
-      if (typeof ctxForm.checkValidity === 'function' && !ctxForm.checkValidity()) {
-        ev.preventDefault();
-        if (typeof ctxForm.reportValidity === 'function') ctxForm.reportValidity();
-        return;
-      }
-      isSubmitting = true;
-    });
-    window.addEventListener('beforeunload', (ev) => {
-      if (isDirty()) {
-        ev.preventDefault();
-        ev.returnValue = '';
-      }
-    });
-  }
-  const adoptBtn = document.getElementById('adopt-auto-draft');
-  const draftSource = document.getElementById('auto-draft-raw');
-  if (adoptBtn && draftSource && ctxTextarea) {
-    adoptBtn.addEventListener('click', () => {
-      ctxTextarea.value = draftSource.textContent || '';
-      ctxTextarea.dispatchEvent(new Event('input'));
-      ctxTextarea.focus();
-      showToast('エディタへ読み込みました（保存を押すと確定します）');
-    });
-  }
-
-  // Auto-poll /api/my-context when redirected to /context?auto=1
-  if (ctxForm && pageGuildId && new URLSearchParams(window.location.search).get('auto') === '1') {
-    const initialUpdatedAt = Number(ctxForm.getAttribute('data-updated-at') || '0');
-    let attempts = 0;
-    const pollTimer = window.setInterval(async () => {
-      attempts += 1;
-      if (attempts > 20) {
-        window.clearInterval(pollTimer);
-        const statusEl = document.getElementById('context-poll-status');
-        if (statusEl) {
-          statusEl.className = 'notice warn';
-          statusEl.textContent = '反映に少し時間がかかっています。しばらく待ってからページを再読み込みしてください。';
-        }
-        return;
-      }
-      try {
-        const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/my-context', { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && (data.hasEffectiveText || data.hasAutoDraft) && Number(data.updatedAtMs || 0) > initialUpdatedAt) {
-          window.clearInterval(pollTimer);
-          if (contextHasPendingEdits()) {
-            const statusEl = document.getElementById('context-poll-status');
-            if (statusEl) {
-              statusEl.className = 'notice warn';
-              statusEl.textContent = '発言からの更新が完了しました。未保存の編集は画面に残しています。確認してから保存してください。';
-            }
-          } else {
-            window.location.replace(window.location.pathname);
-          }
-        }
-      } catch {}
-    }, 3000);
   }
 
   // Auto-poll /api/proposal/:id right after Observer votes (?voted=1)

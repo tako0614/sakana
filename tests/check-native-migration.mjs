@@ -39,7 +39,7 @@ const more = migrateComponents([{ type:1,components:[
   {type:2,style:2,custom_id:'gov3:ballot:1:veto'},current,
 ]}],gid,base);
 assert.deepEqual(more.components[0].components.slice(0,3).map(b=>b.custom_id),
-  ['polity:court:mycases:'+gid,'polity:context:btn:panel:'+gid,'polity:bills:browse:0']);
+  ['polity:court:mycases:'+gid,'polity:participation:'+gid,'polity:bills:browse:0']);
 assert.equal(more.components[0].components[3].disabled,true);
 assert.deepEqual(more.components[0].components[4],current);
 assert.equal(migrateComponents(more.components,gid,base).changed,0);

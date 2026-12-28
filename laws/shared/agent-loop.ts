@@ -31,16 +31,24 @@ export interface RunAgentLoopOptions<TResult> {
   readonly role: string;
   readonly systemPrompt: string;
   readonly userPrompt: string;
+  readonly cachePrefixChars?: number;
+  readonly reportImages?: readonly string[];
   readonly tools: readonly AiToolDefinition[];
   /** Defer these calls until the model has received the requested evidence. */
   readonly decisionTools?: readonly string[];
+  /** Request this function on the last turn only, when no further reads can be used. */
+  readonly finalTool?: string;
   readonly maxTurns: number;
   readonly maxOutputTokens?: number;
   readonly maxToolOutputChars?: number;
+  /** Limit fan-out when the next turn must have a predictable evidence budget. */
+  readonly maxCallsPerTurn?: number;
+  readonly retries?: number;
+  readonly onTurn?: () => void;
   readonly executeTool: (
     name: string,
     args: Record<string, unknown>,
-    meta: { readonly turn: number; readonly remainingTurns: number },
+    meta: { readonly turn: number; readonly remainingTurns: number; readonly hasFollowingCalls: boolean },
   ) => Promise<AgentToolExecutionResult<TResult>>;
   readonly onNoToolCalls?: (text: string, finishReason: string) => TResult | undefined;
   readonly onTurnLimit?: () => TResult | undefined;
@@ -125,6 +133,10 @@ export async function runAgentLoop<TResult = void>(
   const { ctx, guildId, domain, role, tools, executeTool } = options;
   const maxTurns = Math.max(1, options.maxTurns);
   const maxToolOutputChars = options.maxToolOutputChars ?? 12_000;
+  // A bounded conversation which always fits in the retained tail cannot
+  // lose a tool output to compaction. Keep its tool schema stable across turns.
+  const canCompact = options.maxCallsPerTurn === undefined ||
+    maxTurns * (1 + options.maxCallsPerTurn) > COMPACT_KEEP_TAIL_MESSAGES;
 
   if (!ctx.host.canonicalAi) {
     return {
@@ -138,7 +150,9 @@ export async function runAgentLoop<TResult = void>(
 
   const messages: AiMessage[] = [
     { role: 'system', content: options.systemPrompt },
-    { role: 'user', content: options.userPrompt },
+    { role: 'user', content: options.userPrompt,
+      ...(options.cachePrefixChars !== undefined ? { cachePrefixChars: options.cachePrefixChars } : {}),
+      ...(options.reportImages?.length ? { reportImages: options.reportImages } : {}) },
   ];
 
   const sources = new Map<string, string>();
@@ -154,6 +168,7 @@ export async function runAgentLoop<TResult = void>(
     const remainingTurns = maxTurns - step - 1;
 
     const context = compactAgentLoopMessages(messages, COMPACT_TRIGGER_CHARS, sourceRefs);
+    options.onTurn?.();
     const aiRes = await ctx.host.canonicalAi({
       spec: options.spec ?? INITIAL_CONSTITUTION.canonicalLawModel,
       tools: sources.size ? [...tools, READ_RESULT] : tools.length > 0 ? tools : undefined,
@@ -162,6 +177,9 @@ export async function runAgentLoop<TResult = void>(
       domain,
       role,
       maxOutputTokens: options.maxOutputTokens ?? 6000,
+      ...(options.retries !== undefined ? { retries: options.retries } : {}),
+      ...(options.maxCallsPerTurn === 1 ? { parallelToolCalls: false } : {}),
+      ...(remainingTurns === 0 && options.finalTool ? { requiredTool: options.finalTool } : {}),
       messages: context,
     });
 
@@ -171,6 +189,9 @@ export async function runAgentLoop<TResult = void>(
     pending.clear();
     lastText = String(aiRes.text ?? '');
     const toolCalls = aiRes.toolCalls ?? [];
+    if (options.maxCallsPerTurn !== undefined && toolCalls.length > options.maxCallsPerTurn) {
+      throw new Error('Too many tool calls for one turn');
+    }
 
     if (toolCalls.length === 0) {
       const fallback = options.onNoToolCalls?.(lastText, aiRes.finishReason);
@@ -193,7 +214,7 @@ export async function runAgentLoop<TResult = void>(
     let finished = false;
     let finalResult: TResult | undefined;
 
-    const reading = toolCalls.some(tc => !decisions.has(tc.function.name));
+    const lastAction = toolCalls.findLast(tc => !decisions.has(tc.function.name));
     for (const tc of toolCalls) {
       toolCallsExecuted += 1;
       const name = tc.function.name;
@@ -204,7 +225,7 @@ export async function runAgentLoop<TResult = void>(
       try {
         const parsed = JSON.parse(tc.function.arguments || '{}');
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('引数をJSONオブジェクトで指定してください。');
-        if (reading && decisions.has(name)) {
+        if (lastAction && decisions.has(name)) {
           toolPayload = { ok: false, deferred: true, message: '調査結果を確認してから、必要なら判断を再提出してください。' };
         } else if (name === READ_RESULT.function.name) {
           const source = sources.get(parsed.ref);
@@ -212,7 +233,9 @@ export async function runAgentLoop<TResult = void>(
           ref = parsed.ref;
           content = resultPage(parsed.ref, source, parsed.offset ?? 0, maxToolOutputChars);
         } else {
-          const execRes = await executeTool(name, parsed, { turn: step + 1, remainingTurns });
+          const execRes = await executeTool(name, parsed, {
+            turn: step + 1, remainingTurns, hasFollowingCalls: tc !== (lastAction ?? toolCalls.at(-1)),
+          });
           toolPayload = execRes.output;
           onPresented = execRes.onPresented;
           if (execRes.done) {
@@ -236,7 +259,7 @@ export async function runAgentLoop<TResult = void>(
       if (content === undefined) {
         content = serialized ?? 'null';
         if (onPresented && content.length <= maxToolOutputChars) pending.set(messages.length, onPresented);
-        if (content.length > Math.min(COMPACT_TOOL_THRESHOLD_CHARS, maxToolOutputChars)) {
+        if (content.length > maxToolOutputChars || (canCompact && content.length > COMPACT_TOOL_THRESHOLD_CHARS)) {
           ref = 'r' + (sources.size + 1);
           sources.set(ref, content);
           if (content.length > maxToolOutputChars) content = resultPage(ref, content, 0, maxToolOutputChars);

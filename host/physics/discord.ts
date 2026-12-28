@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { leaveUnallowedGuilds } from '../../config.js';
 import {
   Client,
   Events,
@@ -14,7 +14,7 @@ import {
 } from 'discord.js';
 import type { WatchdogIpcTransport } from '../watchdog/ipc.js';
 import type { PolityStorage } from './storage.js';
-import type { HumanActionPayload, PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
+import type { PhysicalEvent, PhysicalMessageSnapshot, SignedHumanAction } from './types.js';
 
 const FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES: ReadonlyArray<{
   readonly method: string;
@@ -31,7 +31,7 @@ const FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES: ReadonlyArray<{
 const GUILD_MEMBER_PATCH_ROUTE_RE = /^\/guilds\/[^/]+\/members\/[^/]+$/;
 
 /**
- * Physical Host Layer Guard (AIパッチによる改変永久禁止):
+ * Discord transport guard (constitutional amendment required).
  * Blocks Discord-native member expulsion (BAN / BULK BAN / KICK / PRUNE),
  * guild deletion, AND Discord-native member timeout (`communication_disabled_until`)
  * directly at the REST transport boundary.
@@ -41,6 +41,9 @@ const GUILD_MEMBER_PATCH_ROUTE_RE = /^\/guilds\/[^/]+\/members\/[^/]+$/;
 export function assertAllowedPhysicalDiscordRequest(method: string, fullRoute: string, body?: unknown): void {
   const normMethod = String(method ?? '').trim().toUpperCase();
   const cleanRoute = String(fullRoute ?? '').split('?')[0]!.replace(/\/+$/, '');
+  if (cleanRoute.endsWith('/users/@me/channels')) {
+    throw new Error('Discord direct messaging is disabled.');
+  }
   for (const rule of FORBIDDEN_DESTRUCTIVE_DISCORD_ROUTES) {
     if (normMethod === rule.method && rule.pattern.test(cleanRoute)) {
       throw new Error(
@@ -98,39 +101,6 @@ function extractRoleIds(interaction: Interaction): string[] {
   return [];
 }
 
-function extractActionPayload(
-  interaction: Interaction,
-  roleIds: readonly string[],
-): HumanActionPayload | null {
-  if (!interaction.isModalSubmit()) return null;
-  const id = interaction.customId;
-  const guildId = interaction.guildId;
-  if (!guildId) return null;
-
-  if (!id.startsWith('polity:context:modal:')) return null;
-  const targetGuildFromId = id.slice('polity:context:modal:'.length);
-  if (targetGuildFromId !== guildId) return null;
-
-  let text = '';
-  try {
-    text = interaction.fields.getTextInputValue('context_text');
-  } catch {
-    return null;
-  }
-  if (!text.trim()) return null;
-  return {
-    actionId: `discord:${interaction.id}:${randomUUID().slice(0, 8)}`,
-    kind: 'citizen_context_edit',
-    guildId,
-    actorUserId: interaction.user.id,
-    actorRoleIds: roleIds,
-    targetId: interaction.user.id,
-    source: 'discord',
-    timestampMs: Date.now(),
-    data: { text },
-  };
-}
-
 export class DiscordPhysicsGateway {
   readonly client: Client;
   private readonly allowedGuilds: ReadonlySet<string>;
@@ -142,7 +112,7 @@ export class DiscordPhysicsGateway {
 
   constructor(options: DiscordPhysicsOptions) {
     this.token = options.token;
-    this.clientId = options.clientId;
+    this.clientId = options.clientId?.trim() || undefined;
     this.storage = options.storage;
     this.allowedGuilds = new Set(options.allowedGuildIds.map((id) => id.trim()).filter(Boolean));
     this.ipcClient = options.ipcClient ?? null;
@@ -151,7 +121,6 @@ export class DiscordPhysicsGateway {
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.DirectMessages,
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildVoiceStates,
         GatewayIntentBits.GuildMembers,
@@ -183,7 +152,6 @@ export class DiscordPhysicsGateway {
 
   isAllowedGuild(guildId: string | null | undefined): boolean {
     if (!guildId) return false;
-    if (this.allowedGuilds.size === 0) return true;
     return this.allowedGuilds.has(guildId);
   }
 
@@ -198,17 +166,6 @@ export class DiscordPhysicsGateway {
     });
   }
 
-  private async sealHumanInteraction(interaction: Interaction, roleIds: readonly string[]): Promise<SignedHumanAction | undefined> {
-    const payload = extractActionPayload(interaction, roleIds);
-    if (!payload || !this.ipcClient) return undefined;
-    try {
-      return await this.ipcClient.call<SignedHumanAction>('seal_discord_action', payload as unknown as Record<string, unknown>);
-    } catch (error) {
-      console.error('[physics:discord] Watchdog IPC seal_discord_action failed:', error);
-      return undefined;
-    }
-  }
-
   private bindRawEvents(): void {
     this.client.on('error', (error) => console.error('[physics:discord] client error:', error));
     this.client.on('shardError', (error) => console.error('[physics:discord] shard error:', error));
@@ -216,7 +173,7 @@ export class DiscordPhysicsGateway {
     this.client.once(Events.ClientReady, (readyClient) => {
       const guildIds = [...readyClient.guilds.cache.keys()].filter((id) => this.isAllowedGuild(id));
       for (const guild of readyClient.guilds.cache.values()) {
-        if (!this.isAllowedGuild(guild.id)) {
+        if (this.allowedGuilds.size && leaveUnallowedGuilds() && !this.isAllowedGuild(guild.id)) {
           void guild.leave().catch(() => {});
         }
       }
@@ -230,7 +187,7 @@ export class DiscordPhysicsGateway {
     });
 
     this.client.on(Events.GuildCreate, (guild) => {
-      if (!this.isAllowedGuild(guild.id)) {
+      if (this.allowedGuilds.size && leaveUnallowedGuilds() && !this.isAllowedGuild(guild.id)) {
         void guild.leave().catch(() => {});
       }
     });
@@ -243,19 +200,7 @@ export class DiscordPhysicsGateway {
     });
 
     this.client.on(Events.MessageCreate, (message) => {
-      if (!message.inGuild()) {
-        if (message.author.bot) return;
-        this.emit({
-          type: 'directMessage',
-          messageId: message.id,
-          userId: message.author.id,
-          username: message.author.username,
-          content: message.content,
-          createdAtMs: message.createdTimestamp,
-          raw: message,
-        });
-        return;
-      }
+      if (!message.inGuild()) return;
       if (!this.isAllowedGuild(message.guildId)) return;
       const snap = toSnapshot(message);
       if (snap) this.emit({ type: 'messageCreate', message: snap });
@@ -371,7 +316,7 @@ export class DiscordPhysicsGateway {
     });
 
     this.client.on(Events.InteractionCreate, async (interaction) => {
-      if (interaction.guildId && !this.isAllowedGuild(interaction.guildId)) return;
+      if (!this.isAllowedGuild(interaction.guildId)) return;
       const roleIds = extractRoleIds(interaction);
       const kind = interaction.isChatInputCommand()
         ? 'command'
@@ -608,11 +553,6 @@ export class DiscordPhysicsGateway {
         }
       }
 
-      // Seal citizen context modal asynchronously so Discord's 3-second ack deadline is never blocked on IPC.
-      if (kind === 'modal') {
-        void this.sealHumanInteraction(interaction, roleIds).catch(() => {});
-      }
-
       this.emit({
         type: 'interaction',
         guildId: interaction.guildId,
@@ -626,14 +566,11 @@ export class DiscordPhysicsGateway {
   }
 
   async syncSlashCommands(commands: readonly RESTPostAPIChatInputApplicationCommandsJSONBody[], guildId?: string): Promise<void> {
+    if (!guildId || !this.isAllowedGuild(guildId)) throw new Error('Command sync requires an allowed Discord server');
     const appId = this.clientId ?? this.client.user?.id;
     if (!appId) throw new Error('Discord clientId is not available for slash command sync');
     const rest = new REST({ version: '10' }).setToken(this.token);
-    if (guildId) {
-      await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: commands });
-    } else {
-      await rest.put(Routes.applicationCommands(appId), { body: commands });
-    }
+    await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: commands });
   }
 
   async connect(): Promise<void> {

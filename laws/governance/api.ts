@@ -1,3 +1,4 @@
+import type { PolicyRationale } from '../../constitution/policy-rationale.js';
 import type { AmendmentTier } from '../../constitution/types.js';
 import type { SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
 import type { DeterministicSocialScore } from '../democracy/api.js';
@@ -26,11 +27,18 @@ export interface PublicDeliberationRecord {
   readonly closingSummary?: string | null;
 }
 
+export type { PolicyRationale } from '../../constitution/policy-rationale.js';
+
 export interface AmendmentPlan {
   readonly kind: 'build' | 'coordinate' | 'protect' | 'repeal';
   readonly title: string;
   readonly problemStatement: string;
   readonly evidenceSummary: string;
+  readonly rationale?: PolicyRationale;
+  readonly sourceMessageIds?: readonly string[];
+  readonly planningFrameId?: string;
+  /** Unapproved material from a draft made while another review held its base. */
+  readonly draftChange?: string;
   readonly targetPaths: readonly string[];
   /** Originating GovernanceCycleRecord runId so post-slot-switch resumes append to the same cycle record. */
   readonly cycleRunId?: string;
@@ -96,7 +104,7 @@ export interface GovernanceCycleRecord {
 }
 
 export interface GovernanceLawApi {
-  /** Runs one complete linear periodic governance cycle (Step 1 -> 2 -> 3 -> 4). */
+  /** Starts a review or continues it after an activation. */
   runGovernanceCycle(
     guildId: string,
     options?: {

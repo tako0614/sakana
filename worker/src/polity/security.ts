@@ -1,4 +1,4 @@
-import { readCookie, resolveSessionSecret, verifySession, type AuthEnv, type Session } from './auth.ts';
+import { allowedGuildIds, readCookie, resolveSessionSecret, verifySession, type AuthEnv, type Session } from './auth.ts';
 
 export type { AuthEnv, Session };
 
@@ -223,11 +223,7 @@ export async function getAuthenticatedSession(request: Request, env: PolityEnv, 
 }
 
 export function resolveDefaultGuildId(env: PolityEnv): string {
-  const fromDefault = (env.DEFAULT_GUILD_ID ?? '').trim();
-  if (/^\d{16,22}$/.test(fromDefault)) return fromDefault;
-  const firstFromList = (env.MEMORY_GUILD_IDS ?? '').split(',')[0]?.trim() ?? '';
-  if (/^\d{16,22}$/.test(firstFromList)) return firstFromList;
-  return '1255359848644608035';
+  return allowedGuildIds(env)[0] ?? '';
 }
 
 export function safePolityNext(next: string | null | undefined, guildId: string): string {

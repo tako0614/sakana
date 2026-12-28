@@ -1,4 +1,4 @@
-import type { KernelMeta } from '../layout.ts';
+import { PRODUCT_NAME, type KernelMeta } from '../layout.ts';
 import { esc, formatJst, renderSafeMarkdown, renderSafeMarkdownWithToc, safeJsonParse } from '../security.ts';
 import {
   auditEventLabel,
@@ -445,7 +445,7 @@ export function renderGitCommitsView(input: {
                   </div>
                 </div>
                 <div class="prop-meta">
-                  <span>${esc(c.author_name || 'Sakana Polity')}</span>
+                  <span>${esc(c.author_name || PRODUCT_NAME)}</span>
                   <span class="num">${files.length} ファイル</span>
                   <span>${formatJst(c.committed_at_ms)}</span>
                   ${c.proposal_id ? `<a class="quiet-link" href="${base}/parliament/${esc(c.proposal_id)}">関連議案を見る →</a>` : ''}
@@ -456,13 +456,13 @@ export function renderGitCommitsView(input: {
         </div>`
       : `<div class="surface empty-card">
           <div class="empty-title">コミット履歴の同期待機中です</div>
-          <p class="empty-body">ホストの初回同期が完了すると、憲法・法律・Web コードの Git コミット履歴がここに表示されます。</p>
+          <p class="empty-body">ホストの初回同期が完了すると、憲法・法律・Web コードの Git 開発履歴がここに表示されます。</p>
         </div>`;
 
   const mainHtml = `
     <div class="crumb-bar">
       <div class="crumb-path">
-        <a href="${base}/code">コード</a><span>/</span><span class="crumb-current">コミット履歴</span>
+        <a href="${base}/code">コード</a><span>/</span><span class="crumb-current">コミット履歴（開発履歴・施行日時は別途記録）</span>
         ${input.pathFilter ? `<span>/</span><span class="mono">${esc(input.pathFilter)}</span><a class="quiet-link ml-xs" href="${base}/commits">絞り込み解除</a>` : ''}
       </div>
       <span class="faint num">${input.commits.length} コミット</span>
@@ -513,7 +513,7 @@ export function renderGitCommitDetailView(input: {
       <div class="prop-meta">
         <span class="mono">commit ${esc(c.sha.slice(0, 12))}</span>
         ${c.parent_sha ? `<a class="mono quiet-link" href="${base}/commit/${esc(c.parent_sha)}">parent ${esc(c.parent_sha.slice(0, 7))}</a>` : ''}
-        <span>${esc(c.author_name || 'Sakana Polity')}</span>
+        <span>${esc(c.author_name || PRODUCT_NAME)}</span>
         <span>${formatJst(c.committed_at_ms)}</span>
         <span class="num">${files.length} ファイル変更</span>
       </div>

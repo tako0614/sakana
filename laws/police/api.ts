@@ -1,3 +1,5 @@
+import type { Offense } from '../conduct/complaints.js';
+
 export type PoliceSanctionTier = 'arrest' | 'mute' | 'ban';
 
 export interface PoliceRuleMatch {
@@ -20,6 +22,8 @@ export interface PoliceMessageInput {
 }
 
 export interface PoliceCase {
+  readonly duplicate?: boolean;
+  readonly warningOnly?: boolean;
   readonly caseId: string;
   readonly guildId: string;
   readonly ruleId: string;
@@ -74,6 +78,10 @@ export interface PoliceLawApi {
     readonly evidenceSummary: string;
     readonly initialStatus?: 'awaiting_defense' | 'acquitted';
     readonly initialVerdictReason?: string;
+    /** Source event time, independent of filing and judgment. */
+    readonly occurredAtMs?: number;
+    readonly statuteId?: string;
+    readonly offense?: Offense;
     readonly arrested?: boolean;
     readonly arrestReason?: string | null;
     readonly arrestCriterionIndex?: number;

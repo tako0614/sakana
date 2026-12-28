@@ -1,3 +1,7 @@
+import { resolveParliamentChannelId } from '../../config.js';
+import { currentPublicThreadUrl, readSocietyRecord, societyOverviewForDisplay } from './society-records.js';
+import { isParticipating } from '../democracy/store.js';
+import { communityVision, readPolicyRecord } from './policy-context.js';
 import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, StringSelectMenuBuilder,
   type ButtonInteraction, type StringSelectMenuInteraction,
@@ -5,12 +9,17 @@ import {
 import { OPEN_PROPOSAL_STATUSES_LIST } from '../../constitution/proposal-state.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
+import { assessmentIds, visibleAssessmentSources } from './assessment-sources.js';
 import type { DeterministicSocialScore } from '../democracy/api.js';
 import { NO_MENTIONS } from '../shared/discord.js';
 import { formatProposalStatusJa, formatTierJa, safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import { formatAggregateApproval, publicPolicyRationale } from './approval-display.js';
 
 const PAGE_SIZE = 6;
+const SOURCES_PER_PAGE = 10;
+const messageUrl = (guildId: string, item: { channelId: string; id: string }) =>
+  'https://discord.com/channels/' + [guildId, item.channelId, item.id].map(encodeURIComponent).join('/');
 const prefix = 'polity:bills:';
 const clip = (text: string, limit: number) => text.length <= limit ? text : text.slice(0, limit - 1) + '…';
 const control = (id: string, label: string) =>
@@ -61,6 +70,8 @@ function detailPanel(ctx: LawExecutionContext, storage: PolityStorage, guildId: 
             window_ends_at_ms, post_veto_ends_at_ms FROM proposals WHERE guild_id = ? AND proposal_id = ?`,
   ).get(guildId, id) as Detail | undefined;
   const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(control('list:' + page, '議案一覧'));
+  const sourceButtons = new ActionRowBuilder<ButtonBuilder>();
+  let browseOriginals: ButtonBuilder | undefined;
   const embed = new EmbedBuilder().setColor('#2563eb');
   if (!row) return { embeds: [embed.setDescription('この議案は見つかりません。議案一覧から選び直してください。')], components: [buttons] };
 
@@ -73,50 +84,154 @@ function detailPanel(ctx: LawExecutionContext, storage: PolityStorage, guildId: 
     .setDescription(clip(`**${status}**${timing}\n\n${row.summary}`, 900))
     .setFooter({ text: formatTierJa(row.tier) });
   if (typeof score.impactBrief === 'string' && score.impactBrief.trim() && score.impactBrief.trim() !== row.summary.trim()) {
-    embed.addFields({ name: 'この改正で変わること', value: clip(score.impactBrief.trim(), 1024) });
+    embed.addFields({ name: 'この改正で変わること', value: clip(score.impactBrief.trim(), 830) });
   }
-  if (row.court_notes.trim()) embed.addFields({ name: '事前審査', value: clip(row.court_notes, 700) });
-  if (typeof score.approvalRatePct === 'number') {
-    const result = score.totalActiveCitizens === 0 ? '投票対象者なし'
-      : score.consistencyChecksPassed === false ? '集計の確認が必要です'
-      : score.relevantWeight === 0 ? '賛否の判定なし'
-      : `賛成率 ${score.approvalRatePct}%　賛成 ${score.supportCount ?? 0}人・反対 ${score.opposeCount ?? 0}人・中立 ${score.neutralCount ?? 0}人・棄権 ${score.abstainCount ?? 0}人`;
-    embed.addFields({ name: '自動投票の結果', value: result });
+  const saved = readPolicyRecord(storage, guildId, id);
+  const receipt = (score as { policyDigest?: string }).policyDigest;
+  const evidence = receipt && saved?.record.review?.policyDigest !== receipt ? null : saved;
+  const links = evidence ? readSocietyRecord(ctx, storage, guildId, id) : null;
+  const sourceLinksForPolicy: ButtonBuilder[] = [];
+  if (evidence) {
+    const { frame, record } = evidence;
+    const sources = links && 'sources' in links.policy ? links.policy.sources : [];
+    const visible = sources.filter(s => s.available);
+    const society = frame.society && societyOverviewForDisplay(frame.society);
+    const lines = [
+      frame.history ? '審査時の公開履歴 ' + frame.history.messageCount + '件の集計' : '公開履歴の集計なし',
+      society ? '当時のルール ' + society.counts.currentArticles + '条' : '',
+      record.sources.length ? '今も確認できる発言 ' + visible.length + '/' + record.sources.length + '件' : '',
+    ];
+    if (frame.visionDigest === communityVision.digest) {
+      embed.addFields({ name: '共同体の目的（憲法第3条）', value: clip(communityVision.text, 200) });
+    }
+    embed.addFields({ name: '審査の資料', value: lines.filter(Boolean).join(' ・ ') });
+    for (const source of visible) {
+      if (!('url' in source) || !source.url) continue;
+      sourceLinksForPolicy.push(new ButtonBuilder().setStyle(ButtonStyle.Link)
+        .setLabel('議案の根拠 ' + (sourceLinksForPolicy.length + 1)).setURL(source.url));
+      if (sourceLinksForPolicy.length === 3) break;
+    }
+    const rationale = publicPolicyRationale(record.rationale);
+    if (rationale) {
+      const labels = [
+        ['issue', '課題'], ['currentState', '現状'], ['proposedChange', '変更'],
+        ['expectedBurden', '負担'], ['observableResult', '観測する結果'],
+      ] as const;
+      const body = labels.flatMap(([key, label]) => rationale[key] ? ['**' + label + '**　' + clip(rationale[key], 184)] : []);
+      if (body.length) embed.addFields({ name: 'AIの提案理由', value: clip(body.join('\n'), 1024) });
+    }
+    const result = links?.outcomes[0];
+    if (result && 'evidence' in result) {
+      const name = (result.outcome === 'rolled_back' ? '撤回' : '施行') + '前後の各14日間';
+      const value = result.evidence === 'observed' && result.before && result.after
+        ? '受付件数 ' + result.before.cases + '件 → ' + result.after.cases + '件。ほかの変化も影響します。'
+        : result.evidence === 'wait' ? '観察中です。' : '比較できる記録が十分にありません。';
+      embed.addFields({ name, value });
+    }
+  } else if (receipt) {
+    embed.addFields({ name: '審査の資料', value: '審査時の記録との一致を確認できません。' });
+  }
+  if (row.court_notes.trim()) embed.addFields({ name: '事前審査', value: clip(row.court_notes, 550) });
+  const aggregateApproval = formatAggregateApproval(score as Record<string, unknown>);
+  if (aggregateApproval) {
+    const result = aggregateApproval;
+    embed.addFields({ name: '全体の平均適合度', value: result });
   }
   // Only the requesting member's own entry may appear, and only in a private reply.
-  const mine = Array.isArray(score.entries) ? score.entries.find((entry) => entry?.userId === userId) : null;
+  const mine = isParticipating(storage, guildId, userId) && Array.isArray(score.entries) ? score.entries.find((entry) => entry?.userId === userId) : null;
   if (mine) {
-    const result = !mine.relevant || mine.approvalPct == null ? '棄権'
-      : mine.weight < 0.2 ? '関連が薄い（人数は棄権扱い）' : `賛成度 ${mine.approvalPct}%`;
-    embed.addFields({ name: 'あなたの自動投票', value: clip([result, mine.reason].filter(Boolean).join('\n'), 700) });
+    const legacy = mine as unknown as Record<string, unknown>;
+    const pct = legacy.approvalPct;
+    const oldRelevanceExclusion = legacy.relevant === false || (typeof legacy.weight === 'number' && legacy.weight < 0.2);
+    const result = oldRelevanceExclusion || typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100
+      ? '過去の評価は利用できません'
+      : pct === 50 ? '中立 50%' : `適合度 ${pct}%`;
+    embed.addFields({ name: 'あなたの適合度評価', value: clip([result, oldRelevanceExclusion || pct == null ? '' : mine.reason].filter(Boolean).join('\n'), 700) });
+    const memory = mine.memory;
+    const totalMessages = typeof memory?.totalMessages === 'number' && Number.isFinite(memory.totalMessages)
+      ? Math.max(0, Math.floor(memory.totalMessages)) : null;
+    const selectedIds = assessmentIds(memory?.selectedIds);
+    const verified = visibleAssessmentSources(ctx, guildId, userId, selectedIds, score.assessment?.asOfMs);
+    if (totalMessages !== null || selectedIds.length) {
+      const coverage = totalMessages === null ? '' : `評価対象の公開発言 ${totalMessages}件中、原文${memory?.selectedIds?.length ?? 0}件を使用`;
+      const references = selectedIds.length ? `根拠 ${verified.length}/${selectedIds.length}件を現在の公開履歴で確認` : '根拠リンクなし';
+      embed.addFields({ name: '根拠の確認', value: [coverage, references].filter(Boolean).join(' ・ ') });
+    }
+    if (verified.length > 3 && id.length <= 64) browseOriginals = control('refs:0:' + id, '原文を一覧で見る');
+    for (const [index, item] of verified.slice(-3).reverse().entries()) {
+      sourceButtons.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link)
+        .setLabel(`自分の原文 ${index + 1}`).setURL(messageUrl(guildId, item)));
+    }
+    if (verified.length && evidence?.record.review && !oldRelevanceExclusion && typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100 && score.decision !== 'incomplete') {
+      sourceButtons.addComponents(new ButtonBuilder()
+        .setCustomId(`polity:assessment:correct:${guildId}:${id}`)
+        .setLabel('評価の訂正を求める')
+        .setStyle(ButtonStyle.Secondary));
+    }
   }
-  buttons.addComponents(new ButtonBuilder().setCustomId(`polity:context:btn:panel:${guildId}`)
-    .setLabel('マイ方針').setStyle(ButtonStyle.Secondary));
-  const discussion = storage.getLawKv<{ threadId?: string }>('governance', `parliament_thread:${id}`);
-  if (discussion?.threadId) buttons.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link)
-    .setLabel('話し合いを見る').setURL(`https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(discussion.threadId)}`));
+  const thread = storage.getLawKv<{ threadId?: string }>('governance', 'parliament_thread:' + id);
+  const discussionUrl = links?.deliberation?.url ?? (thread?.threadId &&
+    currentPublicThreadUrl(ctx, guildId, thread.threadId, resolveParliamentChannelId()));
+  if (discussionUrl) buttons.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link)
+    .setLabel('話し合いを見る').setURL(discussionUrl));
+  if (links?.petition?.url) buttons.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link)
+    .setLabel('関連する判決').setURL(links.petition.url));
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   const url = portal?.isConfigured?.() ? portal.proposalUrl(guildId, id) : null;
   if (url && url.startsWith('https://')) {
     buttons.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('コード差分をWebで見る').setURL(url));
   }
-  return { embeds: [embed], components: [buttons] };
+  const rows = [buttons];
+  if (sourceLinksForPolicy.length) rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(...sourceLinksForPolicy));
+  const personal = sourceButtons.components.filter(item => item.data.style === ButtonStyle.Link);
+  if (browseOriginals) personal.push(browseOriginals);
+  if (personal.length) rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(...personal));
+  const correction = sourceButtons.components.find(item => item.data.style !== ButtonStyle.Link);
+  if (correction) rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(correction));
+  return { embeds: [embed], components: rows };
+}
+
+function originalsPanel(ctx: LawExecutionContext, storage: PolityStorage, guildId: string, userId: string, id: string, page: number) {
+  const row = storage.polityDb.prepare(
+    'SELECT social_score_json FROM proposals WHERE guild_id = ? AND proposal_id = ?',
+  ).get(guildId, id) as { social_score_json: string } | undefined;
+  const score = row && safeJsonParse<Partial<DeterministicSocialScore>>(row.social_score_json, {});
+  const entry = score && isParticipating(storage, guildId, userId) && Array.isArray(score.entries)
+    ? score.entries.find(e => e?.userId === userId) : null;
+  const sources = visibleAssessmentSources(ctx, guildId, userId, assessmentIds(entry?.memory?.selectedIds),
+    score?.assessment?.asOfMs).reverse();
+  const start = page * SOURCES_PER_PAGE;
+  const current = sources.slice(start, start + SOURCES_PER_PAGE);
+  const embed = new EmbedBuilder().setTitle('評価に使った自分の原文').setColor('#2563eb');
+  const nav = new ActionRowBuilder<ButtonBuilder>().addComponents(control('back:' + id, '議案に戻る'));
+  if (page > 0 && sources.length) nav.addComponents(control('refs:' + (page - 1) + ':' + id, '前へ'));
+  if (start + current.length < sources.length) nav.addComponents(control('refs:' + (page + 1) + ':' + id, '次へ'));
+  if (current.length) {
+    const lines = current.map((source, i) => {
+      const time = Number.isSafeInteger(source.atMs) ? ' ・ <t:' + Math.floor(source.atMs / 1000) + ':f>' : '';
+      return '[' + (start + i + 1) + '件目を開く](' + messageUrl(guildId, source) + ')' + time;
+    });
+    embed.setDescription(lines.join('\n')).setFooter({ text: '現在も確認できる ' + sources.length + '件を新しい順に表示' });
+  } else embed.setDescription('このページで確認できる原文はありません。');
+  return { embeds: [embed], components: [nav] };
 }
 
 export async function handleProposalPanel(ctx: LawExecutionContext, storage: PolityStorage,
   interaction: ButtonInteraction | StringSelectMenuInteraction): Promise<boolean> {
   const { customId, guildId } = interaction;
   if (!guildId || !customId?.startsWith(prefix)) return false;
-  const [action, arg] = customId.slice(prefix.length).split(':');
+  const [action, arg, proposal] = customId.slice(prefix.length).split(':');
   const menu = interaction.isStringSelectMenu?.() === true;
-  const page = action === 'open' ? 0 : Number(arg);
+  const page = action === 'open' || action === 'back' ? 0 : Number(arg);
   if (!action || !Number.isSafeInteger(page) || page < 0 || page > 1_000_000 ||
-      (menu ? action !== 'pick' : !['open', 'list', 'browse'].includes(action))) return false;
+      (menu ? action !== 'pick' : !['open', 'list', 'browse', 'refs', 'back'].includes(action))) return false;
+  if (action === 'refs' && (!proposal || !/^[a-zA-Z0-9_-]{1,64}$/.test(proposal) || page > Math.ceil(512 / SOURCES_PER_PAGE) - 1)) return false;
   const id = menu ? interaction.values[0] : arg;
   const panel = action === 'list' || action === 'browse' ? listPanel(storage, guildId, page)
+    : action === 'refs' ? originalsPanel(ctx, storage, guildId, interaction.user.id, proposal!, page)
     : detailPanel(ctx, storage, guildId, interaction.user.id, id ?? '', page);
   const payload = { ...panel, allowedMentions: NO_MENTIONS };
-  if (interaction.message?.flags?.has(MessageFlags.Ephemeral) && (action === 'pick' || action === 'list')) {
+  if (interaction.message?.flags?.has(MessageFlags.Ephemeral) && ['pick', 'list', 'refs', 'back'].includes(action)) {
     await interaction.update(payload);
   } else {
     await interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });

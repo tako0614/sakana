@@ -20,7 +20,7 @@ export function casePicker(guildId: string, cases: readonly OpenCase[], ephemera
       .setCustomId(`polity:court:${action}:${guildId}:${row.case_id}`)
       .setLabel(number + label)
       .setStyle(rows.length === 1 ? ButtonStyle.Primary : ButtonStyle.Secondary));
-    return `${number}**${formatRuleNameJa(row.rule_id)}**　\`${row.case_id}\`\n> ${row.evidence_summary.replace(/\s+/g, ' ').slice(0, 120)}`;
+    return `${number}**${formatRuleNameJa(row.rule_id)}**　\`${row.case_id}\`\n> ${row.evidence_summary.split(/通報メモ(?:（チャンネル全体捜査）)?[:：]/u, 1)[0]!.replace(/\s+/g, ' ').slice(0, 120)}`;
   });
   return {
     content: ['**受付中の案件**', ...lines, 'ボタンを押すと入力欄が開きます。提出は1回限りで、内容と判決は #裁判所 に公開されます。'].join('\n'),

@@ -1,20 +1,22 @@
-import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from './procedure.js';
-import { INITIAL_SERVER_STATUTES } from './statutes.js';
+import { applicableStatutes, effectNotice, effectRule, lawAtEvent } from '../conduct/effect.js';
+import { assessCharge, complaintRule, offenseField } from '../conduct/complaints.js';
+import { TRIAL_DEFENSE_WINDOW_MS, detentionReason, detentionFields, readRuleFile, reviewPrompt, ruleFileParameters } from '../conduct/procedure.js';
+import { holdDurationMs, INITIAL_SERVER_STATUTES } from '../conduct/index.js';
 import { resolvePoliceDryRun } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { detectPromptInjection, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { runAgentLoop } from '../shared/agent-loop.js';
+import { EVIDENCE_TOOLS, runPoliceReview } from './evidence.js';
 import { getReadyDiscordClient, isPublicTextChannel } from '../shared/discord.js';
-import { readPublicMessageContext, readUserCaseHistory } from '../shared/investigate-tools.js';
+import { readUserCaseHistory } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, JAPAN_LAW_TOOLS } from '../shared/japan-law-tools.js';
 import { formatRuleNameJa } from '../shared/polity-utils.js';
 import type { ArchiveLawApi, ArchivedPublicMessage } from '../society/archive/api.js';
 import type { PolicePatrolResult } from './api.js';
 import { applyPoliceSanction, filePoliceCase } from './cases.js';
 import { formatSanctionMeasureJa } from './roles-sync.js';
-import { scanRealtimeRiskSignals } from './signals.js';
+import { scanRealtimeRiskSignals } from '../conduct/signals.js';
 
 /**
  * Investigative Quiet Patrol Agent (`laws/police/patrol.ts`).
@@ -40,21 +42,7 @@ export const PATROL_RULE_IDS = INITIAL_SERVER_STATUTES
   .flatMap((s) => [`police/${s.id}`, ...s.detectorRuleIds.filter((id) => id.startsWith('police/patrol-'))]);
 
 export const PATROL_TOOLS: readonly AiToolDefinition[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'read_message_context',
-      description: '公開チャンネルで対象発言の前後の会話を読む。',
-      parameters: {
-        type: 'object',
-        properties: {
-          messageId: { type: 'string', description: '確認したい発言の messageId' },
-          limit: { type: 'integer', description: '前後合計の取得件数（最大30）' },
-        },
-        required: ['messageId'],
-      },
-    },
-  },
+  ...EVIDENCE_TOOLS,
   {
     type: 'function',
     function: {
@@ -106,10 +94,11 @@ export const PATROL_TOOLS: readonly AiToolDefinition[] = [
             enum: PATROL_RULE_IDS,
           },
           severity: { type: 'string', enum: ['low', 'medium', 'high'] },
+          ...offenseField,
           ...detentionFields,
           reason: { type: 'string', description: '公開用の理由（該当条文と事実、120文字以内）' },
         },
-        required: ['messageId', 'ruleId', 'severity', 'reason'],
+        required: ['messageId', 'ruleId', 'severity', 'reason', 'offense'],
       },
     },
   },
@@ -172,12 +161,19 @@ export async function runPolicePatrol(
     const advance = () => {
       if (last) storage.setLawKv('police', cursorKey, { at: last.createdAtMs, id: last.id }, now);
     };
-    const recent = collected.filter((m) => m.content.trim().length >= 4);
+    const recent = collected.filter(m => m.content.trim().length > 0 &&
+      applicableStatutes(storage, { messageId: m.id, occurredAtMs: m.createdAtMs }, now).length > 0);
     const minNew = options.force ? 1 : INITIAL_CONSTITUTION.patrolMinNewMessages;
     if (!recent.length || (recent.length < minNew && !hasMore)) {
       // Keep a quiet channel's first few substantive messages for the next sweep.
-      if (!recent.length && last) advance();
-      else if (!cursor && recent.length) storage.setLawKv('police', cursorKey, { at: sinceMs }, now);
+      if (!recent.length && last) {
+        advance();
+        ctx.host.auditAppend?.({
+          eventType: 'police_patrol_skipped', guildId,
+          payload: { scannedMessages: 0, skipped: collected.length, hasMore,
+            withoutText: collected.filter(m => !m.content.trim()).length },
+        });
+      } else if (!cursor && recent.length) storage.setLawKv('police', cursorKey, { at: sinceMs }, now);
       return {
         ran: false,
         skippedReason: 'insufficient_new_messages',
@@ -225,7 +221,7 @@ export async function runPolicePatrol(
     let casesFiled = 0;
     let summary = 'パトロール異常なし（介入不要）。';
 
-    const outcome = await runAgentLoop<string>({
+    const outcome = await runPoliceReview<string>({
       ctx,
       guildId,
       domain: 'police',
@@ -234,21 +230,11 @@ export async function runPolicePatrol(
       maxTurns: MAX_PATROL_TURNS,
       maxOutputTokens: 3000,
       maxToolOutputChars: 6000,
-      systemPrompt: reviewPrompt('patrol'),
+      systemPrompt: [reviewPrompt('patrol'), effectNotice(storage)].join('\n'),
       userPrompt: `巡回対象の公開発言 ${recent.length} 件を古い順に確認してください。${hasMore ? '1回の処理上限に達したため、続きは次回確認します。' : '未処理分はここまでです。'}本文が excerpt と表示された投稿は read_patrol_message で全文を取得できます。\n【巡回対象】\n${wrappedMsgs.block}`,
       decisionTools: ['file_patrol_violation', 'finish_patrol'],
       executeTool: async (name, args) => {
         switch (name) {
-          case 'read_message_context': {
-            const messageId = String(args.messageId ?? '').trim();
-            const msg = msgById.get(messageId);
-            const around = readPublicMessageContext(ctx, guildId, {
-              channelId: msg?.channelId ?? null,
-              messageId: messageId || null,
-              limit: typeof args.limit === 'number' ? args.limit : 16,
-            });
-            return { output: wrapUntrustedData('MESSAGE_CONTEXT', JSON.stringify(around), Infinity).block };
-          }
           case 'read_patrol_message': {
             const messageId = String(args.messageId ?? '').trim();
             const msg = msgById.get(messageId);
@@ -263,7 +249,7 @@ export async function runPolicePatrol(
           case 'get_user_case_history': {
             const userId = String(args.userId ?? '').trim();
             if (!userId) return { output: { ok: false, error: 'userId が必要です' } };
-            return { output: wrapUntrustedData('USER_CASE_HISTORY', JSON.stringify(readUserCaseHistory(storage, guildId, userId, 10)), 4000).block };
+            return { output: wrapUntrustedData('USER_CASE_HISTORY', JSON.stringify(readUserCaseHistory(storage, guildId, userId, 10, recent[0]!.createdAtMs)), 4000).block };
           }
           case 'read_police_rules':
             return { output: readRuleFile(ctx.host.repoDir, args) };
@@ -294,32 +280,27 @@ export async function runPolicePatrol(
             if (!PATROL_RULE_IDS.includes(ruleId)) {
               return { output: { ok: false, error: '巡回で起訴できる現行条文を指定してください。' } };
             }
+            const source = { messageId, occurredAtMs: msg.createdAtMs };
+            if (!lawAtEvent(storage, source, ruleId, ctx.now())) return { output: { ok: false, error: effectRule.declined } };
+            const charge = assessCharge(args);
+            if (charge.needsComplaint) return { output: { ok: false, error: complaintRule.separate } };
             const severity: 'low' | 'medium' | 'high' =
               args.severity === 'high' || args.severity === 'low' ? args.severity : 'medium';
             const reasonText = String(args.reason ?? 'パトロール検知').trim().slice(0, 220);
-            const recentEnoughForDetention = msg.createdAtMs >= now - TRIAL_DEFENSE_WINDOW_MS;
+            const recentEnoughForDetention = msg.createdAtMs >= now - holdDurationMs(ruleId);
             const arrestReason = detentionReason(args.arrestNeeded && recentEnoughForDetention, ruleId, args.arrestCriterionIndex, args.arrestEvidence, msg.content);
             const arrestNeeded = Boolean(arrestReason);
-
-            // Only delete the message immediately before trial when arrest is necessary to stop ongoing harm (and not in dry-run).
-            if (arrestNeeded && !resolvePoliceDryRun() && guild && guild.channels?.cache && isPublicTextChannel(guild.channels.cache.get(msg.channelId), guild)) {
-              const ch = guild.channels.cache.get(msg.channelId);
-              if (ch && ch.isTextBased() && 'messages' in ch) {
-                const rawDiscordMsg = await ch.messages.fetch(messageId).catch(() => null);
-                await rawDiscordMsg?.delete().catch(() => {});
-              }
-            }
 
             const filed = await filePoliceCase(ctx, storage, {
               guildId,
               ruleId,
               targetUserId: msg.authorId,
               channelId: msg.channelId,
-              messageId,
+              messageId, occurredAtMs: msg.createdAtMs,
               severity,
               evidenceSummary: `${reasonText}\n対象発言: ${msg.content.trim().slice(0, 500)}`.slice(0, 950),
               initialStatus: 'awaiting_defense',
-              initialVerdictReason: reasonText,
+              initialVerdictReason: reasonText, offense: charge.offense,
               arrested: arrestNeeded,
               arrestReason,
               arrestCriterionIndex: Number.isSafeInteger(args.arrestCriterionIndex) ? Number(args.arrestCriterionIndex) : undefined,
@@ -327,6 +308,18 @@ export async function runPolicePatrol(
               arrestObservedText: msg.content,
               defenseDeadlineMs: now + TRIAL_DEFENSE_WINDOW_MS,
             });
+            if (filed.duplicate) return { output: { ok: false, error: '既に案件化済みです' } };
+            // Only delete the message immediately before trial when arrest is necessary to stop ongoing harm (and not in dry-run).
+            if (arrestNeeded && !resolvePoliceDryRun() && guild && guild.channels?.cache && isPublicTextChannel(guild.channels.cache.get(msg.channelId), guild)) {
+              const ch = guild.channels.cache.get(msg.channelId);
+              if (ch && ch.isTextBased() && 'messages' in ch) {
+                const rawDiscordMsg = await ch.messages.fetch(messageId).catch(() => null);
+                if (rawDiscordMsg?.id === messageId && rawDiscordMsg.author.id === msg.authorId &&
+                    rawDiscordMsg.channelId === msg.channelId && rawDiscordMsg.guildId === guildId &&
+                    lawAtEvent(storage, source, ruleId, ctx.now())) await rawDiscordMsg.delete().catch(() => {});
+              }
+            }
+
             if (arrestNeeded) {
               await applyPoliceSanction(ctx, storage, {
                 guildId,
@@ -334,7 +327,7 @@ export async function runPolicePatrol(
                 targetUserId: msg.authorId,
                 kind: 'role',
                 sanctionTier: 'arrest',
-                durationMs: TRIAL_DEFENSE_WINDOW_MS,
+                durationMs: holdDurationMs(ruleId),
                 reason: (arrestReason || reasonText).slice(0, 200),
               });
             }
@@ -367,13 +360,11 @@ export async function runPolicePatrol(
     // A written conclusion is not proof that the model completed the patrol; require the explicit finish tool.
     if (outcome.finishedByTool) advance();
     else summary = '巡回結果が確定していないため、次回に同じ範囲を確認します。';
-    if (casesFiled > 0) {
-      ctx.host.auditAppend?.({
-        eventType: 'police_patrol_completed',
-        guildId,
-        payload: { scannedMessages: recent.length, casesFiled, summary: summary.slice(0, 240) },
-      });
-    }
+    ctx.host.auditAppend?.({
+      eventType: outcome.finishedByTool ? 'police_patrol_completed' : 'police_patrol_incomplete', guildId,
+      payload: { scannedMessages: recent.length, casesFiled, hasMore, skipped: collected.length - recent.length,
+        withoutText: collected.filter(m => !m.content.trim()).length },
+    });
     return {
       ran: true,
       scannedMessages: recent.length,

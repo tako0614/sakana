@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { PolityStorage } from '../host/physics/storage.ts';
+import { activateConduct } from '../laws/conduct/effect.ts';
 import { adjudicatePrivateDefense, applyPoliceSanction, filePoliceCase, TRIAL_DEFENSE_WINDOW_MS } from '../laws/police/cases.ts';
 import { caseSubmission } from '../worker/src/polity/case-submission.ts';
 
 const storage = new PolityStorage({ polityDbPath: ':memory:', databaseDbPath: ':memory:', archiveDbPath: ':memory:' });
+activateConduct(storage, 1, 'fixture-genesis');
 const start = 1_800_000_000_000;
 let now = start;
 const ctx = { now: () => now, services: { get: () => undefined }, host: { discord: null }, log() {} };
 const identity = { guildId: 'g', targetUserId: 'person' };
 const file = (opts = {}) => filePoliceCase(ctx, storage, {
-  ...identity, ruleId: 'police/short-burst-flood', severity: 'high', evidenceSummary: 'test', suppressDm: true, ...opts,
+  ...identity, ruleId: 'police/short-burst-flood', severity: 'high', occurredAtMs: now, evidenceSummary: 'test', ...opts,
 });
 const apply = (c, opts = {}) => applyPoliceSanction(ctx, storage, {
   ...identity, caseId: c.caseId, reason: 'test', sanctionTier: 'arrest', durationMs: 100 * TRIAL_DEFENSE_WINDOW_MS, ...opts,
@@ -50,7 +52,7 @@ try {
   now += 60_000;
   const arrest = await apply(urgent);
   assert.equal(arrest.status, 'active');
-  assert.equal(arrest.expiresAtMs, start + TRIAL_DEFENSE_WINDOW_MS);
+  assert.equal(arrest.expiresAtMs, start + 30 * 60_000);
   now = arrest.expiresAtMs;
   assert.equal((await apply(urgent)).status, 'failed');
   process.env.POLITY_POLICE_DRY_RUN = '1';
