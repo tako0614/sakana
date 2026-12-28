@@ -1,12 +1,15 @@
+import { POLICY_RECORD_TOOL, readPolicyRecordTool } from './policy-record-tool.js';
+import { buildPolicyContext, policyContextPrompt, policyRationaleField, resolvePolicySources, sourceMessageIds, sourceMessagesField, validatePolicyRationale, type PolicyContext } from './policy-context.js';
 import { randomUUID } from 'node:crypto';
+import { ballotChange, MAX_CHANGE_CHARS } from '../../constitution/assessment-change.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
+import { PROPOSAL_FILES, PROPOSAL_ROOTS } from '../../constitution/source-scope.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { detectPromptInjection, UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { SANDBOX_DEV_CHECK_NAMES, type SandboxDevCheckName } from '../../host/watchdog/dev-env.js';
 import {
   ProposalSandboxSession,
-  readFileAtCommit,
   type SandboxVerifyCommand,
 } from '../../host/watchdog/sandbox.js';
 import type { DemocracyLawApi } from '../democracy/api.js';
@@ -24,12 +27,14 @@ import {
 // Runaway infinite-loop fuse only (practically uncapped; physical daily AI budget is the real economic brake)
 const MAX_LEGISLATOR_TURNS = 1000;
 
+export const PROPOSAL_SCOPE_PROMPT = 'リポジトリ全体を法として見直す。host/ と engines/ の変更には憲法改正の承認が必要。秘密情報・運用設定・ローカルデータは対象外。';
+
 export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
   {
     type: 'function',
     function: {
       name: 'list_files',
-      description: '改正可能領域（constitution, laws, worker/src/polity, tests）のファイル一覧を取得する。',
+      description: `改正対象のソースを一覧する。範囲は ${[...PROPOSAL_ROOTS, ...PROPOSAL_FILES].join('、')}。一覧が長い場合は dir で絞る。`,
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
     },
   },
@@ -90,7 +95,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'delete_file',
-      description: '不要ファイルを laws/・tests/ から削除する。',
+      description: '改正対象のうち削除が許可された不要ファイルを削除する。',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     },
   },
@@ -98,7 +103,7 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'git_diff',
-      description: '変更ファイル・Tier・静的セキュリティ/閉包結果・unified diff を確認する。',
+      description: '差分と安全検査、変更全体を採決資料にできるかの目安を確認する。長い差分は read_tool_result で続きを読める。',
       parameters: { type: 'object', properties: { path: { type: 'string' } } },
     },
   },
@@ -138,7 +143,34 @@ export const SANDBOX_CODING_TOOLS: readonly AiToolDefinition[] = [
   },
 ];
 
+// Use the same visibility in both drafting tools. This is only a preview:
+// the independent reviewer always recomputes it on the frozen candidate.
+export function inspectDraft(session: ProposalSandboxSession, path?: string) {
+  const { diffText: _preview, ...checks } = session.getStatusAndDiff(path);
+  const full = session.getLiveDiff();
+  const material = ballotChange(full);
+  return {
+    assessmentPreview: {
+      readable: !!material, changeChars: material?.length ?? null, limit: MAX_CHANGE_CHARS,
+      ...(!material && checks.changedFiles.length ? {
+        note: '変更全体を採決資料にできません。大きすぎる変更、実質的な変更のない差分、解釈の曖昧な箇所を確認してください。',
+      } : {}),
+    },
+    ...checks,
+    // Let runAgentLoop page the original result instead of losing the tail.
+    diffText: path ? session.getLiveDiff(path) : full,
+  };
+}
+
+export const proposalTextFields = {
+  sourceMessageIds: sourceMessagesField,
+  rationale: policyRationaleField,
+  title: { type: 'string', description: 'メンバー向けの平易な日本語の題名（32文字以内）' },
+  summary: { type: 'string', description: '誰に何が変わるか、対象外は何かを平易な日本語で説明する（140文字以内）' },
+};
+
 const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
+  POLICY_RECORD_TOOL,
   ...SANDBOX_CODING_TOOLS,
   ...JAPAN_LAW_TOOLS,
   {
@@ -165,20 +197,14 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'submit_proposal',
-      description: '検証済みの変更を正式提出する（自動テスト → 独立法案評価 → 市民開票が即座に実行される）。',
+      description: '検証した変更と政策理由を提出する。修正できるのは技術上の失敗と司法審査の指摘です。',
       parameters: {
         type: 'object',
         properties: {
-          title: {
-            type: 'string',
-            description: '一般メンバーが3秒で内容を理解できる平易な日本語タイトル（最大32文字。ファイル名・関数名・官僚表現は禁止）',
-          },
-          summary: {
-            type: 'string',
-            description: '一般メンバー向けに「何が変わるか・対象外」を平易な日本語1〜2文（最大140文字。内部実装やテスト報告は禁止）',
-          },
+          ...proposalTextFields,
+          evidenceSummary: { type: 'string', description: '根拠資料の要点と未確認範囲（1200文字以内）' },
         },
-        required: ['title', 'summary'],
+        required: ['title', 'summary', 'rationale'],
       },
     },
   },
@@ -195,38 +221,38 @@ const LEGISLATOR_TOOLS: readonly AiToolDefinition[] = [
 /**
  * Isolated Sandbox Coding & Live-Feedback Submission Agent (`laws/governance/legislator.ts`).
  *
- * When `storage` is supplied (standard execution via `legislatePlanInSandbox`), `submit_proposal`
- * runs the live Court Agent + Design X Jev Ballot INSIDE the agent loop so rejections return
- * concrete feedback and the agent can revise & re-verify in the same sandbox (up to 3 attempts).
+ * Technical failures and judicial findings can be corrected in the sandbox.
+ * A citizen assessment ends the draft even when the proposal did not pass.
  */
 export async function legislatePlanInSandbox(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
   plan: AmendmentPlan,
-  options: { readonly verifyCommand?: SandboxVerifyCommand } = {},
+  options: { readonly verifyCommand?: SandboxVerifyCommand; readonly proposalId?: string; readonly frame?: PolicyContext } = {},
 ): Promise<ProposalRecord | null> {
   const now = ctx.now();
-  const proposalId = `p-${now}-${randomUUID().slice(0, 6)}`;
+  const proposalId = options.proposalId ?? `p-${now}-${randomUUID().slice(0, 6)}`;
   const baseCommit = ctx.host.activeCommit;
   const democracy = ctx.services.get<DemocracyLawApi>('democracy');
   const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
 
-  const snapshots: string[] = [];
-  for (const rel of plan.targetPaths.slice(0, 6)) {
-    const text = readFileAtCommit(ctx.host.repoDir, baseCommit, rel);
-    if (text !== null) snapshots.push(`=== FILE: ${rel} ===\n${text.slice(0, 5000)}`);
-  }
-
-  const session = new ProposalSandboxSession({ repoDir: ctx.host.repoDir, baseCommit, proposalId });
+  const frame = options.frame ?? buildPolicyContext(ctx, storage, guildId);
+  const sources = resolvePolicySources(ctx, storage, guildId, plan.sourceMessageIds ?? []);
+  const session = new ProposalSandboxSession({ repoDir: ctx.host.gitRepoDir ?? ctx.host.repoDir, baseCommit, proposalId });
   const runVerificationGate = (): { ok: boolean; summary: string } =>
     options.verifyCommand ? session.runVerify(options.verifyCommand) : session.runSmartVerify();
 
   try {
+    const snapshots: string[] = [];
+    for (const rel of plan.targetPaths.slice(0, 6)) {
+      const file = session.readFile(rel);
+      if (file.ok && file.content) snapshots.push(file.content.slice(0, 5000));
+    }
     const devEnvInfo = session.describeDevEnv();
     const wrappedPlan = wrapUntrustedData(
       'AMENDMENT_PLAN',
-      `種別: ${plan.kind}\n題名: ${plan.title}\n課題: ${plan.problemStatement}\n根拠: ${plan.evidenceSummary}\n対象パス: ${plan.targetPaths.join(', ')}`,
+      `種別: ${plan.kind}\n題名: ${plan.title}\n課題: ${plan.problemStatement}\n根拠: ${plan.evidenceSummary}\n政策理由: ${JSON.stringify(plan.rationale ?? null)}\n対象パス: ${plan.targetPaths.join(', ')}`,
       2600,
     );
     const willOverview = willRoot
@@ -268,20 +294,27 @@ export async function legislatePlanInSandbox(
       maxToolOutputChars: 12_000,
       systemPrompt: [
         UNTRUSTED_DATA_SYSTEM_RULE,
-        'あなたは Sakana Polity OS の立法起草エンジニアです。与えられた改正計画を最小限でクリーンな TypeScript パッチとして実装し、検証して提出してください。',
-        '制約:',
-        '- 編集可: `constitution/**` / `laws/**` / `worker/src/polity/**` / `tests/**`（`host/**`・`config.ts`・秘密ファイルは不可）。',
+        '今回の改正計画を実装し、テストと解説を更新する。過去の施行記録は効果を検討するための背景資料として使う。',
+        PROPOSAL_SCOPE_PROMPT,
         '- `constitution/**` は外部 import 禁止（閉包厳守）＋ `CONSTITUTION.md` 同期。`laws/<domain>/**` の仕様変更は同ドメインの `LAW.md` も同時更新。`worker/src/polity/**` はインライン `style="` 禁止。',
-        '- テストを追加/更新し、`git_diff` と `run_verify` を通してから `submit_proposal` を呼ぶ。`title`（32字以内）と `summary`（140字以内・1〜2文）は一般メンバーが3秒で分かる平易な日本語だけで書く。日本国法令を参照する場合は `search_japan_laws` / `read_japan_law_article` で実在の条文を確認すること。差し戻されたら理由を見て修正再提出し、困難なら `abort_proposal` で中止する。',
+        '法令を引用する場合は原文を確認する。git_diff と run_verify で検証後に submit_proposal を呼ぶ。差し戻しの理由を解消できない場合は abort_proposal で中止する。',
       ].join('\n'),
       userPrompt: [
         `【隔離開発環境】\n${JSON.stringify(devEnvInfo)}`,
+        policyContextPrompt(frame),
+        ...(plan.draftChange ? [
+          '先行する議案の決着前に作った未審査の変更です。現行の法と照らし合わせ、今も必要な範囲だけを実装してください。',
+          wrapUntrustedData('DRAFT_CHANGE', plan.draftChange, Infinity).block,
+        ] : []),
+        wrapUntrustedData('PUBLIC_SOURCES', JSON.stringify(sources), Infinity).block,
         `【改正計画】\n${wrappedPlan.block}`,
         `【民意地図 (${willRoot?.totalCitizens ?? 0}名・詳細検索は browse_will_tree / search_will を使用)】\n${wrappedWill.block}`,
         `【初期コード参照】\n${snapshots.join('\n\n') || '（list_files / read_file で確認してください）'}`,
       ].join('\n\n'),
       executeTool: async (name, args) => {
         switch (name) {
+          case 'read_policy_record':
+            return { output: readPolicyRecordTool(ctx, storage, guildId, args, frame) };
           case 'list_files':
             return { output: { files: session.listFiles(typeof args.dir === 'string' ? args.dir : '.') } };
           case 'read_file':
@@ -347,7 +380,7 @@ export async function legislatePlanInSandbox(
           case 'delete_file':
             return { output: session.deleteFile(String(args.path ?? '')) };
           case 'git_diff':
-            return { output: session.getStatusAndDiff(typeof args.path === 'string' ? args.path : undefined) };
+            return { output: inspectDraft(session, typeof args.path === 'string' ? args.path : undefined) };
           case 'run_check': {
             const checkName = String(args.check ?? 'full_verify') as SandboxDevCheckName;
             return {
@@ -363,6 +396,8 @@ export async function legislatePlanInSandbox(
             return { output: runVerificationGate() };
           case 'submit_proposal': {
             submitAttempts += 1;
+            const rationale = plan.rationale ?? validatePolicyRationale(args.rationale);
+            if (!rationale) return { output: { ok: false, error: 'rationale に5項目を各500字以内で指定してください。' } };
             const title = String(args.title ?? plan.title).slice(0, 120);
             const summary = String(args.summary ?? plan.problemStatement).slice(0, 600);
             const gate = await evaluateAndFinalizeSandboxSubmission(ctx, storage, {
@@ -371,8 +406,12 @@ export async function legislatePlanInSandbox(
               guildId,
               title,
               summary,
+              evidenceSummary: String(args.evidenceSummary ?? plan.evidenceSummary ?? '').trim().slice(0, 1200) || undefined,
+              rationale,
               baseCommit,
               verifyCommand: options.verifyCommand,
+              frame, planningFrameId: plan.planningFrameId,
+              sourceMessageIds: sourceMessageIds(args.sourceMessageIds ?? plan.sourceMessageIds),
               deliberationId: plan.deliberationId,
               petitionId: plan.petitionId,
               attemptNumber: submitAttempts,
@@ -436,8 +475,11 @@ export async function legislatePlanInSandbox(
         guildId,
         title: outcome.result.title,
         summary: outcome.result.summary,
+        evidenceSummary: plan.evidenceSummary,
+        rationale: plan.rationale,
         baseCommit,
         verifyCommand: options.verifyCommand,
+        frame, planningFrameId: plan.planningFrameId, sourceMessageIds: plan.sourceMessageIds,
         deliberationId: plan.deliberationId,
         petitionId: plan.petitionId,
         attemptNumber: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
@@ -447,10 +489,11 @@ export async function legislatePlanInSandbox(
       if (gate.rejectedSnapshot) {
         return await persistRejectedDraftSnapshot(ctx, storage, gate.rejectedSnapshot);
       }
+      if (options.proposalId) throw new Error('Queued amendment submission did not finish');
       return null;
     }
 
-    // If the agent got rejected by Court/Ballot and then chose to abort/stop, record the final rejected attempt transparently.
+    // If the agent got rejected by the court and then chose to abort/stop, record the final rejected attempt transparently.
     if (lastRejected) {
       return await persistRejectedDraftSnapshot(ctx, storage, lastRejected);
     }
@@ -458,6 +501,7 @@ export async function legislatePlanInSandbox(
     const finalReason = aborted
       ? abortReason || 'legislator called abort_proposal'
       : `turn limit (${MAX_LEGISLATOR_TURNS}) reached before submit_proposal`;
+    if (options.proposalId && !aborted) throw new Error('Queued amendment stopped before submission');
     ctx.log('warn', 'Legislator exited without submitting proposal', { proposalId, title: plan.title, reason: finalReason });
     ctx.host.auditAppend?.({
       eventType: 'proposal_draft_aborted',

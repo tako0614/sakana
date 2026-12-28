@@ -107,9 +107,10 @@ await client.destroy();
 // #nsfw は /index build の途中でロックに当たり、最新の一部だけ取ったまま放置された。
 
 process.env.ARCHIVE_FETCH_DELAY_MS = '0';
+process.env.ALLOWED_GUILD_IDS = '100000000000000777';
 const { catchupAllGuilds, runIndexJob } = await import('../engines/archive/indexer.js');
 const { setGuildState, upsertChannel, updateChannelState, getGuildState } = await import('../engines/archive/db.js');
-const GUILD = 'check-resume-guild';
+const GUILD = '100000000000000777';
 const STUCK = '1255767179022962749';
 const history = Array.from({ length: 250 }, (_, i) => ({
   id: (1300000000000000000n + BigInt(i) * 1000n).toString(), guildId: GUILD, channelId: STUCK,

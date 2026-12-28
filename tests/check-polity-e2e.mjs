@@ -6,13 +6,18 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { verifyAuditChain } from '../constitution/audit.ts';
-import { createHostPolityStack } from '../host/boot.ts';
+import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
+import { appendAuditToStorage, createHostPolityStack } from '../host/boot.ts';
 import { setPhysicsAiRequesterForTests, setPhysicsDecisionRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
+import { activateConduct } from '../laws/conduct/effect.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { aggregateSocialScores } from '../laws/democracy/index.ts';
+import { setParticipation, isParticipating } from '../laws/democracy/store.ts';
+import { memoryArchive } from './public-memory.mjs';
+import { bindFixtureReviewer } from './trusted-watchdog.mjs';
 import { handlePolityNativeRequest } from '../worker/src/polity/router.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -22,6 +27,16 @@ const OBSERVER_ROLE = 'role-obs-e2e';
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function fixtureRationale(issue, proposedChange) {
+  return {
+    issue,
+    currentState: '現行タグラインと利用者への伝わり方を確認する。',
+    proposedChange,
+    expectedBurden: 'タグラインの一行を変更し、既存の確認コマンドを実行する。',
+    observableResult: 'アクティブな候補で新しいタグライン文字列を確認する。',
+  };
 }
 
 function makeMiniPolityRepo() {
@@ -127,7 +142,7 @@ function makeMockD1() {
 }
 
 async function runE2E() {
-  console.log('=== Sakana Polity OS Full E2E Verification ===');
+  console.log('=== Lexernel Full E2E Verification ===');
 
   const tmpDir = mkdtempSync(join(tmpdir(), 'polity-e2e-db-'));
   const { dir: repoDir, genesisCommit } = makeMiniPolityRepo();
@@ -140,6 +155,7 @@ async function runE2E() {
     databaseDbPath: join(tmpDir, 'database.sqlite'),
     archiveDbPath: join(tmpDir, 'archive.sqlite'),
   });
+  activateConduct(storage, 1, 'fixture-genesis');
 
   try {
     // Seed realistic public messages into archive.sqlite
@@ -183,7 +199,17 @@ async function runE2E() {
       ipcClient,
       now: () => mockNow,
     });
+    const publicRows = [
+      { guildId: GUILD_ID, authorId: 'user-a', id: 'm1', content: '新規さんのウェルカム文言をもう少し親しみやすくしてほしいな', channelId: 'ch-general', createdAtMs: now - 10000 },
+      { guildId: GUILD_ID, authorId: 'user-a', id: 'm1b', content: '自己紹介しやすい案内もあると助かる', channelId: 'ch-general', createdAtMs: now - 7000 },
+      { guildId: GUILD_ID, authorId: 'user-b', id: 'm2', content: '賛成！自己紹介しやすい案内があると助かる', channelId: 'ch-general', createdAtMs: now - 5000 },
+      { guildId: GUILD_ID, authorId: 'user-old', id: 'm-old', content: '過去の公開発言', channelId: 'ch-general', createdAtMs: now - 60 * 24 * 60 * 60 * 1000 },
+    ];
+    Object.assign(runtime.getService('society/archive'), memoryArchive(publicRows));
     await runtime.reconcileAll();
+    bindFixtureReviewer(watchdog, { runtime, storage, repoDir, now: () => mockNow,
+      currentMemberIds: runtime.getService('democracy').listActiveContexts(GUILD_ID).map((slot) => slot.userId),
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } });
 
     // 1. Verify all 7 clean Law Modules loaded (4 society + democracy + police + governance)
     const status = runtime.getStatus();
@@ -191,70 +217,56 @@ async function runE2E() {
     assert.ok(status.loadedDomains.includes('democracy'));
     assert.ok(status.loadedDomains.includes('police'));
     assert.ok(status.loadedDomains.includes('governance'));
-    assert.ok(status.commandNames.includes('mycontext'));
     assert.ok(status.commandNames.includes('govern'));
     assert.equal(status.commandNames.includes('poll'), false);
     assert.ok(status.commandNames.includes('top'));
     console.log(`[PASS] 1. All ${status.loadedDomains.length} Law Modules booted cleanly (${status.commandNames.length} commands)`);
 
-    // 2. Context Democracy: unified 1-slot C(u), active auto-generation, human edit precedence, delete opt-out
+    // 2. Public memory: active recent public messages form the context; participation is the only stop control.
     const contextApi = runtime.getService('democracy');
     assert.ok(contextApi);
-    contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '自動抽出ドラフト');
-    const draftOnlySlot = contextApi.getCitizenContext(GUILD_ID, 'user-a');
-    assert.equal(draftOnlySlot.autoDraft, '自動抽出ドラフト');
-    assert.equal(draftOnlySlot.source, 'auto_draft', 'Auto-generated C(u) must be active for citizens who have not edited or opted out');
-    assert.equal(draftOnlySlot.effectiveText, '自動抽出ドラフト');
-    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-a' && s.source === 'auto_draft'), true);
-    contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。過剰な制限は反対。');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').autoUpdateEnabled, true);
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /新規参加者に優しい/);
-    // Hybrid default allows merged auto-update while preserving humanText snapshot:
-    contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。最近は技術雑談にも関心。');
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /最近は技術雑談にも関心/);
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').humanText, /新規参加者に優しい/);
-    // Explicit manual lock (`autoUpdateEnabled: false`) blocks automatic updates completely:
-    contextApi.setHumanContext(GUILD_ID, 'user-a', '新規参加者に優しいコミュニティにしたい。手動固定。', { autoUpdateEnabled: false });
-    contextApi.updateAutoDraftHelper(GUILD_ID, 'user-a', '上書き試行');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').source, 'human');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-a').autoUpdateEnabled, false);
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'user-a').effectiveText, /手動固定/);
+    const contexts = contextApi.listActiveContexts(GUILD_ID);
+    const userA = contexts.find((s) => s.userId === 'user-a');
+    assert.ok(userA);
+    assert.equal(userA.source, 'public');
+    assert.match(userA.effectiveText, /新規さんのウェルカム文言/);
+    assert.match(userA.effectiveText, /自己紹介しやすい案内/);
+    assert.equal(userA.memory.totalMessages, 2);
+    assert.deepEqual(userA.memory.selectedIds, ['m1', 'm1b']);
+    assert.equal(contexts.some((s) => s.userId === 'user-old'), false, 'Posts older than 30 days do not make an active voter');
+    setParticipation(storage, GUILD_ID, 'user-a', false, mockNow);
+    assert.equal(isParticipating(storage, GUILD_ID, 'user-a'), false);
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-a'), false, 'A stopped citizen is excluded');
+    setParticipation(storage, GUILD_ID, 'user-a', true, mockNow + 1);
 
-    contextApi.setHumanContext(GUILD_ID, 'user-del', 'いったん書く');
-    contextApi.deleteHumanContext(GUILD_ID, 'user-del');
-    contextApi.updateAutoDraftHelper(GUILD_ID, 'user-del', '削除後の自動抽出はブロックされるべき');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').source, 'unknown');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'user-del').effectiveText, '');
-    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((s) => s.userId === 'user-del'), false);
-
-    // Deterministic social-choice check: 0%–100% weighted approval rate (>50% passes; irrelevant = abstention)
+    // Deterministic social-choice check: each active citizen contributes one 0%–100% score; 50% is neutral.
     // - 2 strong supporters (100%, 100%) beat 1 strong opponent (0%): avg = 66.7% > 50% -> passes
     const majorityWin = aggregateSocialScores([
-      { userId: 'u1', relevant: true, approvalPct: 100, weight: 1, reason: 'good' },
-      { userId: 'u2', relevant: true, approvalPct: 100, weight: 1, reason: 'good' },
-      { userId: 'u3', relevant: true, approvalPct: 0, weight: 1, reason: 'harm' },
+      { userId: 'u1', approvalPct: 100, reason: 'good' },
+      { userId: 'u2', approvalPct: 100, reason: 'good' },
+      { userId: 'u3', approvalPct: 0, reason: 'harm' },
     ]);
-    assert.equal(majorityWin.approvalRatePct, 66.7);
+    assert.equal(majorityWin.approvalRatePct, 66.66667);
     assert.equal(majorityWin.recommended, true);
-    assert.equal(majorityWin.strongOpposeCount, 1);
+    assert.equal(majorityWin.totalActiveCitizens, 3);
+    assert.equal(majorityWin.evaluatedCitizens, 3);
 
     // - Strong opponent (0%) outweighs mild supporter (75%): avg = 37.5% <= 50% -> rejected
     const intensityBlock = aggregateSocialScores([
-      { userId: 'u1', relevant: true, approvalPct: 75, weight: 1, reason: 'mild' },
-      { userId: 'u2', relevant: true, approvalPct: 0, weight: 1, reason: 'strong harm' },
+      { userId: 'u1', approvalPct: 75, reason: 'mild' },
+      { userId: 'u2', approvalPct: 0, reason: 'strong harm' },
     ]);
     assert.equal(intensityBlock.approvalRatePct, 37.5);
     assert.equal(intensityBlock.recommended, false);
 
     // - Exact 50% tie with Status Quo does NOT pass: avg = 50% <= 50% -> rejected
     const tieScore = aggregateSocialScores([
-      { userId: 'u1', relevant: true, approvalPct: 75, weight: 1, reason: 'ok' },
-      { userId: 'u2', relevant: true, approvalPct: 25, weight: 1, reason: 'no' },
+      { userId: 'u1', approvalPct: 75, reason: 'ok' },
+      { userId: 'u2', approvalPct: 25, reason: 'no' },
     ]);
     assert.equal(tieScore.approvalRatePct, 50);
     assert.equal(tieScore.recommended, false);
-    console.log('[PASS] 2. Context Democracy C(u) sovereignty, delete-unknown & generalized-majority social choice');
+    console.log('[PASS] 2. Context Democracy C(u) sovereignty, delete-unknown & equal-average social choice');
 
     // 3. Society community-life XP compatibility
     await runtime.dispatchEvent({
@@ -280,7 +292,7 @@ async function runE2E() {
     assert.ok(top[0].xp >= 15 && top[0].xp <= 25);
     console.log('[PASS] 3. Society community-life XP recorded cleanly to database.sqlite');
 
-    // 4. Zero-rule Genesis + Private Court Case Filing (rules start empty; Court still supports private DM cases)
+    // 4. Zero-rule Genesis + Court Case Filing (rules start empty)
     assert.equal(
       status.loadedDomains.filter((d) => d.startsWith('rules/')).length,
       0,
@@ -288,6 +300,7 @@ async function runE2E() {
     );
     const policeApi = runtime.getService('police');
     await policeApi.fileCase({
+      occurredAtMs: mockNow,
       guildId: GUILD_ID,
       ruleId: 'police/member-report',
       targetUserId: 'user-oops',
@@ -301,18 +314,27 @@ async function runE2E() {
     console.log(`[PASS] 4. Real-time police private case recorded (${cases.length} private case)`);
 
     // 5. Full Periodic Governance Loop: Chronicle -> Sandbox Patch -> Court (違憲審査) -> Final Ballot -> Watchdog A/B Enactment -> Post-Veto Rollback!
-    setPhysicsDecisionRequesterForTests(async (req) => ({
-      provider: req.spec.provider,
-      model: req.spec.model,
-      answers: Object.fromEntries(
-        Object.keys(req.questions).map((k) => [
-          k,
-          { type: 'choice', choice: 'support', probabilities: { support: 0.95, oppose: 0.05, irrelevant: 0 } },
-        ]),
-      ),
-      usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
-    }));
+    let e2eBallotRequests = 0;
+    setPhysicsDecisionRequesterForTests(async (req) => {
+      assert.doesNotMatch(req.role, /^citizen_ballot_jev(?:_b)?$/, 'Final citizen ballots must not fall back to Jev');
+      return {
+        provider: req.spec.provider,
+        model: req.spec.model,
+        answers: Object.fromEntries(Object.keys(req.questions).map((k) => [k, { type: 'noul', noul: 0.95 }])),
+        usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
+      };
+    });
     setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'ballot_impact_brief') {
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.match(userText, /WELCOME_TAGLINE|v2-friendly/);
+        assert.doesNotMatch(userText, /新規歓迎文言の改善|新規参加者向けタグライン/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ impactBrief: '【変わること】歓迎タグラインを新しい表現に変えます。\n【対象・対象外】対象は案内文で、ほかの機能は変わりません。\n【良い点】新規参加者が自己紹介しやすくなる可能性があります。\n【懸念・制約】文言の受け止め方には個人差があり、実際の効果は観察が必要です。' }),
+          toolCalls: [], finishReason: 'stop', usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
       if (req.role === 'compile_chronicle') {
         return {
           provider: req.spec.provider,
@@ -347,11 +369,23 @@ async function runE2E() {
           usage: { promptTokens: 300, completionTokens: 150, cachedTokens: 0, estimatedUsd: 0.0008 },
         };
       }
-      if (req.role === 'citizen_slot_eval') {
+      if (req.role === 'citizen_slot_eval' || req.role === 'citizen_slot_eval_b') {
+        e2eBallotRequests += 1;
+        assert.deepEqual(req.spec, INITIAL_CONSTITUTION.canonicalBallotModel,
+          'Final citizen ballots must use the configured Agentic model');
+        assert.deepEqual(req.tools.map((tool) => tool.function.name).sort(), ['read_personal_history', 'submit_assessment']);
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.doesNotMatch(userText, /userId=|citizens\[|新規歓迎文言の改善|新規参加者向けタグライン/);
+        assert.match(userText, /WELCOME_TAGLINE|v2-friendly/);
+        assert.match(userText, /PERSONAL_PUBLIC_ORIGINALS/);
+        const originals = publicRows.filter(row => userText.includes(row.content));
+        const authors = [...new Set(originals.map(row => row.authorId))];
+        assert.equal(authors.length, 1, 'The ballot may include several messages by one person only');
+        assert.deepEqual(originals, publicRows.filter(row => row.authorId === authors[0]));
         return {
           provider: req.spec.provider,
           model: req.spec.model,
-          text: JSON.stringify({ relevant: true, approvalPct: 95, reason: '新規参加者に優しい方向性と強く合致' }),
+          text: JSON.stringify({ approvalPct: 95, reason: '新規参加者に優しい方向性と強く合致' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 150, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -386,12 +420,15 @@ async function runE2E() {
       title: '新規歓迎文言の改善',
       problemStatement: '新規参加者向けタグラインを親しみやすい表現に更新する。',
       evidenceSummary: '市民コンテキストおよび一般チャンネルの議論より。',
+      rationale: fixtureRationale('新規参加者に伝わる歓迎文言が必要', 'タグラインを親しみやすい表現へ更新する'),
       targetPaths: ['laws/society/community-life/index.ts'],
     });
     assert.ok(proposed);
     assert.equal(proposed.tier, 'ordinary');
     assert.equal(proposed.courtApproved, true);
     assert.ok(proposed.candidateCommit);
+    assert.equal(e2eBallotRequests, contextApi.listActiveContexts(GUILD_ID).length,
+      'The enactment ballot must assess each active citizen once, independently');
 
     // Watchdog MUST have already enacted Tier 1 onto slot-b with real amended file content!
     const activeAfterEnact = watchdog.readState();
@@ -423,11 +460,14 @@ async function runE2E() {
     const rolledCode = readFileSync(join(watchdog.activeLinkPath, 'laws/society/community-life/index.ts'), 'utf8');
     assert.match(rolledCode, /v1-default/);
 
-    // Verify private DM defense adjudication via police
+    // Verify defense adjudication via the police service
     const adjudicated = await policeApi.submitPrivateDefense(cases[0].case_id, cases[0].target_user_id, 'テスト鍵でした、即失効済みです');
     assert.equal(adjudicated.status, 'acquitted');
 
     // Verify SHA-256 Audit Hash Chain integrity across all recorded events
+    const optional = appendAuditToStorage(storage, { eventType: 'test_optional_projection', guildId: GUILD_ID,
+      payload: { deployment: undefined, details: { missing: undefined, count: 1 } } });
+    assert.deepEqual(optional.payload, { details: { count: 1 } });
     const auditRows = storage.polityDb.prepare(`SELECT * FROM audit_chain ORDER BY seq ASC`).all();
     const blocks = auditRows.map((r) => ({
       seq: Number(r.seq),
@@ -441,7 +481,8 @@ async function runE2E() {
       entryHash: String(r.entry_hash),
     }));
     assert.ok(blocks.length >= 4);
-    assert.equal(verifyAuditChain(blocks).ok, true);
+    const integrity = verifyAuditChain(blocks);
+    assert.equal(integrity.ok, true, integrity.reason);
     console.log(`[PASS] 5. Full autonomous loop (Chronicle -> Code Patch -> Court -> Slot B Enactment -> Post-Veto Rollback -> ${blocks.length}-block SHA-256 Audit Chain)`);
 
     // 6. Cloudflare Worker Native Polity Console rendering & API sync

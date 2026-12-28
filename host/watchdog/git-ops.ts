@@ -171,7 +171,7 @@ export interface VersionedMirrorSyncResult {
 export function syncVersionedPublicGitMirror(options: VersionedMirrorSyncOptions): VersionedMirrorSyncResult {
   const { repoDir, publicMirrorRemote, commit, version, tagMessage, archivedCommit, archiveTagName } = options;
   const branch = (options.publicMirrorBranch ?? 'main').trim() || 'main';
-  const tagArgs = ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local'];
+  const tagArgs = ['-c', 'user.name=Lexernel Watchdog', '-c', 'user.email=watchdog@lexernel.local'];
 
   try {
     runGit(repoDir, ['update-ref', 'refs/heads/polity-active', commit]);
@@ -296,88 +296,6 @@ export function importGitProposalBundle(
 }
 
 /**
- * Cleanly rebases (cherry-picks) a stale proposal onto `activeCommit` in a disposable
- * temp clone so that enactments occurring during a 24h voting window are NEVER overwritten.
- */
-export function rebaseCommitOntoActive(
-  repoDir: string,
-  staleCommit: string,
-  activeCommit: string,
-  proposalId: string,
-): { readonly ok: true; readonly rebasedCommit: string } | { readonly ok: false; readonly conflict: boolean; readonly error: string } {
-  const safeId = proposalId.replace(/[^a-zA-Z0-9._-]/g, '-');
-  const workParent = mkdtempSync(join(tmpdir(), `polity-rebase-${safeId}-`));
-  const wtDir = join(workParent, 'wt');
-  const gitCfg = join(workParent, 'safe-gitconfig');
-  writeFileSync(gitCfg, '[safe]\n\tdirectory = *\n', 'utf8');
-  const gitEnv: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: gitCfg };
-  try {
-    const mergeBase = runGit(repoDir, ['merge-base', activeCommit, staleCommit]);
-    const revListRaw = runGit(repoDir, ['rev-list', '--reverse', `${mergeBase}..${staleCommit}`]);
-    const commits = revListRaw.split('\n').map((s) => s.trim()).filter(Boolean);
-    if (commits.length === 0) {
-      return { ok: false, conflict: false, error: 'Stale proposal contains no new commits relative to activeCommit' };
-    }
-
-    execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', repoDir, wtDir], {
-      cwd: workParent,
-      env: gitEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    execFileSync('git', ['checkout', '--quiet', '-b', `rebase-${safeId}`, activeCommit], {
-      cwd: wtDir,
-      env: gitEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    try {
-      execFileSync('git', ['cherry-pick', '--no-commit', ...commits], {
-        cwd: wtDir,
-        env: gitEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, conflict: true, error: `Merge conflict rebasing ${staleCommit.slice(0, 7)} onto ${activeCommit.slice(0, 7)}: ${msg.slice(0, 260)}` };
-    }
-
-    const staged = execFileSync('git', ['diff', '--cached', '--name-only'], {
-      cwd: wtDir,
-      env: gitEnv,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    if (!staged) {
-      return { ok: false, conflict: true, error: 'Rebased proposal produced empty diff against activeCommit (already superseded)' };
-    }
-
-    const origMsg = runGit(repoDir, ['log', '-1', '--format=%B', staleCommit]).trim();
-    const rebasedMsg = `${origMsg}\n\nRebased-From: ${staleCommit}\nRebased-Onto: ${activeCommit}`;
-    execFileSync(
-      'git',
-      ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local', 'commit', '-m', rebasedMsg],
-      { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    const rebasedCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: wtDir,
-      env: gitEnv,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    execFileSync('git', ['push', '--force', repoDir, `HEAD:refs/heads/proposals/${safeId}-rebased`], {
-      cwd: wtDir,
-      env: gitEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return { ok: true, rebasedCommit };
-  } catch (error) {
-    return { ok: false, conflict: true, error: error instanceof Error ? error.message : String(error) };
-  } finally {
-    rmSync(workParent, { recursive: true, force: true });
-  }
-}
-
-/**
  * Produces a clean `git revert` commit on top of `activeCommit` to undo an earlier
  * enacted commit without wiping out subsequent unrelated amendments.
  */
@@ -407,16 +325,16 @@ export function revertCommitOnTop(
     });
     execFileSync(
       'git',
-      ['-c', 'user.name=Sakana Polity Watchdog', '-c', 'user.email=watchdog@sakana.local', 'revert', '--no-edit', targetCommit],
+      ['-c', 'user.name=Lexernel Watchdog', '-c', 'user.email=watchdog@lexernel.local', 'revert', '--no-edit', targetCommit],
       { cwd: wtDir, env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     execFileSync(
       'git',
       [
         '-c',
-        'user.name=Sakana Polity Watchdog',
+        'user.name=Lexernel Watchdog',
         '-c',
-        'user.email=watchdog@sakana.local',
+        'user.email=watchdog@lexernel.local',
         'commit',
         '--amend',
         '-m',

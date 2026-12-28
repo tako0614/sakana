@@ -3,7 +3,7 @@
 // 判定モデルの API は偽のサーバーで立てる (本物は叩かない)。見ているのは次の点:
 //   - 名前の検出: 英字の単語としてだけ。コード・URL・引用・別の単語の中は呼びではない
 //   - 名前の扱いは VEX_CALL で切り替わる: mention (既定の 1) = メンション扱いで確定 / judge = 判定モデルが文脈で決める
-//   - state が、評価に使った形 (scripts/vex/questions.mjs) と同じ
+//   - state と質問が評価時の基準を維持している
 //   - 自発参加の門: 許可チャンネル・相槌/短文/返信/他人宛て/NSFW (名前で呼ばれたときは NSFW でも答える)・冷却・1時間の上限・1日の費用
 //   - 閾値、静かになるまで待つ、会話が進んだら入らない、bot の発言でタイマーを捨てる
 //   - API が落ちても入らないだけ (例外にしない)。混んだら次のモデルへ回る
@@ -139,7 +139,6 @@ const { isAgentRequest } = await import('../engines/vex-bot/agent/index.js');
 // --- state: 評価に使った形と同じ ---
 
 {
-  const { buildState, QUESTION_SETS } = await import('./vex/questions.mjs');
   const lines = [
     { author: 'alice', bot: false, minutesAgo: 12.4, text: cleanLine('どう思う？\nこれ https://example.com/a も') },
     { author: 'bob', bot: false, minutesAgo: 0.4, text: cleanLine('<@222> 聞いてる？', { botId: 'bot', names: new Map([['222', 'carol']]) }) },
@@ -151,12 +150,26 @@ const { isAgentRequest } = await import('../engines/vex-bot/agent/index.js');
   if (lines[2].text !== '@vex @vex') fail(`bot へのメンションは @vex: ${lines[2].text}`);
   if (lines[3].text.length !== 140) fail('140 字で切る');
   const mine = buildVexState(lines, { idleMinutes: 1.5, sinceVexMinutes: 3 });
-  const theirs = buildState({
-    recent: lines.map((line) => ({ author: line.author, bot: line.bot, minutes_ago: line.minutesAgo, text: line.text })),
-    idle_minutes: 1.5, minutes_since_vex: 3
-  }, { messages: 99 });
+  const theirs = [
+    '12分前 alice: どう思う？ ⏎ これ <url> も',
+    'bob: @carol 聞いてる？',
+    '7分前 sakana[bot]: @vex @vex',
+    '2分前 dave: ' + 'x'.repeat(140),
+    '(最後の発言から 1.5 分、だれも返事していない)',
+    '(vex は 3 分前に発言した)',
+  ].join('\n');
+  // Freeze the evaluated "about" question from the retired suite (2fc3f86^).
+  const evaluatedQuestion = {
+    type: 'noul',
+    instructions: 'この会話に、Discord の常連 AI「vex」が今返事をするべきか。',
+    criteria: {
+      true: 'vex が呼ばれている。または vex・bot・AI のことが話題になっている (褒める・けなす・不具合や機能の話)。'
+        + 'だれも答えていない質問や頼みごと・事実や技術の間違いに vex が答えられる。',
+      false: '人どうしの個人的なやりとり (誕生日・挨拶・内輪ネタ)・独り言・すでに誰かが答えている・vex が直前に話したばかり。'
+    }
+  };
   if (mine !== theirs) fail(`state が評価の形と違う:\n${mine}\n---\n${theirs}`);
-  if (JSON.stringify(VEX_QUESTIONS.join) !== JSON.stringify(QUESTION_SETS.about.join)) fail('質問が評価した形 (about) と違う');
+  if (JSON.stringify(VEX_QUESTIONS.join) !== JSON.stringify(evaluatedQuestion)) fail('質問が評価した形 (about) と違う');
   if (!/vex は 3 分前に発言した/.test(mine) || !/最後の発言から 1.5 分/.test(mine)) fail(`補足の行: ${mine}`);
   if (/発言した/.test(buildVexState(lines, { sinceVexMinutes: 9 }))) fail('5 分以上前なら書かない');
 }

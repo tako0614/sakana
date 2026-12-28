@@ -20,7 +20,7 @@ export const governanceDefinition: ToolDefinition = {
   function: {
     name: 'governance',
     description:
-      'Sakana Polity OS の稼働中コード（constitution/**・laws/**・worker/src/polity/**）・改正パッチPR・全ログ歴史白書・監査連鎖を調べる読取専用ツール。憲法や法・仕組みの質問に実コード根拠付きで答えるときに使う。',
+      'Lexernel の稼働中コード（constitution/**・laws/**・worker/src/polity/**）・改正パッチPR・全ログ歴史白書・監査連鎖を調べる読取専用ツール。憲法や法・仕組みの質問に実コード根拠付きで答えるときに使う。',
     parameters: {
       type: 'object',
       properties: {

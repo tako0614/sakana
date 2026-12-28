@@ -1,3 +1,5 @@
+import { runCandidate } from './isolation.js';
+import { EXCLUDED_PATHS, PROPOSAL_FILES, PROPOSAL_ROOTS, isFoundationSource } from '../../constitution/source-scope.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -107,6 +109,8 @@ export function buildSanitizedSandboxEnv(sandboxDir: string, scratchRoot: string
   env.NODE_ENV = 'test';
   env.POLITY_SANDBOX_DEV = '1';
   env.POLITY_DB_PATH = join(tmpDir, 'polity.sqlite');
+  env.ARCHIVE_DB_PATH = join(tmpDir, 'archive.sqlite');
+  env.DATABASE_PATH = join(tmpDir, 'database.sqlite');
   return env;
 }
 
@@ -170,7 +174,7 @@ function execSafeDevProcess(
   const started = Date.now();
   const env = buildSanitizedSandboxEnv(sandboxDir, scratchRoot);
   try {
-    const stdout = execFileSync(cmd, args, {
+    const stdout = runCandidate(cmd, args, {
       cwd: sandboxDir,
       env,
       encoding: 'utf8',
@@ -206,8 +210,8 @@ export function getSandboxDevEnvInfo(sandboxDir: string): SandboxDevEnvInfo {
     hasTsx: existsSync(resolveTsxLoaderPath(sandboxDir)),
     secretIsolation: true,
     availableChecks: SANDBOX_DEV_CHECK_NAMES,
-    editableRoots: ['constitution/', 'laws/', 'worker/src/polity/', 'tests/'],
-    forbiddenRoots: ['host/', 'config.ts', '.git/', '.env', 'worker/wrangler.jsonc', 'worker/.dev.vars'],
+    editableRoots: [...PROPOSAL_ROOTS, ...PROPOSAL_FILES],
+    forbiddenRoots: EXCLUDED_PATHS,
   };
 }
 
@@ -363,6 +367,13 @@ export function planSmartVerifyChecks(
     named.add('test_constitution');
   }
 
+  if (changedFiles.some(isFoundationSource)) {
+    named.add('closure_check');
+    for (const check of ['test_security', 'test_e2e', 'test_complete', 'test_democracy'] as const) {
+      if (existsSync(join(sandboxDir, SCRIPT_CHECK_MAP[check]!))) named.add(check);
+    }
+  }
+
   const touchesWorker = changedFiles.some((f) => f.startsWith('worker/'));
   if (touchesWorker) {
     if (existsSync(join(sandboxDir, 'worker', 'tsconfig.json'))) named.add('typecheck_worker');
@@ -371,7 +382,9 @@ export function planSmartVerifyChecks(
   }
 
   if (
-    changedFiles.some((f) => f.startsWith('laws/democracy/') || f.startsWith('laws/police/')) &&
+    changedFiles.some((f) =>
+      f.startsWith('laws/democracy/') || f.startsWith('laws/police/') || f.startsWith('laws/conduct/'),
+    ) &&
     existsSync(join(sandboxDir, 'tests', 'check-context-democracy-benchmark.mjs'))
   ) {
     named.add('test_democracy');

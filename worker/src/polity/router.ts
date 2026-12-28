@@ -1,3 +1,5 @@
+import { APPEAL_WINDOW_MS } from './case-submission.ts';
+import { CASE_ORDER, loadParticipation } from './participation.ts';
 import { CLOSED_PROPOSAL_STATUSES_LIST } from '../../../constitution/proposal-state.ts';
 import { handleHumanPostAction, handleLogoutPost, safeDecodeUriComponent } from './actions.ts';
 import { allowedGuildIds, authConfigured, finishLogin, loginRedirect, siteOrigin } from './auth.ts';
@@ -24,7 +26,6 @@ import {
   renderCodeBlobView,
   renderCodeSearchView,
   renderCodeTreeView,
-  renderContextView,
   renderCourtView,
   renderGitCommitDetailView,
   renderGitCommitsView,
@@ -32,12 +33,10 @@ import {
   renderParliamentView,
   renderProposalDetailView,
   renderRulesView,
-  type AnonymousBallotEvalRow,
   type AuditRow,
   type CharterMeta,
   type ChronicleRow,
   type ChronicleSummary,
-  type CitizenEvalRow,
   type CodeFileRow,
   type CodeFileSummary,
   type CodeSearchHit,
@@ -49,7 +48,7 @@ import {
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,
-  type RuleGuideItemMeta,
+  type RuleGuideMeta,
   type TelemetryMeta,
   type WorkspaceTreeData,
 } from './views.ts';
@@ -209,6 +208,7 @@ export async function handlePolityNativeRequest(
     const result = await finishLogin(request, env, undefined, ctx);
     if (result.ok) return result.response;
     const defaultG = resolveDefaultGuildId(env);
+    if (!defaultG) return jsonResponse({ error: result.reason }, result.status);
     const { kernel, activeProposalCount } = await loadKernel(env, defaultG);
     return htmlResponse(
       renderPageShell({
@@ -219,18 +219,20 @@ export async function handlePolityNativeRequest(
         session: null,
         returnTo: `/${defaultG}`,
         activeProposalCount,
-        bodyHtml: `<div class="wrap-home"><div class="surface surface-pad"><h1>ログインできませんでした</h1><p class="page-lead">${esc(result.reason)}</p><div class="btn-row mt-md"><a class="btn btn-sm" href="/${esc(defaultG)}/login">もう一度ログインする</a><a class="btn btn-secondary btn-sm" href="/${esc(defaultG)}">議会へ戻る</a></div></div></div>`,
+        bodyHtml: `<div class="wrap-home"><div class="surface surface-pad"><h1>ログインできませんでした</h1><p class="page-lead">${esc(result.reason)}</p><div class="btn-row mt-md"><a class="btn btn-sm" href="/${esc(defaultG)}/login">もう一度ログインする</a><a class="btn btn-secondary btn-sm" href="/${esc(defaultG)}">話し合いへ戻る</a></div></div></div>`,
       }),
       result.status,
     );
   }
 
-  // 4. Root `/` -> default guild (議会) & legacy redirects
+  // 4. Root `/` -> default guild (話し合い) & legacy redirects
   const defaultGuildId = resolveDefaultGuildId(env);
   if (isRead && (url.pathname === '/' || url.pathname === '/polity')) {
     const qGuild = url.searchParams.get('guild');
     const target = qGuild && /^\d{16,22}$/.test(qGuild) ? qGuild : defaultGuildId;
-    return redirectResponse(`/${target}`, 302);
+    if (!target) return jsonResponse({ error: 'No Discord server configured' }, 503);
+    if (!allowedGuildIds(env).includes(target)) return jsonResponse({ error: 'unknown guild' }, 404);
+    return redirectResponse('/' + target, 302);
   }
   const oldPolity = url.pathname.match(/^\/(\d{16,22})\/polity(\/.*)?$/);
   if (oldPolity && isRead) {
@@ -275,7 +277,7 @@ export async function handlePolityNativeRequest(
           session: null,
           returnTo: `/${guildId}`,
           activeProposalCount,
-          bodyHtml: `<div class="wrap-home"><div class="surface surface-pad"><h1>Discord ログイン設定が未完了です</h1><p class="page-lead">環境変数（DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / SESSION_SECRET）を確認してください。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${esc(guildId)}">議会へ戻る</a></div></div></div>`,
+          bodyHtml: `<div class="wrap-home"><div class="surface surface-pad"><h1>Discord ログイン設定が未完了です</h1><p class="page-lead">環境変数（DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / SESSION_SECRET）を確認してください。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${esc(guildId)}">話し合いへ戻る</a></div></div></div>`,
         }),
         503,
       );
@@ -399,31 +401,7 @@ export async function handlePolityNativeRequest(
   // 6b. Authenticated Citizen Context Status JSON API
   const session = await getAuthenticatedSession(request, env, guildId);
   if (isRead && subPath === '/api/my-context') {
-    if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
-    const row = await env.LAWS.prepare(
-      `SELECT human_text, auto_draft, effective_text, auto_update_enabled, is_active_voter, active_voter_reason, updated_at_ms
-       FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
-    )
-      .bind(guildId, session.uid)
-      .first<{
-        human_text: string;
-        auto_draft: string;
-        effective_text: string;
-        auto_update_enabled: number;
-        is_active_voter: number;
-        active_voter_reason: string;
-        updated_at_ms: number;
-      }>();
-    const effective = (row?.effective_text ?? '').trim() || (row?.human_text ?? '').trim() || (row?.auto_draft ?? '').trim();
-    return jsonResponse({
-      updatedAtMs: Number(row?.updated_at_ms ?? 0),
-      hasHumanText: Boolean(row?.human_text && row.human_text.trim().length > 0),
-      hasAutoDraft: Boolean(row?.auto_draft && row.auto_draft.trim().length > 0),
-      hasEffectiveText: effective.length > 0,
-      autoUpdateEnabled: row?.auto_update_enabled === 0 ? false : true,
-      isActiveVoter: row ? row.is_active_voter !== 0 && effective.length > 0 : false,
-      activeVoterReason: row?.active_voter_reason ?? '',
-    });
+    return jsonResponse({ error: 'profile endpoint retired' }, 410);
   }
 
   // 6c. Authenticated Personal Court Cases Status API (strictly `target_user_id = session.uid`)
@@ -468,21 +446,16 @@ export async function handlePolityNativeRequest(
 
   // Tab: ルール (`/<guildId>/rules`)
   if (subPath === '/rules') {
-    const [rulesMeta, delibMeta, telemetry] = await Promise.all([
-      loadPolityMeta<{ items?: RuleGuideItemMeta[] }>(env, guildId, 'rules'),
-      loadPolityMeta<{ open?: DeliberationMeta[] }>(env, guildId, 'deliberations'),
-      loadPolityMeta<TelemetryMeta>(env, guildId, 'telemetry'),
-    ]);
+    const rulesMeta = await loadPolityMeta<RuleGuideMeta>(env, guildId, 'rules');
     return page(
       'ルール',
       'rules',
       renderRulesView({
         guildId,
-        kernel,
         rules: Array.isArray(rulesMeta?.items) ? rulesMeta.items : [],
-        activeProposalCount,
-        openDeliberations: Array.isArray(delibMeta?.open) ? delibMeta.open : [],
-        activeVoterCount: Number(telemetry?.contextStats?.activeVoterCount ?? 0),
+        stale: Boolean(rulesMeta?.activeCommit && rulesMeta.activeCommit !== kernel.activeCommit),
+        dryRun: rulesMeta?.dryRun,
+        temporalRule: rulesMeta?.temporalRule,
       }),
     );
   }
@@ -502,10 +475,12 @@ export async function handlePolityNativeRequest(
     );
   }
 
-  // Tab 1 (Default Landing): 議会 (`/<guildId>` and `/<guildId>/parliament`)
+  // Tab 1 (Default Landing): 話し合い (`/<guildId>` and `/<guildId>/parliament`)
   if (subPath === '/' || subPath === '/parliament') {
-    const [propRes, execRes, delibMeta] = await Promise.all([
-      env.LAWS.prepare(`SELECT * FROM polity_proposals WHERE guild_id = ?1 ORDER BY created_at_ms DESC LIMIT 60`)
+    const [propRes, execRes, delibMeta, participation] = await Promise.all([
+      env.LAWS.prepare(`SELECT proposal_id, tier, status, title, summary, social_score_json, window_ends_at_ms, created_at_ms
+                        FROM polity_proposals WHERE guild_id = ?1
+                        ORDER BY (LOWER(status) NOT IN (${CLOSED_STATUS_SQL})) DESC, created_at_ms DESC LIMIT 60`)
         .bind(guildId)
         .all<ProposalRow>(),
       env.LAWS.prepare(`SELECT * FROM polity_executive_runs WHERE guild_id = ?1 ORDER BY started_at_ms DESC LIMIT 30`)
@@ -513,13 +488,15 @@ export async function handlePolityNativeRequest(
         .all<ExecutiveRunRow>()
         .catch(() => ({ results: [] as ExecutiveRunRow[] })),
       loadPolityMeta<{ open?: DeliberationMeta[] }>(env, guildId, 'deliberations'),
+      session ? loadParticipation(env, guildId, session.uid, Date.now()).catch(() => null) : undefined,
     ]);
     return page(
-      '議会',
+      '話し合い',
       'parliament',
       renderParliamentView({
         guildId,
         kernel,
+        participation,
         proposals: propRes.results ?? [],
         executiveRuns: execRes.results ?? [],
         openDeliberations: Array.isArray(delibMeta?.open) ? delibMeta.open : [],
@@ -539,20 +516,12 @@ export async function handlePolityNativeRequest(
       return page(
         '404',
         'parliament',
-        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">議会に戻る</a></div></div></div>`,
+        `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定された議案は存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">話し合いに戻る</a></div></div></div>`,
         404,
       );
     }
-    const [obsMeta, myEval, myLastVoteRow, anonEvals] = await Promise.all([
+    const [obsMeta, myLastVoteRow] = await Promise.all([
       loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers'),
-      session
-        ? env.LAWS.prepare(
-            `SELECT proposal_id, score, weight, reason, updated_at_ms
-             FROM polity_proposal_citizen_evals WHERE guild_id = ?1 AND proposal_id = ?2 AND user_id = ?3`,
-          )
-            .bind(guildId, proposalId, session.uid)
-            .first<CitizenEvalRow>()
-        : Promise.resolve(null),
       session
         ? env.LAWS.prepare(
             `SELECT kind, timestamp_ms FROM polity_signed_web_actions
@@ -564,16 +533,6 @@ export async function handlePolityNativeRequest(
             .first<{ kind: string; timestamp_ms: number }>()
             .catch(() => null)
         : Promise.resolve(null),
-      env.LAWS.prepare(
-        `SELECT score, weight, reason FROM polity_proposal_citizen_evals
-         WHERE guild_id = ?1 AND proposal_id = ?2
-         ORDER BY CASE WHEN score >= 0 THEN 0 ELSE 1 END, COALESCE(weight, 1.0) DESC, score DESC
-         LIMIT 120`,
-      )
-        .bind(guildId, proposalId)
-        .all<AnonymousBallotEvalRow>()
-        .then((r) => r.results ?? [])
-        .catch(() => []),
     ]);
     const isObserver = Boolean(session && obsMeta?.userIds?.includes(session.uid));
     const myVoteChoice =
@@ -593,8 +552,6 @@ export async function handlePolityNativeRequest(
         proposal,
         session,
         isObserver,
-        myEval,
-        anonEvals,
         myVoteChoice,
         voted: url.searchParams.get('voted') === '1',
         errorCode: url.searchParams.get('err') ?? undefined,
@@ -605,7 +562,8 @@ export async function handlePolityNativeRequest(
 
   // Tab 2: 裁判所 (`/<guildId>/court`)
   if (subPath === '/court') {
-    const [rulingsRes, statsRes, petitionsRes, myCasesRes] = await Promise.all([
+    const requestedCase = url.searchParams.get('case')?.slice(0, 120) ?? '';
+    const [rulingsRes, statsRes, petitionsRes, myCasesRes, rulesMeta] = await Promise.all([
       env.LAWS.prepare(
         `SELECT * FROM polity_proposals
          WHERE guild_id = ?1
@@ -635,12 +593,13 @@ export async function handlePolityNativeRequest(
                     defense_deadline_ms, active_sanction_summary, active_sanction_expires_at_ms, court_thread_url, created_at_ms, updated_at_ms
              FROM polity_police_cases
              WHERE guild_id = ?1 AND target_user_id = ?2
-             ORDER BY created_at_ms DESC LIMIT 20`,
+             ORDER BY (case_id = ?4) DESC, ${CASE_ORDER} LIMIT 20`,
           )
-            .bind(guildId, session.uid)
+            .bind(guildId, session.uid, Date.now() - APPEAL_WINDOW_MS, requestedCase)
             .all<PoliceCaseRow>()
             .catch(() => ({ results: [] as PoliceCaseRow[] }))
         : Promise.resolve({ results: [] as PoliceCaseRow[] }),
+      loadPolityMeta<RuleGuideMeta>(env, guildId, 'rules'),
     ]);
     return page(
       '裁判所',
@@ -649,6 +608,7 @@ export async function handlePolityNativeRequest(
         guildId,
         session,
         myCases: myCasesRes.results ?? [],
+        rules: Array.isArray(rulesMeta?.items) ? rulesMeta.items : [],
         petitions: petitionsRes.results ?? [],
         courtRulings: rulingsRes.results ?? [],
         caseStats: statsRes.results ?? [],
@@ -656,66 +616,16 @@ export async function handlePolityNativeRequest(
         defended: url.searchParams.get('defended') === '1',
         petitioned: url.searchParams.get('petitioned') === '1',
         errorCode: url.searchParams.get('err') ?? undefined,
-        returnTo: url.pathname,
+        returnTo: url.pathname + url.search,
       }),
     );
   }
 
-  // Tab 3: コンテキスト (`/<guildId>/context`)
+  // Legacy profile route. Redirect old bookmarks without reading profile data.
   if (subPath === '/context') {
-    const charterMaxChars = Math.max(200, Math.min(10_000, Number(charter?.maxCitizenContextChars ?? 2000) || 2000));
-    const [telemetry, ctxRow, myEvalsRes] = await Promise.all([
-      loadPolityMeta<TelemetryMeta>(env, guildId, 'telemetry'),
-      session
-        ? env.LAWS.prepare(
-            `SELECT human_text, auto_draft, effective_text, auto_update_enabled, is_active_voter, active_voter_reason, max_chars, updated_at_ms
-             FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
-          )
-            .bind(guildId, session.uid)
-            .first<{
-              human_text: string;
-              auto_draft: string;
-              effective_text: string;
-              auto_update_enabled: number;
-              is_active_voter: number;
-              active_voter_reason: string;
-              max_chars: number;
-              updated_at_ms: number;
-            }>()
-        : Promise.resolve(null),
-      session
-        ? env.LAWS.prepare(`
-            SELECT e.proposal_id, e.score, e.weight, e.reason, e.updated_at_ms,
-                   p.title AS proposal_title, p.status AS proposal_status
-            FROM polity_proposal_citizen_evals e
-            LEFT JOIN polity_proposals p ON p.guild_id = e.guild_id AND p.proposal_id = e.proposal_id
-            WHERE e.guild_id = ?1 AND e.user_id = ?2
-            ORDER BY e.updated_at_ms DESC LIMIT 20
-          `)
-            .bind(guildId, session.uid)
-            .all<CitizenEvalRow>()
-        : Promise.resolve({ results: [] as CitizenEvalRow[] }),
-    ]);
-    return page(
-      'マイ方針',
-      'context',
-      renderContextView({
-        guildId,
-        session,
-        row: ctxRow,
-        charterMaxChars,
-        activeVoterCount: Number(telemetry?.contextStats?.activeVoterCount ?? 0),
-        contextStats: telemetry?.contextStats,
-        myEvals: myEvalsRes.results ?? [],
-        saved: url.searchParams.get('saved') === '1',
-        locked: url.searchParams.get('locked') === '1',
-        deleted: url.searchParams.get('deleted') === '1',
-        autoTriggered: url.searchParams.get('auto') === '1',
-        errorCode: url.searchParams.get('err') ?? undefined,
-        returnTo: url.pathname,
-      }),
-    );
+    return redirectResponse(`/${encodeURIComponent(guildId)}`, 302);
   }
+
 
   // Tab 4: コード — Git-native Repository Root (`/code`) & Directory Browser (`/tree/<dir>`)
   if (subPath === '/code' || subPath === '/tree' || subPath.startsWith('/tree/')) {
@@ -1015,7 +925,7 @@ export async function handlePolityNativeRequest(
   return page(
     '404',
     'parliament',
-    `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">議会へ戻る</a></div></div></div>`,
+    `<div class="wrap-home"><div class="surface surface-pad"><h1>404</h1><p class="page-lead">指定されたページは存在しません。</p><div class="mt-md"><a class="btn btn-secondary btn-sm" href="/${guildId}">話し合いへ戻る</a></div></div></div>`,
     404,
   );
 }

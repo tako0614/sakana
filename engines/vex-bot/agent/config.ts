@@ -100,7 +100,7 @@ export const agentConfig = {
   // --- 外付け Chrome (CDP) ---
   // deckide が 9222 に常駐させている共有ブラウザにそのまま相乗りする。
   // 自前で Chrome を起動はしない (= 外付け)。
-  browserEnabled: flag(process.env.AGENT_BROWSER, true),
+  browserEnabled: flag(process.env.AGENT_BROWSER, false),
   cdpHost: process.env.AGENT_BROWSER_CDP_HOST ?? '127.0.0.1',
   cdpPort: number(process.env.AGENT_BROWSER_CDP_PORT, 9222),
   browserTimeoutMs: number(process.env.AGENT_BROWSER_TIMEOUT_MS, 30_000),

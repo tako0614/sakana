@@ -1,4 +1,4 @@
-import { readCookie, resolveSessionSecret, verifySession, type AuthEnv, type Session } from './auth.ts';
+import { allowedGuildIds, readCookie, resolveSessionSecret, verifySession, type AuthEnv, type Session } from './auth.ts';
 
 export type { AuthEnv, Session };
 
@@ -184,10 +184,20 @@ export async function signWebAction(payload: WebActionInput, signingKey: string)
   return { ...payload, signature };
 }
 
-export function insertSignedWebActionStmt(env: PolityEnv, signed: SignedWebAction): D1PreparedStatement {
+export function insertSignedWebActionStmt(
+  env: PolityEnv,
+  signed: SignedWebAction,
+  expectedCase?: { status: string; updated_at_ms: number },
+): D1PreparedStatement {
+  // Recheck the exact case snapshot inside the D1 batch. A concurrent submit or
+  // verdict must not enqueue another action for a case that has moved on.
+  const guard = expectedCase ? `WHERE EXISTS (
+    SELECT 1 FROM polity_police_cases WHERE guild_id = ?3 AND target_user_id = ?4 AND case_id = ?6
+      AND status = ?11 AND updated_at_ms = ?12 AND (defense_text IS NULL OR TRIM(defense_text) = '')
+  )` : '';
   return env.LAWS.prepare(`
     INSERT INTO polity_signed_web_actions (action_id, kind, guild_id, actor_user_id, actor_role_ids_json, target_id, source, timestamp_ms, data_json, signature)
-    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+    SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 ${guard}
   `).bind(
     signed.actionId,
     signed.kind,
@@ -199,6 +209,7 @@ export function insertSignedWebActionStmt(env: PolityEnv, signed: SignedWebActio
     signed.timestampMs,
     JSON.stringify(signed.data),
     signed.signature,
+    ...(expectedCase ? [expectedCase.status, expectedCase.updated_at_ms] : []),
   );
 }
 
@@ -212,11 +223,7 @@ export async function getAuthenticatedSession(request: Request, env: PolityEnv, 
 }
 
 export function resolveDefaultGuildId(env: PolityEnv): string {
-  const fromDefault = (env.DEFAULT_GUILD_ID ?? '').trim();
-  if (/^\d{16,22}$/.test(fromDefault)) return fromDefault;
-  const firstFromList = (env.MEMORY_GUILD_IDS ?? '').split(',')[0]?.trim() ?? '';
-  if (/^\d{16,22}$/.test(firstFromList)) return firstFromList;
-  return '1255359848644608035';
+  return allowedGuildIds(env)[0] ?? '';
 }
 
 export function safePolityNext(next: string | null | undefined, guildId: string): string {

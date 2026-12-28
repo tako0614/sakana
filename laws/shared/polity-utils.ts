@@ -65,7 +65,7 @@ export const RULE_NAME_MAP: Readonly<Record<string, string>> = {
   'police/invite-spam': '外部招待リンクの連続スパム',
   'police/japan-law-compliance': '違法行為・攻撃の手助け',
   'police/no-od-drugs': 'OD・違法薬物の勧め',
-  'police/anti-spam-harassment': '荒らし・スパム',
+  'police/anti-spam-harassment': '嫌がらせ・会話の妨害',
   'police/ai-safety': 'AI への乗っ取り指示',
   'police/sharing-and-promotion': '宣伝の専用チャンネル外反復',
   'police/harassment-or-threat': '嫌がらせ・脅迫・攻撃行為',
@@ -151,7 +151,7 @@ export function formatVoterReasonJa(reason: string | null | undefined): string {
     case 'manual_opt_out':
     case 'deleted':
     case 'unknown':
-      return '棄権中';
+      return '参加停止中';
     case 'departed':
       return 'サーバー未参加';
     default:
@@ -184,6 +184,8 @@ export function formatProposalStatusJa(status: string, _tier?: string): string {
       return '事前チェック通過';
     case 'awaiting_watchdog':
       return '反映待ち';
+    case 'review_pending':
+      return '審査未完了・再試行待ち';
     case 'voting_window':
       return '投票中';
     case 'enacted_post_veto':
@@ -206,6 +208,8 @@ export function formatProposalStatusJa(status: string, _tier?: string): string {
       return 'テスト失敗';
     case 'stale_conflict':
       return '差分競合';
+    case 'mandate_held':
+      return '自動施行を保留';
     case 'forbidden':
       return '変更不可領域';
     case 'expired':
@@ -240,8 +244,8 @@ export function formatGateReasonJa(rawReason: string): string {
   if (/^Context Democracy ballot rejected/i.test(s)) {
     const m = s.match(/approval=([0-9.]+)%/);
     return m
-      ? `市民投票で過半数に届きませんでした（賛成 ${m[1]}%）。`
-      : '市民投票で過半数に届きませんでした。';
+      ? `平均適合度が50%を超えませんでした（${m[1]}%）。`
+      : '平均適合度の承認条件を満たしませんでした。';
   }
   if (/^Context Democracy ballot failed consistency/i.test(s)) {
     return '市民投票の検証に失敗したため見送りました。';

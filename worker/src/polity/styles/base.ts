@@ -173,6 +173,23 @@ export const BASE_CSS = `
 .wrap-wide { max-width: 1120px; margin: 0 auto; }
 .wrap-code { max-width: 1240px; margin: 0 auto; }
 
+.case-shortcut {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 10px; padding: 16px 20px; margin-bottom: 24px; border-radius: var(--radius-md);
+  background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--ink);
+}
+.case-shortcut strong, .case-shortcut .muted { display: block; }
+.case-shortcut .muted { margin-top: 4px; font-size: 13px; }
+.court-case-card { scroll-margin-top: 125px; }
+.court-case-card:target { border-color: var(--accent); }
+#proposal-diff { min-width: 0; }
+.review-main { min-width: 0; }
+@media (max-width: 680px) {
+  .topbar .nav { justify-content: space-between; gap: 0; }
+  .topbar .nav a { padding-inline: clamp(3px, 1.5vw, 10px); min-height: 42px; }
+  .topbar .nav-dot { display: none; }
+}
+
 /* ---------- Surface Cards & Sections ---------- */
 .surface {
   background: var(--paper);

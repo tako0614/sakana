@@ -1,4 +1,7 @@
+import './configured-server.mjs';
+import { citizenMandate } from './citizen-mandate.mjs';
 import assert from 'node:assert/strict';
+import { MessageFlags } from 'discord.js';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,11 +13,15 @@ import { createHostPolityStack, pollAndDispatchWebActions, syncWebPortalMetadata
 import { setPhysicsAiRequesterForTests, setPhysicsDecisionRequesterForTests } from '../host/physics/ai.ts';
 import { signHumanAction } from '../host/physics/signing.ts';
 import { PolityStorage } from '../host/physics/storage.ts';
+import { activateConduct } from '../laws/conduct/effect.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
 import { buildSystemPrompt } from '../engines/vex-bot/agent/prompt.ts';
+import { setParticipation, isParticipating } from '../laws/democracy/store.ts';
+import { memoryArchive } from './public-memory.mjs';
+import { authorizeFixture, bindFixtureReviewer } from './trusted-watchdog.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SIGNING_KEY = 'complete-suite-signing-key-0123456789abcdef';
@@ -23,6 +30,20 @@ const OBSERVER_ROLE = 'role-observer-complete';
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function withRationale(input) {
+  const issue = String(input.problemStatement ?? input.summary ?? input.title ?? 'fixture policy change');
+  return {
+    ...input,
+    rationale: {
+      issue,
+      currentState: '現行動作と比較対象を確認する。',
+      proposedChange: String(input.summary ?? input.title ?? issue),
+      expectedBurden: '対象ファイルの変更と既存の確認コマンドを実行する。',
+      observableResult: '差分と検証結果で変更後の動作を確認する。',
+    },
+  };
 }
 
 async function waitFor(predicate, timeoutMs = 8000, stepMs = 100) {
@@ -62,9 +83,13 @@ import { DAEMON_VERSION, SHOULD_CRASH_MS } from '../laws/society/daemon/config.j
 if (process.argv.includes('--health-check')) { console.log('ok'); process.exit(0); }
 const hb = process.env.HEARTBEAT_FILE!;
 writeFileSync(hb, SHOULD_CRASH_MS > 0 ? DAEMON_VERSION : DAEMON_VERSION + ':' + (process.env.POLITY_ACTIVE_SLOT ?? ''), 'utf8');
-if (SHOULD_CRASH_MS > 0) {
+if (DAEMON_VERSION === 'unready') {
+  process.send?.({ type: 'runtime-ready', commit: 'wrong', slot: process.env.POLITY_ACTIVE_SLOT });
+  setInterval(() => {}, 1000);
+} else if (SHOULD_CRASH_MS > 0) {
   setTimeout(() => process.exit(1), SHOULD_CRASH_MS);
 } else {
+  process.send?.({ type: 'runtime-ready', commit: process.env.POLITY_ACTIVE_COMMIT, slot: process.env.POLITY_ACTIVE_SLOT });
   setInterval(() => {}, 1000);
   process.on('SIGTERM', () => process.exit(0));
 }
@@ -87,6 +112,7 @@ if (SHOULD_CRASH_MS > 0) {
     const transitions = [];
     watchdog.watchAndRunActiveProcess({
       pollIntervalMs: 250,
+      readyTimeoutMs: 2500,
       crashGraceMs: 5000,
       gracefulStopMs: 2000,
       env: { HEARTBEAT_FILE: heartbeatFile },
@@ -95,6 +121,7 @@ if (SHOULD_CRASH_MS > 0) {
 
     try {
       assert.equal(await waitFor(() => existsSync(heartbeatFile) && readFileSync(heartbeatFile, 'utf8') === 'v1:slot-a'), true);
+      assert.equal(await waitFor(() => transitions.some(t => t.kind === 'ready' && t.commit === genesis)), true);
       assert.equal(git(bareMirrorDir, ['rev-parse', 'refs/heads/polity-active']), genesis);
 
       // Enact v2 -> Watchdog MUST hot-reload live child process onto slot-b automatically!
@@ -111,7 +138,7 @@ if (SHOULD_CRASH_MS > 0) {
           },
         ],
       });
-      const v2Res = watchdog.activateProposal(v2Patch.candidateCommit, {
+      const v2Res = watchdog.activateProposal(v2Patch.candidateCommit, await authorizeFixture(watchdog, v2Patch.candidateCommit, {
         proposalId: 'prop-v2',
         guildId: GUILD_ID,
         proposerDomain: 'organs/parliament',
@@ -125,12 +152,15 @@ if (SHOULD_CRASH_MS > 0) {
         courtNotes: 'ok',
         observerRoleId: OBSERVER_ROLE,
         signedActions: [],
-        mode: 'enact',
-      });
+        mode: 'enact', socialBallot: citizenMandate,
+      }));
       assert.equal(v2Res.ok, true);
       assert.equal(v2Res.mirrorPushed, true);
+      assert.throws(() => watchdog.activateProposal(v2Patch.candidateCommit, { mode: 'enact' }), /handoff/);
       assert.equal(await waitFor(() => readFileSync(heartbeatFile, 'utf8') === 'v2:slot-b'), true);
       assert.equal(git(bareMirrorDir, ['rev-parse', 'refs/heads/polity-active']), v2Patch.candidateCommit);
+
+      assert.equal(await waitFor(() => transitions.some(t => t.kind === 'ready' && t.commit === v2Patch.candidateCommit)), true);
 
       // Enact v3-crash (passes --health-check, crashes 200ms after live boot) -> automatic live crash rollback to v2!
       const v3Patch = createAndVerifyProposalPatch({
@@ -146,7 +176,7 @@ if (SHOULD_CRASH_MS > 0) {
           },
         ],
       });
-      const v3Res = watchdog.activateProposal(v3Patch.candidateCommit, {
+      const v3Res = watchdog.activateProposal(v3Patch.candidateCommit, await authorizeFixture(watchdog, v3Patch.candidateCommit, {
         proposalId: 'prop-v3-crash',
         guildId: GUILD_ID,
         proposerDomain: 'organs/parliament',
@@ -160,8 +190,8 @@ if (SHOULD_CRASH_MS > 0) {
         courtNotes: 'ok',
         observerRoleId: OBSERVER_ROLE,
         signedActions: [],
-        mode: 'enact',
-      });
+        mode: 'enact', socialBallot: citizenMandate,
+      }));
       assert.equal(v3Res.ok, true);
       assert.equal(
         await waitFor(() => watchdog.readState()?.activeCommit === v2Patch.candidateCommit && readFileSync(heartbeatFile, 'utf8').startsWith('v2:')),
@@ -170,6 +200,22 @@ if (SHOULD_CRASH_MS > 0) {
       assert.ok(transitions.some((t) => t.kind === 'reload'));
       assert.ok(transitions.some((t) => t.kind === 'crash_rollback'));
       assert.equal(git(bareMirrorDir, ['rev-parse', 'refs/heads/polity-active']), v2Patch.candidateCommit);
+      assert.equal(await waitFor(() => transitions.filter(t => t.kind === 'ready' && t.commit === v2Patch.candidateCommit).length === 2), true);
+      const stuck = createAndVerifyProposalPatch({
+        repoDir, baseCommit: v2Patch.candidateCommit, proposalId: 'prop-hung', commitMessage: 'unready runtime',
+        edits: [{ path: 'laws/society/daemon/config.ts', op: 'write',
+          content: "export const DAEMON_VERSION = 'unready'; export const SHOULD_CRASH_MS = 0;\n" }],
+      });
+      assert.equal(watchdog.activateProposal(stuck.candidateCommit, await authorizeFixture(watchdog, stuck.candidateCommit, {
+        proposalId: 'prop-hung', guildId: GUILD_ID, mode: 'enact', socialBallot: citizenMandate, proposerDomain: 'governance',
+        title: 'Unready', summary: 'test', proposedAtMs: 1, evaluatedAtMs: 2, testsPassed: true,
+        testSummary: 'ok', courtApproved: true, courtNotes: 'ok', observerRoleId: OBSERVER_ROLE, signedActions: [],
+      })).ok, true);
+      assert.ok(await waitFor(() => transitions.filter(t => t.kind === 'ready' && t.commit === v2Patch.candidateCommit).length === 3, 12000));
+      assert.equal(watchdog.readState().activeCommit, v2Patch.candidateCommit);
+      assert.equal(transitions.filter(t => t.kind === 'crash_rollback').length, 2);
+      assert.ok(!transitions.some(t => t.kind === 'ready' && t.commit === stuck.candidateCommit));
+      assert.deepEqual(watchdog.readState().startupRollback, { proposalId: 'prop-hung', commit: stuck.candidateCommit });
     } finally {
       await watchdog.stopAll(2000);
     }
@@ -210,8 +256,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       databaseDbPath: join(tmpDir, 'database.sqlite'),
       archiveDbPath: join(tmpDir, 'archive.sqlite'),
     });
+    activateConduct(storage, 1, 'fixture-genesis');
 
-    // Seed archive messages for auto-draft helper test
+    // Preserve the SQL archive fixture for archive-domain checks; public-memory
+    // democracy reads use the same explicitly public, recent message rows below.
     const arch = storage.getArchiveDb(false);
     arch.exec(`CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, guild_id TEXT, channel_id TEXT, author_id TEXT, author_bot INTEGER DEFAULT 0, content TEXT, created_at INTEGER, deleted INTEGER DEFAULT 0);`);
     const now = Date.now();
@@ -244,17 +292,37 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       ipcClient,
       now: () => mockNow,
     });
+    const publicRows = [
+      { guildId: GUILD_ID, authorId: 'u-auto', id: 'auto-1', content: 'Rustと型安全な技術雑談をしたい', channelId: 'ch1', createdAtMs: now - 1000 },
+      { guildId: GUILD_ID, authorId: 'u-auto', id: 'auto-2', content: '型安全な議論を歓迎します', channelId: 'ch1', createdAtMs: now - 2000 },
+      { guildId: GUILD_ID, authorId: 'u-human', id: 'human-1', content: '自由な議論が好き', channelId: 'ch1', createdAtMs: now - 1500 },
+      { guildId: GUILD_ID, authorId: 'u-human', id: 'human-2', content: '過剰な規制には反対です', channelId: 'ch1', createdAtMs: now - 2500 },
+      { guildId: GUILD_ID, authorId: 'u-dormant', id: 'dormant-1', content: '昔よく喋っていた話題', channelId: 'ch1', createdAtMs: now - 60 * DAY_MS },
+    ];
+    Object.assign(runtime.getService('society/archive'), memoryArchive(publicRows));
     await runtime.reconcileAll();
+    bindFixtureReviewer(watchdog, { runtime, storage, repoDir, now: () => mockNow,
+      currentMemberIds: runtime.getService('democracy').listActiveContexts(GUILD_ID).map((slot) => slot.userId),
+      verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 } });
 
     // 2. Vexちゃん Live Law Policy injection check
     const prompt = buildSystemPrompt({ browserFull: false }, { governanceAvailable: true });
     assert.ok(prompt.includes(VEX_BOT_LAW_POLICY.personaAddendum));
-    assert.ok(prompt.includes('/mycontext'));
     console.log('[PASS] 2. Vexちゃん system prompt dynamically injects live society/vex-bot Law Policy');
 
     // 3. Multi-turn tool-assisted self-healing Parliament (fails verify on turn 2, self-heals on turn 3, submits on turn 4)
     let parliamentTurn = 0;
+    let splitBallot = false;
     setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'ballot_impact_brief') {
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.doesNotMatch(userText, /Self-healed feature v2|Set value to 2|Update feature value to 2/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ impactBrief: '【変わること】機能の値を検証後の値に更新します。\n【対象・対象外】対象は機能値で、無関係な法や権限は変わりません。\n【良い点】意図した設定値を実際の機能で利用できます。\n【懸念・制約】利用時の挙動は今後の実行結果でも確認する必要があります。' }),
+          toolCalls: [], finishReason: 'stop', usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
       if (req.role === 'draft_code_patch') {
         parliamentTurn += 1;
         if (parliamentTurn === 1) {
@@ -305,31 +373,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: '',
           toolCalls: [
-            { id: 't6', type: 'function', function: { name: 'submit_proposal', arguments: JSON.stringify({ title: 'Self-healed feature v2', summary: 'Updated value to 2 after verifying failure' }) } },
+            { id: 't6', type: 'function', function: { name: 'submit_proposal', arguments: JSON.stringify(withRationale({ title: 'Self-healed feature v2', summary: 'Updated value to 2 after verifying failure' })) } },
           ],
           finishReason: 'tool_calls',
           usage: { promptTokens: 200, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0002 },
-        };
-      }
-      if (req.role === 'optional_auto_draft') {
-        const userMsg = req.messages.map((m) => String(m.content ?? '')).join('\n');
-        if (userMsg.includes('おはよう挨拶テスト')) {
-          return {
-            provider: 'openai',
-            model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-            text: JSON.stringify({ hasClearContext: false, context: '' }),
-            toolCalls: [],
-            finishReason: 'stop',
-            usage: { promptTokens: 80, completionTokens: 15, cachedTokens: 0, estimatedUsd: 0.0001 },
-          };
-        }
-        return {
-          provider: 'openai',
-          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ hasClearContext: true, context: 'Rustや型安全な技術雑談を好む傾向。' }),
-          toolCalls: [],
-          finishReason: 'stop',
-          usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
         };
       }
       if (req.role === 'constitutional_patch_review') {
@@ -340,6 +387,18 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
+      if (req.role === 'citizen_slot_eval' || req.role === 'citizen_slot_eval_b') {
+        assert.deepEqual(req.spec, INITIAL_CONSTITUTION.canonicalBallotModel);
+        assert.deepEqual(req.tools.map((tool) => tool.function.name).sort(), ['read_personal_history', 'submit_assessment']);
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.doesNotMatch(userText, /userId=|タイトル|概要|CITIZEN_SLOTS.*citizens\[/);
+        assert.match(userText, /Rustと型安全|自由な議論/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ approvalPct: !splitBallot || /Rustと型安全|型安全な議論/.test(userText) ? 100 : 0, reason: '本人の公開原文と差分を照合' }), toolCalls: [], finishReason: 'stop',
+          usage: { promptTokens: 50, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0.0001 },
         };
       }
       if (req.role === 'case_adjudication') {
@@ -355,13 +414,19 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       return {
         provider: 'openai',
         model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-        text: JSON.stringify({ relevant: true, approvalPct: 85, reason: 'good' }),
+        text: JSON.stringify({ approvalPct: 85, reason: 'good' }),
         toolCalls: [],
         finishReason: 'stop',
         usage: { promptTokens: 50, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0.0001 },
       };
     });
 
+    setPhysicsDecisionRequesterForTests(async req => ({
+      provider: req.spec.provider, model: req.spec.model,
+      answers: Object.fromEntries(Object.keys(req.questions).map(id =>
+        [id, { type: 'noul', noul: 1 }])),
+      usage: { promptTokens: 1, completionTokens: 1, cachedTokens: 0, estimatedUsd: 0 },
+    }));
     const govApi = runtime.getService('governance');
     const prop = await govApi.legislateAmendmentPlan(
       GUILD_ID,
@@ -370,245 +435,137 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
         title: 'Set value to 2',
         problemStatement: 'Update feature value to 2',
         evidenceSummary: 'test',
+        rationale: withRationale({ title: 'Set value to 2', problemStatement: 'Update feature value to 2' }).rationale,
         targetPaths: ['laws/society/feature/index.mjs'],
       },
       { verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 } },
     );
     assert.ok(prop);
     assert.equal(parliamentTurn, 4);
-    assert.equal(prop.testPassed, true);
+    assert.equal(prop.testPassed, true, prop.testSummary ?? 'Trusted review did not provide a test summary');
     assert.equal(prop.courtApproved, true);
     assert.equal(watchdog.readState().activeCommit, prop.candidateCommit);
     console.log('[PASS] 3. Multi-turn tool-assisted Legislator self-healed verify failure and enacted patch');
 
-    // 4. Active-User-Only Context Democracy:
-    //    - Auto-generates ONLY for active 30-day speakers (ignores 60-day dormant `u-dormant`!)
-    //    - Dormant auto_draft & 120-day stale manual slots are excluded from active voters & ballots
-    //    - Equal 1.0 ballot weight (1 person = 1 vote) across both `auto_draft` and `human` slots
-    //    - Hybrid Auto+Manual editing: human edits keep auto-update ON by default, merge preserves human base,
-    //      and explicit manual lock (`autoUpdateEnabled: false`) blocks auto-overwrite!
+    // 4. Public-memory democracy: recent public posts are used intact, dormant
+    // speakers are absent, and participation stop removes a speaker from voting.
     const contextApi = runtime.getService('democracy');
-    contextApi.setHumanContext(GUILD_ID, 'u-human', '本人が書いた内容（手動固定）', { autoUpdateEnabled: false });
-    contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
-    // Pre-seed a dormant auto_draft (60d ago) & a stale manual slot (120d ago) to confirm both stay excluded!
-    storage.polityDb
-      .prepare(`INSERT OR REPLACE INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms) VALUES (?, ?, '', ?, NULL, ?, NULL)`)
-      .run(GUILD_ID, 'u-dormant-auto', '60日前の自動生成枠', now - 60 * DAY_MS);
-    storage.polityDb
-      .prepare(`INSERT OR REPLACE INTO citizen_contexts (guild_id, user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms) VALUES (?, ?, ?, '', ?, NULL, NULL)`)
-      .run(GUILD_ID, 'u-stale-manual', '120日前に書いて放置した枠', now - 120 * DAY_MS);
+    const publicContexts = contextApi.listActiveContexts(GUILD_ID);
+    const autoContext = publicContexts.find((slot) => slot.userId === 'u-auto');
+    const humanContext = publicContexts.find((slot) => slot.userId === 'u-human');
+    assert.ok(autoContext && humanContext);
+    assert.equal(autoContext.source, 'public');
+    assert.equal(humanContext.source, 'public');
+    assert.match(autoContext.effectiveText, /Rustと型安全な技術雑談をしたい/);
+    assert.match(autoContext.effectiveText, /型安全な議論を歓迎します/);
+    assert.equal(autoContext.memory.totalMessages, 2);
+    assert.deepEqual(autoContext.memory.selectedIds, ['auto-2', 'auto-1']);
+    assert.equal(publicContexts.some((slot) => slot.userId === 'u-dormant'), false, 'A speaker without a post in the active window is excluded');
+    setParticipation(storage, GUILD_ID, 'u-human', false, mockNow);
+    assert.equal(isParticipating(storage, GUILD_ID, 'u-human'), false);
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((slot) => slot.userId === 'u-human'), false, 'Stopping excludes public memory from active ballots');
+    setParticipation(storage, GUILD_ID, 'u-human', true, mockNow + 1);
 
-    const draftedCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
-    assert.equal(draftedCount, 1, 'Only active 30-day speaker u-auto with substantive messages should generate auto_draft (u-dormant excluded)');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-dormant').source, 'unknown', '60-day dormant speaker must NEVER be auto-generated');
-    const autoSlot = contextApi.getCitizenContext(GUILD_ID, 'u-auto');
-    assert.ok(autoSlot.autoDraft.length > 0);
-    assert.equal(autoSlot.source, 'auto_draft', 'Auto-generated C(u) must be active immediately for active speaker');
-    assert.equal(autoSlot.autoUpdateEnabled, true);
-    assert.match(autoSlot.effectiveText, /Rustや型安全な技術雑談/);
-    const activeIds = contextApi.listActiveContexts(GUILD_ID).map((s) => s.userId);
-    assert.equal(activeIds.includes('u-auto'), true);
-    assert.equal(activeIds.includes('u-human'), true);
-    assert.equal(activeIds.includes('u-dormant-auto'), false, 'Dormant auto_draft must be excluded from active voters');
-    assert.equal(activeIds.includes('u-stale-manual'), false, '120-day inactive manual slot must be excluded from active voters');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').source, 'human');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-human').autoUpdateEnabled, false);
-    contextApi.updateAutoDraftHelper(GUILD_ID, 'u-human', '手動固定への自動上書きは拒否されるべき');
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-human').effectiveText, /本人が書いた内容（手動固定）/);
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-deleted').source, 'unknown', 'Deleted citizen must stay opted-out');
-    assert.equal(contextApi.getCitizenContext(GUILD_ID, 'u-noise').source, 'unknown', 'No-opinion citizen must stay unknown');
-
-    // Verify equal 1.0 ballot weight (1 person = 1 vote) across auto_draft & human, plus dormant exclusion:
-    // Give u-auto (auto_draft, weight 1.0) 100% and u-human (human, weight 1.0) 0%.
-    // Equal-weight approval rate MUST be (1.0*100 + 1.0*0) / 2.0 = 50% (exact tie -> recommended === false),
-    // and dormant accounts must NOT appear in evaluated entries!
-    let lastAutoDraftUserPrompt = '';
+    // Two public-memory voters give opposite scores: equal arithmetic mean is
+    // exactly neutral, so the ballot is recorded but not recommended.
     setPhysicsDecisionRequesterForTests(async (req) => {
-      const citizens = req.state?.citizens ?? {};
-      return {
-        provider: req.spec.provider,
-        model: req.spec.model,
-        answers: Object.fromEntries(
-          Object.keys(req.questions).map((k) => {
-            const text = String(citizens[k] ?? '');
-            const isAuto = text.includes('Rust') || text.includes('型安全');
-            return [
-              k,
-              isAuto
-                ? { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } }
-                : { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } },
-            ];
-          }),
-        ),
-        usage: { promptTokens: 60, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
-      };
+      assert.doesNotMatch(req.role, /^citizen_ballot_jev(?:_b)?$/, 'Final citizen ballots must not use the Jev decision path');
+      throw new Error('Final citizen ballot unexpectedly used Decision API');
     });
-    const prevRequester = setPhysicsAiRequesterForTests(async (req) => {
-      if (req.role === 'citizen_slot_eval') {
-        return {
-          provider: 'openai',
-          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({
-            votes: [
-              { userId: 'u-auto', relevant: true, approvalPct: 100, reason: '自動更新コンテキストから賛成' },
-              { userId: 'u-human', relevant: true, approvalPct: 0, reason: '手動固定コンテキストから反対' },
-            ],
-          }),
-          toolCalls: [],
-          finishReason: 'stop',
-          usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
-        };
-      }
-      if (req.role === 'optional_auto_draft') {
-        lastAutoDraftUserPrompt = req.messages.map((m) => m.content).join('\n');
-        const hasManualBase = lastAutoDraftUserPrompt.includes('自分で書き直した方針');
-        return {
-          provider: 'openai',
-          model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({
-            hasClearContext: true,
-            context: hasManualBase
-              ? '自分で書き直した方針：RustもGoも歓迎。さらに最近の公開発言から型安全な議論を好む傾向も反映。'
-              : 'Rustや型安全な技術雑談を好む傾向。',
-          }),
-          toolCalls: [],
-          finishReason: 'stop',
-          usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
-        };
-      }
-      return {
-        provider: 'openai',
-        model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-        text: JSON.stringify({ guilty: false, timeoutMinutes: 0, reason: '正当な事情を認め無罪・制裁解除。' }),
-        toolCalls: [],
-        finishReason: 'stop',
-        usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
-      };
-    });
+    splitBallot = true;
     const equalBallot = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'prop-weight-check',
       title: 'Equal weight check',
-      summary: 'Verify equal weight 1.0 across auto and human contexts plus dormant exclusion',
+      summary: 'Verify one equal score per active public-memory citizen and dormant exclusion',
       diffText: '+const test = 1;',
     });
-    assert.equal(equalBallot.totalActiveCitizens, 2, 'Only active u-auto and u-human may vote (dormant & deleted excluded)');
+    splitBallot = false;
+    assert.equal(equalBallot.totalActiveCitizens, 2, 'Only active public speakers vote');
     const autoVote = equalBallot.entries.find((e) => e.userId === 'u-auto');
     const humanVote = equalBallot.entries.find((e) => e.userId === 'u-human');
-    assert.equal(autoVote?.weight, 1, 'auto_draft slot must have equal 1.0 weight (1 person = 1 vote)');
-    assert.equal(humanVote?.weight, 1, 'human slot must have equal 1.0 weight (1 person = 1 vote)');
+    assert.deepEqual(Object.keys(autoVote ?? {}).sort(), ['approvalPct', 'memory', 'reason', 'userId']);
+    assert.deepEqual(Object.keys(humanVote ?? {}).sort(), ['approvalPct', 'memory', 'reason', 'userId']);
+    assert.equal(autoVote?.approvalPct, 100);
+    assert.equal(humanVote?.approvalPct, 0);
+    assert.equal(autoVote?.memory.totalMessages, 2);
+    assert.deepEqual(autoVote?.memory.selectedIds, ['auto-2', 'auto-1']);
     assert.equal(equalBallot.approvalRatePct, 50);
     assert.equal(equalBallot.recommended, false, 'Exact 50% tie (1.0 vs 1.0) must not pass');
-    void prevRequester;
+    console.log('[PASS] 4. Active public memory, participation stop, and equal-average ballot verified');
 
-    // Re-running immediately with no new messages skips for $0!
-    const secondDraftCount = await contextApi.runAutoDraftBatch(GUILD_ID, 20);
-    assert.equal(secondDraftCount, 0, 'Unchanged active authors must be skipped without redundant regeneration');
-    // Verify Web UI shows equal 1 person = 1 vote copy, hybrid autoUpdate checkbox, and Save + Reflect buttons
-    const { renderContextView } = await import('../worker/src/polity/views/context.ts');
-    const autoViewHtml = renderContextView({
-      guildId: GUILD_ID,
-      session: { uid: 'u-auto', name: 'AutoUser', avatar: null },
-      row: { human_text: '', auto_draft: autoSlot.autoDraft, effective_text: autoSlot.effectiveText, auto_update_enabled: 1, max_chars: 2000, updated_at_ms: now },
-      myEvals: [],
-      saved: false,
-      returnTo: `/${GUILD_ID}/context`,
-    });
-    assert.match(autoViewHtml, /公開発言から自動更新 ON/);
-    assert.match(autoViewHtml, /Rustや型安全な技術雑談を好む傾向。/);
-    assert.match(autoViewHtml, /name="autoUpdate" value="1" checked/);
-    assert.match(autoViewHtml, /name="action" value="save" class="btn">保存する<\/button>/);
-    assert.match(autoViewHtml, /name="action" value="lock" class="btn btn-secondary">手動固定にする<\/button>/);
-    assert.match(autoViewHtml, /name="action" value="auto" class="btn btn-secondary">発言から反映<\/button>/);
-    assert.equal(autoViewHtml.includes('重み 0.5'), false, 'Web UI must not show unequal 0.5 weight');
-    // Hybrid Auto+Manual workflow: citizen edits manually (autoUpdateEnabled stays true by default),
-    // and refreshing merges recent public speech WHILE preserving the human-written base!
-    const editedSlot = contextApi.setHumanContext(GUILD_ID, 'u-auto', '自分で書き直した方針：RustもGoも歓迎。');
-    assert.equal(editedSlot.source, 'human');
-    assert.equal(editedSlot.autoUpdateEnabled, true, 'Manual edits keep auto-update ON by default for hybrid mode');
-    assert.match(editedSlot.effectiveText, /自分で書き直した方針/);
-    const mergedSlot = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-auto');
-    assert.equal(mergedSlot.autoUpdateEnabled, true);
-    assert.match(lastAutoDraftUserPrompt, /自分で書き直した方針/, 'Hybrid auto-refresh MUST pass human-written base to merge prompt');
-    assert.match(mergedSlot.effectiveText, /自分で書き直した方針/, 'Hybrid auto-refresh MUST preserve human-written values');
-    assert.match(mergedSlot.effectiveText, /型安全な議論を好む傾向/, 'Hybrid auto-refresh MUST integrate recent public speech');
-    assert.match(mergedSlot.humanText, /自分で書き直した方針/, 'Original human snapshot remains preserved');
-    // Also verify switching back from deleted/opted-out state via Auto-Update works cleanly
-    const reactivated = await contextApi.enableAutoContextAndRefresh(GUILD_ID, 'u-deleted');
-    assert.equal(reactivated.source, 'auto_draft', 'Auto-Update button can re-enable auto-generation even after opt-out');
-    contextApi.deleteHumanContext(GUILD_ID, 'u-deleted');
-    console.log('[PASS] 4. Active-user-only C(u), equal 1.0 weight, hybrid auto+manual merge & manual lock verified');
-
-    // 5. Private DM Defense + Sanction Application + Acquittal Revocation + Expiry
+    // 5. Guild /appeal Defense + Sanction Application + Acquittal Revocation + Expiry
     const policeApi = runtime.getService('police');
     const kase = await policeApi.fileCase({
+      occurredAtMs: mockNow,
       guildId: GUILD_ID,
-      ruleId: 'police/channel-boundary',
+      ruleId: 'police/invite-spam',
       targetUserId: 'u-accused',
       severity: 'low',
       evidenceSummary: '外部招待リンク連続投稿の疑い',
+      arrested: true, arrestCriterionIndex: 1, arrestEvidence: '連投', arrestObservedText: '連投', arrestReason: '複数チャンネルへの連投が続いている',
     });
     const sanc = await policeApi.applySanction({
       guildId: GUILD_ID,
       caseId: kase.caseId,
       targetUserId: 'u-accused',
       kind: 'role',
-      sanctionTier: 'mute',
+      sanctionTier: 'arrest',
       durationMs: 10 * 60_000,
       reason: '仮制裁',
     });
     assert.equal(sanc.status, 'active');
     assert.equal(sanc.kind, 'role');
 
-    let dmPromptPayload = null;
+    // A legacy inbound event must neither prompt the accused nor consume the defense.
+    const privateReplies = [];
     await runtime.dispatchEvent({
-      type: 'directMessage',
-      messageId: 'dm-1',
-      userId: 'u-accused',
-      username: 'accused',
-      content: 'OSSプロジェクトの開発用リンクを共有しただけです',
-      createdAtMs: mockNow + 1000,
-      raw: { reply: async (payload) => { dmPromptPayload = payload; } },
+      type: 'directMessage', messageId: 'dm-1', userId: 'u-accused', username: 'accused',
+      content: '誤送信です', createdAtMs: mockNow + 1000,
+      raw: { reply: async (payload) => { privateReplies.push(payload); } },
     });
-    assert.ok(dmPromptPayload && typeof dmPromptPayload === 'object', 'DM defense must show 2-button confirmation guard before consuming 1-shot defense');
-    assert.match(String(dmPromptPayload.content ?? ''), /提出確認/);
-    const confirmCustomId = dmPromptPayload.components?.[0]?.toJSON?.()?.components?.[0]?.custom_id ?? '';
-    assert.equal(confirmCustomId, `polity:police:dmconfirm:${kase.caseId}`);
-    // Before clicking confirm, sanction is STILL active (accidental DMs never burn defense!)
+    assert.deepEqual(privateReplies, []);
+    assert.equal(storage.polityDb.prepare('SELECT defense_text FROM law_cases WHERE case_id = ?').get(kase.caseId).defense_text, null);
     assert.equal(
       storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId).status,
       'active',
     );
-    let dmVerdictText = '';
+    let deferredFlags;
+    let verdictText = '';
     await runtime.dispatchEvent({
-      type: 'interaction',
-      kind: 'button',
-      nameOrId: confirmCustomId,
-      userId: 'u-accused',
+      type: 'interaction', kind: 'command', nameOrId: 'appeal', guildId: GUILD_ID, userId: 'u-accused',
       raw: {
-        customId: confirmCustomId,
+        guildId: GUILD_ID,
         user: { id: 'u-accused' },
-        deferUpdate: async () => {},
-        editReply: async (p) => { dmVerdictText = typeof p === 'string' ? p : String(p?.content ?? ''); },
+        options: {
+          getSubcommand: () => 'submit',
+          getString: (key) => ({ defense: '訂正した弁明です', case_id: kase.caseId })[key] ?? null,
+        },
+        deferReply: async (p) => { deferredFlags = p.flags; },
+        editReply: async (p) => { verdictText = String(p.content ?? ''); },
       },
     });
-    assert.match(dmVerdictText, /無罪判決|処分取消/);
+    assert.equal(deferredFlags, MessageFlags.Ephemeral);
+    assert.match(verdictText, /無罪判決|処分取消/);
     const sancRow = storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sanc.sanctionId);
     assert.equal(sancRow.status, 'revoked');
+    assert.equal(storage.polityDb.prepare('SELECT defense_text FROM law_cases WHERE case_id = ?').get(kase.caseId).defense_text, '訂正した弁明です');
 
     // Expiry check (use a fresh open case; already-acquitted cases must refuse new sanctions)
     const kaseExp = await policeApi.fileCase({
+      occurredAtMs: mockNow,
       guildId: GUILD_ID,
-      ruleId: 'police/channel-boundary',
+      ruleId: 'police/invite-spam',
       targetUserId: 'u-exp',
       severity: 'low',
       evidenceSummary: '期限テスト用案件',
+      arrested: true, arrestCriterionIndex: 1, arrestEvidence: '連投', arrestObservedText: '連投', arrestReason: '連投が続いている',
     });
     const sancExp = await policeApi.applySanction({
       guildId: GUILD_ID,
       caseId: kaseExp.caseId,
       targetUserId: 'u-exp',
       kind: 'role',
-      roleId: 'role-muted',
+      sanctionTier: 'arrest',
       durationMs: 60_000,
       reason: '期限テスト',
     });
@@ -616,9 +573,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const expiredCount = await policeApi.expireDueSanctions();
     assert.equal(expiredCount, 1);
     assert.equal(storage.polityDb.prepare(`SELECT status FROM law_sanctions WHERE sanction_id = ?`).get(sancExp.sanctionId).status, 'expired');
-    console.log('[PASS] 5. Private DM defense reception, sanction revocation & auto-expiry');
+    console.log('[PASS] 5. Guild /appeal defense reception, sanction revocation & auto-expiry');
 
-    // 6. Two-way Web OAuth sync (context edit + charter/laws meta sync)
+    // 6. Web metadata remains readable; legacy Web profile edits are ignored.
     const metaStore = new Map();
     const mockBridge = {
       isConfigured: () => true,
@@ -655,9 +612,8 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       storage,
       runtime,
     });
-    assert.match(contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText, /Webから登録した市民/);
-    // Simulate later Discord edit + process restart (`sinceMs: 0`) -> persisted dedupe MUST NOT replay old Web action!
-    contextApi.setHumanContext(GUILD_ID, 'u-web-citizen', 'Discordから最新編集した内容');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((slot) => slot.userId === 'u-web-citizen'), false,
+      'Legacy Web profile edits must not create or replace public-memory context');
     await pollAndDispatchWebActions({
       guildId: GUILD_ID,
       sinceMs: 0,
@@ -665,18 +621,25 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       storage,
       runtime,
     });
-    assert.equal(
-      contextApi.getCitizenContext(GUILD_ID, 'u-web-citizen').effectiveText,
-      'Discordから最新編集した内容',
-      'Persisted Web action dedupe must prevent replaying old Web edits across restarts',
-    );
-    console.log('[PASS] 6. Two-way Web OAuth action dispatch (at-most-once dedupe) & live Charter/Laws metadata sync');
+    assert.equal(contextApi.listActiveContexts(GUILD_ID).some((slot) => slot.userId === 'u-web-citizen'), false,
+      'Repeated legacy Web edits remain ignored');
+    console.log('[PASS] 6. Legacy Web profile edits ignored & live Charter/Laws metadata sync');
 
     // 7. Strict Two-World Separation:
     //    (a) Real-time spam burst triggers $0 deterministic police case ONLY (ZERO governance AI calls!)
     //    (b) Periodic governance cycle executes full batch + Observer Veto auto-undo!
     let plannerAiCalls = 0;
     setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'ballot_impact_brief') {
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.match(userText, /feature\/notes\.mjs|feature\/helper\.mjs|export const label/);
+        assert.doesNotMatch(userText, /題名:|概要:/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ impactBrief: '【変わること】機能ディレクトリに補足資料または補助コードを追加します。\n【対象・対象外】変更する追加ファイルだけが対象で、既存の警察や投票ルールは変わりません。\n【良い点】利用者が必要な補足情報や機能を利用できます。\n【懸念・制約】追加ファイルが利用される範囲は実行時に確認する必要があります。' }),
+          toolCalls: [], finishReason: 'stop', usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
       if (req.role === 'periodic_governance_planner') {
         plannerAiCalls += 1;
         if (plannerAiCalls === 1) {
@@ -737,7 +700,9 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(ambiguousReact, '❓');
 
     const casesBeforeBurst = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_cases WHERE guild_id = ?`).get(GUILD_ID).c;
+    const burstAt = mockNow;
     for (let i = 0; i < 8; i += 1) {
+      mockNow = burstAt + i * 500;
       await runtime.dispatchEvent({
         type: 'messageCreate',
         message: {
@@ -747,8 +712,8 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           authorId: 'spammer-99',
           authorUsername: 'spammer',
           authorIsBot: false,
-          content: `spam msg ${i}`,
-          createdAtMs: mockNow + i * 500,
+          content: '流し',
+          createdAtMs: mockNow,
           referenceMessageId: null,
           isThreadStarter: false,
           raw: null,
@@ -759,9 +724,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     assert.equal(casesAfterBurst, casesBeforeBurst + 1, 'Real-time police must immediately file private case on flood burst');
     assert.equal(plannerAiCalls, 0, 'Real-time chat events must NEVER wake periodic governance AI!');
 
-    // High-severity mass-mention abuse immediately applies a provisional timeout sanction (revoked if acquitted via DM)
+    // High-severity mass-mention abuse immediately applies a provisional timeout sanction (revoked if acquitted via /appeal)
     const sanctionsBeforePing = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_sanctions WHERE guild_id = ? AND status = 'active'`).get(GUILD_ID).c;
     for (let i = 0; i < 2; i += 1) {
+      mockNow = burstAt + 20_000 + i * 500;
       await runtime.dispatchEvent({
         type: 'messageCreate',
         message: {
@@ -772,7 +738,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           authorUsername: 'raider',
           authorIsBot: false,
           content: `@everyone raid ${i}`,
-          createdAtMs: mockNow + 20_000 + i * 500,
+          createdAtMs: mockNow,
           referenceMessageId: null,
           isThreadStarter: false,
           raw: null,
@@ -782,8 +748,26 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const sanctionsAfterPing = storage.polityDb.prepare(`SELECT COUNT(*) AS c FROM law_sanctions WHERE guild_id = ? AND status = 'active'`).get(GUILD_ID).c;
     assert.equal(sanctionsAfterPing, sanctionsBeforePing + 1, 'High-severity mass-mention abuse must apply provisional cooldown timeout');
 
+    // The old process must not issue a new review after its slot has changed.
+    await govApi.runGovernanceCycle(GUILD_ID, { skipChronicle: true });
+    assert.equal(plannerAiCalls, 0);
+    await runtime.shutdown();
+    const bootActive = async () => {
+      process.env.POLITY_ACTIVE_COMMIT = watchdog.readState().activeCommit;
+      const { runtime: active } = createHostPolityStack({
+        repoDir, storage, discord: null, cloudflare: null, ipcClient, now: () => mockNow,
+      });
+      Object.assign(active.getService('society/archive'), memoryArchive(publicRows));
+      await active.reconcileAll();
+      bindFixtureReviewer(watchdog, { runtime: active, storage, repoDir, now: () => mockNow,
+        currentMemberIds: active.getService('democracy').listActiveContexts(GUILD_ID).map((slot) => slot.userId),
+        verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 } });
+      return active;
+    };
+    const runtime8 = await bootActive();
+    const govApi8 = runtime8.getService('governance');
     // Now run periodic governance batch explicitly
-    const cycleRun = await govApi.runGovernanceCycle(GUILD_ID, {
+    const cycleRun = await govApi8.runGovernanceCycle(GUILD_ID, {
       reason: '定期統治テスト実行',
       skipChronicle: true,
     });
@@ -796,19 +780,12 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
     const draftedTitlesOrder = [];
     let plannerStep8 = 0;
 
-    const { runtime: runtime8 } = createHostPolityStack({
-      repoDir,
-      storage,
-      discord: null,
-      cloudflare: null,
-      ipcClient,
-      now: () => mockNow,
-    });
-    process.env.POLITY_ACTIVE_COMMIT = activeHeadBefore8;
-    runtime8.host.activeCommit = activeHeadBefore8;
-    await runtime8.reconcileAll();
-
     setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'ballot_impact_brief') return {
+        provider: 'openai', model: INITIAL_CONSTITUTION.canonicalLawModel.model,
+        text: JSON.stringify({ impactBrief: '【変わること】新しい補助機能を一つ追加します。【対象・対象外】補助ファイルが対象です。【良い点】機能を選べます。【懸念・制約】操作が増えます。' }),
+        toolCalls: [], finishReason: 'stop', usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, estimatedUsd: 0 },
+      };
       if (req.role === 'periodic_governance_planner') {
         plannerStep8 += 1;
         if (plannerStep8 === 1) {
@@ -835,13 +812,13 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
                 type: 'function',
                 function: {
                   name: 'queue_amendment',
-                  arguments: JSON.stringify({
+                  arguments: JSON.stringify(withRationale({
                     kind: 'build',
                     title: 'First Package',
                     problemStatement: 'Add primary notes file',
                     evidenceSummary: 'same loop part 1',
                     targetPaths: ['laws/society/feature/notes.mjs'],
-                  }),
+                  })),
                 },
               },
               {
@@ -849,13 +826,13 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
                 type: 'function',
                 function: {
                   name: 'queue_amendment',
-                  arguments: JSON.stringify({
+                  arguments: JSON.stringify(withRationale({
                     kind: 'coordinate',
                     title: 'Second Package',
                     problemStatement: 'Add secondary helper file',
                     evidenceSummary: 'same loop part 2',
                     targetPaths: ['laws/society/feature/helper.mjs'],
-                  }),
+                  })),
                 },
               },
             ],
@@ -883,7 +860,10 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       }
       if (req.role === 'draft_code_patch') {
         const userText = req.messages.map((m) => String(m.content ?? '')).join('\n');
-        const isFirst = userText.includes('First Package');
+        const isFirst = userText.includes('題名: First Package');
+        if (!isFirst) {
+          assert.match(userText, /題名: Second Package/);
+        }
         const targetFile = isFirst ? 'laws/society/feature/notes.mjs' : 'laws/society/feature/helper.mjs';
         const title = isFirst ? 'First Package' : 'Second Package';
         const hasToolResult = req.messages.some((m) => m.role === 'tool');
@@ -906,7 +886,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
           text: '',
           toolCalls: [
-            { id: 'd-3', type: 'function', function: { name: 'submit_proposal', arguments: JSON.stringify({ title, summary: `${title} implemented cleanly` }) } },
+            { id: 'd-3', type: 'function', function: { name: 'submit_proposal', arguments: JSON.stringify(withRationale({ title, summary: `${title} implemented cleanly` })) } },
           ],
           finishReason: 'tool_calls',
           usage: { promptTokens: 120, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -922,12 +902,22 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
           usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, estimatedUsd: 0.0001 },
         };
       }
+      if (req.role === 'citizen_slot_eval' || req.role === 'citizen_slot_eval_b') {
+        assert.deepEqual(req.spec, INITIAL_CONSTITUTION.canonicalBallotModel);
+        assert.deepEqual(req.tools.map((tool) => tool.function.name).sort(), ['read_personal_history', 'submit_assessment']);
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.doesNotMatch(userText, /userId=|タイトル|概要|CITIZEN_SLOTS.*citizens\[/);
+        assert.match(userText, /First Package|Second Package/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ approvalPct: 90, reason: '賛成' }), toolCalls: [], finishReason: 'stop',
+          usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
       return {
         provider: 'openai',
         model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-        text: JSON.stringify({
-          votes: contextApi.listActiveContexts(GUILD_ID).map((c) => ({ userId: c.userId, relevant: true, approvalPct: 90, reason: '賛成' })),
-        }),
+        text: JSON.stringify({ approvalPct: 90, reason: '賛成' }),
         toolCalls: [],
         finishReason: 'stop',
         usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -939,20 +929,19 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
       answers: Object.fromEntries(
         Object.keys(req.questions).map((k) => [
           k,
-          { type: 'choice', choice: 'support', probabilities: { support: 0.9, oppose: 0.1, irrelevant: 0 } },
+          { type: 'noul', noul: 0.9 },
         ]),
       ),
       usage: { promptTokens: 80, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
     }));
 
-    const govApi8 = runtime8.getService('governance');
     const uniformRun = await govApi8.runGovernanceCycle(GUILD_ID, {
       reason: '統一1ループテスト',
       skipChronicle: true,
       verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
     });
     assert.equal(uniformRun.status, 'completed');
-    assert.equal(uniformRun.initiatedProposalIds.length, 1);
+    assert.equal(uniformRun.initiatedProposalIds.length, 1, 'Only the first amendment can be enacted before slot handoff');
     assert.equal(draftedTitlesOrder[0], 'First Package');
     const queuedAfterSlot1 = govApi8.listPendingAmendments(GUILD_ID);
     assert.equal(queuedAfterSlot1.length, 1);
@@ -960,22 +949,29 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
 
     const commitAfterSlot1 = watchdog.readState().activeCommit;
     assert.notEqual(commitAfterSlot1, activeHeadBefore8);
-    runtime8.host.activeCommit = commitAfterSlot1;
-    const resumed = await govApi8.drainPendingAmendments(GUILD_ID, {
+    const outgoing = await govApi8.drainPendingAmendments(GUILD_ID);
+    assert.equal(outgoing.pausedForSlotSwitch, true);
+    assert.equal(outgoing.proposals.length, 0);
+    await runtime8.shutdown();
+    const rebooted = await bootActive();
+    const resumedApi = rebooted.getService('governance');
+    const resumed = await resumedApi.drainPendingAmendments(GUILD_ID, {
       verifyCommand: { cmd: process.execPath, args: ['verify.mjs'], timeoutMs: 10_000 },
     });
     assert.equal(resumed.proposals.length, 1);
     assert.equal(draftedTitlesOrder[1], 'Second Package');
-    assert.equal(govApi8.listPendingAmendments(GUILD_ID).length, 0);
-    const finalCycleRow = govApi8.listCycleRuns(GUILD_ID, 5).find((r) => r.runId === uniformRun.runId);
+    assert.equal(resumed.proposals[0].baseCommit, commitAfterSlot1);
+    assert.equal(resumed.proposals[0].status, 'enacted_post_veto');
+    assert.equal(watchdog.readState().activeCommit, resumed.proposals[0].candidateCommit);
+    assert.equal(resumedApi.listPendingAmendments(GUILD_ID).length, 0);
+    const finalCycleRow = resumedApi.listCycleRuns(GUILD_ID, 5).find((r) => r.runId === uniformRun.runId);
     assert.ok(finalCycleRow);
     assert.equal(finalCycleRow.initiatedProposalIds.length, 2, 'Resumed Slot B proposal must attach to the exact same cycle record');
-    await runtime8.shutdown();
+    await rebooted.shutdown();
     console.log('[PASS] 8. Uniform 1-loop multi-amendment execution & same-cycle Slot B continuation verified');
 
     setPhysicsAiRequesterForTests(null);
     setPhysicsDecisionRequesterForTests(null);
-    await runtime.shutdown();
     storage.close();
   } finally {
     delete process.env.POLITY_ACTIVE_COMMIT;
@@ -986,7 +982,7 @@ async function testSelfHealingParliamentAndSocietyFeatures() {
 }
 
 async function main() {
-  console.log('=== Sakana Polity OS Complete Feature Verification ===');
+  console.log('=== Lexernel Complete Feature Verification ===');
   await testLiveWatchdogHotReloadAndMirror();
   await testSelfHealingParliamentAndSocietyFeatures();
   console.log('ALL COMPLETE POLITY OS TESTS PASSED!');

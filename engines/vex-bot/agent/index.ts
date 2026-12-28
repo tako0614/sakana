@@ -32,12 +32,11 @@ import { governance, type GovernanceReservation } from './boundary.js';
 import { closeBrowserSandbox } from './browser.js';
 import { failureNotice } from './failure.js';
 import { stripAddressNarration } from './narration.js';
-import { countsAsLookup, lookupGuard } from './lookup.js';
+import { hasUsableLookupResult, lookupGuard } from './lookup.js';
 import { softenUnverifiedQuotes } from './quotes.js';
 import { dropRestartedAnswer } from './repeat.js';
 import { agentConfig, agentEnabled } from './config.js';
 import {
-  CHAT_REPLY_CHARS,
   RefTable,
   chunkForDiscord,
   clipChatReply,
@@ -45,7 +44,7 @@ import {
   fromDiscordMessage
 } from './format.js';
 import { hasUnifiedSocietyAiBridge, runAgent } from './llm.js';
-import { buildSystemPrompt, buildUserContent } from './prompt.js';
+import { buildSystemPrompt, buildUserContent, currentVexReplyPolicy } from './prompt.js';
 import {
   finalizeCall,
   getTunable,
@@ -203,7 +202,7 @@ export function stripMention(content: unknown, clientId: string): string {
     .replace(new RegExp(mention, 'g'), ' ');
 }
 
-const GOVERNANCE_TOPIC_PATTERN = /(憲法|法令|官報|法律|現行法|旧法|法改正|法案|改憲|立法|審議|議案|議会|国会|司法|裁判|判決|判例|採決|否決|違憲|上訴|控訴|処分|制裁|行政行為|統治)/;
+const GOVERNANCE_TOPIC_PATTERN = /(憲法|法令|官報|法律|現行法|旧法|法改正|法案|改憲|立法|審議|議案|議会|#話し合い|国会|司法|裁判|判決|判例|採決|否決|違憲|上訴|控訴|処分|制裁|行政行為|統治)/;
 
 /**
  * 統治に関する自然文は、選択中の雑談用mimic modelでは処理しない。
@@ -607,9 +606,16 @@ export async function handleAgentRequest(
       requestMessage,
       refs
     });
-    const system = buildSystemPrompt(runContext, toolset);
+    const replyPolicy = currentVexReplyPolicy();
+    const system = buildSystemPrompt(runContext, toolset, replyPolicy);
 
     let toolUsed = false;
+    const callTool = toolset.call.bind(toolset);
+    toolset.call = async (name, args, context) => {
+      const output = await callTool(name, args, context);
+      if (hasUsableLookupResult(name, output)) toolUsed = true;
+      return output;
+    };
     const result = await runAgent({
       model,
       guildId: guild.id,
@@ -642,7 +648,7 @@ export async function handleAgentRequest(
       weigh: weighCost,
       // 過去ログなど具体的な事実を聞かれたときだけ、根拠を1回確かめさせる (lookup.ts)。
       ...(!ambient && toolset.definitions.length > 0 ? { validate: lookupGuard({ request, usedTool: () => toolUsed }) } : {}),
-      onToolCall: (name, args) => { if (countsAsLookup(name)) toolUsed = true; thinking.setStatus(toolLabel(name, args)); }
+      onToolCall: (name, args) => { thinking.setStatus(toolLabel(name, args)); }
     });
 
     // image の look は別の 1 回の呼び出しなので、実行の usage には入っていない。実費を足して、その人の上限に数える
@@ -718,12 +724,12 @@ export async function handleAgentRequest(
       rememberOwnReply(sent.id, reservation.id);
     };
     const full = renderReply(body);
-    const long = full.content.length > CHAT_REPLY_CHARS;
+    const long = full.content.length > replyPolicy.maxReplyChars;
     const attachments = files.length ? { files } : {};
     const beforeSend = toolset.assertCurrent ? () => { toolset.assertCurrent!(); } : undefined;
     if (!long || ambient || !(await sendLongReply(message, me, { ...full, ...attachments }, onSent, beforeSend))) {
       const footerOverhead = label ? `\n\n-# ${label}`.length : 0;
-      const reply = long ? renderReply(clipChatReply(body, footerOverhead + imageNotice.length)) : full;
+      const reply = long ? renderReply(clipChatReply(body, footerOverhead + imageNotice.length, replyPolicy.maxReplyChars)) : full;
       const sent = await replyOrSend(message, { ...reply, ...attachments, allowedMentions: ambient ? NO_MENTIONS : PING_ASKER }, beforeSend);
       if (sent) onSent(sent);
     }

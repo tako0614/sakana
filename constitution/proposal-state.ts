@@ -8,6 +8,7 @@
 
 export const OPEN_PROPOSAL_STATUSES_LIST = [
   'proposed',
+  'review_pending',
   'reviewed_approved',
   'voting_window',
   'enacted_post_veto',
@@ -18,6 +19,7 @@ export const PRE_VOTE_REJECTED_STATUSES_LIST = [
   'sandbox_failed',
   'court_rejected',
   'ballot_rejected',
+  'mandate_held',
   'forbidden',
   'stale_conflict',
 ] as const;

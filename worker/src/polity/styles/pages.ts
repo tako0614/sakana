@@ -35,14 +35,19 @@ export const PAGES_CSS = `
   padding: 16px 22px;
   border-bottom: 1px solid var(--border-soft);
 }
+.rule-list-item[id], #help { scroll-margin-top: 90px; overflow-wrap: anywhere; }
+.rule-list-item:target { box-shadow: inset 3px 0 var(--ink); background: var(--canvas); }
+.rule-anchor { color: inherit; }
+.rule-number { margin-right: 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .rule-list-item:last-child { border-bottom: 0; }
 .rule-list-item h2,
 .rule-list-item h3 { font-size: 14.5px; font-weight: 600; }
 .rule-list-item p { margin: 5px 0 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.7; }
 .rule-detail-fold {
-  margin-top: 10px;
+  margin-top: 4px;
 }
 .rule-detail-fold > summary {
+  min-height: 36px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -319,90 +324,6 @@ a.git-ref-pill:hover { border-color: var(--border-strong); color: var(--ink); te
 .diff-add { background: var(--diff-add-bg); color: var(--diff-add-ink); }
 .diff-del { background: var(--diff-del-bg); color: var(--diff-del-ink); }
 .diff-hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-ink); }
-
-/* ---------- Context Writing Room ---------- */
-.editor-card { overflow: hidden; }
-.editor-top {
-  padding: 16px 24px;
-  border-bottom: 1px solid var(--border-soft);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.editor-status-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.char-progress {
-  display: block;
-  width: 100%;
-  height: 3px;
-  appearance: none;
-  border: 0;
-  background: var(--border-soft);
-}
-.char-progress::-webkit-progress-bar { background: var(--border-soft); }
-.char-progress::-webkit-progress-value { background: var(--accent); transition: width 0.12s ease; }
-.char-progress::-moz-progress-bar { background: var(--accent); }
-
-.editor-textarea {
-  display: block;
-  width: 100%;
-  border: 0;
-  background: var(--paper);
-  color: var(--ink);
-  padding: 22px 24px;
-  font: inherit;
-  font-size: 15px;
-  line-height: 1.85;
-  resize: vertical;
-  min-height: 280px;
-}
-.editor-textarea:focus { outline: none; }
-.editor-textarea:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
-.editor-textarea::placeholder { color: var(--faint); }
-
-.editor-toggle {
-  padding: 12px 24px;
-  border-top: 1px solid var(--border-soft);
-  background: var(--paper);
-}
-.toggle-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-  cursor: pointer;
-  user-select: none;
-}
-.toggle-check input[type="checkbox"] {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
-.editor-foot {
-  padding: 14px 24px;
-  border-top: 1px solid var(--border);
-  background: var(--paper);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.editor-foot-main {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
 
 /* ---------- Whitepaper Editorial Reader & Markdown Prose ---------- */
 .reading-toc {

@@ -413,7 +413,7 @@ export class JapanLawPhysicsClient implements JapanLawHostService {
         method: 'GET',
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'sakana-polity-os/2.27 (e-gov-law-lookup)',
+          'User-Agent': 'lexernel-bot/2.27 (e-gov-law-lookup)',
         },
         signal: controller.signal,
       });

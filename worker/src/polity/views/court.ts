@@ -1,3 +1,4 @@
+import { caseSubmission } from '../case-submission.ts';
 import type { Session } from '../auth.ts';
 import { esc, formatJst, safeJsonParse } from '../security.ts';
 import {
@@ -13,6 +14,7 @@ import {
   statusPill,
   tierShortLabel,
   type CourtPetitionRow,
+  type RuleGuideItemMeta,
   type PoliceCaseRow,
   type PoliceCaseStatRow,
   type ProposalRow,
@@ -23,11 +25,12 @@ import {
  * Constitutional Court & Appeal Portal (`/<guildId>/court`).
  */
 
-const APPEAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
 
 export function renderCourtView(input: {
   readonly guildId: string;
   readonly session: Session | null;
+  readonly rules?: readonly RuleGuideItemMeta[];
   readonly myCases: readonly PoliceCaseRow[];
   readonly petitions: readonly CourtPetitionRow[];
   readonly courtRulings: readonly ProposalRow[];
@@ -42,6 +45,14 @@ export function renderCourtView(input: {
   const loginUrl = `/${encodeURIComponent(input.guildId)}/login?next=${encodeURIComponent(input.returnTo)}`;
   const now = Date.now();
   const errMsg = flashErrorMessage(input.errorCode);
+  function ruleLink(ruleId: string): string {
+    const rule = input.rules?.find((item) =>
+      item.id === ruleId || `police/${item.id}` === ruleId || item.detectorRuleIds?.includes(ruleId));
+    const name = ruleNameLabel(ruleId);
+    if (!rule) return esc(name);
+    const label = name === ruleId.replace(/^police\//, '') ? rule.title : name;
+    return `<a href="${base}/rules#rule-${esc(rule.id)}">${esc(label)}</a>`;
+  }
 
   const hasPendingAdjudication = input.myCases.some((c) => c.status === 'adjudicating');
   const latestCaseUpdatedAt = input.myCases.reduce((mx, c) => Math.max(mx, Number(c.updated_at_ms || 0)), 0);
@@ -156,14 +167,7 @@ export function renderCourtView(input: {
                     const hasDefense = Boolean(c.defense_text && c.defense_text.trim().length > 0);
                     const isAdjudicating = c.status === 'adjudicating';
                     const isPreTrial = c.status === 'awaiting_defense';
-                    const isIndefiniteActive = Boolean(
-                      c.active_sanction_summary && c.active_sanction_expires_at_ms === 0,
-                    );
-                    const withinWindow = now - Number(c.created_at_ms || 0) <= APPEAL_WINDOW_MS;
-                    const canAppeal =
-                      (c.status === 'sanctioned' || isPreTrial) &&
-                      !hasDefense &&
-                      (withinWindow || isIndefiniteActive || isPreTrial);
+                    const submission = caseSubmission(c, now);
                     const hasActiveSanction = Boolean(
                       c.active_sanction_summary &&
                         (c.active_sanction_expires_at_ms === 0 ||
@@ -191,12 +195,16 @@ export function renderCourtView(input: {
                       !isAdjudicating && c.verdict_reason
                         ? `<div class="case-section"><span class="case-meta-label">${isPreTrial ? '起訴理由' : '判決理由'}</span><p>${esc(c.verdict_reason)}</p></div>`
                         : '';
-                    const defenseBlock = canAppeal
+                    const defenseBlock = submission
                       ? `<form method="POST" action="${base}/court/cases/${esc(c.case_id)}/defense" class="case-section">
                           <div class="prop-top">
-                            <label class="court-label" for="def-${esc(c.case_id)}">${isPreTrial ? '弁明（提出で即審理）' : '異議申し立て（1回限り・元の処分より重くなりません）'}</label>
+                            <label class="court-label" for="def-${esc(c.case_id)}">${isPreTrial ? '弁明' : '異議申し立て（1回限り・元の処分より重くなりません）'}</label>
                             <span class="faint mono num" data-char-count-for="def-${esc(c.case_id)}">0 / 1800</span>
                           </div>
+                          <p class="muted">${submission.kind === 'defense'
+                            ? '提出すると審理が始まります。提出は1回限りです。'
+                            : submission.deadline === null ? '無期限の隔離が続く間は提出できます。' : `申立期限は ${formatJst(submission.deadline)}（日本時間）です。`}
+                            内容と判決は #裁判所 に公開されます。個人情報は書かないでください。</p>
                           <textarea
                             id="def-${esc(c.case_id)}"
                             name="defense"
@@ -221,7 +229,7 @@ export function renderCourtView(input: {
 
                     return `<div class="surface surface-pad-sm court-case-card" id="case-${esc(c.case_id)}">
                       <div class="prop-top">
-                        <span class="prop-title">${esc(ruleNameLabel(c.rule_id))}</span>
+                        <span class="prop-title">${ruleLink(c.rule_id)}</span>
                         <div class="repo-meta">${deadlineChip}${caseStatusPill(c.status, hasDefense)}<span class="faint num">${formatJst(c.created_at_ms)}</span></div>
                       </div>
                       <div class="case-section">
@@ -298,7 +306,7 @@ export function renderCourtView(input: {
     } else if (st === 'awaiting_defense') {
       rule.awaiting += count;
       totals.awaiting += count;
-    } else {
+    } else if (st === 'sanctioned') {
       rule.sanctioned += count;
       totals.sanctioned += count;
     }
@@ -312,7 +320,7 @@ export function renderCourtView(input: {
         <div class="stat-strip">
           <span>総案件 <strong class="num">${totals.all}</strong></span>
           <span>裁判待ち <strong class="num">${totals.awaiting}</strong></span>
-          <span>有罪確定 <strong class="num stat-danger">${totals.sanctioned}</strong></span>
+          <span>有罪 <strong class="num stat-danger">${totals.sanctioned}</strong></span>
           <span>無罪・解除 <strong class="num stat-ok">${totals.acquitted}</strong></span>
           <span>審理中 <strong class="num">${totals.adjudicating}</strong></span>
         </div>
@@ -324,7 +332,7 @@ export function renderCourtView(input: {
                   ${ruleRows
                     .map(
                       ([ruleId, s]) =>
-                        `<tr><td>${esc(ruleNameLabel(ruleId))}</td><td class="num">${s.all}</td><td class="num">${s.awaiting}</td><td class="num">${s.sanctioned}</td><td class="num">${s.acquitted}</td><td class="num">${s.adjudicating}</td></tr>`,
+                        `<tr><td>${ruleLink(ruleId)}</td><td class="num">${s.all}</td><td class="num">${s.awaiting}</td><td class="num">${s.sanctioned}</td><td class="num">${s.acquitted}</td><td class="num">${s.adjudicating}</td></tr>`,
                     )
                     .join('')}
                 </tbody>
@@ -342,18 +350,19 @@ export function renderCourtView(input: {
         <p class="page-lead">処罰は裁判で決まります。弁明や違憲審査はここから提出でき、内容と判決は <code>#裁判所</code> に公開されます。</p>
       </div>
       ${errMsg ? `<div class="notice fail">${esc(errMsg)}</div>` : ''}
-      ${input.defended ? '<div class="notice ok">弁明を受け付けました。まもなく判決が確定します。</div>' : ''}
-      ${input.appealed ? '<div class="notice ok">異議申し立てを受け付けました。まもなく再審判決が確定します。</div>' : ''}
+      ${input.defended ? '<div class="notice ok">弁明を受け付けました。審理の状況は「自分の案件」で確認できます。</div>' : ''}
+      ${input.appealed ? '<div class="notice ok">異議申し立てを受け付けました。再審の状況は「自分の案件」で確認できます。</div>' : ''}
       ${input.petitioned ? '<div class="notice ok" id="petition-poll-status">違憲審査の申立てを受け付けました。審理完了後に自動で反映されます。</div>' : ''}
+      <p class="notice hidden" role="status" id="court-refresh">審理結果が届きました。入力中の文章を残すため、自動更新を止めました。提出後に結果を確認できます。</p>
       ${personalSectionHtml}
       <section class="block" id="court-petitions-panel" data-has-pending="${hasPendingPetition ? '1' : '0'}" data-updated-at="${latestPetitionUpdatedAt}">
-        <div class="block-head"><h2>市民からの違憲審査申立て（事後審査）</h2><span class="muted num">${input.petitions.length}件</span></div>
+        <div class="block-head"><h2>ルールと憲法についての申立て</h2><span class="muted num">${input.petitions.length}件</span></div>
         ${petitionFormHtml}
         ${petitionsListHtml}
       </section>
       <section class="block">
         <details class="surface fold-card">
-          <summary>議会法案の独立評価・憲法整合性ログ（${input.courtRulings.length}件）</summary>
+          <summary>議案の事前チェック（${input.courtRulings.length}件）</summary>
           <div class="fold-body">${rulingsBodyHtml}</div>
         </details>
       </section>

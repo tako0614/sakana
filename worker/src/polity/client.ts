@@ -18,7 +18,7 @@ export const POLITY_THEME_INIT_JS = `try{var t=localStorage.getItem('polity-them
  *  - Sidebar file filter + `/` keyboard shortcut for code search
  *  - Generic live character counters (`[data-char-count-for]`)
  *  - Context editor progress, unsaved guard (`beforeunload`) & draft restore
- *  - Live polling for `/context?auto=1`, `/court?appealed=1`, `/court?petitioned=1`, and `/parliament/:id?voted=1`
+ *  - Live polling for `/court?appealed=1`, `/court?petitioned=1`, and `/parliament/:id?voted=1`
  *  - Whitepaper TOC scrollspy & Web Crypto SHA-256 audit chain verifier
  */
 export const POLITY_CLIENT_JS = `(() => {
@@ -94,13 +94,13 @@ export const POLITY_CLIENT_JS = `(() => {
       }
       ev.preventDefault();
       pendingConfirmBtn = btn;
+      confirmOk.textContent = btn.textContent.trim() || '実行する';
       confirmMsg.textContent = btn.getAttribute('data-confirm') || 'この操作を実行しますか？';
       if (typeof confirmDialog.showModal === 'function') {
         confirmDialog.showModal();
       } else if (window.confirm(confirmMsg.textContent)) {
-        btn.setAttribute('data-confirmed-once', '1');
         if (form && typeof form.requestSubmit === 'function') form.requestSubmit(btn);
-        else btn.click();
+        else { btn.setAttribute('data-confirmed-once', '1'); btn.click(); }
       }
     });
     confirmCancel.addEventListener('click', () => {
@@ -112,10 +112,9 @@ export const POLITY_CLIENT_JS = `(() => {
       pendingConfirmBtn = null;
       if (typeof confirmDialog.close === 'function') confirmDialog.close();
       if (!btn) return;
-      btn.setAttribute('data-confirmed-once', '1');
       const form = btn.form;
       if (form && typeof form.requestSubmit === 'function') form.requestSubmit(btn);
-      else btn.click();
+      else { btn.setAttribute('data-confirmed-once', '1'); btn.click(); }
     });
   }
 
@@ -564,75 +563,6 @@ export const POLITY_CLIENT_JS = `(() => {
     });
   }
 
-  // Context C(u) char counter, progress bar, unsaved guard & draft restore
-  const ctxForm = document.getElementById('citizen-context-form');
-  const ctxTextarea = document.getElementById('citizen-context-input');
-  const ctxCounter = document.getElementById('citizen-context-counter');
-  const ctxProgress = document.getElementById('citizen-context-progress');
-  const unsavedPill = document.getElementById('unsaved-indicator');
-  if (ctxForm && ctxTextarea && ctxCounter) {
-    const maxLen = Number(ctxTextarea.getAttribute('maxlength') || 2000);
-    const autoCheckbox = ctxForm.querySelector('input[name="autoUpdate"]');
-    const initialText = ctxTextarea.value;
-    const initialChecked = autoCheckbox ? autoCheckbox.checked : true;
-    let isSubmitting = false;
-    const isDirty = () =>
-      !isSubmitting && (ctxTextarea.value !== initialText || (autoCheckbox ? autoCheckbox.checked !== initialChecked : false));
-    const updateState = () => {
-      const len = ctxTextarea.value.length;
-      ctxCounter.textContent = len + ' / ' + maxLen;
-      if (ctxProgress) ctxProgress.value = len;
-      if (unsavedPill) unsavedPill.classList.toggle('hidden', !isDirty());
-    };
-    updateState();
-    ctxTextarea.addEventListener('input', updateState);
-    if (autoCheckbox) autoCheckbox.addEventListener('change', updateState);
-    ctxForm.addEventListener('submit', () => { isSubmitting = true; });
-    window.addEventListener('beforeunload', (ev) => {
-      if (isDirty()) {
-        ev.preventDefault();
-        ev.returnValue = '';
-      }
-    });
-  }
-  const adoptBtn = document.getElementById('adopt-auto-draft');
-  const draftSource = document.getElementById('auto-draft-raw');
-  if (adoptBtn && draftSource && ctxTextarea) {
-    adoptBtn.addEventListener('click', () => {
-      ctxTextarea.value = draftSource.textContent || '';
-      ctxTextarea.dispatchEvent(new Event('input'));
-      ctxTextarea.focus();
-      showToast('エディタへ読み込みました（保存を押すと確定します）');
-    });
-  }
-
-  // Auto-poll /api/my-context when redirected to /context?auto=1
-  if (ctxForm && pageGuildId && new URLSearchParams(window.location.search).get('auto') === '1') {
-    const initialUpdatedAt = Number(ctxForm.getAttribute('data-updated-at') || '0');
-    let attempts = 0;
-    const pollTimer = window.setInterval(async () => {
-      attempts += 1;
-      if (attempts > 20) {
-        window.clearInterval(pollTimer);
-        const statusEl = document.getElementById('context-poll-status');
-        if (statusEl) {
-          statusEl.className = 'notice warn';
-          statusEl.textContent = '反映に少し時間がかかっています。しばらく待ってからページを再読み込みしてください。';
-        }
-        return;
-      }
-      try {
-        const res = await fetch('/' + encodeURIComponent(pageGuildId) + '/api/my-context', { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && (data.hasEffectiveText || data.hasAutoDraft) && Number(data.updatedAtMs || 0) > initialUpdatedAt) {
-          window.clearInterval(pollTimer);
-          window.location.replace(window.location.pathname);
-        }
-      } catch {}
-    }, 3000);
-  }
-
   // Auto-poll /api/proposal/:id right after Observer votes (?voted=1)
   const votePanel = document.getElementById('observer-vote-panel');
   if (votePanel && pageGuildId && votePanel.getAttribute('data-voted') === '1') {
@@ -662,6 +592,19 @@ export const POLITY_CLIENT_JS = `(() => {
     }, 3000);
   }
 
+  // A background verdict must never erase a different defense or petition being drafted.
+  const refreshCourt = () => {
+    const editing = Array.from(document.querySelectorAll('.court-textarea, #petition-subject'))
+      .some((field) => field.value !== field.defaultValue);
+    if (editing) {
+      const notice = document.getElementById('court-refresh');
+      if (notice) notice.classList.remove('hidden');
+      return;
+    }
+    const focus = courtQuery.get('case');
+    window.location.replace(window.location.pathname + (focus ? '?case=' + encodeURIComponent(focus) : '') + (window.location.hash || ''));
+  };
+
   // Auto-poll /api/my-cases when redirected to /court?appealed=1 or ?defended=1
   const courtPanel = document.getElementById('court-cases-panel');
   const courtQuery = new URLSearchParams((window.location && window.location.search) || '');
@@ -681,7 +624,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const statusEl = document.getElementById('court-poll-status');
         if (statusEl) {
           statusEl.className = 'notice warn';
-          statusEl.textContent = '再審の反映に少し時間がかかっています。数十秒後にページを再読み込みしてください。';
+          statusEl.textContent = '審理を続けています。結果はこの画面で確認できます。';
         }
         return;
       }
@@ -691,7 +634,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const data = await res.json();
         if (data && !data.hasPending && Number(data.latestUpdatedAtMs || 0) > initialCaseUpdated) {
           window.clearInterval(courtTimer);
-          window.location.replace(window.location.pathname);
+          refreshCourt();
         }
       } catch {}
     }, 3000);
@@ -724,7 +667,7 @@ export const POLITY_CLIENT_JS = `(() => {
         const data = await res.json();
         if (data && !data.hasPending && Number(data.latestUpdatedAtMs || 0) > initialPetUpdated) {
           window.clearInterval(petTimer);
-          window.location.replace(window.location.pathname);
+          refreshCourt();
         }
       } catch {}
     }, 3000);

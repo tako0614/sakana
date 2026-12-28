@@ -299,9 +299,14 @@ try {
       },
       ctx,
     );
-    assert.match(replies[0] ?? '', /対象サーバーが一致しない/);
-    assert.equal(mod.api.getCitizenContext('guild-b', 'shared-user').effectiveText, '');
-    assert.equal(mod.api.getCitizenContext('guild-a', 'shared-user').effectiveText, '');
+    assert.deepEqual(replies, [], 'retired profile submissions are ignored');
+    await mod.onEvent?.({
+      type: 'interaction', kind: 'button', userId: 'shared-user', guildId: 'guild-a',
+      raw: { guildId: 'guild-a', user: { id: 'shared-user' }, customId: 'polity:participation:guild-b:shared-user:stop',
+        message: { flags: { has: () => true } }, update: async p => replies.push(p) },
+    }, ctx);
+    assert.deepEqual(replies, []);
+    assert.equal(tmpPolityStorage.polityDb.prepare('SELECT count(*) AS n FROM citizen_contexts').get().n, 0);
     tmpPolityStorage.close();
   });
   assert.deepEqual(failures, [], 'server information isolation regressions');

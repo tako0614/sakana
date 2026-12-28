@@ -27,12 +27,6 @@ export interface CharterMeta {
 export interface TelemetryMeta {
   readonly activeCommit?: string;
   readonly loadedDomains?: number;
-  readonly contextStats?: {
-    readonly humanCount?: number;
-    readonly autoDraftCount?: number;
-    readonly deletedUnknownCount?: number;
-    readonly activeVoterCount?: number;
-  };
 }
 
 export interface CodeFileSummary {
@@ -131,25 +125,16 @@ export interface AuditRow {
   readonly entry_hash: string;
 }
 
-export interface CitizenEvalRow {
-  readonly proposal_id: string;
-  /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). */
-  readonly score: number;
-  readonly weight?: number | null;
-  readonly reason: string;
-  readonly updated_at_ms: number;
-  readonly proposal_title?: string;
-  readonly proposal_status?: string;
-}
-
-export interface AnonymousBallotEvalRow {
-  /** Approval percentage in [0, 100], or < 0 when irrelevant (abstention). Strictly anonymous (no userId). */
-  readonly score: number;
-  readonly weight?: number | null;
-  readonly reason: string;
+export interface RuleGuideMeta {
+  readonly temporalRule?: string;
+  readonly activeCommit?: string;
+  readonly dryRun?: boolean;
+  readonly items?: RuleGuideItemMeta[];
 }
 
 export interface RuleGuideItemMeta {
+  readonly effectiveAtMs?: number;
+  readonly detectorRuleIds?: readonly string[];
   readonly id: string;
   readonly articleNo?: number;
   readonly title: string;
@@ -160,6 +145,7 @@ export interface RuleGuideItemMeta {
   readonly explicitExemptions?: readonly string[];
   readonly arrestAllow?: readonly string[];
   readonly arrestForbid?: readonly string[];
+  readonly temporaryRestriction?: string;
   readonly firstOffense?: string;
   readonly severeOrRepeat?: string;
   readonly indefiniteEligible?: boolean;
@@ -266,18 +252,8 @@ const RULE_NAME_MAP: Readonly<Record<string, string>> = {
   unauthorized_credential_access: '認証情報の不正取得',
 };
 
-const KNOWN_CHANNEL_LABELS: Readonly<Record<string, string>> = {
-  '1269637837041565769': '#宣伝',
-};
-
-/**
- * Safely renders a plain rule line synced from Discord into clean HTML:
- * resolves Discord channel mentions (`<#id>` -> `#宣伝`) and inline `**bold**` / `` `code` ``.
- */
 export function renderRuleLineHtml(line: string): string {
-  const withChannels = String(line ?? '').replace(/<#(\d{16,22})>/g, (_m, id: string) => {
-    return KNOWN_CHANNEL_LABELS[id] ?? '#指定チャンネル';
-  });
+  const withChannels = String(line ?? '').replace(/<#\d{16,22}>/g, '#指定チャンネル');
   const codeSpans: string[] = [];
   let s = esc(withChannels.replaceAll('\u0000', ''));
   s = s.replace(/`([^`]+)`/g, (_m, code) => {
@@ -360,11 +336,11 @@ export function flashErrorMessage(code: string | undefined): string | null {
     case 'invalid_choice':
       return '現在の議案状態では選択できない操作です。';
     case 'appeal_closed':
-      return 'この案件はすでに審理済み・確定済み、または提出期限（7日）を過ぎています。';
+      return 'すでに提出済みか、受付が終了しています。案件の状態をご確認ください。';
+    case 'defense_too_long':
+      return '提出できるのは1,800文字までです。';
     case 'empty_defense':
       return '弁明・異議申し立ての内容を入力してください。';
-    case 'empty_context':
-      return '本文が空です。内容を消去して棄権扱いにする場合は「消して棄権」ボタンを使ってください。';
     default:
       return null;
   }
@@ -400,14 +376,14 @@ export function tierLabel(tier: string): string {
 export function tierShortLabel(tier: string): string {
   if (tier === 'constitutional') return '憲法';
   if (tier === 'restricted') return '重要';
-  if (tier === 'forbidden') return '物理層';
+  if (tier === 'forbidden') return '改正対象外';
   return '通常';
 }
 
 export function tierPill(tier: string): string {
   if (tier === 'constitutional') return '<span class="pill pill-accent">憲法</span>';
   if (tier === 'restricted') return '<span class="pill pill-warn">重要</span>';
-  if (tier === 'forbidden') return '<span class="pill pill-danger">物理層</span>';
+  if (tier === 'forbidden') return '<span class="pill pill-danger">改正対象外</span>';
   return '<span class="pill">通常</span>';
 }
 
@@ -423,6 +399,8 @@ export function statusPill(status: string, tier?: string): string {
   if (s === 'proposed' || s === 'reviewed_approved' || s === 'awaiting_watchdog') {
     return '<span class="pill pill-accent">準備中</span>';
   }
+  if (s === 'review_pending') return '<span class="pill pill-warn">審査未完了・再試行待ち</span>';
+  if (s === 'mandate_held') return '<span class="pill pill-warn">自動施行を保留</span>';
   if (s === 'ballot_rejected') return '<span class="pill pill-danger">否決</span>';
   if (s === 'court_rejected') return '<span class="pill pill-danger">差戻し</span>';
   if (s === 'sandbox_failed') return '<span class="pill pill-danger">検証失敗</span>';
@@ -442,6 +420,7 @@ export function courtVerdictPill(p: Pick<ProposalRow, 'status' | 'court_approved
     if (String(p.court_notes || '').includes('要注意')) return '<span class="pill pill-warn">要注意・通過</span>';
     return '<span class="pill pill-ok">適合・通過</span>';
   }
+  if (s === 'review_pending') return '<span class="pill">審査待ち</span>';
   if (s === 'court_rejected' || String(p.court_notes || '').trim().length > 0) {
     return '<span class="pill pill-danger">差戻し</span>';
   }
@@ -455,6 +434,7 @@ export function courtVerdictText(p: Pick<ProposalRow, 'status' | 'court_approved
     if (String(p.court_notes || '').includes('要注意')) return '要注意・通過';
     return '適合・通過';
   }
+  if (s === 'review_pending') return '審査待ち';
   if (s === 'court_rejected' || String(p.court_notes || '').trim().length > 0) return '差戻し';
   return '評価待ち';
 }
@@ -468,17 +448,13 @@ export function petitionVerdictPill(verdict: string, tagName?: string): string {
   return `<span class="pill pill-warn">${esc(tagName || '判断不能')}</span>`;
 }
 
-export function approvalPill(approvalPct: number | null, weight?: number | null): string {
+export function approvalPill(approvalPct: number | null): string {
   if (approvalPct === null || !Number.isFinite(approvalPct) || approvalPct < 0) {
-    return '<span class="pill">棄権</span>';
+    return '<span class="pill">スコア未取得</span>';
   }
   const pct = Math.round(Math.max(0, Math.min(100, approvalPct)) * 10) / 10;
-  if (typeof weight === 'number' && Number.isFinite(weight) && weight < 0.2) {
-    return `<span class="pill num" title="影響度 ${Math.round(weight * 100)}%">関連薄 (${pct}%)</span>`;
-  }
-  if (pct > 50) return `<span class="pill pill-ok num">賛成 ${pct}%</span>`;
-  if (pct < 50) return `<span class="pill pill-danger num">反対寄り ${pct}%</span>`;
-  return '<span class="pill num">中立 50%</span>';
+  if (pct === 50) return '<span class="pill num">50%（中立）</span>';
+  return `<span class="pill num">${pct}%</span>`;
 }
 
 export function highlightSearchSnippet(text: string, query: string): string {

@@ -8,7 +8,7 @@
 import { browserToolDefinition } from '../engines/vex-bot/agent/browser.js';
 import { RefTable, expandCitations, fromArchiveRow, fromRawMessage, stripTrailingSubtext } from '../engines/vex-bot/agent/format.js';
 import * as formatModule from '../engines/vex-bot/agent/format.js';
-import { buildSystemPrompt, buildUserContent } from '../engines/vex-bot/agent/prompt.js';
+import { buildSystemPrompt, buildUserContent, currentVexReplyPolicy, setVexLawPolicyProvider } from '../engines/vex-bot/agent/prompt.js';
 
 function fail(message) {
   throw new Error(message);
@@ -681,13 +681,26 @@ const { chunkForDiscord } = await import('../engines/vex-bot/agent/format.js');
   const { clipChatReply, CHAT_REPLY_CHARS, expandCitationsDetailed } = formatModule;
   const footer = '\n\n-# test-model';
   const opening = '答え。\n\n';
-  const atLimit = opening + 'あ'.repeat(300 - footer.length - opening.length);
-  if (CHAT_REPLY_CHARS !== 300 || clipChatReply(atLimit, footer.length) !== atLimit) fail('モデル名込みで300文字の本文は改行ごとそのまま返す');
-  if (!clipChatReply(`${atLimit}い`, footer.length).includes('以降を省略')) fail('スレッドが無い場合は301文字から短縮する');
+  const atLimit = opening + 'あ'.repeat(CHAT_REPLY_CHARS - footer.length - opening.length);
+  if (CHAT_REPLY_CHARS !== 650 || clipChatReply(atLimit, footer.length) !== atLimit) fail('モデル名込みで650文字の本文は改行ごとそのまま返す');
+  if (!clipChatReply(`${atLimit}い`, footer.length).includes('以降を省略')) fail('スレッドが無い場合は651文字から短縮する');
   const body = clipChatReply(`最初の話 [1]。${'🐙'.repeat(400)}後の話 [2]。`, footer.length);
   const bounded = expandCitationsDetailed(body, tableOf(2), { label: 'test-model', labels: { below: true } });
   if (bounded.text.length > CHAT_REPLY_CHARS || !bounded.text.endsWith(footer) || !bounded.text.isWellFormed()) fail('短い返信に収め、文字とモデル名を保つ');
   if (!bounded.text.includes('以降を省略') || bounded.messages.map((m) => m.url).join() !== msgUrl(1)) fail('省略を明示し、表示した範囲だけに根拠を付ける');
+  try {
+    setVexLawPolicyProvider(() => ({ maxReplyChars: 340 }));
+    const policy = currentVexReplyPolicy();
+    const changedPrompt = buildSystemPrompt(ctx, toolset, policy);
+    if (policy.maxReplyChars !== 340 || !changedPrompt.includes('340文字以内') || changedPrompt.includes('650文字以内')) {
+      fail('改正した返信上限をシステムプロンプトの全箇所で使う');
+    }
+    const full = 'あ'.repeat(policy.maxReplyChars - footer.length);
+    if (clipChatReply(full, footer.length, policy.maxReplyChars) !== full ||
+        !clipChatReply(full + 'い', footer.length, policy.maxReplyChars).includes('以降を省略')) {
+      fail('指示と実際の送信が同じ改正後の上限を使う');
+    }
+  } finally { setVexLawPolicyProvider(null); }
   const clippedCode = clipChatReply(`\`\`\`js\n${code}\n\`\`\``);
   if ((clippedCode.match(/```/g) ?? []).length !== 2) fail('短縮した本文でもコードフェンスを閉じる');
 }
@@ -714,7 +727,7 @@ const { isAgentNotice, sendLongReply } = await import('../engines/vex-bot/agent/
     reply: async (payload) => { calls.push(['reply', payload]); return { id: `p${calls.length}` }; } };
   const body = { content: 'あ'.repeat(2050), components: [{ example: true }] };
   const remember = (outgoing) => sent.push(outgoing.id);
-  if (!await sendLongReply(message, {}, body, remember) || calls.map(([action]) => action).join() !== 'create,thread,thread') fail('通常チャンネルで300文字超の長文は自動でスレッドを作成して全文を送信する');
+  if (!await sendLongReply(message, {}, body, remember) || calls.map(([action]) => action).join() !== 'create,thread,thread') fail('通常チャンネルで文字数上限を超える長文は自動でスレッドを作成して全文を送信する');
   if (calls[0][1]?.name !== '詳しく調べて教えて') fail(`自動作成スレッド名が不正: ${JSON.stringify(calls[0][1])}`);
   calls.length = 0; sent.length = 0;
   if (await sendLongReply({ ...message, channel: parentNoCreate }, {}, body, remember) || calls.length) fail('スレッド作成権限が無い通常チャンネルでは短い返信に戻す');

@@ -25,9 +25,30 @@ export function lookupAdvised(request: string): boolean {
  * 調べたことになる道具か。memory_focus は思い出したいことを伝えるだけで、何も取ってこない
  * (呼んだだけで「調べた」扱いになり、事実を聞かれても調べずに答えられていた)。
  */
-export const countsAsLookup = (toolName: string): boolean => toolName !== 'memory_focus';
+const EVIDENCE_TOOLS = new Set(['search', 'read', 'governance', 'browser']);
 
-export const LOOKUP_HINT = '質問で答えが変わる事実や、明示された調査依頼は、関連する原文・ログ・情報源を読んで根拠を確かめて。要点と根拠を示して答えて。';
+/** A tool call is not evidence until a usable result has come back. */
+export const countsAsLookup = (toolName: string): boolean => EVIDENCE_TOOLS.has(toolName);
+
+/**
+ * Ignore failed/empty protocol responses and informational tools. Empty search
+ * results are usable: they establish that the requested source was checked,
+ * while the answer must still describe the missing-evidence boundary.
+ */
+export function hasUsableLookupResult(toolName: string, result: unknown): boolean {
+  if (!countsAsLookup(toolName)) return false;
+  const text = typeof result === 'string' ? result :
+    result && typeof result === 'object' && 'text' in result && typeof result.text === 'string'
+      ? result.text
+      : result && typeof result === 'object' && 'content' in result && typeof result.content === 'string'
+        ? result.content : '';
+  const normalized = text.trim();
+  if (!normalized || normalized === '(結果なし)') return false;
+  if (/(?:ツールの実行に失敗しました|クエリが不正です|検索条件を1つ以上指定してください|引数が不正です|閲覧できません|そのツールはありません)/u.test(normalized)) return false;
+  return true;
+}
+
+export const LOOKUP_HINT = '質問で答えが変わる事実や、明示された調査依頼は、関連する原文・ログ・情報源を読んで根拠を確かめて。過去の合意・人物の発言は検索結果の要約だけで断定せず、該当投稿と返信先・前後の会話を read で開き、訂正や撤回があればそれも読む。結果が抜粋・先頭ページ・標本ならその範囲と続きを明記し、見つからない・読めない資料を別の会話で補わず未確認と答える。要点と辿れる根拠を示して答えて。';
 
 /**
  * runtime の validate に渡す関数を作る。最初の答えが道具なしで、依頼が事実を聞いているときだけ1回やり直させる

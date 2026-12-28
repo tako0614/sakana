@@ -1,7 +1,9 @@
+import { runCandidate } from './isolation.js';
 import { execFileSync } from 'node:child_process';
-import { chownSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chownSync, closeSync, existsSync, fsyncSync, mkdtempSync, openSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { buildSanitizedSandboxEnv } from './dev-env.js';
 
 /**
@@ -12,9 +14,15 @@ import { buildSanitizedSandboxEnv } from './dev-env.js';
  */
 
 export function writeAtomicJsonFile(destPath: string, data: unknown): void {
-  const tmp = `${destPath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  execFileSync('mv', ['-f', tmp, destPath]);
+  const tmp = `${destPath}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { flush: true });
+    renameSync(tmp, destPath);
+    const dirFd = openSync(dirname(destPath), 'r');
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 function maybeChownScratch(scratch: string, uid?: number, gid?: number): boolean {
@@ -51,22 +59,22 @@ export function verifySlotTypecheck(options: {
   try {
     const env = buildSanitizedSandboxEnv(slotDir, scratch);
     const dropPrivileges = maybeChownScratch(scratch, childUid, childGid);
-    execFileSync(tscBin, ['-p', 'tsconfig.json', '--noEmit'], {
-      cwd: slotDir,
+    runCandidate(tscBin, ['-p', 'tsconfig.json', '--noEmit'], {
+      cwd: slotDir, readOnly: true, dependencyRoot: repoDir,
       encoding: 'utf8',
       timeout: 45_000,
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
       ...(dropPrivileges ? { uid: childUid, gid: childGid } : {}),
     });
-    if (changedFiles.some((f) => f.startsWith('worker/')) && existsSync(join(slotDir, 'worker', 'tsconfig.json'))) {
+    if (affectsWorker(changedFiles) && existsSync(join(slotDir, 'worker', 'tsconfig.json'))) {
       const hostWorkerModules = join(repoDir, 'worker', 'node_modules');
       const slotWorkerModules = join(slotDir, 'worker', 'node_modules');
       if (existsSync(hostWorkerModules) && !existsSync(slotWorkerModules)) {
         symlinkSync(hostWorkerModules, slotWorkerModules, 'dir');
       }
-      execFileSync(tscBin, ['-p', 'worker/tsconfig.json', '--noEmit'], {
-        cwd: slotDir,
+      runCandidate(tscBin, ['-p', 'worker/tsconfig.json', '--noEmit'], {
+        cwd: slotDir, readOnly: true, dependencyRoot: repoDir,
         encoding: 'utf8',
         timeout: 45_000,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -74,7 +82,7 @@ export function verifySlotTypecheck(options: {
         ...(dropPrivileges ? { uid: childUid, gid: childGid } : {}),
       });
     }
-    return { ok: true, detail: 'Post-rebase TypeScript check passed' };
+    return { ok: true, detail: 'Slot TypeScript check passed' };
   } catch (error: unknown) {
     const e = error as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
     return {
@@ -104,8 +112,8 @@ export function verifySlotBootHealth(options: {
   try {
     const env = { ...buildSanitizedSandboxEnv(slotDir, scratch), POLITY_HEALTH_CHECK: '1' };
     const dropPrivileges = maybeChownScratch(scratch, childUid, childGid);
-    const out = execFileSync(process.execPath, ['--import', tsxImport, entry, '--health-check'], {
-      cwd: slotDir,
+    const out = runCandidate(process.execPath, ['--import', tsxImport, entry, '--health-check'], {
+      cwd: slotDir, readOnly: true, dependencyRoot: repoDir,
       encoding: 'utf8',
       timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -121,6 +129,12 @@ export function verifySlotBootHealth(options: {
   }
 }
 
+// The Worker imports the proposal state and the shared public projection.
+export function affectsWorker(paths: readonly string[]): boolean {
+  return paths.some(file => file.startsWith('worker/') || file === 'constitution/proposal-state.ts' ||
+    file === 'laws/governance/approval-display.ts');
+}
+
 export function maybeDeployWorkerForSlot(options: {
   readonly repoDir: string;
   readonly slotDir: string;
@@ -128,7 +142,7 @@ export function maybeDeployWorkerForSlot(options: {
   readonly enabled: boolean;
 }): { deployed: boolean; error?: string } {
   const { repoDir, slotDir, changedFiles, enabled } = options;
-  if (!enabled || !changedFiles.some((f) => f.startsWith('worker/'))) return { deployed: false };
+  if (!enabled || !affectsWorker(changedFiles)) return { deployed: false };
   const workerDir = join(slotDir, 'worker');
   if (!existsSync(join(workerDir, 'wrangler.jsonc'))) return { deployed: false };
   try {

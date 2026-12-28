@@ -6,6 +6,8 @@ import type { WatchdogSlotState } from '../physics/types.js';
 export interface LiveWatchOptions {
   readonly pollIntervalMs?: number;
   readonly crashGraceMs?: number;
+  /** Require this child to acknowledge its exact commit after Discord and the schedules are ready. */
+  readonly readyTimeoutMs?: number;
   readonly gracefulStopMs?: number;
   readonly restartBackoffBaseMs?: number;
   readonly maxCrashesInWindow?: number;
@@ -16,7 +18,7 @@ export interface LiveWatchOptions {
   readonly stripSecretsFromChild?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly onTransition?: (event: {
-    readonly kind: 'boot' | 'reload' | 'crash_rollback' | 'crash_restart' | 'crash_loop_exit';
+    readonly kind: 'boot' | 'ready' | 'reload' | 'crash_rollback' | 'crash_restart' | 'crash_loop_exit';
     readonly slot: 'slot-a' | 'slot-b';
     readonly commit: string;
     readonly reason?: string;
@@ -60,6 +62,13 @@ export class WatchdogProcessSupervisor {
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private recentCrashTimestamps: number[] = [];
   private transitionInFlight = false;
+  private waitingForReady = false;
+  private stopping = false;
+
+  canSwitchFrom(commit: string): boolean {
+    return !this.pollTimer || (!this.transitionInFlight && !this.waitingForReady &&
+      this.activeChild !== null && this.runningCommit === commit);
+  }
 
   constructor(host: SupervisorHostCallbacks) {
     this.host = host;
@@ -132,30 +141,54 @@ export class WatchdogProcessSupervisor {
       ...options.env,
       POLITY_ACTIVE_COMMIT: spawnedCommit,
       POLITY_ACTIVE_SLOT: spawnedSlot,
+      POLITY_STARTUP_ROLLBACK_ID: state.startupRollback?.proposalId ?? '',
+      POLITY_STARTUP_ROLLBACK_COMMIT: state.startupRollback?.commit ?? '',
       POLITY_ACTIVE_VERSION: state.activeVersion ?? 'v1.0.0',
     };
     if (options.stripSecretsFromChild) {
       for (const key of CHILD_STRIPPED_SECRET_ENVS) delete childEnv[key];
     }
+    const readyTimeoutMs = options.readyTimeoutMs ?? 0;
+    this.waitingForReady = readyTimeoutMs > 0;
     const child = spawn(process.execPath, ['--import', tsxImport, entry], {
       cwd: slotDir,
-      stdio: 'inherit',
+      stdio: readyTimeoutMs > 0 ? ['inherit', 'inherit', 'inherit', 'ipc'] : 'inherit',
       env: childEnv,
       ...(options.childUid !== undefined ? { uid: options.childUid } : {}),
       ...(options.childGid !== undefined ? { gid: options.childGid } : {}),
     });
     this.activeChild = child;
+    let ready = readyTimeoutMs <= 0;
+    let readyTimer: NodeJS.Timeout | undefined;
+    if (!ready) {
+      readyTimer = setTimeout(() => {
+        if (this.activeChild !== child || ready) return;
+        console.error(`[watchdog] Startup acknowledgement timed out for ${spawnedCommit}`);
+        child.kill('SIGKILL');
+      }, readyTimeoutMs);
+      readyTimer.unref();
+      child.on('message', (message: unknown) => {
+        if (this.activeChild !== child || ready || !message || typeof message !== 'object') return;
+        const ack = message as { type?: string; commit?: string; slot?: string };
+        if (ack.type !== 'runtime-ready' || ack.commit !== spawnedCommit || ack.slot !== spawnedSlot) return;
+        clearTimeout(readyTimer);
+        ready = true;
+        this.waitingForReady = false;
+        options.onTransition?.({ kind: 'ready', slot: spawnedSlot, commit: spawnedCommit });
+      });
+    }
 
     child.on('error', (err) => {
       console.error(`[watchdog] Failed to spawn child process (${spawnedSlot}):`, err);
     });
 
     child.once('exit', (code, signal) => {
+      clearTimeout(readyTimer);
       if (this.activeChild === child) {
         this.activeChild = null;
         this.runningSlot = null;
       }
-      if (this.stoppedChildren.has(child)) return;
+      if (this.stopping || this.stoppedChildren.has(child)) return;
 
       const aliveMs = Date.now() - startedAt;
       const nowMs = Date.now();
@@ -179,7 +212,7 @@ export class WatchdogProcessSupervisor {
         return;
       }
 
-      if (code !== 0 && aliveMs < crashGraceMs && latest?.activeCommit === spawnedCommit && latest?.previousCommit) {
+      if ((!ready || (code !== 0 && aliveMs < crashGraceMs)) && latest?.activeCommit === spawnedCommit && latest?.previousCommit && !latest.lastRollbackReason) {
         const reason = `Runtime startup crash after ${aliveMs}ms (code=${code}, signal=${signal})`;
         console.error(`[watchdog] ${reason}. Rolling back to ${latest.previousCommit}.`);
         const rolled = this.host.onStartupCrashRollback(latest, reason);
@@ -211,6 +244,7 @@ export class WatchdogProcessSupervisor {
     const init = this.host.readState();
     if (!init) throw new Error('Watchdog not initialized');
 
+    this.stopping = false;
     this.startActiveProcess(options);
     options.onTransition?.({ kind: 'boot', slot: init.activeSlot, commit: init.activeCommit });
 
@@ -227,6 +261,7 @@ export class WatchdogProcessSupervisor {
       );
       void this.gracefullyStopChild(gracefulStopMs)
         .then(() => {
+          if (this.stopping) return;
           this.startActiveProcess(options);
           options.onTransition?.({ kind: 'reload', slot: latest.activeSlot, commit: latest.activeCommit });
         })
@@ -238,6 +273,7 @@ export class WatchdogProcessSupervisor {
   }
 
   async stopAll(gracefulStopMs = 10_000): Promise<void> {
+    this.stopping = true;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;

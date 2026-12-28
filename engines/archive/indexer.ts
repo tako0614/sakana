@@ -41,6 +41,7 @@ import {
   upsertChannel
 } from './db.js';
 import { errorCode, errorMessage, field } from './guards.js';
+import { allowedGuilds, isAllowedGuild } from '../shared/guilds.js';
 import { MESSAGE_CHANNEL_TYPES, THREAD_CONTAINER_TYPES, canRead, isThreadType } from './permissions.js';
 import type {
   ArchiveJob,
@@ -607,6 +608,7 @@ export interface CoverageJobOptions {
  * verify は隙間まで面倒を見る (catchup は末尾だけ)。
  */
 export async function runCoverageJob(guild: Guild, { mode = 'catchup', onProgress = () => {} }: CoverageJobOptions = {}): Promise<CoverageJob | null> {
+  if (!isAllowedGuild(guild.id)) return null;
   if (!getGuildState(guild.id)) return null;
 
   const job: CoverageJob = {
@@ -696,7 +698,9 @@ export async function catchupAllGuilds(client: Client): Promise<void> {
 }
 
 async function catchupGuilds(client: Client): Promise<void> {
-  for (const guild of client.guilds.cache.values()) {
+  for (const guildId of allowedGuilds) {
+    const guild = client.guilds.cache.get(guildId);
+    if (!guild) continue;
     const state = getGuildState(guild.id);
     if (!state) continue;
 
@@ -740,6 +744,7 @@ async function catchupGuilds(client: Client): Promise<void> {
  * 2026-10 に #nsfw がロックで約2年分を取り損ねたまま、誰も取り直さなかった。
  */
 export async function resumeIncomplete(guild: Guild): Promise<ArchiveJob | null> {
+  if (!isAllowedGuild(guild.id)) return null;
   const rows = listChannelStates(guild.id).filter((row) => row.complete !== 1 || row.last_error);
   if (rows.length === 0) return null;
 
@@ -907,6 +912,7 @@ export interface IndexJobOptions {
  * mode: 'full' = 最古まで遡る / 'update' = 前回の続きだけ
  */
 export async function runIndexJob(guild: Guild, { mode = 'full', onProgress = () => {} }: IndexJobOptions = {}): Promise<IndexJob> {
+  if (!isAllowedGuild(guild.id)) throw new Error(`Guild ${guild.id} is not allowed for archive indexing`);
   const job: IndexJob = {
     guildId: guild.id,
     mode,
@@ -1031,7 +1037,7 @@ function retryLive(label: string, attempt: number, run: () => void): void {
 }
 
 export function indexLiveMessage(message: Message, attempt = 0): void {
-  if (!message.guildId) return;
+  if (!message.guildId || !isAllowedGuild(message.guildId)) return;
   if (!getGuildState(message.guildId)) return;
 
   try {
@@ -1057,7 +1063,7 @@ export function indexLiveMessage(message: Message, attempt = 0): void {
 }
 
 export function indexLiveEdit(message: Message | PartialMessage, attempt = 0): void {
-  if (!message.guildId || !message.author) return;
+  if (!message.guildId || !isAllowedGuild(message.guildId) || !message.author) return;
   if (!getGuildState(message.guildId)) return;
 
   try {
@@ -1072,7 +1078,7 @@ export function markLiveDelete(message: Message | PartialMessage, attempt = 0): 
   // 削除イベントは partial で届くことがあるので guildId を複数経路から拾う
   const channel = message.channel;
   const guildId = message.guildId ?? message.guild?.id ?? (isGuildChannel(channel) ? channel.guildId : null);
-  if (!guildId || !getGuildState(guildId)) return;
+  if (!guildId || !isAllowedGuild(guildId) || !getGuildState(guildId)) return;
 
   try {
     markMessageDeleted(message.id);
@@ -1093,7 +1099,7 @@ const REACTION_USER_CAP = 25;
 
 export function syncLiveChannelUpdate(channel: GuildBasedChannel): void {
   const guildId = channel.guildId ?? channel.guild?.id;
-  if (!guildId || !getGuildState(guildId)) return;
+  if (!guildId || !isAllowedGuild(guildId) || !getGuildState(guildId)) return;
   try {
     upsertChannel(channelRow(channel));
   } catch (error) {
@@ -1102,7 +1108,7 @@ export function syncLiveChannelUpdate(channel: GuildBasedChannel): void {
 }
 
 export function markLiveChannelDeleted(channelId: string, guildId: string): void {
-  if (!channelId || !guildId || !getGuildState(guildId)) return;
+  if (!channelId || !guildId || !isAllowedGuild(guildId) || !getGuildState(guildId)) return;
   try {
     const existing = getChannelState(channelId);
     if (!existing) return;
@@ -1123,7 +1129,7 @@ export function markLiveChannelDeleted(channelId: string, guildId: string): void
 }
 
 export async function syncLiveReactions(message: Message | PartialMessage | null | undefined): Promise<void> {
-  if (!message?.guildId) return;
+  if (!message?.guildId || !isAllowedGuild(message.guildId)) return;
   if (!getGuildState(message.guildId)) return;
 
   try {

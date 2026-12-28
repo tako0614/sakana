@@ -1,4 +1,5 @@
-import { isProposalActive } from '../../../constitution/proposal-state.ts';
+import { caseSubmission, type SubmissionCase } from './case-submission.ts';
+import { acceptsObserverVote } from './participation.ts';
 import type { Session } from './auth.ts';
 import {
   clearSessionCookie,
@@ -10,7 +11,6 @@ import {
   signWebAction,
   type PolityEnv,
 } from './security.ts';
-import type { CharterMeta } from './views.ts';
 
 /**
  * Authenticated Human POST Action Handlers (`worker/src/polity/actions.ts`).
@@ -20,7 +20,6 @@ import type { CharterMeta } from './views.ts';
 
 const POST_RATE_LIMIT_WINDOW_MS = 60_000;
 const POST_RATE_LIMIT_MAX = 10;
-const AUTO_CONTEXT_COOLDOWN_MS = 5 * 60_000;
 const COURT_PETITION_COOLDOWN_MS = 5 * 60_000;
 
 export function safeDecodeUriComponent(raw: string): string | null {
@@ -60,17 +59,6 @@ async function isUserPostRateLimited(env: PolityEnv, guildId: string, userId: st
   return Number(row?.cnt ?? 0) >= POST_RATE_LIMIT_MAX;
 }
 
-async function isAutoContextCoolingDown(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
-  const row = await env.LAWS.prepare(
-    `SELECT timestamp_ms FROM polity_signed_web_actions
-     WHERE guild_id = ?1 AND actor_user_id = ?2 AND kind = 'citizen_context_auto' AND timestamp_ms >= ?3
-     ORDER BY timestamp_ms DESC LIMIT 1`,
-  )
-    .bind(guildId, userId, nowMs - AUTO_CONTEXT_COOLDOWN_MS)
-    .first<{ timestamp_ms: number }>();
-  return Boolean(row?.timestamp_ms);
-}
-
 async function isCourtPetitionCoolingDown(env: PolityEnv, guildId: string, userId: string, nowMs: number): Promise<boolean> {
   const row = await env.LAWS.prepare(
     `SELECT timestamp_ms FROM polity_signed_web_actions
@@ -108,126 +96,8 @@ export async function handleHumanPostAction(input: {
   if (request.method !== 'POST') return null;
 
   if (subPath === '/context') {
-    if (!isSameOriginPost(request, url)) return jsonResponse({ error: 'invalid origin (CSRF check failed)' }, 403);
-    if (!session) return redirectResponse(`/${guildId}/login?next=${encodeURIComponent(`/${guildId}/context`)}`);
-    const signingKey = env.POLITY_SIGNING_KEY;
-    if (!signingKey) return jsonResponse({ error: 'POLITY_SIGNING_KEY not configured' }, 503);
-
-    const now = Date.now();
-    if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
-      return formErrorResponse(request, `/${guildId}/context`, 'rate_limit', 'too many requests; please wait a moment', 429);
-    }
-
-    const charterMeta = await loadPolityMeta<CharterMeta>(env, guildId, 'charter');
-    const maxChars = Math.max(200, Math.min(10_000, Number(charterMeta?.maxCitizenContextChars ?? 2000) || 2000));
-    const form = await safeFormData(request);
-    if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
-    const action = String(form.get('action') ?? 'save');
-    const text = String(form.get('humanText') ?? '').trim().slice(0, maxChars);
-    const isAuto = action === 'auto';
-    const isDelete = action === 'delete';
-    const isLock = action === 'lock';
-    if (!isAuto && !isDelete && !isLock && text.length === 0) {
-      return formErrorResponse(
-        request,
-        `/${guildId}/context`,
-        'empty_context',
-        '本文が空です。内容を消去して棄権扱いにする場合は「棄権にする（空にする）」ボタンを使ってください。',
-        400,
-      );
-    }
-    let effectiveSaveText = text;
-    if (isLock && effectiveSaveText.length === 0) {
-      const existingCtx = await env.LAWS.prepare(
-        `SELECT effective_text, human_text, auto_draft FROM polity_citizen_contexts WHERE guild_id = ?1 AND user_id = ?2`,
-      )
-        .bind(guildId, session.uid)
-        .first<{ effective_text?: string; human_text?: string; auto_draft?: string }>();
-      effectiveSaveText = (
-        existingCtx?.effective_text?.trim() ||
-        existingCtx?.human_text?.trim() ||
-        existingCtx?.auto_draft?.trim() ||
-        ''
-      ).slice(0, maxChars);
-      if (!effectiveSaveText) {
-        return formErrorResponse(
-          request,
-          `/${guildId}/context`,
-          'empty_context',
-          '手動固定する内容がまだありません。文章を入力してから保存してください。',
-          400,
-        );
-      }
-    }
-    const autoUpdateEnabled = isDelete || isLock
-      ? false
-      : isAuto
-        ? true
-        : form.has('autoUpdatePresent')
-          ? form.get('autoUpdate') === '1'
-          : form.get('autoUpdate') !== '0';
-    if (isAuto && (await isAutoContextCoolingDown(env, guildId, session.uid, now))) {
-      return formErrorResponse(
-        request,
-        `/${guildId}/context`,
-        'auto_cooldown',
-        '公開発言の反映は5分に1回までです。少し待ってから再度お試しください。',
-        429,
-      );
-    }
-    const kind = isAuto ? 'citizen_context_auto' : isDelete ? 'citizen_context_delete' : 'citizen_context_edit';
-
-    const signed = await signWebAction(
-      {
-        actionId: `web-ctx-${now}-${crypto.randomUUID().slice(0, 8)}`,
-        kind,
-        guildId,
-        actorUserId: session.uid,
-        actorRoleIds: [],
-        targetId: session.uid,
-        source: 'web_oauth',
-        timestampMs: now,
-        data: isDelete ? {} : isAuto ? (text ? { text } : {}) : { text: effectiveSaveText, autoUpdateEnabled },
-      },
-      signingKey,
-    );
-    await env.LAWS.batch([
-      insertSignedWebActionStmt(env, signed),
-      isAuto
-        ? env.LAWS.prepare(`
-            INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
-            VALUES (?1,?2,?3,'',?3,1,?4,?5)
-            ON CONFLICT(guild_id, user_id) DO UPDATE SET
-              human_text=CASE WHEN LENGTH(TRIM(excluded.human_text)) > 0 THEN excluded.human_text ELSE polity_citizen_contexts.human_text END,
-              effective_text=CASE WHEN LENGTH(TRIM(excluded.effective_text)) > 0 THEN excluded.effective_text ELSE polity_citizen_contexts.effective_text END,
-              auto_update_enabled=1,
-              max_chars=excluded.max_chars,
-              updated_at_ms=excluded.updated_at_ms
-          `).bind(guildId, session.uid, text, maxChars, now)
-        : isDelete
-          ? env.LAWS.prepare(`
-              INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
-              VALUES (?1,?2,'','','',0,?3,?4)
-              ON CONFLICT(guild_id, user_id) DO UPDATE SET
-                human_text='',
-                auto_draft='',
-                effective_text='',
-                auto_update_enabled=0,
-                max_chars=excluded.max_chars,
-                updated_at_ms=excluded.updated_at_ms
-            `).bind(guildId, session.uid, maxChars, now)
-          : env.LAWS.prepare(`
-              INSERT INTO polity_citizen_contexts (guild_id, user_id, human_text, auto_draft, effective_text, auto_update_enabled, max_chars, updated_at_ms)
-              VALUES (?1,?2,?3,'',?3,?4,?5,?6)
-              ON CONFLICT(guild_id, user_id) DO UPDATE SET
-                human_text=excluded.human_text,
-                effective_text=excluded.effective_text,
-                auto_update_enabled=excluded.auto_update_enabled,
-                max_chars=excluded.max_chars,
-                updated_at_ms=excluded.updated_at_ms
-            `).bind(guildId, session.uid, effectiveSaveText, autoUpdateEnabled ? 1 : 0, maxChars, now),
-    ]);
-    return redirectResponse(`/${guildId}/context?${isAuto ? 'auto=1' : isDelete ? 'deleted=1' : isLock ? 'locked=1' : 'saved=1'}`, 303);
+    // Legacy profile writes are disabled; voting controls remain in Discord.
+    return jsonResponse({ error: 'profile editor retired; use the Discord 自動投票 controls' }, 410);
   }
 
   const voteMatch = subPath.match(/^\/(?:parliament|changes|proposal)\/([^/]+)\/vote$/);
@@ -243,13 +113,13 @@ export async function handleHumanPostAction(input: {
     const obsMeta = await loadPolityMeta<{ roleId?: string; userIds?: string[] }>(env, guildId, 'observers');
     if (!obsMeta?.userIds?.includes(session.uid)) return jsonResponse({ error: 'Observer ロール保持者のみ投票できます。' }, 403);
 
-    const existingProp = await env.LAWS.prepare(`SELECT status FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
+    const existingProp = await env.LAWS.prepare(`SELECT status, window_ends_at_ms FROM polity_proposals WHERE guild_id = ?1 AND proposal_id = ?2`)
       .bind(guildId, proposalId)
-      .first<{ status: string }>();
+      .first<{ status: string; window_ends_at_ms: number | null }>();
     if (!existingProp) return jsonResponse({ error: 'proposal not found' }, 404);
     const propStatus = String(existingProp.status || '').toLowerCase();
-    if (!isProposalActive(propStatus) || propStatus === 'rollback_conflict') {
-      return formErrorResponse(request, detailPath, 'closed', 'この議案はすでに終了しているため投票できません。', 409);
+    if (!acceptsObserverVote(existingProp, Date.now())) {
+      return formErrorResponse(request, detailPath, 'closed', 'この議案は現在、投票を受け付けていません。', 409);
     }
 
     const now = Date.now();
@@ -295,27 +165,17 @@ export async function handleHumanPostAction(input: {
 
     // Strictly verify ownership (`target_user_id = session.uid`) so zero IDOR is possible.
     const existingCase = await env.LAWS.prepare(
-      `SELECT status, defense_text, created_at_ms, active_sanction_expires_at_ms
+      `SELECT status, defense_text, created_at_ms, active_sanction_expires_at_ms, updated_at_ms
        FROM polity_police_cases WHERE guild_id = ?1 AND case_id = ?2 AND target_user_id = ?3`,
     )
       .bind(guildId, caseId, session.uid)
-      .first<{ status: string; defense_text: string | null; created_at_ms: number; active_sanction_expires_at_ms: number | null }>();
+      .first<SubmissionCase>();
     if (!existingCase) return jsonResponse({ error: 'case not found' }, 404);
-    const alreadyAppealed = Boolean(existingCase.defense_text && existingCase.defense_text.trim().length > 0);
-    const isPreTrial = existingCase.status === 'awaiting_defense';
-    const appealableStatus = existingCase.status === 'sanctioned' || isPreTrial;
-    const isIndefiniteActive = existingCase.active_sanction_expires_at_ms === 0;
     const now = Date.now();
-    const withinWindow = now - Number(existingCase.created_at_ms || 0) <= 7 * 24 * 60 * 60 * 1000;
-    if (!appealableStatus || alreadyAppealed || (!withinWindow && !isIndefiniteActive && !isPreTrial)) {
-      return formErrorResponse(
-        request,
-        `/${guildId}/court`,
-        'appeal_closed',
-        'この案件はすでに審理済み・確定済み、または提出期限（7日）を過ぎています。',
-        409,
-      );
-    }
+    const submission = caseSubmission(existingCase, now);
+    const closed = () => formErrorResponse(request, `/${guildId}/court`, 'appeal_closed',
+      '案件の状態が変わったか、受付が終了しています。', 409);
+    if (!submission) return closed();
 
     if (await isUserPostRateLimited(env, guildId, session.uid, now)) {
       return formErrorResponse(request, `/${guildId}/court`, 'rate_limit', 'too many requests; please wait a moment', 429);
@@ -323,9 +183,12 @@ export async function handleHumanPostAction(input: {
 
     const form = await safeFormData(request);
     if (!form) return jsonResponse({ error: 'invalid form body' }, 400);
-    const defense = String(form.get('defense') ?? '').trim().slice(0, 1800);
+    const defense = String(form.get('defense') ?? '').replace(/\r\n?/g, '\n').trim();
+    if (defense.length > 1800) {
+      return formErrorResponse(request, `/${guildId}/court`, 'defense_too_long', '提出できるのは1,800文字までです。', 400);
+    }
     if (!defense) {
-      return formErrorResponse(request, `/${guildId}/court`, 'empty_defense', '異議申し立て内容を入力してください。', 400);
+      return formErrorResponse(request, `/${guildId}/court`, 'empty_defense', '弁明・異議申し立ての内容を入力してください。', 400);
     }
 
     const signed = await signWebAction(
@@ -342,17 +205,17 @@ export async function handleHumanPostAction(input: {
       },
       signingKey,
     );
-    await env.LAWS.batch([
-      insertSignedWebActionStmt(env, signed),
+    const [queued] = await env.LAWS.batch([
+      insertSignedWebActionStmt(env, signed, existingCase),
       env.LAWS.prepare(`
         UPDATE polity_police_cases
         SET status = 'adjudicating', defense_text = ?1, updated_at_ms = ?2
         WHERE guild_id = ?3 AND case_id = ?4 AND target_user_id = ?5
-          AND status IN ('sanctioned', 'awaiting_defense')
-          AND (defense_text IS NULL OR TRIM(defense_text) = '')
-      `).bind(defense, now, guildId, caseId, session.uid),
+          AND EXISTS (SELECT 1 FROM polity_signed_web_actions WHERE action_id = ?6)
+      `).bind(defense, now, guildId, caseId, session.uid, signed.actionId),
     ]);
-    return redirectResponse(`/${guildId}/court?${isPreTrial ? 'defended=1' : 'appealed=1'}`, 303);
+    if (queued?.meta?.changes === 0) return closed();
+    return redirectResponse(`/${guildId}/court?${submission.kind === 'defense' ? 'defended=1' : 'appealed=1'}`, 303);
   }
 
   if (subPath === '/court/petitions') {

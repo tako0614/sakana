@@ -13,6 +13,8 @@ export interface AiModelSpec {
   readonly provider: AiProviderKind;
   readonly model: string;
   readonly reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
+  /** Only non-interactive, explicitly opted-in OpenAI work may request Flex. */
+  readonly serviceTier?: 'flex';
   readonly baseUrl?: string;
 }
 export type CanonicalModelSpec = AiModelSpec;
@@ -36,7 +38,11 @@ export interface AiToolCall {
 }
 
 export interface AiMessage {
+  /** In-memory Discord report previews. No URLs or image bytes in case storage. */
+  readonly reportImages?: readonly string[];
   readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  /** Only the first N UTF-16 units are shared. All subsequent content is private to this input. */
+  readonly cachePrefixChars?: number;
   readonly content: string | null;
   readonly tool_calls?: readonly AiToolCall[];
   readonly tool_call_id?: string;
@@ -55,6 +61,9 @@ export interface AiRequest {
   readonly spec: AiModelSpec;
   readonly messages: readonly AiMessage[];
   readonly tools?: readonly AiToolDefinition[];
+  readonly parallelToolCalls?: boolean;
+  /** Pick a declared function while keeping the shared tool schema unchanged. */
+  readonly requiredTool?: string;
   readonly jsonOnly?: boolean;
   readonly maxOutputTokens?: number;
   readonly timeoutMs?: number;
@@ -182,23 +191,24 @@ export type ObserverTally = ObserverVoteTally;
 /**
  * Deterministic High-Information Ballot Summary verified by the isolated `H_old`
  * Constitutional Gatekeeper (`constitution/amendment.ts`).
- * Uses a 0%–100% weighted approval rate over relevant active citizens (> 50% passes; irrelevant = abstention).
+ * Arithmetic mean of all active members’ percentages.
  */
 export interface BallotGateSummary {
+  readonly stability?: import('./stability.js').StabilitySummary;
   readonly totalActiveCitizens: number;
   readonly evaluatedCitizens: number;
   readonly approvalRatePct: number;
-  readonly supportCount: number;
-  readonly opposeCount: number;
-  readonly abstainCount: number;
-  readonly relevantWeight: number;
   readonly weightedMargin: number;
-  readonly earlyStopped?: boolean;
-  readonly consistencyChecksPassed?: boolean;
+  readonly consistencyChecksPassed: boolean;
 }
 export type ConstitutionalBallotSummary = BallotGateSummary;
 
 export interface GateEvidence {
+  /** Watchdog-owned binding; these fields alone never qualify a candidate. */
+  readonly reviewId?: string;
+  readonly reviewRevision?: number;
+  readonly reviewScoreDigest?: string;
+  readonly reviewDiffDigest?: string;
   readonly proposalId: string;
   readonly guildId: string;
   readonly proposerDomain: string;
@@ -259,17 +269,46 @@ export interface PendingMirrorSync {
   readonly lastError?: string | null;
 }
 
+export interface EnactmentRecord {
+  /** Unique ledger position, even when a rollback restores an earlier commit. */
+  readonly sequence: number;
+  readonly kind: 'genesis' | 'enact' | 'post_veto_rollback' | 'partial_revert' | 'crash_rollback' | 'manual_rollback' | 'legacy_snapshot';
+  /** Durable recording time; null only for an imported legacy snapshot. */
+  readonly atMs: number | null;
+  /** Legal effective/evaluation time, if known. */
+  readonly effectiveAtMs: number | null;
+  readonly commit: string;
+  readonly previousCommit: string | null;
+  readonly version: string | null;
+  readonly reasonType: string;
+  readonly reason: string;
+  readonly proposalId?: string;
+  readonly reviewId?: string;
+  readonly reviewRevision?: number;
+  readonly reviewScoreDigest?: string;
+  /** Commit cancelled or reverted by this event. */
+  readonly targetCommit?: string;
+  /** Older state supplied these rollback candidates, but no event details. */
+  readonly knownPriorCommits?: readonly string[];
+}
+
 export interface WatchdogSlotState {
   readonly activeSlot: 'slot-a' | 'slot-b';
   readonly activeCommit: string;
   readonly activeVersion?: string;
   readonly previousCommit: string | null;
   readonly commitHistory?: readonly string[];
+  readonly enactmentHistory?: readonly EnactmentRecord[];
   readonly enactedAtMs: number;
   readonly activeProposalId: string | null;
   readonly postVetoDeadlineMs: number | null;
   readonly lastRollbackReason: string | null;
+  readonly startupRollback?: { readonly proposalId: string; readonly commit: string };
   readonly pendingMirrorSync?: PendingMirrorSync | null;
+  readonly workerDeployment?: {
+    readonly commit: string;
+    readonly status: 'pending' | 'manual' | 'deployed' | 'failed';
+  };
 }
 
 export interface LawScheduleSpec {
@@ -371,13 +410,17 @@ export interface JapanLawHostService {
 }
 
 export interface HostRuntimeBridge {
+  /** Materialized source of activeCommit. All law and UI file reads use this tree. */
   readonly repoDir: string;
+  /** Git object store used for history and cloning a proposal at activeCommit. */
+  readonly gitRepoDir?: string;
+  readonly startupRollback?: WatchdogSlotState['startupRollback'];
   readonly activeCommit: string;
   readonly canonicalAi: (req: AiRequest) => Promise<AiResponse>;
   readonly societyAi?: (req: AiRequest) => Promise<AiResponse>;
   /** Fixed-model embedding bridge for Layer 2 Topic Index (topic locality ONLY). */
   readonly embedTexts?: (texts: readonly string[], model?: string) => Promise<number[][]>;
-  /** Single canonical Decision Oracle (Jev OpenRouter Decisions API or structured LLM) for final ballots & >20 slicing. */
+  /** Decision Oracle for topic classification. The binding ballot uses canonicalAi. */
   readonly ballotDecide?: (req: DecisionRequest) => Promise<DecisionResponse>;
   /** Read-only Japanese Statute Lookup Bridge (official Digital Agency e-Gov Law API v2, host-pinned). */
   readonly japanLaw?: JapanLawHostService;

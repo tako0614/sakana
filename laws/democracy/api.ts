@@ -1,47 +1,50 @@
+export interface MemoryCoverage {
+  readonly totalMessages: number;
+  readonly selectedIds: readonly string[];
+}
+
 export interface CitizenContextSlot {
   readonly guildId: string;
   readonly userId: string;
-  readonly humanText: string;
-  readonly autoDraft: string;
   readonly effectiveText: string;
-  readonly source: 'human' | 'auto_draft' | 'unknown';
-  /** When true (default), periodic & on-demand auto-updates merge new public speech while preserving human edits. */
-  readonly autoUpdateEnabled: boolean;
-  readonly maxChars: number;
-  readonly updatedAtMs: number | null;
+  /** Each block pairs one public original with its attributed reply context. Never persisted in a score. */
+  readonly originalBlocks?: readonly string[];
+  readonly source: 'public';
+  readonly updatedAtMs: number;
+  readonly memory: MemoryCoverage;
 }
 
 export interface CitizenEvaluationEntry {
+  readonly memory?: MemoryCoverage;
   readonly userId: string;
-  /** Whether the proposal touches anything in this citizen's C(u); false = abstention. */
-  readonly relevant: boolean;
-  /** Approval percentage in [0, 100] (50 = neutral, >50 = support, <50 = oppose), or null when irrelevant/abstain. */
-  readonly approvalPct: number | null;
-  /** Equal ballot weight: 1.0 for every active citizen regardless of auto/manual source. */
-  readonly weight: number;
+  readonly approvalPct: number;
   readonly reason: string;
 }
 
 export interface DeterministicSocialScore {
   readonly totalActiveCitizens: number;
   readonly evaluatedCitizens: number;
-  /** Weighted approval rate across relevant active citizens (0..100%). Passes iff > 50% when active citizens > 0. */
   readonly approvalRatePct: number;
-  readonly relevantCount: number;
-  readonly supportCount: number;
-  readonly opposeCount: number;
-  readonly neutralCount?: number;
-  readonly abstainCount: number;
-  readonly strongOpposeCount: number;
-  readonly relevantWeight: number;
-  /** Σ weight(u) * (approvalPct(u) - 50) over relevant citizens. Strictly > 0 iff approvalRatePct > 50%. */
+  /** Sum of percentage points above or below neutral. */
   readonly weightedMargin: number;
   readonly recommended: boolean;
-  readonly earlyStopped?: boolean;
-  readonly consistencyChecksPassed?: boolean;
+  readonly consistencyChecksPassed: boolean;
   readonly batchesExecuted?: number;
+  /** Present only when capacity stopped the current attempt. */
+  readonly retryAfterMs?: number;
   /** Independent plain-Japanese neutral impact brief (4 sections) generated once per proposal for ballot transparency. */
   readonly impactBrief?: string;
+  readonly stability?: import('../../constitution/stability.js').StabilitySummary;
+  readonly decision?: 'pass' | 'reject' | 'hold' | 'incomplete';
+  readonly assessment?: {
+    readonly electorateDigest: string;
+    readonly inputDigest: string;
+    readonly impactDigest: string;
+    readonly model: string;
+    readonly rulesVersion: string;
+    readonly stabilityMode: import('../../constitution/stability.js').StabilityMode;
+    readonly asOfMs: number;
+  };
   readonly entries: readonly CitizenEvaluationEntry[];
 }
 
@@ -65,7 +68,7 @@ export interface WillTreeBrowseResult {
 
 export interface WillSearchHit {
   readonly userId: string;
-  readonly source: 'human' | 'auto_draft';
+  readonly source: 'public';
   readonly text: string;
   readonly relevanceScore: number;
   readonly matchedVia: 'fts' | 'vector' | 'hybrid';
@@ -74,36 +77,30 @@ export interface WillSearchHit {
 export interface WillSliceBucket {
   readonly category: string;
   readonly citizenCount: number;
-  readonly sharePercent: number;
+  readonly shareOfHitsPercent: number;
+  readonly shareOfClassifiedPercent: number;
   readonly sampleContexts: readonly { readonly userId: string; readonly text: string }[];
 }
 
 export interface WillSliceResult {
   readonly query: string;
+  /** This is a topic-search cohort, not a census of all active citizens. */
+  readonly scope: 'topic_search_hits';
+  readonly eligibleCitizens: number;
   readonly totalHits: number;
+  readonly hitCap: number;
+  /** Equal to the cap means more matching citizens may have been omitted. */
+  readonly mayBeTruncated: boolean;
+  readonly classifiedHits: number;
+  readonly unclassifiedHits: number;
+  readonly classificationComplete: boolean;
   readonly usedOracle: boolean;
   readonly buckets: readonly WillSliceBucket[];
   readonly rawEntries?: readonly { readonly userId: string; readonly text: string }[];
 }
 
 export interface DemocracyLawApi {
-  // Layer 1: Sovereign Store (intact whole C(u))
-  getCitizenContext(guildId: string, userId: string): CitizenContextSlot;
-  setHumanContext(
-    guildId: string,
-    userId: string,
-    text: string,
-    options?: { readonly autoUpdateEnabled?: boolean },
-  ): CitizenContextSlot;
-  setAutoUpdateEnabled?(guildId: string, userId: string, enabled: boolean): CitizenContextSlot;
-  enableAutoContextAndRefresh(
-    guildId: string,
-    userId: string,
-    options?: { readonly baseTextOverride?: string },
-  ): Promise<CitizenContextSlot>;
-  deleteHumanContext(guildId: string, userId: string): CitizenContextSlot;
-  updateAutoDraftHelper(guildId: string, userId: string, draft: string): void;
-  runAutoDraftBatch(guildId: string, maxUsers?: number): Promise<number>;
+  // Recent public originals for policy discovery.
   listActiveContexts(guildId: string, limit?: number): CitizenContextSlot[];
 
   // Layer 2: Topic Index (pure topic locality, zero stance judgment)
@@ -120,7 +117,16 @@ export interface DemocracyLawApi {
       readonly title: string;
       readonly summary: string;
       readonly diffText: string;
-      readonly independentEvaluation?: string;
+      readonly evaluationAtMs?: number;
+      readonly baseCommit?: string;
+      readonly candidateTree?: string;
+    },
+    options?: {
+      readonly savedProgress?: import('./ballot-evaluation.js').BallotProgress;
+      /** Per-reading durable progress. Already restored readings are not repeated. */
+      readonly onCheckpoint?: (event: import('./ballot-evaluation.js').BallotCheckpoint) => void | Promise<void>;
+      /** One complete or partial snapshot when the attempt finishes. */
+      readonly onProgress?: (progress: import('./ballot-evaluation.js').BallotProgress) => void | Promise<void>;
     },
   ): Promise<DeterministicSocialScore>;
 }

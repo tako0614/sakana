@@ -49,3 +49,9 @@ sft/
 /reports/
 /research_notes/
 /polity-runtime/
+
+.env.*
+!.env.example
+/dist/
+*.zip.sha256
+/worker/wrangler.jsonc

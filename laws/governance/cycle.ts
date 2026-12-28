@@ -1,3 +1,4 @@
+import type { PolicyContext } from './policy-context.js';
 import { randomUUID } from 'node:crypto';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
@@ -6,23 +7,13 @@ import type { DemocracyLawApi } from '../democracy/api.js';
 import { safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
-import { advanceAllOpenProposals } from './brake.js';
+import { advanceAllOpenProposals, reviewUsingBase, slotIsChanging } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { legislatePlanInSandbox } from './legislator.js';
-import { runGovernancePlanner } from './planner.js';
+import { proposalAction, runGovernancePlanner } from './planner.js';
 
-/**
- * ★ THE SINGLE LINEAR PERIODIC GOVERNANCE PIPELINE (`laws/governance/cycle.ts`) ★
- *
- * Step 1. Prepare   — Advance open windows, sync Layer 2 will index, compile remaining historical epochs + whitepaper.
- * Step 2. Plan      — Survey guild, chronicle, {C(u)}, `#議会` deliberations, and `#裁判所` rulings;
- *                     queue all needed code amendment packages into the crash-safe queue.
- * Step 3. Legislate — Drain queued amendment packages sequentially against `activeCommit`:
- *                     [3a] Sandbox code draft + verify -> [3b] Judicial Constitutional Review (違憲審査)
- *                     -> [3c] Final-Approval Full Ballot (approvalRatePct > 50%) -> [3d] H_old Gate + Watchdog A/B Enact.
- * Step 4. Report    — Persist cycle summary & sync Web.
- */
-
+// A cycle is one deliberation, even across an activation. The planner chooses
+// how to use its tools. Only the Watchdog can actually switch the running law.
 export const MAX_PENDING_PLANS = 15;
 let cycleInProgress = false;
 let drainInProgress = false;
@@ -59,7 +50,9 @@ export function rowToCycleRun(r: Record<string, unknown>): GovernanceCycleRecord
   };
 }
 
-export function persistCycleRun(ctx: LawExecutionContext, storage: PolityStorage, run: GovernanceCycleRecord): void {
+export function persistCycleRun(
+  ctx: LawExecutionContext, storage: PolityStorage, run: GovernanceCycleRecord, localOnly = false,
+): void {
   storage.polityDb
     .prepare(
       `INSERT INTO executive_runs (
@@ -86,6 +79,7 @@ export function persistCycleRun(ctx: LawExecutionContext, storage: PolityStorage
       run.finishedAtMs,
     );
 
+  if (localOnly) return;
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (portal?.isConfigured()) {
     void portal
@@ -106,18 +100,25 @@ export function persistCycleRun(ctx: LawExecutionContext, storage: PolityStorage
   }
 }
 
-export function readPendingAmendmentPlans(storage: PolityStorage, guildId: string): AmendmentPlan[] {
+type PendingPlan = AmendmentPlan & {
+  readonly proposalId?: string;
+  readonly retryAtMs?: number;
+  readonly failures?: number;
+};
+
+export function readPendingAmendmentPlans(storage: PolityStorage, guildId: string): PendingPlan[] {
   const parsed = storage.getLawKv<unknown>('governance', `pending_amendment_plans:${guildId}`);
-  return Array.isArray(parsed) ? (parsed as AmendmentPlan[]) : [];
+  return Array.isArray(parsed) ? (parsed as PendingPlan[]) : [];
 }
 
 export function writePendingAmendmentPlans(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
-  plans: readonly AmendmentPlan[],
+  plans: readonly PendingPlan[],
 ): void {
-  storage.setLawKv('governance', `pending_amendment_plans:${guildId}`, plans.slice(0, MAX_PENDING_PLANS), ctx.now());
+  if (plans.length > MAX_PENDING_PLANS) throw new Error('改正の待ち行列が満杯です。');
+  storage.setLawKv('governance', `pending_amendment_plans:${guildId}`, plans, ctx.now());
 }
 
 export async function executeAmendmentPlan(
@@ -130,89 +131,169 @@ export async function executeAmendmentPlan(
   return await legislatePlanInSandbox(ctx, storage, guildId, plan, { verifyCommand: options.verifyCommand });
 }
 
-function appendResumedProposalToCycleRun(
-  ctx: LawExecutionContext,
-  storage: PolityStorage,
-  guildId: string,
-  cycleRunId: string,
-  prop: ProposalRecord,
-): void {
-  const row = storage.polityDb
-    .prepare(`SELECT * FROM executive_runs WHERE guild_id = ? AND run_id = ?`)
-    .get(guildId, cycleRunId) as Record<string, unknown> | undefined;
-  if (!row) return;
-  const existing = rowToCycleRun(row);
-  const alreadyLinked = existing.actions.some((a) => a.tool === 'legislate_amendment' && a.target === prop.proposalId);
-  if (alreadyLinked) return;
-  const nextActions: GovernanceActionRecord[] = [
-    ...existing.actions,
-    {
-      tool: 'legislate_amendment',
-      target: prop.proposalId,
-      ok: prop.status === 'enacted_post_veto' || prop.status === 'finalized' || prop.status === 'voting_window' || prop.status === 'awaiting_watchdog',
-      detail: `${prop.title} (${prop.status})`,
-      atMs: ctx.now(),
-    },
-  ];
-  const nextIds = [...new Set([...existing.initiatedProposalIds, prop.proposalId])];
+function readCycleRun(storage: PolityStorage, guildId: string, runId: string) {
+  const row = storage.polityDb.prepare('SELECT * FROM executive_runs WHERE guild_id = ? AND run_id = ?')
+    .get(guildId, runId) as Record<string, unknown> | undefined;
+  return row && rowToCycleRun(row);
+}
+
+function appendCycleAction(
+  ctx: LawExecutionContext, storage: PolityStorage, guildId: string, runId: string, action: GovernanceActionRecord,
+) {
+  const run = readCycleRun(storage, guildId, runId);
+  if (!run || run.actions.some(a => a.tool === action.tool && a.target === action.target)) return;
+  const id = action.tool === 'legislate_amendment' ? action.target : null;
   persistCycleRun(ctx, storage, {
-    ...existing,
-    actions: nextActions,
-    initiatedProposalId: existing.initiatedProposalId ?? nextIds[0] ?? null,
-    initiatedProposalIds: nextIds,
-    finishedAtMs: ctx.now(),
+    ...run, actions: [...run.actions, action],
+    initiatedProposalId: run.initiatedProposalId ?? id ?? null,
+    initiatedProposalIds: id ? [...new Set([...run.initiatedProposalIds, id])] : run.initiatedProposalIds,
+    finishedAtMs: run.status === 'running' ? null : ctx.now(),
   });
+}
+
+const processId = randomUUID();
+
+interface PlannerCursor {
+  processId: string;
+  runId: string;
+  baseCommit: string;
+  turnsUsed: number;
+  proposalId?: string;
+}
+
+const cursorKey = (guildId: string) => 'planner_cursor:' + guildId;
+
+// Never persist model messages or replay a tool call. On a new slot, rebuild
+// the view from the ledger, including a submission interrupted before its ACK.
+export function readCycleContinuation(storage: PolityStorage, guildId: string, activeCommit: string) {
+  const cursor = storage.getLawKv<PlannerCursor>('governance', cursorKey(guildId));
+  if (!cursor?.runId || !cursor.processId || !cursor.baseCommit || !activeCommit ||
+      (cursor.processId === processId && cursor.baseCommit === activeCommit) ||
+      !Number.isSafeInteger(cursor.turnsUsed) || cursor.turnsUsed < 0) return null;
+  const run = readCycleRun(storage, guildId, cursor.runId);
+  if (run?.status !== 'running') return null;
+  const actions = [...run.actions];
+  if (cursor.proposalId && !run.initiatedProposalIds.includes(cursor.proposalId)) {
+    const submitted = storage.polityDb.prepare(
+      'SELECT title, status, created_at_ms FROM proposals WHERE guild_id=? AND proposal_id=? AND base_commit=?',
+    ).get(guildId, cursor.proposalId, cursor.baseCommit) as { title: string; status: string; created_at_ms: number } | undefined;
+    if (submitted) actions.push(proposalAction({ ...submitted, proposalId: cursor.proposalId }, submitted.created_at_ms));
+  }
+  return { run, actions, turnsUsed: cursor.turnsUsed };
+}
+
+// A previously saved proposal may still need its queue acknowledgement.
+// Only the next binding review has to wait, not the rest of deliberation.
+export function nextDraftIndex(
+  storage: PolityStorage, guildId: string, baseCommit: string, nowMs: number, queue = readPendingAmendmentPlans(storage, guildId),
+) {
+  if (!queue.length) return -1;
+  const reserved = reviewUsingBase(storage, guildId, baseCommit);
+  return queue.findIndex(plan => (plan.retryAtMs ?? 0) <= nowMs && (!reserved || plan.proposalId === reserved));
+}
+
+interface DrainOptions {
+  readonly frame?: PolicyContext;
+  readonly verifyCommand?: SandboxVerifyCommand;
+  readonly onProposal?: (prop: ProposalRecord) => void | Promise<void>;
 }
 
 /**
  * Drains persisted amendment plans one-by-one against the CURRENT `activeCommit`.
- * Stops cleanly right after an immediate enactment (`enacted_post_veto` / `finalized`)
- * so the Watchdog restarts onto the new commit and the next slot resumes remaining plans
- * immediately on `ready` on top of the updated `HEAD` with zero Git conflicts.
+ * Individual draft failures back off. A pending review reserves its parent;
+ * an activation always yields the remaining work to the new runtime.
  */
 export async function drainPendingAmendmentPlans(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   guildId: string,
-  options: {
-    readonly verifyCommand?: SandboxVerifyCommand;
-    readonly onProposal?: (prop: ProposalRecord) => void | Promise<void>;
-  } = {},
+  options: DrainOptions = {},
+) {
+  if (cycleInProgress) return { proposals: [] as ProposalRecord[], pausedForSlotSwitch: false };
+  return drainQueue(ctx, storage, guildId, options);
+}
+
+async function drainQueue(
+  ctx: LawExecutionContext,
+  storage: PolityStorage,
+  guildId: string,
+  options: DrainOptions,
 ): Promise<{ readonly proposals: ProposalRecord[]; readonly pausedForSlotSwitch: boolean }> {
+  if (slotIsChanging(ctx)) return { proposals: [], pausedForSlotSwitch: true };
   if (drainInProgress) {
     return { proposals: [], pausedForSlotSwitch: false };
   }
   drainInProgress = true;
   const proposals: ProposalRecord[] = [];
   let pausedForSlotSwitch = false;
+  let firstFailure: unknown;
+  let progressed = false;
+  // A long draft may take longer than the next retry delay. Visit a failed
+  // plan only once in this pass, without holding up independent work.
+  const readyAtMs = ctx.now();
 
   try {
-    while (true) {
+    while (!slotIsChanging(ctx)) {
       const queue = readPendingAmendmentPlans(storage, guildId);
-      if (queue.length === 0) break;
-
-      const [head, ...rest] = queue;
-      writePendingAmendmentPlans(ctx, storage, guildId, rest);
-
-      const prop = await executeAmendmentPlan(ctx, storage, guildId, head!, options);
+      // Claim the head durably before drafting. On restart a committed proposal
+      // belongs to the proposal-window scheduler, never to a second draft.
+      const index = nextDraftIndex(storage, guildId, ctx.host.activeCommit, readyAtMs, queue);
+      if (index < 0) break;
+      const head = queue[index]!;
+      const proposalId = head.proposalId ?? `p-${ctx.now()}-${randomUUID().slice(0, 6)}`;
+      if (!head.proposalId) {
+        queue[index] = { ...head, proposalId };
+        writePendingAmendmentPlans(ctx, storage, guildId, queue);
+      }
+      const existing = storage.polityDb.prepare(
+        'SELECT title, status FROM proposals WHERE guild_id = ? AND proposal_id = ?',
+      ).get(guildId, proposalId) as { title: string; status: string } | undefined;
+      let prop: ProposalRecord | null = null;
+      if (!existing) {
+        try {
+          prop = await legislatePlanInSandbox(ctx, storage, guildId, head, {
+            verifyCommand: options.verifyCommand, proposalId,
+            frame: head.planningFrameId === options.frame?.id ? options.frame : undefined,
+          });
+        } catch (error) {
+          // A failed plan keeps its claim and yields to other work immediately.
+          const current = readPendingAmendmentPlans(storage, guildId);
+          if (current[index]?.proposalId !== proposalId) throw error;
+          const failures = (head.failures ?? 0) + 1;
+          const retryAtMs = Math.max(readyAtMs, ctx.now()) + Math.min(60, 2 ** Math.min(6, failures - 1)) * 60_000;
+          current[index] = { ...head, proposalId, failures, retryAtMs };
+          writePendingAmendmentPlans(ctx, storage, guildId, current);
+          if (head.cycleRunId) appendCycleAction(ctx, storage, guildId, head.cycleRunId, {
+            tool: 'defer_amendment', target: head.title, ok: false, detail: head.title + '（起草を再試行）', atMs: ctx.now(),
+          });
+          firstFailure ??= error;
+          ctx.log('warn', 'Amendment draft deferred', { proposalId });
+          continue;
+        }
+      }
+      progressed = true;
+      const submitted = prop ?? (existing && { ...existing, proposalId });
+      if (head.cycleRunId) {
+        appendCycleAction(ctx, storage, guildId, head.cycleRunId, submitted
+          ? proposalAction(submitted, ctx.now())
+          : { tool: 'abort_proposal', target: proposalId, ok: false, detail: head.title + '（起草中止）', atMs: ctx.now() });
+      }
       if (prop) {
         proposals.push(prop);
-        if (options.onProposal) {
-          await options.onProposal(prop);
-        } else if (head?.cycleRunId) {
-          appendResumedProposalToCycleRun(ctx, storage, guildId, head.cycleRunId, prop);
-        }
-        const enactedNow = prop.status === 'enacted_post_veto' || prop.status === 'finalized';
-        const liveRemaining = readPendingAmendmentPlans(storage, guildId);
-        if (enactedNow && liveRemaining.length > 0) {
-          pausedForSlotSwitch = true;
-          break;
-        }
+        await options.onProposal?.(prop);
+      }
+      const pending = readPendingAmendmentPlans(storage, guildId);
+      if (pending[index]?.proposalId !== proposalId) throw new Error('Pending amendment changed while drafting');
+      writePendingAmendmentPlans(ctx, storage, guildId, pending.filter((_, i) => i !== index));
+      if (prop && (prop.status === 'enacted_post_veto' || prop.status === 'finalized')) {
+        pausedForSlotSwitch = true;
+        break;
       }
     }
   } finally {
     drainInProgress = false;
   }
+  if (firstFailure && !progressed) throw firstFailure;
   return { proposals, pausedForSlotSwitch };
 }
 
@@ -227,110 +308,97 @@ export async function runPeriodicGovernanceCycle(
     readonly skipChronicle?: boolean;
   } = {},
 ): Promise<GovernanceCycleRecord> {
-  const startedAtMs = ctx.now();
-  const runId = `cycle-${startedAtMs}-${randomUUID().slice(0, 6)}`;
-  const triggerId = options.triggerId ?? 'periodic_governance_cycle';
-  const triggerReason = options.reason ?? '定期審議：サーバー全体の状況・民意・現行コードを確認して必要な法改正を検討';
+  const baseCommit = ctx.host.activeCommit;
+  const resumed = readCycleContinuation(storage, guildId, baseCommit);
+  const startedAtMs = resumed?.run.startedAtMs ?? ctx.now();
+  const runId = resumed?.run.runId ?? 'cycle-' + startedAtMs + '-' + randomUUID().slice(0, 6);
+  const triggerId = resumed?.run.triggerId ?? options.triggerId ?? 'periodic_governance_cycle';
+  const triggerReason = resumed?.run.triggerReason ?? options.reason ?? '共同体全体のルールと機能の見直し';
+  const previous = resumed?.actions ?? [];
+  let actions: readonly GovernanceActionRecord[] = previous;
 
-  if (cycleInProgress || drainInProgress) {
+  function record(status: GovernanceCycleRecord['status'], summary: string): GovernanceCycleRecord {
+    const ids = [...new Set(actions.flatMap(a => a.tool === 'legislate_amendment' && a.target ? [a.target] : []))];
     return {
-      runId,
-      guildId,
-      triggerId,
-      triggerReason,
-      status: 'completed',
-      summary: '別の定期審議または継続改正が実行中のためスキップしました。',
-      actions: [],
-      initiatedProposalId: null,
-      initiatedProposalIds: [],
-      startedAtMs,
-      finishedAtMs: ctx.now(),
+      runId, guildId, triggerId, triggerReason, status, summary, actions,
+      initiatedProposalId: ids[0] ?? null, initiatedProposalIds: ids,
+      startedAtMs, finishedAtMs: status === 'running' ? null : ctx.now(),
     };
   }
+  if (isGovernanceLoopBusy() || slotIsChanging(ctx)) {
+    return record('completed', '別の審議または継続改正が実行中のためスキップしました。');
+  }
+
+  const checkpoint = (turnsUsed: number, recent: readonly GovernanceActionRecord[], proposalId?: string) => {
+    actions = [...previous, ...recent];
+    storage.polityDb.transaction(() => {
+      persistCycleRun(ctx, storage, record('running', 'ルールと機能を見直しています。'), true);
+      storage.setLawKv('governance', cursorKey(guildId), { processId, runId, baseCommit, turnsUsed, proposalId }, ctx.now());
+    })();
+  };
+  const handoff = () => {
+    const run = record('running', '法の切り替え後、同じ審議を続けます。');
+    persistCycleRun(ctx, storage, run);
+    return run;
+  };
+  const clearCursor = () => storage.polityDb.prepare("DELETE FROM law_kv WHERE domain='governance' AND key=?")
+    .run(cursorKey(guildId));
 
   cycleInProgress = true;
-  const actions: GovernanceActionRecord[] = [];
-  const initiatedProposalIds: string[] = [];
-  let summary = '定期審議を完了しました。';
-  let status: GovernanceCycleRecord['status'] = 'completed';
-
-  const saveCycle = (s: GovernanceCycleRecord['status'], finishedAtMs: number | null): GovernanceCycleRecord => {
-    const rec: GovernanceCycleRecord = {
-      runId,
-      guildId,
-      triggerId,
-      triggerReason,
-      status: s,
-      summary,
-      actions,
-      initiatedProposalId: initiatedProposalIds[0] ?? null,
-      initiatedProposalIds,
-      startedAtMs,
-      finishedAtMs,
-    };
-    persistCycleRun(ctx, storage, rec);
-    return rec;
-  };
-  saveCycle('running', null);
-
+  let completed: GovernanceCycleRecord;
   try {
-    await advanceAllOpenProposals(ctx, storage, guildId).catch(() => {});
-    const democracy = ctx.services.get<DemocracyLawApi>('democracy');
-    if (democracy) {
-      await democracy.syncWillTopicIndex(guildId).catch(() => null);
+    checkpoint(resumed?.turnsUsed ?? 0, []);
+    await advanceAllOpenProposals(ctx, storage, guildId).catch(error =>
+      ctx.log('warn', 'Could not advance all open proposals', { error: String(error) }));
+    if (slotIsChanging(ctx)) return handoff();
+    if (!resumed) {
+      const democracy = ctx.services.get<DemocracyLawApi>('democracy');
+      if (democracy) await democracy.syncWillTopicIndex(guildId).catch(() => null);
+      if (!options.skipChronicle) await compileGovernanceChronicle(ctx, storage, guildId).catch(() => null);
     }
-    if (!options.skipChronicle) await compileGovernanceChronicle(ctx, storage, guildId).catch(() => null);
 
     const planned = await runGovernancePlanner(ctx, storage, guildId, triggerReason, {
-      verifyCommand: options.verifyCommand,
+      verifyCommand: options.verifyCommand, checkpoint,
+      previousActions: resumed?.actions, turnsUsed: resumed?.turnsUsed,
+      pending: readPendingAmendmentPlans(storage, guildId),
+      enqueue(plan) {
+        const pending = readPendingAmendmentPlans(storage, guildId);
+        if (pending.some(p => (p.draftChange && p.draftChange === plan.draftChange) ||
+          (p.title === plan.title && p.problemStatement === plan.problemStatement &&
+            JSON.stringify([...p.targetPaths].sort()) === JSON.stringify([...plan.targetPaths].sort())))) {
+          throw new Error('同じ改正計画が既に登録されています。');
+        }
+        writePendingAmendmentPlans(ctx, storage, guildId, [...pending, { ...plan, cycleRunId: runId }]);
+      },
     });
-    summary = planned.summary;
-    actions.push(...planned.actions);
-    for (const p of planned.proposals) {
-      if (!initiatedProposalIds.includes(p.proposalId)) initiatedProposalIds.push(p.proposalId);
-    }
+    actions = [...previous, ...planned.actions];
+    if (slotIsChanging(ctx)) return handoff();
 
-    const enactedDirectlyNow = planned.proposals.some(
-      (p) => p.status === 'enacted_post_veto' || p.status === 'finalized',
-    );
-    if (planned.amendmentPlans.length > 0) {
-      const existing = readPendingAmendmentPlans(storage, guildId);
-      const taggedNew = planned.amendmentPlans.map((p) => ({ ...p, cycleRunId: runId }));
-      writePendingAmendmentPlans(ctx, storage, guildId, [...existing, ...taggedNew]);
-    }
-    saveCycle('completed', ctx.now());
-
-    // If a Tier 1 patch already enacted directly in the unified Parliament Agent session,
-    // leave any queued follow-up plans for the freshly booted slot so they build on the new HEAD!
-    if (!enactedDirectlyNow) {
-      await drainPendingAmendmentPlans(ctx, storage, guildId, {
-        verifyCommand: options.verifyCommand,
-        onProposal: (prop) => {
-          initiatedProposalIds.push(prop.proposalId);
-          actions.push({
-            tool: 'legislate_amendment',
-            target: prop.proposalId,
-            ok: prop.status === 'enacted_post_veto' || prop.status === 'finalized' || prop.status === 'voting_window' || prop.status === 'awaiting_watchdog',
-            detail: `${prop.title} (${prop.status})`,
-            atMs: ctx.now(),
-          });
-          saveCycle('completed', ctx.now());
-        },
-      });
-    }
+    // The planner is done. Persist before a queued draft can activate a slot.
+    // The queue links each result to its own run, including after a restart.
+    completed = record('completed', planned.summary);
+    persistCycleRun(ctx, storage, completed);
+    clearCursor();
+    await drainQueue(ctx, storage, guildId, { frame: planned.frame, verifyCommand: options.verifyCommand });
+    completed = readCycleRun(storage, guildId, runId) ?? completed;
   } catch (error) {
-    status = 'failed';
-    summary = `定期審議エラー: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);
+    if (slotIsChanging(ctx) && readCycleRun(storage, guildId, runId)?.status === 'running') return handoff();
+    const saved = readCycleRun(storage, guildId, runId);
+    if (saved) actions = saved.actions;
+    const summary = ('定期審議エラー: ' + (error instanceof Error ? error.message : String(error))).slice(0, 500);
     ctx.log('warn', summary);
+    completed = record('failed', summary);
+    persistCycleRun(ctx, storage, completed);
+    clearCursor();
   } finally {
     cycleInProgress = false;
   }
 
-  const completed = saveCycle(status, ctx.now());
   ctx.host.auditAppend?.({
     eventType: 'governance_cycle_completed',
     guildId,
-    payload: { runId, triggerId, status, actionCount: actions.length, proposalCount: initiatedProposalIds.length, summary: summary.slice(0, 260) },
+    payload: { runId, triggerId, status: completed.status, actionCount: completed.actions.length,
+      proposalCount: completed.initiatedProposalIds.length, summary: completed.summary.slice(0, 260) },
   });
   return completed;
 }

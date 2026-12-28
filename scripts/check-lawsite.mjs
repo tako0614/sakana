@@ -1,4 +1,4 @@
-// Native Unified Polity OS Code Console smoke check.
+// Native Unified Lexernel Code Console smoke check.
 import assert from 'node:assert/strict';
 import { normalizeAllowedCodePath, renderSafeMarkdown } from '../worker/src/polity/security.ts';
 

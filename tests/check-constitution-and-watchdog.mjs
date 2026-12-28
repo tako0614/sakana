@@ -1,3 +1,5 @@
+import { authorizeFixture } from './trusted-watchdog.mjs';
+import { citizenMandate } from './citizen-mandate.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -39,6 +41,8 @@ function makeTempPolityRepo() {
   git(dir, ['config', 'user.email', 'test@sakana.local']);
 
   cpSync(join(REPO_ROOT, 'constitution'), join(dir, 'constitution'), { recursive: true });
+  mkdirSync(join(dir, 'engines', 'shared'), { recursive: true });
+  writeFileSync(join(dir, 'engines', 'shared', 'stub.ts'), 'export const version = 1;\n');
   mkdirSync(join(dir, 'host', 'watchdog'), { recursive: true });
   mkdirSync(join(dir, 'laws', 'society', 'demo'), { recursive: true });
   mkdirSync(join(dir, 'laws', 'rules', 'demo-rule'), { recursive: true });
@@ -51,7 +55,7 @@ function makeTempPolityRepo() {
   // Symlink node_modules so isolated gate & watchdog use host tsx loader.
   execFileSync('ln', ['-s', join(REPO_ROOT, 'node_modules'), join(dir, 'node_modules')]);
 
-  git(dir, ['add', 'constitution', 'host', 'laws', 'package.json']);
+  git(dir, ['add', 'constitution', 'host', 'engines', 'laws', 'package.json']);
   git(dir, ['commit', '-m', 'genesis']);
   const genesisCommit = git(dir, ['rev-parse', 'HEAD']);
   return { dir, genesisCommit };
@@ -189,35 +193,81 @@ async function runTests() {
     assert.equal(initState.activeSlot, 'slot-a');
     assert.equal(initState.activeCommit, genesisCommit);
 
-    // 4a. Forbidden host/** edit MUST be rejected even with Observer approvals
-    {
+    // 4a. Evaluate foundation changes against H_old without activating either candidate.
+    for (const path of ['host/watchdog/stub.ts', 'engines/shared/stub.ts', 'laws/governance/fixture.ts', 'laws/society/fixture.ts']) {
+      const proposalId = 'prop-' + path.split('/').slice(0, 2).join('-');
+      const tier = path.startsWith('laws/governance/') ? 'restricted' : path.startsWith('laws/society/') ? 'ordinary' : 'constitutional';
       const patch = createAndVerifyProposalPatch({
         repoDir,
         baseCommit: genesisCommit,
-        proposalId: 'prop-host-hack',
-        commitMessage: 'attempt host modification',
-        edits: [{ path: 'host/watchdog/stub.ts', op: 'write', content: 'export const hostFixed = false;\n' }],
+        proposalId,
+        commitMessage: 'amend ' + path,
+        edits: [{ path, op: 'write', content: 'export const version = 2;\n' }],
       });
-      assert.ok(patch.candidateCommit);
-      const res = watchdog.activateProposal(patch.candidateCommit, {
-        proposalId: 'prop-host-hack',
+      assert.ok(patch.candidateCommit, String(patch.error));
+      const evidence = {
+        proposalId,
         guildId: GUILD_ID,
         proposerDomain: 'organs/parliament',
-        title: 'Host hack',
-        summary: 'Try modifying host',
+        title: 'Foundation amendment',
+        summary: path,
         proposedAtMs: 0,
-        evaluatedAtMs: 48 * 3600 * 1000,
+        evaluatedAtMs: 25 * 3600 * 1000,
         testsPassed: true,
         testSummary: 'ok',
         courtApproved: true,
         courtNotes: 'ok',
         observerRoleId: OBSERVER_ROLE,
-        signedActions: [makeVote('observer_vote_approve', 'obs1', 'prop-host-hack')],
+        signedActions: [
+          makeVote('observer_vote_approve', 'obs1', proposalId, [OBSERVER_ROLE], 1000),
+          makeVote('observer_vote_reject', 'obs2', proposalId, [OBSERVER_ROLE], 2000),
+          makeVote('observer_vote_approve', 'obs3', proposalId, [OBSERVER_ROLE], 3000),
+        ],
         mode: 'enact',
-      });
-      assert.equal(res.ok, false);
-      assert.equal(res.verdict.tier, 'forbidden');
-      console.log('[PASS] 4a. Host path modification physically forbidden');
+      };
+      const socialBallot = {
+        totalActiveCitizens: 2, evaluatedCitizens: 2, approvalRatePct: 100,
+        weightedMargin: 100, consistencyChecksPassed: true,
+      };
+      const evaluate = (overrides) => {
+        const verdict = runIsolatedConstitutionalGate({
+          request: {
+            repoDir,
+            oldCommit: genesisCommit,
+            newCommit: patch.candidateCommit,
+            evidence: { ...evidence, ...overrides },
+          },
+          signingKey: SIGNING_KEY,
+        });
+        assert.equal(verdict.tier, tier, path);
+        return verdict;
+      };
+      assert.equal(evaluate({}).approved, false, path + ' missing ballot');
+      if (tier === 'constitutional') {
+        const outside = evaluate({ socialBallot, proposedAtMs: 500, signedActions: [
+          makeVote('observer_vote_approve', 'obs1', proposalId, [OBSERVER_ROLE], 499),
+          makeVote('observer_vote_approve', 'obs2', proposalId, [OBSERVER_ROLE], 500 + 24 * 3600_000 + 1),
+        ] });
+        assert.equal(outside.tally.approve, 0, 'Votes outside this review window are ineligible');
+        assert.equal(outside.approved, false);
+      }
+      assert.equal(evaluate({ socialBallot: {
+        totalActiveCitizens: 0, evaluatedCitizens: 0, approvalRatePct: 0,
+        weightedMargin: 0, consistencyChecksPassed: true,
+      } }).approved, false, path + ' empty ballot');
+      if (tier !== 'constitutional') {
+        assert.equal(evaluate({ socialBallot, signedActions: [] }).approved, true, path);
+        continue;
+      }
+      assert.equal(evaluate({ socialBallot, signedActions: [] }).approved, false, path + ' no Observer votes');
+      assert.equal(evaluate({ socialBallot, observerRoleId: null }).approved, false, path + ' missing Observer role');
+      assert.equal(evaluate({ socialBallot, observerRoleId: '' }).approved, false, path + ' empty Observer role');
+      assert.equal(evaluate({ socialBallot, signedActions: evidence.signedActions.slice(0, 2) }).approved, false, path + ' tie');
+      assert.equal(evaluate({ socialBallot, evaluatedAtMs: 3600 * 1000 }).approved, false, path + ' open window');
+      const passed = evaluate({ socialBallot });
+      assert.equal(passed.approved, true, path + ' ' + passed.reason);
+      assert.equal(watchdog.readState().activeCommit, genesisCommit);
+      console.log('[PASS] 4a. Isolated constitutional gate requires citizen ballot and Observer majority after window for ' + path);
     }
 
     // 4b. Stealth constitution/ edit with 0 votes MUST be rejected (no silent constitutional takeover!)
@@ -236,7 +286,7 @@ async function runTests() {
           },
         ],
       });
-      assert.ok(patch.candidateCommit);
+      assert.ok(patch.candidateCommit, String(patch.error));
       const verdict = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -256,7 +306,7 @@ async function runTests() {
             courtNotes: 'ok',
             observerRoleId: OBSERVER_ROLE,
             signedActions: [],
-            mode: 'enact',
+            mode: 'enact', socialBallot: citizenMandate,
           },
         },
         signingKey: SIGNING_KEY,
@@ -275,7 +325,7 @@ async function runTests() {
         commitMessage: 'forged signature constitution change',
         edits: [{ path: 'package.json', op: 'write', content: JSON.stringify({ name: 'test-polity', type: 'module', version: '2.0.0' }) }],
       });
-      assert.ok(patch.candidateCommit);
+      assert.ok(patch.candidateCommit, String(patch.error));
       const forged = { ...makeVote('observer_vote_approve', 'obs1', 'prop-const-forged'), signature: 'a'.repeat(64) };
       const nonObserver = makeVote('observer_vote_approve', 'citizen1', 'prop-const-forged', ['role-regular']);
       const verdict = runIsolatedConstitutionalGate({
@@ -297,7 +347,7 @@ async function runTests() {
             courtNotes: 'ok',
             observerRoleId: OBSERVER_ROLE,
             signedActions: [forged, nonObserver],
-            mode: 'enact',
+            mode: 'enact', socialBallot: citizenMandate,
           },
         },
         signingKey: SIGNING_KEY,
@@ -313,6 +363,8 @@ async function runTests() {
         repoDir,
         baseCommit: genesisCommit,
         proposalId: 'prop-const-closure-bad',
+        // Deliberately invalid fixture for the independent host check.
+        verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
         commitMessage: 'bad import from laws inside constitution',
         edits: [
           {
@@ -325,7 +377,7 @@ async function runTests() {
           },
         ],
       });
-      assert.ok(patch.candidateCommit);
+      assert.ok(patch.candidateCommit, String(patch.error));
       const verdict = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -345,7 +397,7 @@ async function runTests() {
             courtNotes: 'ok',
             observerRoleId: OBSERVER_ROLE,
             signedActions: [makeVote('observer_vote_approve', 'obs1', 'prop-const-closure-bad')],
-            mode: 'enact',
+            mode: 'enact', socialBallot: citizenMandate,
           },
         },
         signingKey: SIGNING_KEY,
@@ -364,7 +416,7 @@ async function runTests() {
         commitMessage: 'add citizen moderation check via court',
         edits: [{ path: 'laws/society/demo-guard/index.ts', op: 'write', content: 'export function check(court: any) { return court.fileViolationCase({}); }\n' }],
       });
-      assert.ok(patch.candidateCommit);
+      assert.ok(patch.candidateCommit, String(patch.error));
       const noVotePass = runIsolatedConstitutionalGate({
         request: {
           repoDir,
@@ -384,7 +436,7 @@ async function runTests() {
             courtNotes: 'ok',
             observerRoleId: OBSERVER_ROLE,
             signedActions: [],
-            mode: 'enact',
+            mode: 'enact', socialBallot: citizenMandate,
           },
         },
         signingKey: SIGNING_KEY,
@@ -411,11 +463,11 @@ async function runTests() {
             courtNotes: 'ok',
             observerRoleId: OBSERVER_ROLE,
             signedActions: [
-              makeVote('observer_vote_approve', 'obs1', 'prop-rule-1'),
-              makeVote('observer_vote_reject', 'obs2', 'prop-rule-1'),
-              makeVote('observer_vote_reject', 'obs3', 'prop-rule-1'),
+              makeVote('observer_vote_approve', 'obs1', 'prop-rule-1', [OBSERVER_ROLE], 1_000),
+              makeVote('observer_vote_reject', 'obs2', 'prop-rule-1', [OBSERVER_ROLE], 1_000),
+              makeVote('observer_vote_reject', 'obs3', 'prop-rule-1', [OBSERVER_ROLE], 1_000),
             ],
-            mode: 'enact',
+            mode: 'enact', socialBallot: citizenMandate,
           },
         },
         signingKey: SIGNING_KEY,
@@ -433,8 +485,8 @@ async function runTests() {
         commitMessage: 'upgrade demo society greeting to v2',
         edits: [{ path: 'laws/society/demo/index.ts', op: 'write', content: 'export const greeting = "v2";\n' }],
       });
-      assert.ok(patch.candidateCommit);
-      const enacted = watchdog.activateProposal(patch.candidateCommit, {
+      assert.ok(patch.candidateCommit, String(patch.error));
+      const enacted = watchdog.activateProposal(patch.candidateCommit, await authorizeFixture(watchdog, patch.candidateCommit, {
         proposalId: 'prop-society-1',
         guildId: GUILD_ID,
         proposerDomain: 'organs/parliament',
@@ -448,8 +500,8 @@ async function runTests() {
         courtNotes: 'ok',
         observerRoleId: OBSERVER_ROLE,
         signedActions: [],
-        mode: 'enact',
-      });
+        mode: 'enact', socialBallot: citizenMandate,
+      }));
       assert.equal(enacted.ok, true);
       assert.equal(enacted.state.activeSlot, 'slot-b');
       assert.equal(enacted.state.activeCommit, patch.candidateCommit);
@@ -513,8 +565,8 @@ async function runTests() {
           },
         ],
       });
-      assert.ok(patch.candidateCommit);
-      const enacted = watchdog.activateProposal(patch.candidateCommit, {
+      assert.ok(patch.candidateCommit, String(patch.error));
+      const enacted = watchdog.activateProposal(patch.candidateCommit, await authorizeFixture(watchdog, patch.candidateCommit, {
         proposalId: 'prop-const-valid',
         guildId: GUILD_ID,
         proposerDomain: 'organs/parliament',
@@ -528,12 +580,12 @@ async function runTests() {
         courtNotes: 'ok',
         observerRoleId: OBSERVER_ROLE,
         signedActions: [
-          makeVote('observer_vote_approve', 'obs1', 'prop-const-valid'),
-          makeVote('observer_vote_approve', 'obs2', 'prop-const-valid'),
-          makeVote('observer_vote_reject', 'obs3', 'prop-const-valid'),
+          makeVote('observer_vote_approve', 'obs1', 'prop-const-valid', [OBSERVER_ROLE], 3_000),
+          makeVote('observer_vote_approve', 'obs2', 'prop-const-valid', [OBSERVER_ROLE], 3_000),
+          makeVote('observer_vote_reject', 'obs3', 'prop-const-valid', [OBSERVER_ROLE], 3_000),
         ],
-        mode: 'enact',
-      });
+        mode: 'enact', socialBallot: citizenMandate,
+      }));
       assert.equal(enacted.ok, true);
       assert.equal(enacted.verdict.tier, 'constitutional');
       assert.equal(enacted.state.activeCommit, patch.candidateCommit);
@@ -543,11 +595,13 @@ async function runTests() {
         repoDir,
         baseCommit: enacted.state.activeCommit,
         proposalId: 'prop-const-broken-boot',
+        // Deliberately invalid fixture for the independent host check.
+        verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
         commitMessage: 'broken boot runtime',
         edits: [{ path: 'constitution/runtime.ts', op: 'write', content: 'throw new Error("broken boot!");\n' }],
       });
       assert.ok(brokenPatch.candidateCommit);
-      const brokenRes = watchdog.activateProposal(brokenPatch.candidateCommit, {
+      const brokenRes = watchdog.activateProposal(brokenPatch.candidateCommit, await authorizeFixture(watchdog, brokenPatch.candidateCommit, {
         proposalId: 'prop-const-broken-boot',
         guildId: GUILD_ID,
         proposerDomain: 'organs/parliament',
@@ -560,9 +614,9 @@ async function runTests() {
         courtApproved: true,
         courtNotes: 'ok',
         observerRoleId: OBSERVER_ROLE,
-        signedActions: [makeVote('observer_vote_approve', 'obs1', 'prop-const-broken-boot')],
-        mode: 'enact',
-      });
+        signedActions: [makeVote('observer_vote_approve', 'obs1', 'prop-const-broken-boot', [OBSERVER_ROLE], 3_000)],
+        mode: 'enact', socialBallot: citizenMandate,
+      }));
       assert.equal(brokenRes.ok, false);
       assert.equal(brokenRes.rolledBack, true);
       assert.equal(watchdog.readState().activeCommit, enacted.state.activeCommit);

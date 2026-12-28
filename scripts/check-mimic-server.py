@@ -1,4 +1,4 @@
-"""推論サーバーの入口の守り (src/mimic/http_guard.py) を確かめる。
+"""推論サーバーの入口の守り (engines/vex-bot/mimic/http_guard.py) を確かめる。
 
 torch もモデルも要らない。127.0.0.1 の空いているポートに中身の無いサーバーを立てて、
 server.py と同じ GuardedHandler を通した要求がどう返るかを見る。
@@ -14,7 +14,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "laws" / "society" / "vex-bot" / "mimic"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engines" / "vex-bot" / "mimic"))
 from http_guard import (  # noqa: E402
     MAX_BODY_BYTES, BodyError, GuardedHandler, authorized, bind_error, body_length, is_loopback
 )

@@ -1,17 +1,24 @@
+import { MANDATE_PROTECTED_PATHS } from './mandate-scope.js';
+import type { StabilityMode } from './stability.js';
+import { EXCLUDED_PATHS, FOUNDATION_ROOTS } from './source-scope.js';
 import type { CanonicalModelSpec } from './types.js';
 
 /**
  * Executable Constitution Kernel (憲法カーネル・最高規範).
  *
- * There is no separate prose rulebook: this file and its siblings inside
- * `constitution/` ARE the Constitution itself.
+ * The isolated constitutional kernel also governs the constitutional sources
+ * under host/ and engines/. Those implementations are not imported into the gate.
  *
  * Modifying any path listed in `constitutionalProtectedPaths` triggers
  * Tier 3 Constitutional Amendment verification inside the isolated `H_old`
  * gatekeeper (closure check + static security gate + tests + 24h window
  * + explicit Observer majority `approve > reject`).
  */
-export const CONSTITUTION_VERSION = '4.0.0-clean-batch-polity';
+export const CONSTITUTION_VERSION = '4.4.0-enactments';
+
+// One purpose clause for the charter, the public guide and each policy review.
+// Changes take the existing full constitutional ratification path.
+export const COMMUNITY_PURPOSE = '自由な会話、批判、相談を守り、公開されたルールに基づいて具体的な被害や危険に対処する。';
 
 export interface ConstitutionalArticle {
   readonly number: number;
@@ -33,32 +40,32 @@ export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
   {
     number: 1,
     id: 'law_is_code_times_canonical_weight',
-    title: '法の単一性と透明性（法 = 決定論的コード × 単一の正本重み W）',
-    text: 'すべての統治・規範・社会実装は検証可能なコードと単一の正本 AI 重み W によって定義される。憲法・法・Web コンソールの稼働コードは公開され、変更履歴と SHA-256 監査チェーンによって誰でも検証できる。',
+    title: '法の単一性と透明性',
+    text: '共同体の統治を定めるコード、処理規則、各判断に用いる指定モデルを一つの法体系とする。正式に施行した Git コミットの対象ソース全体をその時点の法とし、初回施行、改正、取消し及び復元を順に記録する。開発中の変更は施行によって初めて効力を持つ。ルール、改正の根拠、集計と成立条件を公開し、変更履歴と監査記録を残す。本人に限る資料と運用上の秘密は公開しない。',
   },
   {
     number: 2,
     id: 'human_sovereignty_and_context_democracy',
-    title: '人類の主権とコンテキスト民主主義（1人1票・連続確率適合評価）',
-    text: '主権は現在活動しているサーバーの市民にあり、各市民は等しい帯域幅 B のコンテキスト C(u) と等しい基礎重み 1.0（1人1票）を持つ。直近のアクティブ発言者は公開発言からバイアスを入れず事実ベースでコンテキストを自動圧縮・更新でき、本人が手動編集した内容を土台にしつつ自動更新を併用することも、手動固定や停止（棄権）を選ぶことも自由にできる。本人が削除（停止）した市民、長期間非アクティブな休眠市民、および脱退済みメンバーは常に未知（棄権）として扱い、同意とみなさない。あらゆる改正案 Δ は、独立した影響分析ブリーフと各アクティブ市民の C(u) から算出される 3 択連続確率 (p_sup, p_opp, p_irr) において、賛成確率比 Σp_sup / Σ(p_sup + p_opp) が 50% を超えなければ成立しない。',
+    title: '市民の主権とコンテキスト民主主義',
+    text: '主権は市民にある。共同体の目的は第3条に定め、変更には第5条の憲法改正手続を要する。政策はこの目的と共同体の記録から立案し、本人の公開原文と具体的な変更との適合度で自動施行を制約する。直近30日に公開発言のある在籍者を対象とし、本人はいつでも参加を停止・再開できる。個人の原文は共通の上限と時系列の規則で選び、引用や他者の発言、過去の自動評価を本人の意思として扱わない。一人ずつ0〜100%で評価する。50%は中立を示し、取得や評価の失敗には点を付けない。全員の評価がそろい、各人の重みを等しくした平均が50%を超え、採用済みの安定性条件を満たす場合だけ成立とする。対象者がいない場合は成立しない。適合度から本人の賛否や同意を断定してはならない。本人には根拠の確認と訂正を求める権利がある。',
   },
   {
     number: 3,
     id: 'minimal_restriction_and_private_due_process',
     title: '最小制約・可逆的ロール制裁・疑わしきは罰せず・公開裁判と弁明権の保障',
-    text: '市民への行動制限や制裁は必要最小限かつ可逆的な制裁ロール（有期制限ロール「刑務所」・重大事案の無期限隔離ロール「終身刑」）のみによって執行し、Discord ネイティブの BAN・Kick・一括追放・タイムアウトの自動執行は物理層および憲法ランタイムによって永久に禁じる。裁判・違憲審査・異議審理は原則として公開の裁判所チャンネルで透明に行い、制限ロール適用中の当事者のために非公開 DM・Web からの異議申し立て経路も常に保障する。正規の裁判手続を外れた私的な公開晒し・過剰規制・正当な理由なきプライバシー侵害を禁じる。',
+    text: COMMUNITY_PURPOSE + '市民への行動制限や制裁は必要最小限かつ可逆的な制裁ロール（有期制限ロール「刑務所」・重大事案の無期限隔離ロール「終身刑」）のみによって執行し、Discord ネイティブの BAN・Kick・一括追放・タイムアウトの自動執行は物理層および憲法ランタイムによって永久に禁じる。裁判・違憲審査・異議審理は原則として公開の裁判所チャンネルで透明に行い、制限ロール適用中も当事者がサーバー内の裁判所で弁明・異議を提出できるよう保障する。案件一覧と入力画面は本人だけに表示し、本人が提出した弁明・異議と判決は公開する。通報メモや証拠の原文は転載しない。正規の裁判手続を外れた私的な公開晒し・過剰規制・正当な理由なきプライバシー侵害を禁じる。',
   },
   {
     number: 4,
     id: 'separation_of_powers_and_capabilities',
-    title: '権力分立・最小権限・物理層不変性',
-    text: '各法モジュールは constitution/capabilities.ts が明示許可した権限のみを行使でき、実行時プロキシによって未許可操作は物理的に遮断される。物理層（host/**）および秘密鍵・認証情報は AI パッチによる改変を永久に禁じる。',
+    title: '権力分立・最小権限・基盤の憲法上の位置づけ',
+    text: '各法モジュールは constitution/capabilities.ts が明示許可した権限だけを行使できる。host/ と engines/ の実装は憲法の一部とする。改正には現行憲法による審査、第2条の市民の承認、第5条の憲法改正手続を要する。秘密鍵・認証情報・実行データは改正対象に含めない。',
   },
   {
     number: 5,
     id: 'tiered_amendment_and_observer_veto',
-    title: '三段階改正手続と Observer 拒否権・H_old 門番',
-    text: 'すべての改正は隔離された現行憲法 H_old の門番を通過しなければならない。通常法（Tier 1）は発効後 72 時間の事後拒否権、市民制約・警察・公開契約・Web UI（Tier 2）は 24 時間の事前拒否権、憲法コード（Tier 3）は閉包検証・24 時間窓・Observer 明示的過半数承認（approve > reject）を要する。',
+    title: '三段階の改正手続と Observer の権限',
+    text: '審査は隔離された現行憲法 H_old に従う。起草者は対象者・採点資料・評価方法を選べない。検証、司法審査、市民評価を通過した同一の変更だけを施行できる。基点や根拠が変わった案は新たに審査する。通常法（Tier 1）は発効後72時間の事後拒否権、制限法（Tier 2）は24時間の事前拒否権を設け、いずれも反対多数で拒否する。憲法改正（Tier 3）は閉包検証に加えて24時間の投票期間と Observer の明示的な賛成多数（approve > reject）を要する。市民の範囲、根拠選択、評価モデル、集計、施行に必要な検証を変える改正も Tier 3 とする。',
   },
   {
     number: 6,
@@ -81,12 +88,13 @@ export interface ConstitutionalPolicy {
    */
   readonly canonicalLawModel: CanonicalModelSpec;
 
-  /**
-   * Single Canonical Ballot Decision Model `W_ballot` (System 1).
-   * Used exclusively for final high-information citizen ballot tallying (0%–100% approval rate)
-   * and >20-hit agentic will slicing. Supports OpenRouter Decisions (Jev) or LLM.
-   */
+  /** The individual reviewer can request more of the same person's frozen originals. */
   readonly canonicalBallotModel: CanonicalModelSpec;
+  /** Non-binding topic classification has its own provider and no vote. */
+  readonly canonicalWillModel: CanonicalModelSpec;
+  /** May change only by amendment. Neither an environment variable nor a proposal field. */
+  readonly stabilityMode: StabilityMode;
+  readonly reviewLifetimeMs: number;
 
   /**
    * Fixed embedding model for Layer 2 Topic Index (pure topic locality, never stance judgment).
@@ -108,30 +116,11 @@ export interface ConstitutionalPolicy {
   /** Minimum new substantive public messages since last patrol cursor before invoking AI ($0 skip otherwise). */
   readonly patrolMinNewMessages: number;
 
-  /**
-   * Equal Context Bandwidth `B` per citizen slot `C(u)` (in characters).
-   * Active citizens get automatic context generation/updates; human edits/deletes
-   * always supersede auto-drafts; dormant/departed/deleted slots remain unknown.
-   */
+  /** Equal per-member budget for verbatim public messages and reply context. */
   readonly maxCitizenContextChars: number;
 
   /** Recency window for automatic active-speaker citizenship (ms). Default: 30 days. */
   readonly activeCitizenWindowMs: number;
-
-  /** Recency window for quiet/ROM citizens who manually edited their C(u) (ms). Default: 90 days. */
-  readonly activeManualContextWindowMs: number;
-
-  /** Minimum substantive public messages within `activeCitizenWindowMs` to count as an active speaker. */
-  readonly activeCitizenMinMessages: number;
-
-  /** Guild-wide low-frequency background cadence for auto-context batch sweeps (ms). Default: 7 days (decoupled from Parliament). */
-  readonly autoContextSweepIntervalMs: number;
-
-  /** Minimum interval between automatic refreshes for already-generated active users (ms). Default: 14 days. */
-  readonly autoContextRefreshIntervalMs: number;
-
-  /** Minimum new public messages since last auto-generation before refreshing an existing auto slot. */
-  readonly autoContextRefreshMinNewMessages: number;
 
   /** Tier 1 (ordinary code improvements): auto-enact + 72h post-veto window (`reject > approve` rolls back; 0 votes keeps). */
   readonly ordinaryPostVetoWindowMs: number;
@@ -154,43 +143,20 @@ export interface ConstitutionalPolicy {
   /** Paths protected as Tier 3 Constitution Code. */
   readonly constitutionalProtectedPaths: readonly string[];
 
-  /** Physical host layer paths that AI patches may NEVER modify. */
+  /** Operational files excluded from repository amendments. */
   readonly forbiddenPatchPrefixes: readonly string[];
 }
 
-function resolveCanonicalBallotModel(lawModel: CanonicalModelSpec): CanonicalModelSpec {
-  const providerRaw = process.env.POLITY_BALLOT_PROVIDER?.trim();
-  const modelRaw = process.env.POLITY_BALLOT_MODEL?.trim();
-  if (
-    providerRaw === 'openrouter-decisions' ||
-    providerRaw === 'openai' ||
-    providerRaw === 'deepseek' ||
-    providerRaw === 'openrouter' ||
-    providerRaw === 'local-mimic'
-  ) {
-    return {
-      provider: providerRaw,
-      model: modelRaw || (providerRaw === 'openrouter-decisions' ? 'typesafe/jev-1.16' : lawModel.model),
-      reasoningEffort: providerRaw === 'openai' ? 'low' : undefined,
-    };
-  }
-  if (modelRaw) {
-    const inferredProvider = modelRaw.startsWith('typesafe/') ? 'openrouter-decisions' : lawModel.provider;
-    return {
-      provider: inferredProvider,
-      model: modelRaw,
-      reasoningEffort: inferredProvider === 'openai' ? 'low' : undefined,
-    };
-  }
-  return {
-    provider: 'openrouter-decisions',
-    model: 'typesafe/jev-1.16',
-  };
-}
+// The binding profile is enacted alongside the rule. Experiments select
+// their provider separately and cannot override a live review via env vars.
+const DEFAULT_WILL_MODEL: CanonicalModelSpec = {
+  provider: 'openrouter-decisions',
+  model: 'typesafe/jev-1.16',
+};
 
 const DEFAULT_LAW_MODEL: CanonicalModelSpec = {
   provider: 'openai',
-  model: process.env.POLITY_CANONICAL_MODEL?.trim() || 'gpt-6-luna',
+  model: 'gpt-6-luna',
   reasoningEffort: 'medium',
 };
 
@@ -198,20 +164,18 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   version: CONSTITUTION_VERSION,
   articles: CONSTITUTIONAL_ARTICLES,
   canonicalLawModel: DEFAULT_LAW_MODEL,
-  canonicalBallotModel: resolveCanonicalBallotModel(DEFAULT_LAW_MODEL),
+  canonicalBallotModel: { ...DEFAULT_LAW_MODEL, reasoningEffort: 'low', serviceTier: 'flex' },
+  canonicalWillModel: DEFAULT_WILL_MODEL,
+  stabilityMode: 'off',
+  reviewLifetimeMs: 7 * 24 * 60 * 60 * 1000,
   canonicalEmbeddingModel: process.env.POLITY_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
   willSliceMinHits: 20,
   maxWillSliceCallsPerCycle: 2,
   governanceCycleIntervalMs: Number(process.env.POLITY_GOVERNANCE_INTERVAL_MS) || 6 * 60 * 60 * 1000,
   patrolIntervalMs: Number(process.env.POLITY_PATROL_INTERVAL_MS) || 30 * 60 * 1000,
   patrolMinNewMessages: 5,
-  maxCitizenContextChars: 2000,
+  maxCitizenContextChars: 16_000,
   activeCitizenWindowMs: 30 * 24 * 60 * 60 * 1000,
-  activeManualContextWindowMs: 90 * 24 * 60 * 60 * 1000,
-  activeCitizenMinMessages: 3,
-  autoContextSweepIntervalMs: 7 * 24 * 60 * 60 * 1000,
-  autoContextRefreshIntervalMs: 14 * 24 * 60 * 60 * 1000,
-  autoContextRefreshMinNewMessages: 20,
   ordinaryPostVetoWindowMs: 72 * 60 * 60 * 1000,
   restrictedPreVetoWindowMs: 24 * 60 * 60 * 1000,
   constitutionalApprovalWindowMs: 24 * 60 * 60 * 1000,
@@ -220,18 +184,16 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   defaultEventTimeoutMs: 5_000,
   constitutionalProtectedPaths: [
     'constitution/',
+    ...FOUNDATION_ROOTS,
+    ...MANDATE_PROTECTED_PATHS,
+    'scripts/',
+    'requirements.txt',
     'package.json',
     'package-lock.json',
     'tsconfig.json',
     'worker/tsconfig.json',
+    'worker/package.json',
+    'worker/package-lock.json',
   ],
-  forbiddenPatchPrefixes: [
-    'config.ts',
-    'host/',
-    'engines/',
-    '.git/',
-    '.env',
-    'worker/wrangler.jsonc',
-    'worker/.dev.vars',
-  ],
+  forbiddenPatchPrefixes: EXCLUDED_PATHS,
 };

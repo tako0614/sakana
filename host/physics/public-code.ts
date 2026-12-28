@@ -18,6 +18,7 @@ const SAFE_GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 export interface LivePolityInspector {
   readonly repoDir: string;
+  readonly gitRepoDir?: string;
   readonly activeCommit: string;
   listManifests(): readonly LawModuleManifest[];
   getHealthStatus(): { readonly loadedDomains: readonly string[]; readonly trippedDomains: readonly string[] };
@@ -145,33 +146,39 @@ function isAllowedPublicPathString(p: string): boolean {
 }
 
 /** Reads safe read-only Git HEAD metadata (branch, commit SHA, exact SemVer tag, public commit count). */
+function activeRevision(): string {
+  const sha = process.env.POLITY_ACTIVE_COMMIT?.trim();
+  return sha && /^[0-9a-f]{40}$/i.test(sha) ? sha : 'HEAD';
+}
+
 export function readPublicGitHeadInfo(repoDir: string): PublicGitHeadInfo {
-  let commit = process.env.POLITY_ACTIVE_COMMIT?.trim() || 'genesis';
+  const revision = activeRevision();
+  let commit = revision === 'HEAD' ? 'genesis' : revision;
   let branch = 'polity-active';
   let tag: string | null = process.env.POLITY_ACTIVE_VERSION?.trim() || null;
   let commitCount = 0;
   try {
-    const rev = runPublicGit(repoDir, ['rev-parse', 'HEAD']).trim();
+    const rev = runPublicGit(repoDir, ['rev-parse', revision]).trim();
     if (rev) commit = rev;
   } catch {
     // non-git or worktree fallback
   }
   try {
-    const b = runPublicGit(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
-    if (b && b !== 'HEAD') branch = b;
+    const b = runPublicGit(repoDir, ['rev-parse', '--abbrev-ref', revision]).trim();
+    if (revision === 'HEAD' && b && b !== 'HEAD') branch = b;
   } catch {
     // detached HEAD
   }
   if (!tag) {
     try {
-      const t = runPublicGit(repoDir, ['describe', '--tags', '--exact-match', '--match', 'v*.*.*']).trim();
+      const t = runPublicGit(repoDir, ['describe', '--tags', '--exact-match', '--match', 'v*.*.*', revision]).trim();
       if (t) tag = t;
     } catch {
       // untagged HEAD
     }
   }
   try {
-    const cnt = runPublicGit(repoDir, ['rev-list', '--count', 'HEAD', '--', ...PUBLIC_GIT_PATHSPECS]).trim();
+    const cnt = runPublicGit(repoDir, ['rev-list', '--count', revision, '--', ...PUBLIC_GIT_PATHSPECS]).trim();
     commitCount = Number.parseInt(cnt, 10) || 0;
   } catch {
     commitCount = 0;
@@ -223,6 +230,7 @@ export function listPublicGitCommits(
       String(limit),
       `--format=${REC_SEP}%H${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%an${FIELD_SEP}%ct${FIELD_SEP}%s${FIELD_SEP}%b`,
       '--numstat',
+      activeRevision(),
       '--',
       ...pathspecs,
     ]);

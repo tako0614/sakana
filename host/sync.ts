@@ -1,14 +1,16 @@
+import { publicBallot } from '../laws/governance/approval-display.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { POLITY_CONFIG, resolveArrestSanctionRoleId, resolveVoteChannelId } from '../config.js';
+import { POLITY_CONFIG, resolveArrestSanctionRoleId, resolvePoliceDryRun, resolveVoteChannelId } from '../config.js';
 import { classifyAmendmentTier } from '../constitution/amendment.js';
 import { computeAuditHash, GENESIS_AUDIT_HASH, type AuditBlock } from '../constitution/audit.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import type { ConstitutionalRuntime } from '../constitution/runtime.js';
 import { listPublicDeliberations } from '../laws/governance/channels.js';
-import { INITIAL_SERVER_STATUTES } from '../laws/police/statutes.js';
+import { effectiveDates, effectRule } from '../laws/conduct/effect.js';
+import { INITIAL_SERVER_STATUTES, publicRule } from '../laws/conduct/index.js';
 import type { CloudflarePhysicsBridge } from './physics/cloudflare.js';
 import type { DiscordPhysicsGateway } from './physics/discord.js';
 import { listAllowedPublicLawFiles, listPublicGitCommits, readPublicGitHeadInfo } from './physics/public-code.js';
@@ -80,13 +82,16 @@ export function appendAuditToStorage(
     const prevHash = prevRow?.entry_hash ?? GENESIS_AUDIT_HASH;
     const prevCreatedMs = typeof prevRow?.created_at_ms === 'number' ? prevRow.created_at_ms : 0;
     const createdAtMs = Math.max(Date.now(), prevCreatedMs + 1);
+    // Hash exactly the JSON persisted locally and replicated to the portal.
+    // Optional undefined fields disappear on the wire, including nested ones.
+    const payloadJson = JSON.stringify(entry.payload);
     const input = {
       createdAtMs,
       eventType: entry.eventType,
       guildId: entry.guildId ?? null,
       oldCommit: entry.oldCommit ?? null,
       newCommit: entry.newCommit ?? null,
-      payload: entry.payload,
+      payload: JSON.parse(payloadJson) as Record<string, unknown>,
       prevHash,
     };
     const entryHash = computeAuditHash(input);
@@ -101,7 +106,7 @@ export function appendAuditToStorage(
         input.guildId,
         input.oldCommit,
         input.newCommit,
-        JSON.stringify(input.payload),
+        payloadJson,
         input.prevHash,
         entryHash,
       );
@@ -202,14 +207,15 @@ export async function syncWebPortalMetadata(options: {
   if (!options.cloudflare.isConfigured()) return;
   const now = Date.now();
   const repoDir = options.runtime.host.repoDir;
+  const gitRepoDir = options.runtime.host.gitRepoDir ?? repoDir;
   const activeCommit = options.runtime.host.activeCommit;
   const runtimeStatus = options.runtime.getStatus();
   const storage = (options.storage ?? options.runtime.host.storage) as PolityStorage | null | undefined;
 
   // 1. Executable Constitution Kernel Parameters & Live Git HEAD Metadata
-  const activeVersion = detectActiveVersion(repoDir);
+  const activeVersion = detectActiveVersion(gitRepoDir);
   const publicRepoUrl = detectPublicRepoUrl();
-  const gitHead = readPublicGitHeadInfo(repoDir);
+  const gitHead = readPublicGitHeadInfo(gitRepoDir);
   await options.cloudflare
     .pushJson('/api/polity/meta', {
       guildId: options.guildId,
@@ -223,6 +229,7 @@ export async function syncWebPortalMetadata(options: {
         gitCommitCount: gitHead.commitCount,
         canonicalLawModel: INITIAL_CONSTITUTION.canonicalLawModel,
         canonicalBallotModel: INITIAL_CONSTITUTION.canonicalBallotModel,
+        canonicalWillModel: INITIAL_CONSTITUTION.canonicalWillModel,
         canonicalEmbeddingModel: INITIAL_CONSTITUTION.canonicalEmbeddingModel,
         maxCitizenContextChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
         ordinaryPostVetoWindowMs: INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs,
@@ -266,6 +273,7 @@ export async function syncWebPortalMetadata(options: {
     })
     .catch(() => {});
 
+  const effective = storage?.getLawKv ? effectiveDates(storage) : {};
   // 2b. Living Server Rules Guide + Detailed Internal Statutes (`polity_meta('rules')`) for Web `/<guildId>/rules`
   await options.cloudflare
     .pushJson('/api/polity/meta', {
@@ -273,29 +281,15 @@ export async function syncWebPortalMetadata(options: {
       key: 'rules',
       value: {
         activeCommit,
-        items: INITIAL_SERVER_STATUTES.map((statute) => ({
-          id: statute.id,
-          articleNo: statute.articleNo,
-          title: statute.title,
-          lines: [...statute.publicLines],
-          rationale: statute.rationale,
-          enforcementPosture: statute.enforcementPosture,
-          elements: [...statute.elements],
-          explicitExemptions: [...statute.explicitExemptions],
-          arrestAllow: [...statute.arrestCriteria.allowArrestWhen],
-          arrestForbid: [...statute.arrestCriteria.forbidArrestWhen],
-          firstOffense: statute.sanctionGuideline.firstOffense,
-          severeOrRepeat: statute.sanctionGuideline.severeOrRepeat,
-          indefiniteEligible: statute.sanctionGuideline.indefiniteEligible,
-          japanLawVerifyRequired: statute.sanctionGuideline.japanLawVerifyRequired,
-          detectionSummary: statute.detectionSummary,
-        })),
+        dryRun: resolvePoliceDryRun(),
+        temporalRule: effectRule.text,
+        items: INITIAL_SERVER_STATUTES.map(law => ({ ...publicRule(law), effectiveAtMs: effective[law.id] })),
       },
       updatedAtMs: now,
     })
     .catch(() => {});
 
-  // 2c. Open Public Deliberations (`#議会` pre-draft discussions) for Web `/<guildId>/parliament` & `/rules`
+  // 2c. Open Public Deliberations (`#話し合い` pre-draft discussions) for Web `/<guildId>/parliament` & `/rules`
   if (storage?.polityDb) {
     const openDelibs = listPublicDeliberations(storage, options.guildId)
       .filter((d) => d.status === 'open')
@@ -364,7 +358,7 @@ export async function syncWebPortalMetadata(options: {
 
   // 3b. Hash-Gated Git Commit Log & Path-Scoped Diffs (`constitution/`, `laws/`, `worker/src/polity/` ONLY)
   try {
-    const commits = listPublicGitCommits(repoDir, { limit: 35, includeDiff: true, maxDiffChars: 16_000 });
+    const commits = listPublicGitCommits(gitRepoDir, { limit: 35, includeDiff: true, maxDiffChars: 16_000 });
     if (commits.length > 0) {
       const commitDigest = createHash('sha256')
         .update(`${activeCommit}|${commits.map((c) => `${c.sha}:${c.tagName ?? ''}`).join('|')}`)
@@ -413,21 +407,12 @@ export async function syncWebPortalMetadata(options: {
     // Non-fatal in synthetic/non-git harnesses.
   }
 
-  // 4. Anonymized Telemetry + Hash-Gated Executive/Audit/Context Backfills
+  // 4. Anonymized Telemetry + Hash-Gated Executive/Audit Backfills
   if (storage?.polityDb) {
     try {
       const caseStats = storage.polityDb
         .prepare(`SELECT rule_id AS ruleId, status, COUNT(*) AS count FROM law_cases WHERE guild_id = ? GROUP BY rule_id, status`)
         .all(options.guildId);
-      const contextStats = storage.polityDb
-        .prepare(
-          `SELECT
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) > 0 THEN 1 ELSE 0 END) AS humanCount,
-             SUM(CASE WHEN LENGTH(TRIM(human_text)) = 0 AND deleted_at_ms IS NULL AND LENGTH(TRIM(auto_draft)) > 0 THEN 1 ELSE 0 END) AS autoDraftCount,
-             SUM(CASE WHEN deleted_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS deletedUnknownCount
-           FROM citizen_contexts WHERE guild_id = ?`,
-        )
-        .get(options.guildId) as Record<string, unknown> | undefined;
       const aiLedger = storage.polityDb
         .prepare(
           `SELECT role, provider, model, COUNT(*) AS calls,
@@ -440,14 +425,6 @@ export async function syncWebPortalMetadata(options: {
         )
         .all(options.guildId);
 
-      const democracySvc = options.runtime.getService<{
-        listActiveContexts?: (guildId: string, limit?: number) => Array<{ userId: string }>;
-      }>('democracy');
-      const activeVoterIds = new Set<string>(
-        typeof democracySvc?.listActiveContexts === 'function'
-          ? democracySvc.listActiveContexts(options.guildId, 2000).map((s) => s.userId)
-          : [],
-      );
 
       await options.cloudflare
         .pushJson('/api/polity/meta', {
@@ -458,12 +435,6 @@ export async function syncWebPortalMetadata(options: {
             loadedDomains: runtimeStatus.loadedDomains.length,
             trippedDomains: runtimeStatus.trippedDomains,
             caseStats,
-            contextStats: {
-              humanCount: Number(contextStats?.humanCount ?? 0),
-              autoDraftCount: Number(contextStats?.autoDraftCount ?? 0),
-              deletedUnknownCount: Number(contextStats?.deletedUnknownCount ?? 0),
-              activeVoterCount: activeVoterIds.size,
-            },
             aiLedger,
           },
           updatedAtMs: now,
@@ -521,7 +492,7 @@ export async function syncWebPortalMetadata(options: {
           testSummary: String(pr.test_summary ?? ''),
           courtApproved: Number(pr.court_approved ?? 0) === 1,
           courtNotes: String(pr.court_notes ?? ''),
-          socialScore: safeParse<Record<string, unknown>>(pr.social_score_json, {}),
+          socialScore: publicBallot(safeParse<Record<string, unknown>>(pr.social_score_json, {})),
           windowEndsAtMs: deadlineMs,
           discordLinks,
           createdAtMs: Number(pr.created_at_ms ?? now),
@@ -544,7 +515,9 @@ export async function syncWebPortalMetadata(options: {
       }
 
       // Sync citizen constitutional review petitions (`#裁判所` public petitions)
-      const rawPetitions = storage.getLawKv<Array<Record<string, unknown>>>('governance', `court_petitions:${options.guildId}`);
+      const petitions = storage.getLawKv<Array<Record<string, unknown>>>('governance', `court_petitions:${options.guildId}`);
+      const rawPetitions = Array.isArray(petitions) ? petitions.filter(p =>
+        p.guildId === options.guildId && !p.privateAssessment && !String(p.petitionId ?? '').startsWith('petition-ac-')) : [];
       if (Array.isArray(rawPetitions) && rawPetitions.length > 0) {
         const petDigest = createHash('sha256')
           .update(rawPetitions.map((p) => `${p.petitionId}:${p.verdict}:${p.remediationPending}:${p.threadId ?? ''}`).join('|'))
@@ -629,62 +602,6 @@ export async function syncWebPortalMetadata(options: {
           if (!res.ok) auditAllOk = false;
         }
         if (auditAllOk) storage.setLawKv('host', `audit_sync_hash:${options.guildId}`, latestAuditHash, now);
-      }
-
-      const lastCtxSyncMs = storage.getLawKv<number>('host', `ctx_sync_watermark_v3:${options.guildId}`) ?? 0;
-      const ctxRows = storage.polityDb
-        .prepare(
-          `SELECT user_id, human_text, auto_draft, human_updated_at_ms, auto_updated_at_ms, deleted_at_ms, auto_update_enabled
-           FROM citizen_contexts
-           WHERE guild_id = ?
-             AND MAX(COALESCE(human_updated_at_ms, 0), COALESCE(auto_updated_at_ms, 0), COALESCE(deleted_at_ms, 0)) >= ?
-           ORDER BY MAX(COALESCE(human_updated_at_ms, 0), COALESCE(auto_updated_at_ms, 0), COALESCE(deleted_at_ms, 0)) ASC
-           LIMIT 500`,
-        )
-        .all(options.guildId, lastCtxSyncMs) as Array<Record<string, unknown>>;
-      let ctxAllOk = true;
-      let maxCtxTs = lastCtxSyncMs;
-      for (const c of ctxRows) {
-        const uid = String(c.user_id);
-        const isDeleted = c.deleted_at_ms != null;
-        const autoUpdateEnabled = isDeleted ? false : Number(c.auto_update_enabled ?? 1) !== 0;
-        const humanText = isDeleted ? '' : String(c.human_text ?? '');
-        const autoDraft = isDeleted ? '' : String(c.auto_draft ?? '');
-        const hTs = Number(c.human_updated_at_ms ?? 0);
-        const aTs = Number(c.auto_updated_at_ms ?? 0);
-        let effectiveText = '';
-        if (!isDeleted) {
-          if (!autoUpdateEnabled) effectiveText = humanText.trim() ? humanText : autoDraft;
-          else if (humanText.trim() && autoDraft.trim()) effectiveText = aTs > hTs ? autoDraft : humanText;
-          else effectiveText = humanText.trim() ? humanText : autoDraft;
-        }
-        const isActiveVoter = !isDeleted && effectiveText.trim().length > 0 && (activeVoterIds.size === 0 || activeVoterIds.has(uid));
-        const activeVoterReason = isDeleted || !effectiveText.trim()
-          ? 'unregistered'
-          : isActiveVoter
-            ? 'active'
-            : 'inactive_30d';
-        const rowUpdatedMs =
-          Math.max(hTs, aTs, Number(c.deleted_at_ms ?? 0)) || now;
-        const res = await options.cloudflare
-          .pushJson('/api/polity/context', {
-            guildId: options.guildId,
-            userId: uid,
-            humanText,
-            autoDraft,
-            effectiveText,
-            autoUpdateEnabled,
-            isActiveVoter,
-            activeVoterReason,
-            maxChars: INITIAL_CONSTITUTION.maxCitizenContextChars,
-            updatedAtMs: rowUpdatedMs,
-          })
-          .catch(() => ({ ok: false }));
-        if (res.ok) maxCtxTs = Math.max(maxCtxTs, rowUpdatedMs);
-        else ctxAllOk = false;
-      }
-      if (ctxAllOk && ctxRows.length > 0) {
-        storage.setLawKv('host', `ctx_sync_watermark_v3:${options.guildId}`, maxCtxTs + 1, now);
       }
 
       const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark_v3:${options.guildId}`) ?? 0;

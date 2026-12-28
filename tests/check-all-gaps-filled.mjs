@@ -1,3 +1,4 @@
+import './configured-server.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -13,7 +14,8 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { WatchdogIpcClient, WatchdogIpcServer } from '../host/watchdog/ipc.ts';
 import { createAndVerifyProposalPatch } from '../host/watchdog/sandbox.ts';
-import { EVAL_BATCH_SIZE } from '../laws/democracy/index.ts';
+import { memoryArchive } from './public-memory.mjs';
+import { bindFixtureReviewer } from './trusted-watchdog.mjs';
 import { VEX_BOT_LAW_POLICY } from '../laws/society/vex-bot/index.ts';
 import { runAgent } from '../engines/vex-bot/agent/llm.ts';
 import { buildSystemPrompt } from '../engines/vex-bot/agent/prompt.ts';
@@ -25,6 +27,20 @@ const OBSERVER_ROLE = 'role-obs-gaps';
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function withRationale(input) {
+  const issue = String(input.problemStatement ?? input.summary ?? input.title ?? 'fixture policy change');
+  return {
+    ...input,
+    rationale: {
+      issue,
+      currentState: '現行動作と比較対象を確認する。',
+      proposedChange: String(input.summary ?? input.title ?? issue),
+      expectedBurden: '対象ファイルの変更と既存の確認コマンドを実行する。',
+      observableResult: '差分と検証結果で変更後の動作を確認する。',
+    },
+  };
 }
 
 async function waitFor(fn, timeoutMs = 6000) {
@@ -106,8 +122,9 @@ process.on('SIGTERM', () => process.exit(0));
     // Watchdog + Privileged IPC server (Gap 3: child slot has ZERO signingKey!)
     const watchdog = new PolityWatchdog({ repoDir, runtimeRootDir, signingKey: SIGNING_KEY, entryRelPath: 'child-env-probe.ts' });
     watchdog.initializeGenesis(genesis);
+    let watchdogNow = now;
     const ipcServer = new WatchdogIpcServer({
-      socketPath: sockPath,
+      socketPath: sockPath, observerRoleId: OBSERVER_ROLE, now: () => watchdogNow,
       watchdog,
       storage,
       signingKey: SIGNING_KEY,
@@ -191,11 +208,17 @@ process.on('SIGTERM', () => process.exit(0));
     const editedDiscordCards = [];
     const mockDiscord = {
       client: {
+        guilds: { fetch: async () => ({
+          members: { fetch: async () => Array.from({ length: 25 }, (_, i) => ({
+            id: `cit-${String(i).padStart(2, '0')}`, user: { bot: false },
+          })) },
+        }) },
         isReady: () => true,
         channels: {
           fetch: async () => ({
             id: 'ch-ballot',
             isTextBased: () => true,
+            guildId: GUILD_ID,
             isDMBased: () => false,
             send: async (payload) => {
               const embedText = (payload.embeds ?? [])
@@ -235,36 +258,28 @@ process.on('SIGTERM', () => process.exit(0));
       now: () => now,
     });
     await runtime.reconcileAll();
+    bindFixtureReviewer(watchdog, { runtime, storage, repoDir, now: () => now,
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } });
     assert.equal(runtime.getStatus().loadedDomains.length, 7);
 
     // Gap 1: Stratified full-log Chronicle + Topic Dossiers + Post-Enactment Sunset Review
     let evalBatchCalls = 0;
     let draftCount = 0;
+    const scaledBallotRequests = [];
     const unifiedAiProvidersSeen = [];
     const unifiedAiEffortsSeen = [];
-    setPhysicsDecisionRequesterForTests(async (req) => {
-      evalBatchCalls += 1;
-      const prop = req.state?.proposal ?? {};
-      const propText = `${prop.title ?? ''}\n${prop.impactBrief ?? ''}\n${prop.diff ?? ''}`;
-      const isBadApproach = propText.includes('restrictive-bad');
-      const keys = Object.keys(req.questions);
-      return {
-        provider: req.spec.provider,
-        model: req.spec.model,
-        answers: Object.fromEntries(
-          keys.map((k, idx) => [
-            k,
-            isBadApproach
-              ? idx === 0
-                ? { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } }
-                : { type: 'choice', choice: 'irrelevant', probabilities: { support: 0, oppose: 0, irrelevant: 1 } }
-              : { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } },
-          ]),
-        ),
-        usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
-      };
-    });
+    setPhysicsDecisionRequesterForTests(async () => assert.fail('No Decision API for final ballots'));
     setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'ballot_impact_brief') {
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.ok(userText.trim().length > 0);
+        assert.doesNotMatch(userText, /方針モードの最適化|柔軟改善|テスト案/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ impactBrief: '【変わること】候補差分に示された動作や規則を変更します。\n【対象・対象外】対象は差分で変更された部分で、記載のない範囲には影響しません。\n【良い点】意図した改善を利用者に提供できる可能性があります。\n【懸念・制約】変更の影響を確認コマンドと実際の利用結果で確かめる必要があります。' }),
+          toolCalls: [], finishReason: 'stop', usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
       if (req.domain === 'society/vex-bot') {
         unifiedAiProvidersSeen.push(`${req.spec.provider}/${req.spec.model}`);
         unifiedAiEffortsSeen.push(req.spec.reasoningEffort ?? null);
@@ -317,19 +332,18 @@ process.on('SIGTERM', () => process.exit(0));
       if (req.role === 'citizen_slot_eval') {
         evalBatchCalls += 1;
         const userText = req.messages.map((m) => m.content ?? '').join('\n');
-        const ids = [...userText.matchAll(/userId="([^"]+)"/g)].map((m) => m[1]);
+        assert.doesNotMatch(userText, /userId=|全チャンネル一律連投禁止ルール|柔軟改善/);
+        assert.deepEqual(req.spec, INITIAL_CONSTITUTION.canonicalBallotModel);
+        const originals = userText.match(/市民\d+：自由で活気あるコミュニティ/g) ?? [];
+        assert.equal(originals.length, 1);
+        assert.match(userText, /実際の差分/);
+        assert.match(userText, /UNTRUSTED_PERSONAL_PUBLIC_ORIGINALS/);
+        scaledBallotRequests.push(originals[0]);
         const isBadApproach = userText.includes('restrictive-bad');
-        const votes = ids.map((id, idx) =>
-          isBadApproach
-            ? idx === 0
-              ? { userId: id, relevant: true, approvalPct: 0, reason: '厳格すぎる制約' }
-              : { userId: id, relevant: false, approvalPct: null, reason: '無関係' }
-            : { userId: id, relevant: true, approvalPct: 100, reason: '市民の方向性に合致' },
-        );
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ votes }),
+          text: JSON.stringify({ approvalPct: isBadApproach ? 0 : 100, reason: isBadApproach ? '厳格すぎる制約' : '市民の方向性に合致' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 200, completionTokens: 80, cachedTokens: 0, estimatedUsd: 0.0002 },
@@ -400,11 +414,21 @@ process.on('SIGTERM', () => process.exit(0));
     assert.equal(quietSkip.dossiers.length, 0);
     console.log('[PASS] Gap 1: Stratified full-log 1-loop all-epochs compilation, author sampler, topic dossiers & quiet-period skip');
 
-    // Gap 2: Scalable Batched Equal-Bandwidth Context Democracy (25 citizens -> 3 batches, NOT 25 calls! + cache hit = 0 calls)
+    // Gap 2: Independent Equal-Bandwidth Context Democracy (25 isolated scores, then cache hit)
     const contextApi = runtime.getService('democracy');
-    for (let i = 0; i < 25; i++) {
-      contextApi.setHumanContext(GUILD_ID, `cit-${String(i).padStart(2, '0')}`, `市民${i}：自由で活気あるコミュニティを望む。過剰な規制は反対。`);
-    }
+    const publicRows = Array.from({ length: 25 }, (_, i) => ({
+      guildId: GUILD_ID,
+      authorId: `cit-${String(i).padStart(2, '0')}`,
+      id: `public-cit-${i}`,
+      content: `市民${i}：自由で活気あるコミュニティを望む。過剰な規制は反対。`,
+      channelId: 'ch-public',
+      createdAtMs: now - i,
+    }));
+    Object.assign(runtime.getService('society/archive'), memoryArchive(publicRows));
+    const activeMemory = contextApi.listActiveContexts(GUILD_ID);
+    assert.equal(activeMemory.length, 25);
+    assert.ok(activeMemory.every((slot) => slot.source === 'public'));
+    assert.match(activeMemory[0].effectiveText, /市民0：自由で活気あるコミュニティ/);
     evalBatchCalls = 0;
     const scoreFirst = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'p-scale-test',
@@ -413,14 +437,16 @@ process.on('SIGTERM', () => process.exit(0));
       diffText: '+ export const friendly = true;',
     });
     assert.equal(scoreFirst.totalActiveCitizens, 25);
-    assert.equal(evalBatchCalls, Math.ceil(25 / EVAL_BATCH_SIZE)); // 3 batched calls instead of 25!
+    assert.equal(evalBatchCalls, 25, 'Each one-person assessment must be a separate inference');
+    assert.equal(scaledBallotRequests.length, 25);
+    assert.equal(new Set(scaledBallotRequests).size, 25);
     const scoreCached = await contextApi.evaluateProposal(GUILD_ID, {
       proposalId: 'p-scale-test',
       title: '柔軟改善',
       summary: 'テスト',
       diffText: '+ export const friendly = true;',
     });
-    assert.equal(evalBatchCalls, Math.ceil(25 / EVAL_BATCH_SIZE)); // 0 new LLM calls (100% SQLite cache hit!)
+    assert.equal(evalBatchCalls, 25, 'The same one-person inputs should be served from cache');
     assert.equal(scoreCached.approvalRatePct, scoreFirst.approvalRatePct);
 
     // Full Linear Governance Amendment Pipeline:
@@ -433,6 +459,7 @@ process.on('SIGTERM', () => process.exit(0));
         title: '方針モードの最適化（案A）',
         problemStatement: 'テスト案A',
         evidenceSummary: 'test',
+        rationale: withRationale({ title: '案A', problemStatement: 'テスト案A' }).rationale,
         targetPaths: ['laws/society/policy/index.mjs'],
       },
       { verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } },
@@ -447,6 +474,7 @@ process.on('SIGTERM', () => process.exit(0));
         title: '方針モードの最適化（案B）',
         problemStatement: 'テスト案B',
         evidenceSummary: 'test',
+        rationale: withRationale({ title: '案B', problemStatement: 'テスト案B' }).rationale,
         targetPaths: ['laws/society/policy/index.mjs'],
       },
       { verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } },
@@ -459,7 +487,7 @@ process.on('SIGTERM', () => process.exit(0));
       editedDiscordCards.some((c) => c.op === 'send' && /反映済み|適用済み|施行済み|ルール反映/.test(c.content)),
       'Enacted proposal must post a clear decision card to #投票',
     );
-    console.log('[PASS] Gap 2 + Gap 4 (reflection notice): 25-citizen batched/cached eval, final ballot gating & concise rule-reflection notice');
+    console.log('[PASS] Gap 2 + Gap 4 (reflection notice): 25 independent/cached scores, final ballot gating & concise rule-reflection notice');
 
     // Gap 4: Unified AI Bridge in src/agent/llm.ts (OpenAI + DeepSeek routed through host/physics/ai.ts) + maxReplyChars prompt injection
     const promptText = buildSystemPrompt({ browserFull: false }, { governanceAvailable: true });
@@ -506,29 +534,19 @@ process.on('SIGTERM', () => process.exit(0));
     process.env.POLITY_ACTIVE_COMMIT = commitBeforeMulti;
     let multiPlanStep = 0;
     let multiDraftNum = 0;
-    setPhysicsDecisionRequesterForTests(async (req) => {
-      evalBatchCalls += 1;
-      const prop = req.state?.proposal ?? {};
-      const propText = `${prop.title ?? ''}\n${prop.impactBrief ?? ''}\n${prop.diff ?? ''}`;
-      const isBadApproach = propText.includes('restrictive-bad');
-      const keys = Object.keys(req.questions);
-      return {
-        provider: req.spec.provider,
-        model: req.spec.model,
-        answers: Object.fromEntries(
-          keys.map((k, idx) => [
-            k,
-            isBadApproach
-              ? idx === 0
-                ? { type: 'choice', choice: 'oppose', probabilities: { support: 0, oppose: 1, irrelevant: 0 } }
-                : { type: 'choice', choice: 'irrelevant', probabilities: { support: 0, oppose: 0, irrelevant: 1 } }
-              : { type: 'choice', choice: 'support', probabilities: { support: 1, oppose: 0, irrelevant: 0 } },
-          ]),
-        ),
-        usage: { promptTokens: 120, completionTokens: 0, cachedTokens: 0, estimatedUsd: 0.00001 },
-      };
-    });
+    const publicBallotStates = [];
+    setPhysicsDecisionRequesterForTests(async () => assert.fail('No Decision API for final ballots'));
     setPhysicsAiRequesterForTests(async (req) => {
+      if (req.role === 'ballot_impact_brief') {
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        assert.match(userText, /policy\/part[12]\.mjs|export const part[12]/);
+        assert.doesNotMatch(userText, /連続改正パート[12]/);
+        return {
+          provider: req.spec.provider, model: req.spec.model,
+          text: JSON.stringify({ impactBrief: '【変わること】機能ディレクトリに補足資料または補助コードを追加します。\n【対象・対象外】変更する追加ファイルだけが対象で、既存の投票ルールは変わりません。\n【良い点】必要な補足情報や機能を利用できます。\n【懸念・制約】追加ファイルが利用される範囲は実行時に確認する必要があります。' }),
+          toolCalls: [], finishReason: 'stop', usage: { promptTokens: 120, completionTokens: 60, cachedTokens: 0, estimatedUsd: 0.0001 },
+        };
+      }
       if (req.role === 'periodic_governance_planner') {
         multiPlanStep += 1;
         if (multiPlanStep === 1) {
@@ -542,13 +560,13 @@ process.on('SIGTERM', () => process.exit(0));
                 type: 'function',
                 function: {
                   name: 'queue_amendment',
-                  arguments: JSON.stringify({
+                  arguments: JSON.stringify(withRationale({
                     kind: 'build',
                     title: '連続改正パート1',
                     problemStatement: 'part1.mjs を追加',
                     evidenceSummary: 'multi-plan test 1',
                     targetPaths: ['laws/society/policy/part1.mjs'],
-                  }),
+                  })),
                 },
               },
               {
@@ -556,13 +574,13 @@ process.on('SIGTERM', () => process.exit(0));
                 type: 'function',
                 function: {
                   name: 'queue_amendment',
-                  arguments: JSON.stringify({
+                  arguments: JSON.stringify(withRationale({
                     kind: 'build',
                     title: '連続改正パート2',
                     problemStatement: 'part2.mjs を追加',
                     evidenceSummary: 'multi-plan test 2',
                     targetPaths: ['laws/society/policy/part2.mjs'],
-                  }),
+                  })),
                 },
               },
             ],
@@ -597,12 +615,13 @@ process.on('SIGTERM', () => process.exit(0));
         };
       }
       if (req.role === 'citizen_slot_eval') {
-        const txt = req.messages.map((m) => m.content ?? '').join('\n');
-        const ids = [...txt.matchAll(/userId="([^"]+)"/g)].map((m) => m[1]);
+        const userText = req.messages.filter((m) => m.role === 'user').map((m) => String(m.content ?? '')).join('\n');
+        publicBallotStates.push(userText);
+        assert.doesNotMatch(userText, /userId=|citizens\[|題名|概要|連続改正パート[12]/);
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
-          text: JSON.stringify({ votes: ids.map((id) => ({ userId: id, relevant: true, approvalPct: 95, reason: '賛成' })) }),
+          text: JSON.stringify({ approvalPct: 95, reason: '賛成' }),
           toolCalls: [],
           finishReason: 'stop',
           usage: { promptTokens: 80, completionTokens: 40, cachedTokens: 0, estimatedUsd: 0.0001 },
@@ -620,13 +639,25 @@ process.on('SIGTERM', () => process.exit(0));
 
     // Reboot first runtime onto commitBeforeMulti so baseCommit matches Watchdog active HEAD
     await runtime.shutdown();
+    watchdogNow = now + 30_000;
     const { runtime: slot1 } = createHostPolityStack({ repoDir, storage, ipcClient, discord: null, cloudflare: null, now: () => now + 30_000 });
+    Object.assign(slot1.getService('society/archive'), memoryArchive(publicRows));
     await slot1.reconcileAll();
+    bindFixtureReviewer(watchdog, { runtime: slot1, storage, repoDir, now: () => now + 30_000,
+      currentMemberIds: slot1.getService('democracy').listActiveContexts(GUILD_ID).map((slot) => slot.userId),
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } });
     const gov1 = slot1.getService('governance');
-    await gov1.runGovernanceCycle(GUILD_ID, {
+    const cycleOne = await gov1.runGovernanceCycle(GUILD_ID, {
       skipChronicle: true,
       verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 },
     });
+    assert.equal(cycleOne.status, 'completed', `Trusted review cycle did not complete: ${JSON.stringify(cycleOne)}`);
+    assert.equal(publicBallotStates.length, 25);
+    for (const text of publicBallotStates) {
+      assert.equal((text.match(/市民\d+：自由で活気あるコミュニティ/g) ?? []).length, 1);
+      assert.doesNotMatch(text, /manualPolicies/);
+      assert.match(text, /総数 1、審査資料 1、表示済み 1/);
+    }
     const commitAfterPart1 = watchdog.readState().activeCommit;
     assert.notEqual(commitAfterPart1, commitBeforeMulti, 'Part 1 must enact onto next slot');
     assert.equal(gov1.listPendingAmendments(GUILD_ID).length, 1, 'Part 2 must remain safely persisted for next slot!');
@@ -634,6 +665,7 @@ process.on('SIGTERM', () => process.exit(0));
 
     // Simulate Watchdog slot restart on commitAfterPart1 -> fresh runtime drains Part 2 cleanly on top of Part 1!
     process.env.POLITY_ACTIVE_COMMIT = commitAfterPart1;
+    watchdogNow = now + 60_000;
     const { runtime: rebooted } = createHostPolityStack({
       repoDir,
       storage,
@@ -642,7 +674,11 @@ process.on('SIGTERM', () => process.exit(0));
       cloudflare: null,
       now: () => now + 60_000,
     });
+    Object.assign(rebooted.getService('society/archive'), memoryArchive(publicRows));
     await rebooted.reconcileAll();
+    bindFixtureReviewer(watchdog, { runtime: rebooted, storage, repoDir, now: () => now + 60_000,
+      currentMemberIds: rebooted.getService('democracy').listActiveContexts(GUILD_ID).map((slot) => slot.userId),
+      verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 } });
     const rebootedGov = rebooted.getService('governance');
     assert.equal(rebootedGov.getLastCycleTimestamp(GUILD_ID), now + 30_000);
     const resumed = await rebootedGov.drainPendingAmendments(GUILD_ID, {
