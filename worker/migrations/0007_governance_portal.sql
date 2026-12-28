@@ -1,4 +1,4 @@
--- Unified Governance Portal tables for sakana.takos.jp (bills & judicial cases)
+-- Unified Governance Portal tables (bills & judicial cases)
 -- Stores only public, anonymized governance records (no private user IDs or PII).
 
 CREATE TABLE IF NOT EXISTS governance_bills (

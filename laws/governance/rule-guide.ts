@@ -1,24 +1,27 @@
+import { labels as enactmentLabels } from '../../host/physics/enactment-history.js';
+import { effectiveDates, effectRule } from '../conduct/effect.js';
+import { COMMUNITY_PURPOSE } from '../../constitution/charter.js';
+import { proposalListButton } from './proposal-panel.js';
 import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
   PermissionFlagsBits,
+  StringSelectMenuBuilder,
   type Message,
 } from 'discord.js';
 import {
-  POLITY_CONFIG,
   resolveCourtChannelId,
+  resolvePoliceDryRun,
   resolveParliamentChannelId,
   resolveRulesChannelId,
 } from '../../config.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
-import { readPublicGitHeadInfo } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { getReadyDiscordClient, NO_MENTIONS } from '../shared/discord.js';
 import { sha256Hex } from '../shared/polity-utils.js';
-import { INITIAL_SERVER_STATUTES } from '../police/statutes.js';
-import type { WebPortalSyncApi } from '../society/web-portal/api.js';
+import { INITIAL_SERVER_STATUTES, temporaryRestrictionText } from '../conduct/index.js';
 
 /**
  * Live Rules Channel Guide ("かんたんルール") (`laws/governance/rule-guide.ts`).
@@ -26,7 +29,7 @@ import type { WebPortalSyncApi } from '../society/web-portal/api.js';
  * SINGLE SOURCE OF TRUTH for the human-facing server rules displayed in:
  * 1. Discord `#ルール` channel (single auto-updated message, edited in-place whenever rules change)
  * 2. Discord `/rules` command
- * 3. Web Console Server Rules page (`https://sakana.takos.jp/<guildId>`)
+ * 3. Optional Web rules page
  */
 
 export interface RuleGuideItem {
@@ -39,7 +42,7 @@ export const RULE_GUIDE_HEADING = '## かんたんルール';
 
 /**
  * Human-readable community rules derived directly from the detailed internal statute registry
- * (`laws/police/statutes.ts`). Amendable through the normal Tier 2 governance cycle.
+ * (`laws/conduct/index.ts`). Amendable through the normal Tier 2 governance cycle.
  */
 export const SERVER_RULE_GUIDE_ITEMS: readonly RuleGuideItem[] = INITIAL_SERVER_STATUTES.map((statute) => ({
   id: statute.id,
@@ -53,6 +56,7 @@ export function rulesChannelIdFor(): string | null {
 
 export interface RenderedRuleGuidePayload {
   readonly content: string;
+  readonly description: string;
   readonly embeds: readonly EmbedBuilder[];
   readonly contentHash: string;
   readonly components: readonly ActionRowBuilder<ButtonBuilder>[];
@@ -60,32 +64,30 @@ export interface RenderedRuleGuidePayload {
 
 export function buildRuleGuidePayload(
   guildId: string,
-  webBaseUrl?: string | null,
+  _webBaseUrl?: string | null,
   _gitRefLabel?: string | null,
 ): RenderedRuleGuidePayload {
-  const origin = (webBaseUrl ?? POLITY_CONFIG.web.publicUrl).trim().replace(/\/+$/, '');
-  const baseUrl = `${origin}/${encodeURIComponent(guildId)}`;
-  const parliamentUrl = `${baseUrl}/parliament`;
-  const courtUrl = `${baseUrl}/court`;
-
   const parlCh = resolveParliamentChannelId();
   const courtCh = resolveCourtChannelId();
-  const parlMention = parlCh ? `<#${parlCh}>` : '`#議会`';
-  const courtMention = courtCh ? `<#${courtCh}>` : '`#裁判所`';
-
-  const itemBlocks = SERVER_RULE_GUIDE_ITEMS.map(
-    (item) => `- **${item.title}**：${item.lines.join(' ')}`,
-  );
+  const itemBlocks = [COMMUNITY_PURPOSE, ...SERVER_RULE_GUIDE_ITEMS.map(
+    (item) => `- **${item.title}**　${item.lines.join(' ')}`,
+  )];
 
   const footerBlock = [
-    '### 参加・通報・裁判',
-    '- **通報**：チャンネルで `@通報`',
-    `- **弁明・異議**：${courtMention} か Bot への DM（処罰は裁判の判決後のみ）`,
-    `- **ルール改正**：${parlMention} で話すか、下の「マイ方針を編集」から方針を書く`,
+    '### 困ったとき',
+    '- **通報**　問題の発言に `@通報` と返信。非公開で知らせるには、投稿の「アプリ」→「このメッセージを通報」。',
+    '- **弁明・異議**　' + (courtCh ? '<#' + courtCh + '> ' : '下の') + '「自分の案件」から。提出した内容は公開されます。',
+    '- **ルールの相談・改正**　' + (parlCh ? '<#' + parlCh + '> のスレッドに返信できます。' : '「議案を見る」から提案を確認できます。'),
+    '',
+    effectRule.text,
+    resolvePoliceDryRun()
+      ? '現在はテスト運用中です。審査や通知は行いますが、警察による投稿削除・参加制限は行いません。'
+      : '処分は裁判所の判決後に行います。今すぐ被害を止める必要があるときだけ、先に投稿の削除や一時制限を行います。',
+    '自動投票では、各自が公開した元の発言をもとに改正案との適合度を推定します。50%は中立です。参加の停止・再開は「自動投票」から。',
   ].join('\n');
 
-  const sections = [RULE_GUIDE_HEADING, itemBlocks.join('\n'), footerBlock];
-  let content = sections.join('\n\n');
+  const description = [itemBlocks.join('\n'), footerBlock].join('\n\n');
+  let content = `${RULE_GUIDE_HEADING}\n\n${description}`;
   const embeds: EmbedBuilder[] = [];
 
   if (content.length > 1980) {
@@ -108,22 +110,59 @@ export function buildRuleGuidePayload(
   }
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`polity:context:btn:edit:${guildId}`)
-      .setLabel('マイ方針を編集')
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId(`polity:rules:guide:${guildId}`)
-      .setLabel('使いかた')
-      .setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('議会').setURL(parliamentUrl),
-    new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('裁判所').setURL(courtUrl),
+    new ButtonBuilder().setCustomId(`polity:rules:details:${guildId}`).setLabel('判断基準と対象外').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`polity:participation:${guildId}`).setLabel('自動投票').setStyle(ButtonStyle.Secondary),
+    proposalListButton(),
+    new ButtonBuilder().setCustomId(`polity:court:mycases:${guildId}`).setLabel('自分の案件').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`polity:rules:guide:${guildId}`).setLabel('使いかた').setStyle(ButtonStyle.Secondary),
   );
 
   const embedsDigest = embeds.map((e) => e.data.description ?? '').join('|');
-  const contentHash = sha256Hex(`v3|${content}|${embedsDigest}|${parliamentUrl}|${courtUrl}`);
+  const contentHash = sha256Hex(JSON.stringify([content, embedsDigest, row.toJSON()]));
 
-  return { content, embeds, contentHash, components: [row] };
+  return { content, description: embeds.length ? '' : description, embeds, contentHash, components: [row] };
+}
+
+export function ruleDetailsPanel(guildId: string, selectedId?: string, procedure = false, storage?: PolityStorage) {
+  const selected = INITIAL_SERVER_STATUTES.find((rule) => rule.id === selectedId);
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(`polity:rules:select:${guildId}`)
+    .setPlaceholder('知りたいルールを選んでください')
+    .addOptions(INITIAL_SERVER_STATUTES.map((rule) => ({
+      label: rule.title, value: rule.id, default: selected?.id === rule.id,
+    })));
+  const list = (lines: readonly string[]) => lines.map((v) => `・${v}`).join('\n');
+  const fields = !selected ? [] : procedure ? [
+    { name: '自動検知', value: selected.detectionSummary },
+    { name: '一時制限をしない場合', value: list(selected.arrestCriteria.forbidArrestWhen) },
+    { name: '一時制限', value: temporaryRestrictionText(selected) },
+    { name: '初回の対応', value: selected.sanctionGuideline.firstOffense },
+    { name: '繰り返しと重大な例外', value: selected.sanctionGuideline.severeOrRepeat },
+  ] : [
+    { name: 'このルールの目的', value: selected.rationale },
+    { name: '対象となる行為', value: list(selected.elements) },
+    { name: '対象外の例', value: list(selected.explicitExemptions) },
+  ];
+  const effectiveAt = selected && storage ? effectiveDates(storage)[selected.id] : undefined;
+  if (effectiveAt) fields.push({ name: '現行の基準の施行日時',
+    value: '<t:' + Math.floor(effectiveAt / 1000) + ':F>\n' + effectRule.text });
+  if (storage?.enactments?.length) fields.push({ name: '法全体の施行履歴（直近5件）',
+    value: storage.enactments.slice(-5).reverse().map(row =>
+      '#' + row.sequence + ' ' + enactmentLabels[row.kind] + ' · ' + row.commit.slice(0, 12) +
+      (row.atMs === null ? ' · 日時不明' : ' · <t:' + Math.floor(row.atMs / 1000) + ':f>')).join('\n') });
+  const embed = new EmbedBuilder().setTitle(selected?.title ?? '判断基準と対象外')
+    .setDescription(selected ? selected.publicLines.join('\n') : '下のメニューから、気になる項目だけ確認できます。')
+    .addFields(fields);
+  const components: Array<ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>> = [
+    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select),
+  ];
+  if (selected) {
+    components.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(`polity:rules:${procedure ? 'scope' : 'procedure'}:${guildId}:${selected.id}`)
+        .setLabel(procedure ? '対象と対象外に戻る' : '検知と処分の基準').setStyle(ButtonStyle.Secondary),
+    ));
+  }
+  return { embeds: [embed], components, allowedMentions: NO_MENTIONS };
 }
 
 interface StoredRuleGuideState {
@@ -136,7 +175,7 @@ const syncInFlight = new Set<string>();
 
 /**
  * Ensures the configured `#ルール` channel holds a single up-to-date "かんたんルール" message
- * ending with the Context Editor CTA & link buttons.
+ * with native controls that open private panels.
  */
 export async function syncRulesChannelGuide(
   ctx: LawExecutionContext,
@@ -184,12 +223,7 @@ export async function syncRulesChannelGuide(
       }
     }
 
-    const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
-    const rulesUrl = portal?.rulesUrl(guildId);
-    const webBase = rulesUrl ? rulesUrl.replace(new RegExp(`/${guildId}(?:/rules)?$`), '') : POLITY_CONFIG.web.publicUrl;
-    const head = ctx.host.repoDir ? readPublicGitHeadInfo(ctx.host.repoDir) : null;
-    const gitRefLabel = head ? (head.tag ? `${head.tag} · ${head.shortCommit}` : head.shortCommit) : null;
-    const rendered = buildRuleGuidePayload(guildId, webBase, gitRefLabel);
+    const rendered = buildRuleGuidePayload(guildId);
 
     const kvKey = `rule_guide_msg:${guildId}:${channelId}`;
     const saved = storage.getLawKv<StoredRuleGuideState>('governance', kvKey);

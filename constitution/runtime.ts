@@ -70,13 +70,6 @@ const FORBIDDEN_DESTRUCTIVE_DISCORD_PROPS = new Set([
   'leave',
   'setOwner',
 ]);
-const HOST_ONLY_WATCHDOG_PROPS = new Set([
-  'initializeGenesis',
-  'startActiveProcess',
-  'watchAndRunActiveProcess',
-  'stopAll',
-]);
-
 const DISCORD_CAPABILITIES: readonly CapabilityPermission[] = [
   'discord.read',
   'discord.send',
@@ -365,40 +358,28 @@ function createScopedDiscord(rawDiscord: unknown, domain: string, caps: Readonly
 
 function createScopedWatchdog(rawWatchdog: unknown, domain: string, caps: ReadonlySet<CapabilityPermission>): unknown {
   if (!rawWatchdog || typeof rawWatchdog !== 'object') return rawWatchdog;
-  return new Proxy(rawWatchdog as Record<string, unknown>, {
-    get(target, prop) {
-      if (typeof prop === 'string' && HOST_ONLY_WATCHDOG_PROPS.has(prop)) {
-        return () => {
-          throw new Error(`Capability denied for "${domain}": watchdog.${prop}() is host-only`);
-        };
-      }
-      if (prop === 'activateProposal' || prop === 'importProposalBundle') {
+  const rpc = Reflect.get(rawWatchdog, 'call');
+  if (typeof rpc !== 'function') return null;
+  // Never proxy the supervisor object itself. An allowlist also keeps future
+  // privileged operations private until their capability is explicitly granted.
+  const bridge = Object.freeze({
+    call(op: string, ...args: unknown[]) {
+      if (op === 'review_proposal' || op === 'activate_proposal') {
         assertCapability(caps, domain, 'watchdog.propose');
-      } else if (prop === 'evaluatePostVetoAndMaybeRollback' || prop === 'forceRollback') {
+      } else if (op === 'evaluate_post_veto') {
         assertCapability(caps, domain, 'watchdog.rollback');
-      } else if (prop === 'call') {
-        const fn = Reflect.get(target, prop) as ((op: string, ...rest: unknown[]) => unknown) | undefined;
-        if (typeof fn !== 'function') return undefined;
-        return (op: string, ...rest: unknown[]) => {
-          if (op === 'import_proposal_bundle' || op === 'activate_proposal') {
-            assertCapability(caps, domain, 'watchdog.propose');
-          } else if (op === 'evaluate_post_veto') {
-            assertCapability(caps, domain, 'watchdog.rollback');
-          } else if (
-            op === 'seal_discord_action' ||
-            op === 'verify_web_action' ||
-            op === 'verify_discord_observer_vote' ||
-            op === 'register_dual_observer_ban' ||
-            op === 'execute_dual_observer_ban' ||
-            op === 'cancel_dual_observer_ban'
-          ) {
-            throw new Error(`Capability denied for "${domain}": IPC op "${op}" is host-only`);
-          }
-          return fn.call(target, op, ...rest);
-        };
+      } else if (op !== 'ping') {
+        throw new Error(`Capability denied for "${domain}": IPC op "${op}" is host-only`);
       }
-      const value = Reflect.get(target, prop);
-      return typeof value === 'function' ? value.bind(target) : value;
+      return Reflect.apply(rpc, rawWatchdog, [op, ...args]);
+    },
+  });
+  return new Proxy(bridge, {
+    get(target, prop) {
+      if (prop === 'call') return target.call;
+      if (prop === 'then' || prop === 'toJSON' || typeof prop !== 'string') return undefined;
+      if (prop === 'forceRollback') assertCapability(caps, domain, 'watchdog.rollback');
+      throw new Error(`Capability denied for "${domain}": watchdog.${prop} is host-only`);
     },
   });
 }
@@ -413,6 +394,8 @@ function createScopedHost(
 
   return {
     repoDir: rawHost.repoDir,
+    gitRepoDir: rawHost.gitRepoDir ?? rawHost.repoDir,
+    ...(domain === 'governance' && rawHost.startupRollback ? { startupRollback: rawHost.startupRollback } : {}),
     activeCommit: rawHost.activeCommit,
     canonicalAi: caps.has('ai.canonical')
       ? rawHost.canonicalAi
@@ -645,23 +628,38 @@ export class ConstitutionalRuntime {
 
   async runSchedule(domain: string, scheduleId: string): Promise<void> {
     const mod = this.modules.find((m) => m.manifest.domain === domain);
-    if (!mod?.onSchedule || this.isTripped(domain)) return;
+    if (!mod?.onSchedule) return;
+    const tripped = this.isTripped(domain);
+    // Sanction expiry is bounded cleanup and must keep running when police AI work
+    // trips the shared domain circuit. Keep this exception tied to the core police
+    // domain and its explicitly registered cleanup schedule.
+    const isPoliceSanctionExpiry =
+      domain === 'police' &&
+      scheduleId === 'expire-sanctions' &&
+      mod.manifest.schedules?.some((schedule) => schedule.id === scheduleId) === true;
+    if (tripped && !isPoliceSanctionExpiry) return;
     const lockKey = `${domain}:${scheduleId}`;
     if (this.runningSchedules.has(lockKey)) return;
     this.runningSchedules.add(lockKey);
     const spec = mod.manifest.schedules?.find((s) => s.id === scheduleId);
     const timeoutMs = spec?.timeoutMs ?? 120_000;
+    const execution = Promise.resolve().then(() => mod.onSchedule?.(scheduleId, this.createContext(domain)));
+    // A timeout only bounds how long the caller waits; it cannot cancel work that
+    // may still be mutating state. Keep the ownership lock until that work settles.
+    void execution.then(
+      () => this.runningSchedules.delete(lockKey),
+      () => this.runningSchedules.delete(lockKey),
+    );
     try {
       await withTimeout(
-        Promise.resolve(mod.onSchedule(scheduleId, this.createContext(domain))),
+        execution,
         timeoutMs,
         `${domain}.onSchedule(${scheduleId})`,
       );
-      this.recordSuccess(domain);
+      // A successful cleanup must not reset a tripped circuit for unrelated AI work.
+      if (!tripped && !this.isTripped(domain)) this.recordSuccess(domain);
     } catch (error) {
       this.recordFailure(domain, error);
-    } finally {
-      this.runningSchedules.delete(lockKey);
     }
   }
 

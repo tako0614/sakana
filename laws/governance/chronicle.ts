@@ -1,3 +1,4 @@
+import { PUBLIC_EVIDENCE_TOOLS, publicEvidence } from './review-evidence.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import type { AiToolDefinition, LawExecutionContext } from '../../constitution/types.js';
 import { UNTRUSTED_DATA_SYSTEM_RULE, wrapUntrustedData } from '../../host/physics/prompt-guard.js';
@@ -19,7 +20,8 @@ import {
 import type { ArchiveLawApi, ArchivedPublicMessage } from '../society/archive/api.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { ChronicleDocument } from './api.js';
-import { listCitizenCourtPetitions } from './court-intake.js';
+import { formatAggregateApproval } from './approval-display.js';
+import { publicPetitions } from './petition-visibility.js';
 
 /**
  * Full-History Chronicle & Editorial Whitepaper Compiler (`laws/governance/chronicle.ts`).
@@ -266,7 +268,7 @@ async function compileRemainingHistoricalEpochs(
         const excerpt = sample.sampledMessages
           .map(
             (m) =>
-              `[${new Date(m.createdAtMs).toISOString().slice(0, 10)} ${channelLabel(channelNames, m.channelId)}] ${m.content.replace(/\s+/g, ' ').slice(0, 190)}`,
+              `[id=${m.id} ${new Date(m.createdAtMs).toISOString().slice(0, 10)} ${channelLabel(channelNames, m.channelId)}] ${m.content.replace(/\s+/g, ' ').slice(0, 190)}`,
           )
           .join('\n');
 
@@ -287,7 +289,7 @@ async function compileRemainingHistoricalEpochs(
                   UNTRUSTED_DATA_SYSTEM_RULE,
                   '対象期間の公開ログ標本から、この時代の空気感・主な話題・出来事が分かる短い日本語 Markdown メモ（400〜800字）を書いてください。',
                   '構成: 主な話題とよく動いたチャンネル、印象的な出来事や議論、あれば課題。材料が少ない場合は短くて構いません（水増し禁止）。',
-                  '厳守事項: 個人名・生の発言引用・メタ予防線（「断片的な標本のため〜」等）・官僚語（「〜が示唆される」「〜が求められる」「健全な発展」等）は一切書かないこと。',
+                  '対象期間・件数を区別し、入力で確認できない事実は不明と書く。標本から全体の傾向や合意を断定しない。',
                 ].join('\n\n'),
               },
               {
@@ -348,8 +350,8 @@ function buildGovernanceAndJudicialBrief(
 
   // 1. Live Git Repository State
   if (ctx.host.repoDir) {
-    const head = readPublicGitHeadInfo(ctx.host.repoDir);
-    const commits = listPublicGitCommits(ctx.host.repoDir, { limit: 8 });
+    const head = readPublicGitHeadInfo(ctx.host.gitRepoDir ?? ctx.host.repoDir);
+    const commits = listPublicGitCommits(ctx.host.gitRepoDir ?? ctx.host.repoDir, { limit: 8 });
     sections.push(
       [
         `### 稼働リポジトリ（Git）`,
@@ -375,16 +377,13 @@ function buildGovernanceAndJudicialBrief(
     if (props.length > 0) {
       sections.push(
         [
-          `### 議会・法改正の推移（直近 ${props.length} 件）`,
+          `### ルール変更の記録（直近 ${props.length} 件）`,
           ...props.map((p) => {
-            const sc = safeJsonParse<{ approvalRatePct?: number; supportCount?: number; opposeCount?: number }>(
+            const sc = safeJsonParse<Record<string, unknown>>(
               String(p.social_score_json || '{}'),
               {},
             );
-            const voteText =
-              typeof sc.approvalRatePct === 'number'
-                ? `賛成率 ${sc.approvalRatePct}% (${sc.supportCount ?? 0}/${sc.opposeCount ?? 0})`
-                : '開票前';
+            const voteText = formatAggregateApproval(sc) ?? '開票前';
             const dt = new Date(Number(p.created_at_ms ?? 0)).toISOString().slice(0, 10);
             return `- [${dt}] **${String(p.title)}**（${formatTierJa(String(p.tier))} / ${formatProposalStatusJa(String(p.status), String(p.tier))} / ${voteText}）: ${String(p.summary ?? '').replace(/\s+/g, ' ').slice(0, 140)}`;
           }),
@@ -396,14 +395,14 @@ function buildGovernanceAndJudicialBrief(
   }
 
   // 3. Citizen Constitutional Petitions
-  const petitions = listCitizenCourtPetitions(storage, guildId).slice(0, 10);
+  const petitions = publicPetitions(storage, guildId).slice(-10);
   if (petitions.length > 0) {
     sections.push(
       [
         `### 市民からの違憲審査申立て（${petitions.length} 件）`,
         ...petitions.map(
           (p) =>
-            `- **${p.subject}** → 判決: ${p.tagName}${p.remediationPending ? '（議会で是正待ち）' : ''} — ${p.rulingSummary.slice(0, 120)}`,
+            `- **${p.subject}** → 判決: ${p.tagName}${p.remediationPending ? '（修正待ち）' : ''} — ${p.rulingSummary.slice(0, 120)}`,
         ),
       ].join('\n'),
     );
@@ -467,7 +466,7 @@ export async function compileGovernanceChronicle(
   );
 
   const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
-  const activeSlots = democracy ? democracy.listActiveContexts(guildId, 2000) : [];
+  const activeSlots = democracy ? democracy.listActiveContexts(guildId, Infinity) : [];
   const currentWillHash = sha256Short(
     activeSlots.map((s) => `${s.userId}:${s.effectiveText}`).join('\n'),
     24,
@@ -503,27 +502,36 @@ export async function compileGovernanceChronicle(
       )
     : [];
   const sampledContexts: string[] = [];
+  const citizenSourceCount = activeSlots.length || willRoot?.totalCitizens || 0;
   if (activeSlots.length > 0) {
-    const stride = Math.max(1, Math.floor(activeSlots.length / 28));
-    for (let i = 0; i < activeSlots.length && sampledContexts.length < 28; i += stride) {
-      const slot = activeSlots[i]!;
+    const selected = [...activeSlots]
+      .sort((a, b) => sha256Short(a.userId, 24).localeCompare(sha256Short(b.userId, 24)))
+      .slice(0, 28);
+    for (const slot of selected) {
       const txt = slot.effectiveText.replace(/\s+/g, ' ').trim();
       if (txt) sampledContexts.push(`- 市民#${sampledContexts.length + 1}: ${txt.slice(0, 320)}`);
     }
   } else if (willRoot?.entries?.length) {
-    for (const [idx, e] of willRoot.entries.slice(0, 28).entries()) {
-      sampledContexts.push(`- 市民#${idx + 1}: ${e.text.replace(/\s+/g, ' ').slice(0, 320)}`);
+    const selected = [...willRoot.entries]
+      .sort((a, b) => sha256Short(a.userId, 24).localeCompare(sha256Short(b.userId, 24)))
+      .slice(0, 28);
+    for (const e of selected) {
+      sampledContexts.push(`- 市民#${sampledContexts.length + 1}: ${e.text.replace(/\s+/g, ' ').slice(0, 320)}`);
     }
   }
-  const willDigest = [
+  const willDigestFull = [
     ...(clusterLines.length > 0 ? ['【話題クラスタ構成】', ...clusterLines, ''] : []),
-    ...(sampledContexts.length > 0 ? [`【アクティブ市民の要望・価値観標本（全 ${activeSlots.length || willRoot?.totalCitizens || sampledContexts.length} 名から抽出・全員等しく1人1票）】`, ...sampledContexts] : []),
+    ...(sampledContexts.length > 0 ? [`【アクティブ市民の要望・価値観標本（対象 ${citizenSourceCount} 名中 ${sampledContexts.length} 名。IDハッシュ順の固定抽出。代表性・総意は保証しない）】`, ...sampledContexts] : []),
+    ...(citizenSourceCount > sampledContexts.length ? [`未掲載: ${citizenSourceCount - sampledContexts.length} 名。必要なら browse_will_tree / search_will で追加確認。`] : []),
   ].join('\n');
+  const willDigest = willDigestFull.length > 8500
+    ? `${willDigestFull.slice(0, 8500)}\n（初期入力で ${willDigestFull.length - 8500} 文字を省略。browse_will_tree / search_will で追加確認可能）`
+    : willDigestFull;
 
   const logDigest = balancedRecent
     .map(
       (m) =>
-        `[${new Date(m.createdAtMs).toISOString().slice(0, 10)} ${channelLabel(channelNames, m.channelId)}] ${m.content.replace(/\s+/g, ' ').slice(0, 170)}`,
+        `[id=${m.id} ${new Date(m.createdAtMs).toISOString().slice(0, 10)} ${channelLabel(channelNames, m.channelId)}] ${m.content.replace(/\s+/g, ' ').slice(0, 170)}`,
     )
     .join('\n');
 
@@ -540,11 +548,13 @@ export async function compileGovernanceChronicle(
         `- 記録期間: ${atlas.earliestAtMs > 0 ? new Date(atlas.earliestAtMs).toISOString().slice(0, 10) : '—'} 〜 ${atlas.latestAtMs > 0 ? new Date(atlas.latestAtMs).toISOString().slice(0, 10) : '—'}`,
         `- 全期間累計: 総発言 ${atlas.totalMessages.toLocaleString('en-US')}件 / 累計参加者 ${atlas.uniqueAuthors.toLocaleString('en-US')}名`,
         `- 直近30日の上位チャンネル合計: ${total30dMsgs.toLocaleString('en-US')}件 / 前回更新以降の新着: ${newSincePrev.length}件`,
-        `- 現在のコンテキスト民主主義 採決対象アクティブ市民: ${activeSlots.length || willRoot?.totalCitizens || 0}名`,
+        `- 現在のコンテキスト民主主義 採決対象アクティブ市民: ${citizenSourceCount}名`,
+        `- 発言者の初期標本: ${sampledContexts.length}/${citizenSourceCount}名（固定ハッシュ抽出。代表性や合意の証明ではない）`,
+        '- 公開ログは直近30日分から最大400件取得し、その中から均衡標本を作る。保存期間全体や30日全件の網羅ではない。',
         ...(top30dLines.length > 0 ? ['- 直近30日に活発な公開チャンネル:', ...top30dLines] : []),
         ...(topAllLines.length > 0 ? ['- 全期間で発言が多い公開チャンネル:', ...topAllLines] : []),
       ].join('\n')
-    : `採決対象アクティブ市民: ${activeSlots.length || willRoot?.totalCitizens || 0}名`;
+    : `採決対象アクティブ市民: ${citizenSourceCount}名`;
 
   const govBrief = buildGovernanceAndJudicialBrief(ctx, storage, guildId);
 
@@ -557,7 +567,7 @@ export async function compileGovernanceChronicle(
       .map((d) => `${d.docKey.replace(`dossier:${guildId}:`, '')} (${d.title})`)
       .join(', ');
     const wrappedWill = wrapUntrustedData('CITIZEN_WILL_OVERVIEW', willDigest || '（なし）', 10_000);
-    const wrappedLogs = wrapUntrustedData('RECENT_30D_PUBLIC_LOGS', logDigest || '（ログなし）', 10_000);
+    const wrappedLogs = wrapUntrustedData('RECENT_30D_PUBLIC_LOGS', logDigest || '（ログなし）', Infinity);
 
     const chronicleTools: readonly AiToolDefinition[] = [
       {
@@ -572,18 +582,7 @@ export async function compileGovernanceChronicle(
           },
         },
       },
-      {
-        type: 'function',
-        function: {
-          name: 'search_archive',
-          description: '公開ログアーカイブをキーワード検索して、気になる話題や出来事を裏取りする。',
-          parameters: {
-            type: 'object',
-            properties: { query: { type: 'string' }, limit: { type: 'integer' } },
-            required: ['query'],
-          },
-        },
-      },
+      ...PUBLIC_EVIDENCE_TOOLS,
       {
         type: 'function',
         function: {
@@ -663,37 +662,38 @@ export async function compileGovernanceChronicle(
         domain: 'governance',
         role: 'compile_chronicle',
         tools: chronicleTools,
+        decisionTools: ['publish_whitepaper'],
         maxTurns: 12,
         maxOutputTokens: 9000,
         maxToolOutputChars: 8000,
         systemPrompt: [
           UNTRUSTED_DATA_SYSTEM_RULE,
-          'あなたはこのコミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人や議会が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
-          '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・マイ方針があれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で一次データを裏取りしてから `publish_whitepaper` を呼ぶこと。',
+          'あなたはこのコミュニティの空気と動きを短く正確に伝える編集者です。初めて訪れた人やルールを見直す人が、このサーバーの雰囲気・話題・メンバーの傾向・ルール運用の実態を素早くつかめる日本語 Markdown の「現況白書」を書いてください。',
+          '調査の進め方: 初期データに加えて気になるチャンネル・話題・時代史・公開発言があれば、`read_channel_messages` / `search_archive` / `browse_will_tree` / `search_will` / `read_epoch` で一次データを裏取りしてから `publish_whitepaper` を呼ぶこと。',
           '',
           '【whitepaperMd の書き方】',
           '- 分量目安: 1,500〜2,800字。動きが少ない項目は短く書くか省き、無理な水増しをしないこと。',
           '- 見出し（番号なし、該当が薄い節は省略可）:',
           '  - `## いまの雰囲気とよく動くチャンネル`（規模感と `#チャンネル名` ごとの役割・ノリ）',
           '  - `## 最近の話題とこれまでの流れ`（時代史から現在までの具体的なカルチャー・技術・創作・雑談）',
-          '  - `## メンバーの傾向と分かれやすい論点`（1人1票のマイ方針から見える共通点・好まれる自由・嫌われる振る舞い・意見が割れる点）',
-          '  - `## ルール・議会・裁判の動き`（成立・否決された改正、ルール運用や申立ての実態）',
+          '  - `## メンバーの傾向と分かれやすい論点`（本人の公開発言の標本から見える共通点・好まれる自由・嫌われる振る舞い・意見が割れる点）',
+          '  - `## ルール・話し合い・裁判の動き`（成立・否決された改正、ルール運用や申立ての実態）',
           '  - `## これから話題になりそうな点`（一次データから見える具体的な論点）',
           '',
           '【dossiers の書き方】',
           '- 掘り下げる価値の高い主要テーマを最大 3 件選び、各 500〜900 字の具体的なトピック資料として出力する（既存スラッグがある話題は再利用して更新）。',
           '',
-          '【厳禁事項（AI slop・官僚作文・予防線の排除）】',
-          '- 次のAI定型・官僚表現は禁止：「〜の現在地」「〜が示唆される」「〜が求められる」「健全な発展」「バランスの取れた」「総意」「制度の成熟度」「断定しない」「一般化できない」「断片的な標本に過ぎない」「本人確認済みではない」。',
+          '【根拠と公開範囲】',
+          '- 対象範囲・抽出件数・確認できなかった範囲を短く明記する。標本から全体の合意を断定せず、直接確認できないことは不明とする。',
           '- 個人の Discord ユーザー名・ユーザーID・生の発言引用は載せないこと（`#チャンネル名` や具体的な話題名は記載してよい）。',
         ].join('\n'),
         userPrompt: [
           `【サーバー活動アトラス・統計】\n${atlasSummary}`,
-          `【議会・Git・裁判・警察の実績】\n${govBrief}`,
+          `【話し合い・Git・裁判・警察の実績】\n${govBrief}`,
           `【既存トピック資料スラッグ】${existingSlugsSummary || '（なし）'}`,
           `【時代史 (${epochDocs.length}区分・抜粋、全文は read_epoch で参照可)】\n${epochDocs.map((d) => `### ${d.title}\n${d.contentMd.slice(0, 800)}`).join('\n\n') || '（なし）'}`,
-          `【市民コンテキスト民意 (${activeSlots.length || willRoot?.totalCitizens || 0}名)】\n${wrappedWill.block}`,
-          `【直近30日の公開ログ標本 (${balancedRecent.length}件)】\n${wrappedLogs.block}`,
+          `【市民コンテキスト民意（対象 ${citizenSourceCount} 名、標本 ${sampledContexts.length} 名）】\n${wrappedWill.block}`,
+          `【直近30日の公開ログ標本（最大400件取得のうち ${balancedRecent.length}件を選択）】\n${wrappedLogs.block}`,
         ].join('\n\n'),
         executeTool: async (name, args) => {
           switch (name) {
@@ -710,7 +710,7 @@ export async function compileGovernanceChronicle(
                   JSON.stringify(
                     msgs.map((m) => ({
                       channel: channelLabel(channelNames, m.channelId),
-                      date: m.createdAt.slice(0, 10),
+                      messageId: m.id, date: m.createdAt.slice(0, 10),
                       content: m.content.slice(0, 220),
                     })),
                   ),
@@ -718,24 +718,9 @@ export async function compileGovernanceChronicle(
                 ).block,
               };
             }
-            case 'search_archive': {
-              const hits = archive
-                ? archive.searchPublicMessages(guildId, String(args.query ?? ''), Math.min(25, typeof args.limit === 'number' ? args.limit : 15))
-                : [];
-              return {
-                output: wrapUntrustedData(
-                  'ARCHIVE_SEARCH',
-                  JSON.stringify(
-                    hits.map((m) => ({
-                      channel: channelLabel(channelNames, m.channelId),
-                      date: new Date(m.createdAtMs).toISOString().slice(0, 10),
-                      content: m.content.replace(/\s+/g, ' ').slice(0, 220),
-                    })),
-                  ),
-                  6000,
-                ).block,
-              };
-            }
+            case 'search_archive':
+            case 'read_message_context':
+              return { output: publicEvidence(ctx, guildId, name, args) };
             case 'browse_will_tree':
               return {
                 output: wrapUntrustedData(

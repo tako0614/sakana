@@ -1,3 +1,4 @@
+import type { PublicEnactment } from './enactment-history.js';
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -41,7 +42,7 @@ export class PolityStorage {
   private archiveDbRwCache: Database.Database | null = null;
   private archiveDbRoCache: Database.Database | null = null;
 
-  constructor(overrides: Partial<StoragePaths> = {}) {
+  constructor(overrides: Partial<StoragePaths> = {}, readonly enactments: readonly PublicEnactment[] = []) {
     this.paths = resolveStoragePaths(overrides);
     this.polityDb = openSqlite(this.paths.polityDbPath);
     this.initPolitySchema();
@@ -111,6 +112,7 @@ export class PolityStorage {
         context_hash TEXT NOT NULL,
         score REAL NOT NULL,
         weight REAL NOT NULL DEFAULT 1.0,
+        presented_indices TEXT,
         reason TEXT NOT NULL DEFAULT '',
         evaluated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (guild_id, proposal_key, user_id, context_hash)
@@ -188,6 +190,7 @@ export class PolityStorage {
         updated_at_ms INTEGER NOT NULL
       );
 
+      CREATE INDEX IF NOT EXISTS idx_law_cases_source ON law_cases(guild_id, message_id);
       CREATE TABLE IF NOT EXISTS law_sanctions (
         sanction_id TEXT PRIMARY KEY,
         guild_id TEXT NOT NULL,
@@ -232,6 +235,25 @@ export class PolityStorage {
       CREATE INDEX IF NOT EXISTS idx_processed_web_actions_guild_ts ON processed_web_actions(guild_id, timestamp_ms DESC);
     `);
 
+    // Earlier versions kept continuation IDs only in pending verdict metadata.
+    // Create and backfill the lookup atomically so a restart can retry the migration.
+    if (!this.polityDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'law_case_evidence_messages'").get()) {
+      this.polityDb.transaction(() => this.polityDb.exec(`
+          CREATE TABLE IF NOT EXISTS law_case_evidence_messages (
+            guild_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            case_id TEXT NOT NULL REFERENCES law_cases(case_id) ON DELETE CASCADE,
+            PRIMARY KEY (guild_id, message_id)
+          );
+
+          INSERT OR IGNORE INTO law_case_evidence_messages (guild_id, message_id, case_id)
+          SELECT c.guild_id, item.value, c.case_id FROM law_cases c,
+            json_each(CASE WHEN json_valid(c.verdict_json) THEN c.verdict_json END, '$.ongoingMessageIds') item
+          WHERE item.type = 'text' AND item.value != ''
+          ORDER BY c.created_at_ms, c.case_id;
+      `)).immediate();
+    }
+
     // Optional SQLite FTS5 virtual table for fast Layer-2 keyword topic search over intact C(u).
     try {
       this.polityDb.exec(`
@@ -268,6 +290,9 @@ export class PolityStorage {
     const evalCacheCols = new Set(
       (this.polityDb.prepare(`PRAGMA table_info(citizen_eval_cache)`).all() as Array<{ name: string }>).map((c) => c.name),
     );
+    if (!evalCacheCols.has('presented_indices')) {
+      this.polityDb.exec('ALTER TABLE citizen_eval_cache ADD COLUMN presented_indices TEXT');
+    }
     if (!evalCacheCols.has('weight')) {
       this.polityDb.exec(`ALTER TABLE citizen_eval_cache ADD COLUMN weight REAL NOT NULL DEFAULT 1.0`);
     }
@@ -323,7 +348,7 @@ export class PolityStorage {
     }));
   }
 
-  recordAiSpend(entry: {
+  recordAiSpend(this: Pick<PolityStorage, 'polityDb'>, entry: {
     guildId: string | null;
     domain: string;
     role: string;
@@ -369,7 +394,7 @@ export class PolityStorage {
   }
 
   /** Sums daily spend strictly for capped external providers (OpenRouter / DeepSeek), excluding OpenAI and local-mimic. */
-  getDailyNonOpenAiSpendUsd(nowMs = Date.now()): number {
+  getDailyNonOpenAiSpendUsd(this: Pick<PolityStorage, 'polityDb'>, nowMs = Date.now()): number {
     const dayUtc = new Date(nowMs).toISOString().slice(0, 10);
     const row = this.polityDb
       .prepare(`SELECT COALESCE(SUM(estimated_usd), 0) AS total FROM ai_spend_ledger WHERE day_utc = ? AND provider NOT IN ('openai', 'local-mimic')`)

@@ -1,42 +1,26 @@
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-/**
- * Lexernel — Central Non-Secret Configuration (`config.ts`).
- *
- * SINGLE SOURCE OF TRUTH for all non-secret operational settings so `.env` / systemd
- * credentials ONLY need actual secrets (`OPENAI_API_KEY`, `DISCORD_TOKEN`,
- * `GOVERNANCE_LAW_API_TOKEN`, `POLITY_SIGNING_KEY`, optional `OPENROUTER_API_KEY` /
- * `POLITY_PUBLIC_MIRROR_TOKEN`).
- *
- * SECURITY INVARIANT:
- * - NEVER put API keys, bot tokens, OAuth secrets, or HMAC signing keys in this file.
- * - Protected by `constitution/charter.ts` (`forbiddenPatchPrefixes: ['config.ts']`) so
- *   autonomous AI law patches can NEVER alter Observer roles, guild allowlists, budgets,
- *   mirror targets, or runtime paths.
- * - Every value can still be overridden via `process.env.*` for isolated tests or
- *   temporary operational overrides.
- */
+// New installations inherit no server, privileged user, publication target or role.
+// The supervisor owns deployment settings. The same environment drives direct startup.
 export const POLITY_CONFIG = {
   discord: {
-    clientId: '1561330177924141127',
-    primaryGuildId: '1255359848644608035',
-    allowedGuildIds: ['1255359848644608035'] as readonly string[],
-    leaveUnallowedGuilds: true,
-    observerRoleId: '1255803402898898964',
-    noticeChannelId: '1582004643012288718',
-    voteChannelId: '1582004643012288718',
-    parliamentChannelId: '1582004637253242991',
-    courtChannelId: '1582004639170166886',
-    recordChannelId: '1582004640839376977',
-    rulesChannelId: '1255365538130034750',
-    internalChannelId: '1284141544957546547',
-    reportRoleId: '1582004474871021630',
-    arrestSanctionRoleId: '1582005014979674223', // 逮捕（裁判前の仮拘束ロール・必要性があるときのみ）
-    muteSanctionRoleId: '1582005020121899129', // 刑務所（有期制限ロール・有罪判決後）
-    banSanctionRoleId: '1582005026132463786', // 終身刑（無期限隔離ロール・有罪判決後）
-    policeDryRun: false, // true / POLITY_POLICE_DRY_RUN=1 で実執行（ロール・削除・VC切断・処分DM）のみ停止
-    archiveAdminUserIds: ['1406999581971058888'] as readonly string[],
+    clientId: '',
+    leaveUnallowedGuilds: false,
+    observerRoleId: '',
+    noticeChannelId: '',
+    voteChannelId: '',
+    parliamentChannelId: '',
+    courtChannelId: '',
+    recordChannelId: '',
+    rulesChannelId: '',
+    internalChannelId: '',
+    reportRoleId: '',
+    arrestSanctionRoleId: '', // 逮捕（裁判前の仮拘束ロール・必要性があるときのみ）
+    muteSanctionRoleId: '', // 刑務所（有期制限ロール・有罪判決後）
+    banSanctionRoleId: '', // 終身刑（無期限隔離ロール・有罪判決後）
+    policeDryRun: true, // true / POLITY_POLICE_DRY_RUN=1 で実執行（ロール・削除・VC切断）のみ停止
+    archiveAdminUserIds: [] as readonly string[],
   },
 
   ai: {
@@ -47,14 +31,13 @@ export const POLITY_CONFIG = {
   },
 
   web: {
-    apiUrl: 'https://sakana-laws.shoutatomiyama0614.workers.dev',
-    publicUrl: 'https://sakana.takos.jp',
+    apiUrl: '',
+    publicUrl: '',
   },
 
   mirror: {
-    remote: 'https://github.com/tako0614/sakana-evex.git',
     branch: 'main',
-    publicUrl: 'https://github.com/tako0614/sakana-evex',
+    publicUrl: '',
   },
 
   runtime: {
@@ -76,9 +59,9 @@ export const POLITY_CONFIG = {
   vex: {
     callMode: 'mention' as 'off' | 'mention' | 'judge',
     ambientEnabled: false,
-    ambientChannels: ['1437420093259907175'] as readonly string[],
-    browserEnabled: true,
-    browserTrustedUsers: ['1406999581971058888'] as readonly string[],
+    ambientChannels: [] as readonly string[],
+    browserEnabled: false,
+    browserTrustedUsers: [] as readonly string[],
     mimicV35Url: 'http://127.0.0.1:8771',
     mimicV6Url: 'http://127.0.0.1:8780',
     mimicV6Speakers: '/root/sakana/mimic-v6-luna-private/speakers.json',
@@ -98,12 +81,13 @@ export function envOrConfig(name: string, fallback: string): string {
 /**
  * Resolves a runtime file path safely across both production (CT102) and local dev/tests:
  * 1. Explicit env var always wins.
- * 2. If the production path's parent directory exists on this machine, use `prodPath`.
+ * 2. Legacy paths are restricted to the original service or explicit opt-in.
  * 3. Otherwise fall back cleanly to `localFallback` so local tests never fail on missing `/root/sakana/...`.
  */
 export function resolveConfigPath(envValue: string | undefined, prodPath: string, localFallback: string): string {
   const explicit = envValue?.trim();
   if (explicit) return explicit;
+  if (process.env.POLITY_LEGACY_PATHS !== '1' && process.cwd() !== '/root/sakana') return localFallback;
   try {
     if (existsSync(prodPath) || existsSync(dirname(prodPath))) {
       return prodPath;
@@ -124,12 +108,41 @@ export function resolveObserverRoleId(): string | null {
   return POLITY_CONFIG.discord.observerRoleId || null;
 }
 
-export function resolvePrimaryGuildId(): string {
-  return (
-    process.env.POLITY_PRIMARY_GUILD_ID?.trim() ||
-    process.env.DISCORD_GUILD_ID?.trim() ||
-    POLITY_CONFIG.discord.primaryGuildId
-  );
+const discordId = /^[1-9]\d{15,19}$/;
+export function resolveAllowedGuildIds(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env.ALLOWED_GUILD_IDS ?? env.ALLOWED_GUILDS ??
+    (env.POLITY_PRIMARY_GUILD_ID?.trim() || env.DISCORD_GUILD_ID || '');
+  const ids = [...new Set(raw.split(/[\s,]+/).filter(Boolean))];
+  if (ids.some(id => !discordId.test(id))) return [];
+  return ids;
+}
+
+export function resolvePrimaryGuildId(env: NodeJS.ProcessEnv = process.env): string {
+  const ids = resolveAllowedGuildIds(env);
+  const id = env.POLITY_PRIMARY_GUILD_ID?.trim() || ids[0];
+  return id && ids.includes(id) ? id : '';
+}
+
+export function requireGuildScope(env: NodeJS.ProcessEnv = process.env) {
+  const primaryGuildId = resolvePrimaryGuildId(env);
+  if (!primaryGuildId) throw new Error('DISCORD_GUILD_ID を指定してください。許可リストを使う場合は主サーバーを含めてください。');
+  const allowedGuildIds = resolveAllowedGuildIds(env);
+  const promo = env.POLITY_PROMO_CHANNEL_ID?.trim();
+  if (promo && !discordId.test(promo)) throw new Error('POLITY_PROMO_CHANNEL_ID はチャンネルIDで指定してください。');
+  if (!resolvePoliceDryRun(env)) {
+    // A Discord role and the court channel both belong to exactly one guild.
+    if (allowedGuildIds.length !== 1) throw new Error('実執行の対象は、裁判所と処分ロールがある1サーバーに限定してください。');
+    const ids = ['ARREST', 'MUTE', 'BAN'].map(key => env['POLITY_' + key + '_SANCTION_ROLE_ID']?.trim());
+    const court = env.POLITY_COURT_CHANNEL_ID?.trim();
+    if (!court || !discordId.test(court) || ids.some(id => !id || !discordId.test(id) || id === court ||
+        allowedGuildIds.includes(id) || id === env.POLITY_OBSERVER_ROLE_ID?.trim() || id === env.GOVERNANCE_OBSERVER_ROLE_ID?.trim()) ||
+        new Set(ids).size !== 3) throw new Error('実執行には裁判所と、管理用とは別の3種類の処分ロールが必要です。');
+  }
+  return { primaryGuildId, allowedGuildIds };
+}
+
+export function leaveUnallowedGuilds(env: NodeJS.ProcessEnv = process.env) {
+  return ['1','true','yes','on'].includes(env.ALLOWED_GUILDS_LEAVE?.trim().toLowerCase() ?? '');
 }
 
 export function resolveVoteChannelId(): string | null {
@@ -174,8 +187,8 @@ export function resolveBanSanctionRoleId(): string | null {
   return envOrConfig('POLITY_BAN_SANCTION_ROLE_ID', POLITY_CONFIG.discord.banSanctionRoleId) || null;
 }
 
-export function resolvePoliceDryRun(): boolean {
-  const raw = process.env.POLITY_POLICE_DRY_RUN?.trim().toLowerCase();
+export function resolvePoliceDryRun(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.POLITY_POLICE_DRY_RUN?.trim().toLowerCase();
   if (raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on') return true;
   if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') return false;
   return POLITY_CONFIG.discord.policeDryRun;
@@ -193,9 +206,6 @@ export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): R
     POLITY_DAILY_AI_BUDGET_USD: String(POLITY_CONFIG.ai.dailyBudgetUsd),
     AGENT_REASONING_EFFORT: POLITY_CONFIG.ai.agentReasoningEffort,
     DISCORD_CLIENT_ID: POLITY_CONFIG.discord.clientId,
-    POLITY_PRIMARY_GUILD_ID: POLITY_CONFIG.discord.primaryGuildId,
-    ALLOWED_GUILD_IDS: POLITY_CONFIG.discord.allowedGuildIds.join(','),
-    ALLOWED_GUILDS: POLITY_CONFIG.discord.allowedGuildIds.join(','),
     ALLOWED_GUILDS_LEAVE: String(POLITY_CONFIG.discord.leaveUnallowedGuilds),
     POLITY_OBSERVER_ROLE_ID: POLITY_CONFIG.discord.observerRoleId,
     POLITY_NOTICE_CHANNEL_ID: POLITY_CONFIG.discord.voteChannelId,
@@ -248,5 +258,12 @@ export function buildChildConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): R
     const existing = baseEnv[k];
     out[k] = existing !== undefined ? existing.trim() : v;
   }
+  const ids = resolveAllowedGuildIds(baseEnv).join(',');
+  out.ALLOWED_GUILD_IDS = out.ALLOWED_GUILDS = ids;
+  out.POLITY_PRIMARY_GUILD_ID = resolvePrimaryGuildId(baseEnv);
+  out.POLITY_OBSERVER_ROLE_ID = (baseEnv.POLITY_OBSERVER_ROLE_ID ?? baseEnv.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim();
+  out.POLITY_VOTE_CHANNEL_ID = (baseEnv.POLITY_VOTE_CHANNEL_ID ?? baseEnv.POLITY_NOTICE_CHANNEL_ID ?? '').trim();
+  out.GOVERNANCE_LAW_PUBLIC_URL = (baseEnv.GOVERNANCE_LAW_PUBLIC_URL ?? baseEnv.GOVERNANCE_LAW_SITE_URL ?? '').trim();
+  out.POLITY_PROMO_CHANNEL_ID = baseEnv.POLITY_PROMO_CHANNEL_ID?.trim() ?? '';
   return out;
 }

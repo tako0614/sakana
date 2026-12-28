@@ -3,9 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildChildConfigEnv, envOrConfig, POLITY_CONFIG, resolveConfigPath } from '../../config.js';
+import { buildChildConfigEnv, requireGuildScope, resolveObserverRoleId, envOrConfig, POLITY_CONFIG, resolveConfigPath } from '../../config.js';
 import { loadOrCreateSigningKey } from '../physics/signing.js';
-import { readMirrorToken } from './git-ops.js';
+import { createIndependentReviewer } from './reviewer.js';
 import { PolityWatchdog } from './index.js';
 import { WatchdogIpcServer } from './ipc.js';
 
@@ -19,7 +19,7 @@ function resolveRuntimeIds(): { uid?: number; gid?: number } {
     const gid = Number(execFileSync('id', ['-g', user], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
     if (Number.isInteger(uid) && Number.isInteger(gid)) return { uid, gid };
   } catch (error) {
-    // Only fatal if explicitly requested via env; gracefully skip on local dev machines without `polity-runtime` user.
+    // Resolve explicitly before opening private signing material.
     if (process.env.POLITY_RUNTIME_USER?.trim()) {
       console.error(`[watchdog:runner] FATAL: Failed to resolve POLITY_RUNTIME_USER "${user}": ${String(error)}`);
       process.exit(1);
@@ -30,6 +30,7 @@ function resolveRuntimeIds(): { uid?: number; gid?: number } {
 }
 
 function main(): void {
+  const { allowedGuildIds } = requireGuildScope();
   const repoDir = resolveConfigPath(process.env.POLITY_REPO_DIR, POLITY_CONFIG.runtime.repoDir, REPO_ROOT);
   const runtimeRootDir = resolveConfigPath(
     process.env.POLITY_RUNTIME_ROOT,
@@ -41,12 +42,14 @@ function main(): void {
     POLITY_CONFIG.runtime.signingKeyPath,
     join(runtimeRootDir, 'keys', 'signing.key'),
   );
+  const ids = resolveRuntimeIds();
+  if (process.getuid?.() !== 0 || !ids.uid || !ids.gid) {
+    throw new Error('Watchdog requires separate OS users for the supervisor and runtime. Configure POLITY_RUNTIME_USER.');
+  }
   const signingKey = loadOrCreateSigningKey({ keyFilePath: signingKeyPath });
   const socketPath = process.env.POLITY_WATCHDOG_SOCK?.trim() || join(runtimeRootDir, 'watchdog.sock');
 
-  const ids = resolveRuntimeIds();
-  const explicitMirrorRemote = process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim();
-  const mirrorRemote = explicitMirrorRemote || (readMirrorToken() ? POLITY_CONFIG.mirror.remote : undefined);
+  const mirrorRemote = process.env.POLITY_PUBLIC_MIRROR_REMOTE?.trim() || undefined;
 
   const watchdog = new PolityWatchdog({
     repoDir,
@@ -64,10 +67,25 @@ function main(): void {
     const state = watchdog.initializeGenesis();
     console.log(`[watchdog:runner] Initialized Genesis slot=${state.activeSlot} version=${state.activeVersion ?? 'v1.0.0'} commit=${state.activeCommit}`);
   } else {
+    watchdog.ensureEnactmentBaseline();
     const state = watchdog.readState()!;
     console.log(`[watchdog:runner] Resuming active slot=${state.activeSlot} version=${state.activeVersion ?? 'v1.0.0'} commit=${state.activeCommit}`);
     watchdog.retryPendingMirrorSync(true);
+    watchdog.resumeWorkerDeployment();
   }
+
+  const runtimeEnv = buildChildConfigEnv();
+  // The child changes cwd on every slot switch. Resolve once in the parent
+  // so a relative path cannot silently create a second empty legal register.
+  for (const key of ['POLITY_DB_PATH', 'DATABASE_PATH', 'ARCHIVE_DB_PATH', 'AGENT_RUNTIME_PATH', 'MEMORY_DB_PATH']) {
+    const file = runtimeEnv[key] || process.env[key]?.trim();
+    if (file && file !== ':memory:') runtimeEnv[key] = resolve(file);
+  }
+  watchdog.setReviewer(createIndependentReviewer({
+    repoDir, ...ids, polityDbPath: runtimeEnv.POLITY_DB_PATH!, archiveDbPath: runtimeEnv.ARCHIVE_DB_PATH!,
+    guildIds: allowedGuildIds,
+    discordToken: process.env.DISCORD_TOKEN?.trim() ?? '',
+  }), { revalidate: true });
 
   // Start Privileged IPC Signer & Enactment Server.
   // Watchdog stores verified Observer actions strictly in its own 0600 `verified-actions.jsonl`
@@ -78,7 +96,7 @@ function main(): void {
     storage: null,
     signingKey,
     applicationId: envOrConfig('DISCORD_CLIENT_ID', POLITY_CONFIG.discord.clientId),
-    observerRoleId: envOrConfig('POLITY_OBSERVER_ROLE_ID', POLITY_CONFIG.discord.observerRoleId) || null,
+    observerRoleId: resolveObserverRoleId(),
     internalChannelId: envOrConfig('POLITY_INTERNAL_CHANNEL_ID', POLITY_CONFIG.discord.internalChannelId) || null,
     socketMode: 0o660,
     socketGid: ids.gid,
@@ -102,11 +120,12 @@ function main(): void {
     pollIntervalMs: Number(process.env.POLITY_WATCHDOG_POLL_MS ?? POLITY_CONFIG.runtime.watchdogPollMs),
     crashGraceMs: Number(process.env.POLITY_WATCHDOG_CRASH_GRACE_MS ?? POLITY_CONFIG.runtime.watchdogCrashGraceMs),
     exitOnCrashLoop: true,
+    readyTimeoutMs: 120_000,
     childUid: ids.uid,
     childGid: ids.gid,
     stripSecretsFromChild: true,
     env: {
-      ...buildChildConfigEnv(),
+      ...runtimeEnv,
       POLITY_REPO_DIR: repoDir,
       POLITY_RUNTIME_ROOT: runtimeRootDir,
       POLITY_WATCHDOG_SOCK: socketPath,

@@ -96,7 +96,7 @@ assert.equal(guard({ content: 'y' }), 'y');
 answers += 1;
 
 // memory_focus は思い出したいことを伝えるだけで、何も取ってこない。呼んだだけで「調べた」扱いにしない
-for (const name of ['search', 'read', 'memory', 'channels', 'info', 'browser', 'governance']) assert.ok(countsAsLookup(name), `${name} looks something up`);
-assert.ok(!countsAsLookup('memory_focus'), 'memory_focus alone is not a lookup');
+for (const name of ['search', 'read', 'browser', 'governance']) assert.ok(countsAsLookup(name), `${name} looks something up`);
+for (const name of ['memory_focus', 'channels', 'info', 'image']) assert.ok(!countsAsLookup(name), name + ' alone is not a source lookup');
 
 console.log('coach ok (空振りの連続と同じ呼び出しに助言 / 事実を聞かれて調べていなければ1回だけやり直し / 雑談は止めない)');

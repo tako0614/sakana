@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
  * Untrusted text enters canonical LLM calls from:
  *  1. Public Discord messages (Chronicle epochs, whitepaper, sunset review, auto-draft)
  *  2. Citizen Context Slots C(u) (Context Democracy evaluator, Parliament drafter)
- *  3. Accused users' private DM defenses (Court adjudication)
+ *  3. Accused users' court submissions (Court adjudication)
  *  4. Gap descriptions / external links / filenames
  *
  * Mitigations:

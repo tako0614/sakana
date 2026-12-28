@@ -8,6 +8,7 @@ import {spawnSync} from 'node:child_process';
 const dir=mkdtempSync(join(tmpdir(),'sakana-archive-coverage-'));
 process.env.ARCHIVE_DB_PATH=join(dir,'archive.sqlite');
 process.env.ARCHIVE_FETCH_DELAY_MS='0';
+process.env.ALLOWED_GUILD_IDS='1255359848644608035';
 // A database left by a release that still had Atom memory: the enumeration
 // record lives in memory_projection_state and every message write fans out
 // into queue tables through triggers.

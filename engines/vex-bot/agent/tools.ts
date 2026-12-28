@@ -13,7 +13,7 @@ import { createCoach } from './coach.js';
 import { db as archiveDb, getGuildState, msToSnowflake, snowflakeToMs } from '../../archive/db.js';
 import { MESSAGE_CHANNEL_TYPES, canRead, isForumType, isThreadType } from '../../archive/permissions.js';
 import { QueryError, collectTerms, parseDateRange, parseQuery } from '../../archive/query.js';
-import { aggregateSearch, isChannelAllowed, relatedArchiveMessages, search, searchSummary, searchThreads, type SearchSummary, type ThreadHitRow } from '../../archive/search.js';
+import { aggregateSearch, buildSearch, isChannelAllowed, relatedArchiveMessages, search, searchSummary, searchThreads, type SearchSummary, type ThreadHitRow } from '../../archive/search.js';
 import { topTerms } from '../../archive/terms.js';
 import type { FilterCondition, MessageRow, QueryNode, SearchOptions } from '../../archive/types.js';
 import type { ChunkFilters } from '../../archive/vectors.js';
@@ -523,17 +523,17 @@ export function searchToolDefinition({ archiveAvailable, semanticAvailable }: Se
   ].join('');
 
   const properties = {
-    query: { type: 'string', description: '検索語 / mode:meaning では探したい主張を文で' },
+    query: { type: 'string', description: semanticAvailable ? '検索語 / mode:meaning では探したい主張を文で' : '検索語' },
     ...(modes.length > 1 ? { mode: { type: 'string', enum: modes, description: '既定 keyword' } } : {}),
     ...(archiveAvailable ? { by: { type: 'string', enum: AGGREGATE_AXES, description: 'mode:count の集計軸 (既定 author)' } } : {}),
     author: { type: 'string', description: '投稿者 (表示名か ID)' },
     channel: { type: 'string', description: 'チャンネル (#名前か ID)' },
     after: { type: 'string', description: 'この日以降 (2024-05-01 / 2024-05 / 2020 / 7d / today)' },
     before: { type: 'string', description: 'この日より前' },
-    has: { type: 'string', description: 'link / image / video / file / embed / sticker (reaction / code はローカルのみ)' },
-    sort: { type: 'string', description: 'new / old / relevance / reactions / long (後ろ2つはローカルのみ。mode:keyword だけ効く)' },
+    has: { type: 'string', description: 'link / image / video / file / embed / sticker' + (archiveAvailable ? ' (reaction / code はローカルのみ)' : '') },
+    sort: { type: 'string', description: archiveAvailable ? 'new / old / relevance / reactions / long (後ろ2つはローカルのみ。mode:keyword だけ効く)' : 'new / old / relevance' },
     ...(archiveAvailable ? { source: { type: 'string', description: 'discord (既定) / archive。ローカル専用の条件を書けば指定しなくてもローカルを引く' } } : {}),
-    offset: { type: 'number', description: '先頭から飛ばす件数。古い方を見るなら sort:old か during: のほうが早い' },
+    offset: { type: 'number', description: '先頭から飛ばす件数。古い発言は sort:old か期間指定で探す' },
     limit: { type: 'number', description: '件数 (既定 10、最大 25)' }
   };
 
@@ -1554,7 +1554,7 @@ interface ConversationCut {
  * 閾値は固定しない。静かなチャンネルでは全部が別会話になり、賑やかな
  * チャンネルでは一晩が1会話になるので、ページ内の間隔の中央値から決める。
  */
-function trimToConversation(messages: AgentMessage[], anchorId: string): ConversationCut {
+export function trimToConversation(messages: AgentMessage[], anchorId: string, anchorTime?: number): ConversationCut {
   if (messages.length < 3) return { messages, trimmed: false };
 
   // i は 0 〜 messages.length - 1 の範囲でしか呼ばない
@@ -1569,7 +1569,15 @@ function trimToConversation(messages: AgentMessage[], anchorId: string): Convers
   const median = sorted[Math.floor(sorted.length / 2)] || 0;
   const threshold = Math.min(6 * 3_600_000, Math.max(5 * 60_000, median * 6));
 
-  const center = Math.max(0, messages.findIndex((message) => message.messageId === anchorId));
+  const exactIndex = anchorId ? messages.findIndex((message) => message.messageId === anchorId) : -1;
+  const center = exactIndex >= 0
+    ? exactIndex
+    : Number.isFinite(anchorTime)
+      ? messages.reduce((bestIndex, message, index) => (
+        Math.abs((message.createdAt ?? 0) - Number(anchorTime)) < Math.abs((messages[bestIndex]?.createdAt ?? 0) - Number(anchorTime))
+          ? index : bestIndex
+      ), 0)
+      : messages.length - 1;
   let start = center;
   let end = center;
 
@@ -1767,7 +1775,13 @@ export async function runRead(ctx: AgentContext, rawArgs: ToolArgs, onTarget?: (
   const notes: string[] = [];
 
   if (lower(args.expand) === 'conversation') {
-    const cut = trimToConversation(messages, anchor.kind === 'message' || anchor.kind === 'time' ? anchor.messageId : '');
+    const anchorId = anchor.kind === 'message' ? anchor.messageId : '';
+    const anchorTime = anchor.kind === 'time'
+      ? anchor.createdAt
+      : anchor.kind === 'message'
+        ? anchor.createdAt ?? undefined
+        : messages.at(-1)?.createdAt;
+    const cut = trimToConversation(messages, anchorId, anchorTime ?? undefined);
     messages = cut.messages;
 
     if (cut.trimmed) {
@@ -1845,6 +1859,7 @@ async function readReplies(ctx: AgentContext, anchorMessageId: string, args: Too
 
   add(target);
 
+  let truncated = false;
   // 親を遡る (8ホップまで)
   const parentStmt = archiveDb.prepare<[string, string], MessageRow>(
     'SELECT * FROM messages WHERE guild_id = ? AND message_id = ? AND deleted = 0'
@@ -1852,27 +1867,34 @@ async function readReplies(ctx: AgentContext, anchorMessageId: string, args: Too
   let cursor: string | null | undefined = target.reply_to;
   for (let hop = 0; hop < 8 && cursor; hop += 1) {
     const parent = parentStmt.get(ctx.guild.id, cursor);
-    if (!parent || byId.has(parent.message_id)) break;
+    if (!parent || byId.has(parent.message_id) || !isChannelAllowed(parent.channel_id, ctx.channelScope)) { cursor = null; break; }
+    if (byId.size >= limit) break;
     if (!add(parent)) break;
     cursor = parent.reply_to;
   }
 
-  // 子を深さ3まで
-  const childStmt = archiveDb.prepare<[string, string, number], MessageRow>(
-    'SELECT * FROM messages WHERE guild_id = ? AND reply_to = ? AND deleted = 0 ORDER BY created_at LIMIT ?'
+  if (cursor) truncated = true;
+
+  // Select within the reader's scope before applying the cap. Invisible rows
+  // must neither displace visible replies nor turn on a truncation notice.
+  const { where, params } = buildSearch({ guildId: ctx.guild.id, channelScope: ctx.channelScope });
+  const childStmt = archiveDb.prepare(
+    'SELECT m.* FROM messages m WHERE ' + where + ' AND m.reply_to = ? ORDER BY m.created_at,m.message_id LIMIT ?',
   );
   let frontier = [target.message_id];
-  for (let depth = 0; depth < 3 && frontier.length > 0 && byId.size < limit; depth += 1) {
+  for (let depth = 0; depth <= 3 && frontier.length; depth++) {
     const next: string[] = [];
     for (const id of frontier) {
-      for (const child of childStmt.all(ctx.guild.id, id, limit)) {
-        if (byId.has(child.message_id)) continue;
-        if (add(child)) next.push(child.message_id);
-        if (byId.size >= limit) break;
+      const remaining = depth === 3 ? 0 : Math.max(0, limit - byId.size);
+      const children = childStmt.all(...params, id, remaining + 1) as MessageRow[];
+      if (children.length > remaining) truncated = true;
+      for (const child of children.slice(0, remaining)) {
+        if (!byId.has(child.message_id) && add(child)) next.push(child.message_id);
       }
-      if (byId.size >= limit) break;
+      if (truncated && byId.size >= limit) break;
     }
     frontier = next;
+    if (truncated && byId.size >= limit) break;
   }
 
   const messages = [...byId.values()]
@@ -1889,7 +1911,7 @@ async function readReplies(ctx: AgentContext, anchorMessageId: string, args: Too
   const replies = messages.length - 1;
 
   return [
-    `返信の連鎖 ${messages.length} 件 (起点への返信を含む${replies === 0 ? '。返信は付いていない' : ''})`,
+    `返信の連鎖 ${messages.length} 件 (起点への返信を含む${replies === 0 && !truncated ? '。閲覧できる返信なし' : ''}${truncated ? '。一部省略 (件数または深さの上限)' : ''})`,
     formatMessageLines(messages, {
       refs: ctx.refs,
       selfId: ctx.client?.user?.id,

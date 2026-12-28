@@ -32,10 +32,6 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       const base = basePublicUrl();
       return base ? `${base}/${encodeURIComponent(guildId)}/court` : null;
     },
-    contextUrl: (guildId) => {
-      const base = basePublicUrl();
-      return base ? `${base}/${encodeURIComponent(guildId)}/context` : null;
-    },
     chronicleUrl: (guildId) => {
       const base = basePublicUrl();
       return base ? `${base}/${encodeURIComponent(guildId)}/chronicle` : null;
@@ -76,21 +72,6 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/proposal', payload)).ok;
     },
-    async syncProposalCitizenEvals(payload) {
-      if (!bridgeRef?.isConfigured()) return false;
-      const entries = payload.entries ?? [];
-      if (entries.length === 0) return true;
-      let allOk = true;
-      for (let i = 0; i < entries.length; i += 100) {
-        const res = await bridgeRef.pushJson('/api/polity/proposal-evals', {
-          guildId: payload.guildId,
-          proposalId: payload.proposalId,
-          entries: entries.slice(i, i + 100),
-        });
-        if (!res.ok) allOk = false;
-      }
-      return allOk;
-    },
     async syncChronicle(payload) {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/chronicle', payload)).ok;
@@ -102,10 +83,6 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
     async syncAuditBlock(payload) {
       if (!bridgeRef?.isConfigured()) return false;
       return (await bridgeRef.pushJson('/api/polity/audit', payload)).ok;
-    },
-    async syncCitizenContext(payload) {
-      if (!bridgeRef?.isConfigured()) return false;
-      return (await bridgeRef.pushJson('/api/polity/context', payload)).ok;
     },
     async syncPoliceCase(payload) {
       if (!bridgeRef?.isConfigured()) return false;
@@ -126,7 +103,7 @@ export function createWebPortalLaw(): LawModule<WebPortalSyncApi> {
       domain: 'society/web-portal',
       title: 'Web 公開ポータル同期',
       version: '3.2.0',
-      summary: 'sakana.takos.jp へルール・議案差分・裁判記録・マイ方針・白書・監査ログを同期します。',
+      summary: '設定済みの公開サイトへルール・議案差分・裁判記録・白書・監査ログを同期します。',
       capabilities: ['db.polity.read', 'web.sync'],
     },
     api,

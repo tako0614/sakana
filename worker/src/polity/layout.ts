@@ -3,7 +3,7 @@ import { esc } from './security.ts';
 
 export const PRODUCT_NAME = 'Lexernel';
 
-export type ActiveTab = 'rules' | 'parliament' | 'court' | 'context' | 'code';
+export type ActiveTab = 'rules' | 'parliament' | 'court' | 'code';
 
 export interface KernelMeta {
   readonly activeCommit: string;
@@ -31,10 +31,9 @@ export function renderPageShell(opts: PageShellOptions): string {
   const activeCount = opts.activeProposalCount ?? 0;
 
   const tabs: Array<{ id: ActiveTab; label: string; href: string; count?: number }> = [
-    { id: 'parliament', label: '議会', href: `${base}`, count: activeCount },
+    { id: 'parliament', label: '話し合い', href: `${base}`, count: activeCount },
     { id: 'rules', label: 'ルール', href: `${base}/rules` },
     { id: 'court', label: '裁判所', href: `${base}/court` },
-    { id: 'context', label: 'マイ方針', href: `${base}/context` },
     { id: 'code', label: 'コード', href: `${base}/code` },
   ];
 
@@ -56,7 +55,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     const avatarEl = avatarUrl
       ? `<img class="user-avatar" src="${esc(avatarUrl)}" alt="" width="22" height="22">`
       : `<span class="user-initial" aria-hidden="true">${esc(initial)}</span>`;
-    authHtml = `<a class="user-chip" href="${base}/context" title="Discord ID: ${esc(opts.session.uid)}">${avatarEl}<span>${esc(opts.session.name)}</span></a><form method="POST" action="${base}/logout" class="logout-form"><button type="submit" class="nav-ext nav-logout">ログアウト</button></form>`;
+    authHtml = `<span class="user-chip" title="Discord ID: ${esc(opts.session.uid)}">${avatarEl}<span>${esc(opts.session.name)}</span></span><form method="POST" action="${base}/logout" class="logout-form"><button type="submit" class="nav-ext nav-logout">ログアウト</button></form>`;
   }
 
   const commitShort = opts.kernel.activeCommit ? opts.kernel.activeCommit.slice(0, 7) : 'genesis';
@@ -78,7 +77,7 @@ export function renderPageShell(opts: PageShellOptions): string {
   <title>${esc(opts.title)} — ${PRODUCT_NAME}</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <script src="/assets/theme-init.js?v=2"></script>
-  <link rel="stylesheet" href="/assets/polity.css?v=17">
+  <link rel="stylesheet" href="/assets/polity.css?v=19">
 </head>
 <body data-guild-id="${esc(opts.guildId)}" data-logged-in="${opts.session ? '1' : '0'}">
   <header class="topbar">
@@ -122,7 +121,7 @@ export function renderPageShell(opts: PageShellOptions): string {
 
   <div id="polity-toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/assets/polity.js?v=17" defer></script>
+  <script src="/assets/polity.js?v=18" defer></script>
 </body>
 </html>`;
 }

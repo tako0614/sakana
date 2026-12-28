@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from 'discord.js';
-import { POLITY_CONFIG } from '../config.js';
+import { POLITY_CONFIG, requireGuildScope } from '../config.js';
 import { createHostPolityStack } from '../host/boot.js';
 import { DiscordPhysicsGateway } from '../host/physics/discord.js';
 import { PolityStorage } from '../host/physics/storage.js';
@@ -8,7 +8,7 @@ import { PolityStorage } from '../host/physics/storage.js';
 async function main(): Promise<void> {
   const token = process.env.DISCORD_TOKEN?.trim();
   const clientId = process.env.DISCORD_CLIENT_ID?.trim() || POLITY_CONFIG.discord.clientId;
-  const guildId = process.env.DISCORD_GUILD_ID?.trim() || POLITY_CONFIG.discord.primaryGuildId;
+  const { primaryGuildId: guildId } = requireGuildScope();
   if (!token || !clientId) {
     throw new Error('DISCORD_TOKEN and DISCORD_CLIENT_ID are required');
   }
@@ -21,7 +21,7 @@ async function main(): Promise<void> {
   const discord = new DiscordPhysicsGateway({
     token,
     clientId,
-    allowedGuildIds: guildId ? [guildId] : [],
+    allowedGuildIds: [guildId],
     storage,
   });
   const { runtime } = createHostPolityStack({ storage, discord, cloudflare: null, ipcClient: null });

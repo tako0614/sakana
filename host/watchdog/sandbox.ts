@@ -1,3 +1,5 @@
+import { runCandidate } from './isolation.js';
+import { isProposalDirectory, isProposalPath } from '../../constitution/source-scope.js';
 import { execFileSync } from 'node:child_process';
 import {
   accessSync,
@@ -8,7 +10,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -31,6 +32,7 @@ import {
   type SandboxDevEnvInfo,
 } from './dev-env.js';
 import { scanUnifiedDiffForSecurity, type PatchSecurityScanResult } from './security-scan.js';
+import { candidateDiff, candidateIdentity, candidateIdentityForTree, type CandidateIdentity } from './candidate.js';
 
 export interface SandboxFileEdit {
   readonly path: string;
@@ -62,7 +64,15 @@ function createSafeGitEnv(worktreeParent: string): NodeJS.ProcessEnv {
   if (!existsSync(cfgPath)) {
     writeFileSync(cfgPath, '[safe]\n\tdirectory = *\n', 'utf8');
   }
-  return { ...process.env, GIT_CONFIG_GLOBAL: cfgPath };
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
+  return {
+    ...env,
+    GIT_CONFIG_GLOBAL: cfgPath,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  };
 }
 
 function runGit(repoDir: string, args: readonly string[], env?: NodeJS.ProcessEnv): string {
@@ -75,6 +85,17 @@ function runGit(repoDir: string, args: readonly string[], env?: NodeJS.ProcessEn
   }).trim();
 }
 
+function runGitNulPaths(repoDir: string, args: readonly string[], env?: NodeJS.ProcessEnv): string[] {
+  const raw = execFileSync('git', args, {
+    cwd: repoDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 16 * 1024 * 1024,
+    ...(env ? { env } : {}),
+  });
+  return raw.split('\0').filter(Boolean);
+}
+
 function isDirWritable(dirPath: string): boolean {
   try {
     accessSync(dirPath, fsConstants.W_OK);
@@ -84,23 +105,8 @@ function isDirWritable(dirPath: string): boolean {
   }
 }
 
-function isForbiddenSecretOrHostPath(rel: string): boolean {
-  const clean = rel.replace(/\\/g, '/').replace(/^\/+/, '');
-  return (
-    clean === 'host' ||
-    clean.startsWith('host/') ||
-    clean === 'config.ts' ||
-    clean === '.env' ||
-    clean.startsWith('.env.') ||
-    clean === 'worker/.dev.vars' ||
-    clean === 'worker/wrangler.jsonc' ||
-    clean.endsWith('.key') ||
-    clean.startsWith('credentials/')
-  );
-}
-
 function assertSafeRelativePath(sandboxDir: string, relPath: string): { abs: string; normalizedRel: string } {
-  if (!relPath || isAbsolute(relPath) || relPath.includes('\0')) {
+  if (!relPath || relPath.includes('\\') || relPath.split('/').includes('..') || isAbsolute(relPath) || relPath.includes('\0')) {
     throw new Error(`Invalid sandbox path: ${relPath}`);
   }
   const resolved = resolve(sandboxDir, relPath);
@@ -118,13 +124,11 @@ function assertSafeRelativePath(sandboxDir: string, relPath: string): { abs: str
   ) {
     throw new Error(`Path escapes sandbox: ${relPath}`);
   }
-  if (existsSync(resolved)) {
-    const realSandbox = realpathSync(sandboxDir);
-    const realTarget = realpathSync(resolved);
-    const realRel = relative(realSandbox, realTarget).replace(/\\/g, '/');
-    if (realRel.startsWith('..') || isAbsolute(realRel)) {
-      throw new Error(`Symlink escapes sandbox: ${relPath}`);
-    }
+  // Reject symlink ancestors even for an absent destination.
+  let cursor = sandboxDir;
+  for (const segment of rel.split('/')) {
+    cursor = join(cursor, segment);
+    if (lstatSync(cursor, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Symlinks are not amendment sources');
   }
   return { abs: resolved, normalizedRel: rel };
 }
@@ -145,6 +149,7 @@ export class ProposalSandboxSession {
   private dirtySinceLastVerify = true;
   private lastVerifyPassed = false;
   private lastVerifySummary = 'Not yet verified';
+  private lastVerifiedIdentity: CandidateIdentity | null = null;
 
   constructor(options: { readonly repoDir: string; readonly baseCommit: string; readonly proposalId: string }) {
     this.repoDir = resolve(options.repoDir);
@@ -197,7 +202,7 @@ export class ProposalSandboxSession {
     return getSandboxDevEnvInfo(this.sandboxDir);
   }
 
-  listFiles(dirRelPath = 'laws', maxFiles = 150): string[] {
+  listFiles(dirRelPath = '.', maxFiles = 150): string[] {
     try {
       const cleanDir = String(dirRelPath ?? '.').trim();
       const base =
@@ -206,9 +211,10 @@ export class ProposalSandboxSession {
           : assertSafeRelativePath(this.sandboxDir, cleanDir).abs;
       if (!existsSync(base)) return [];
       const baseStat = statSync(base);
+      if (baseStat.isDirectory() && base !== this.sandboxDir && !isProposalDirectory(relative(this.sandboxDir, base))) return [];
       if (!baseStat.isDirectory()) {
         const rel = relative(this.sandboxDir, base).replace(/\\/g, '/');
-        return isForbiddenSecretOrHostPath(rel) ? [] : [rel];
+        return isProposalPath(rel) ? [rel] : [];
       }
       const results: string[] = [];
       const walk = (dir: string) => {
@@ -217,8 +223,8 @@ export class ProposalSandboxSession {
           if (entry === '.git' || entry === 'node_modules' || entry === 'dist') continue;
           const full = join(dir, entry);
           const rel = relative(this.sandboxDir, full).replace(/\\/g, '/');
-          if (isForbiddenSecretOrHostPath(rel)) continue;
-          const st = statSync(full);
+          const st = lstatSync(full);
+          if (st.isSymbolicLink() || (st.isDirectory() ? !isProposalDirectory(rel) : !st.isFile() || !isProposalPath(rel))) continue;
           if (st.isDirectory()) {
             walk(full);
           } else {
@@ -237,7 +243,7 @@ export class ProposalSandboxSession {
   readFile(relPath: string, startLine = 1, endLine = 300): { ok: boolean; content?: string; error?: string } {
     try {
       const { abs, normalizedRel } = assertSafeRelativePath(this.sandboxDir, relPath);
-      if (isForbiddenSecretOrHostPath(normalizedRel)) {
+      if (!isProposalPath(normalizedRel)) {
         return { ok: false, error: `Access denied to protected/secret path: ${normalizedRel}` };
       }
       if (!existsSync(abs)) return { ok: false, error: `File not found: ${relPath}` };
@@ -252,7 +258,7 @@ export class ProposalSandboxSession {
     }
   }
 
-  searchCode(query: string, dirRelPath = 'laws', maxHits = 40): { ok: boolean; hits: string[]; error?: string } {
+  searchCode(query: string, dirRelPath = '.', maxHits = 40): { ok: boolean; hits: string[]; error?: string } {
     try {
       const needle = query.trim();
       if (!needle) return { ok: true, hits: [] };
@@ -260,7 +266,7 @@ export class ProposalSandboxSession {
       const hits: string[] = [];
       for (const file of files) {
         if (hits.length >= maxHits) break;
-        if (!/\.(ts|js|mjs|md|json|sql)$/.test(file)) continue;
+        if (!isProposalPath(file)) continue;
         const lines = readFileSync(join(this.sandboxDir, file), 'utf8').split('\n');
         for (let i = 0; i < lines.length; i++) {
           if (lines[i]!.includes(needle)) {
@@ -275,10 +281,10 @@ export class ProposalSandboxSession {
     }
   }
 
-  writeFile(relPath: string, content: string, allowHost = false): { ok: boolean; error?: string } {
+  writeFile(relPath: string, content: string): { ok: boolean; error?: string } {
     try {
       const { abs, normalizedRel } = assertSafeRelativePath(this.sandboxDir, relPath);
-      if (!allowHost && isForbiddenSecretOrHostPath(normalizedRel)) {
+      if (!isProposalPath(normalizedRel)) {
         return { ok: false, error: `Constitutional ban: protected/secret path cannot be edited by AI proposals (${normalizedRel})` };
       }
       mkdirSync(dirname(abs), { recursive: true });
@@ -298,7 +304,7 @@ export class ProposalSandboxSession {
   ): { ok: boolean; replacements?: number; error?: string } {
     try {
       const { abs, normalizedRel } = assertSafeRelativePath(this.sandboxDir, relPath);
-      if (isForbiddenSecretOrHostPath(normalizedRel)) {
+      if (!isProposalPath(normalizedRel)) {
         return { ok: false, error: `Constitutional ban: protected/secret path cannot be edited by AI proposals (${normalizedRel})` };
       }
       if (!existsSync(abs)) return { ok: false, error: `File not found: ${relPath}` };
@@ -328,13 +334,12 @@ export class ProposalSandboxSession {
     try {
       const { abs, normalizedRel } = assertSafeRelativePath(this.sandboxDir, relPath);
       if (
-        !allowProtected &&
-        (isForbiddenSecretOrHostPath(normalizedRel) ||
+        !isProposalPath(normalizedRel) || (!allowProtected && (
           normalizedRel.startsWith('constitution/') ||
           normalizedRel === 'package.json' ||
           normalizedRel === 'package-lock.json' ||
           normalizedRel === 'tsconfig.json' ||
-          normalizedRel === 'worker/tsconfig.json')
+          normalizedRel === 'worker/tsconfig.json'))
       ) {
         return { ok: false, error: `Cannot delete protected path: ${normalizedRel}` };
       }
@@ -394,8 +399,9 @@ export class ProposalSandboxSession {
       );
     const chunks: string[] = diff ? [diff] : [];
     for (const rel of untracked) {
-      const abs = join(this.sandboxDir, rel);
-      if (!existsSync(abs) || statSync(abs).isDirectory()) continue;
+      if (!isProposalPath(rel)) throw new Error('Out-of-scope file in candidate');
+      const { abs } = assertSafeRelativePath(this.sandboxDir, rel);
+      if (!existsSync(abs) || !lstatSync(abs).isFile()) continue;
       const lines = readFileSync(abs, 'utf8').split('\n');
       chunks.push(
         `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`,
@@ -428,8 +434,58 @@ export class ProposalSandboxSession {
     };
   }
 
+  private snapshotCandidate(): CandidateIdentity {
+    // This is a disposable clone: stage the complete worktree, including
+    // untracked files, while keeping dependency symlinks out of the tree.
+    this.detachNodeModules();
+    try {
+      runGit(this.sandboxDir, ['add', '-A'], this.gitEnv);
+      const names = runGitNulPaths(this.sandboxDir, ['diff', '--cached', '--no-renames', '--name-only', '-z', this.baseCommit], this.gitEnv);
+      for (const path of names) {
+        if (!isProposalPath(path)) throw new Error(`Out-of-scope file in candidate: ${path}`);
+        const abs = join(this.sandboxDir, path);
+        const stat = lstatSync(abs, { throwIfNoEntry: false });
+        if (stat && !stat.isFile()) throw new Error(`Non-regular file in candidate: ${path}`);
+      }
+      return candidateIdentityForTree(this.sandboxDir, this.baseCommit, runGit(this.sandboxDir, ['write-tree'], this.gitEnv));
+    } finally {
+      this.attachNodeModules();
+    }
+  }
+
+  private sameIdentity(a: CandidateIdentity, b: CandidateIdentity): boolean {
+    return a.baseCommit === b.baseCommit && a.tree === b.tree && a.diffDigest === b.diffDigest;
+  }
+
+  private recordVerification(ok: boolean, summary: string, before: CandidateIdentity): { ok: boolean; summary: string } {
+    try {
+      const after = this.snapshotCandidate();
+      if (!this.sameIdentity(before, after)) {
+        ok = false;
+        summary = 'Candidate changed during verification';
+      }
+      this.lastVerifiedIdentity = ok ? after : null;
+    } catch (error) {
+      ok = false;
+      summary = `Candidate snapshot failed: ${error instanceof Error ? error.message : String(error)}`;
+      this.lastVerifiedIdentity = null;
+    }
+    this.dirtySinceLastVerify = false;
+    this.lastVerifyPassed = ok;
+    this.lastVerifySummary = summary;
+    return { ok, summary };
+  }
+
+  freezeCandidate(): CandidateIdentity {
+    if (!this.lastVerifyPassed || !this.lastVerifiedIdentity) throw new Error('Candidate has no passing verification');
+    const current = this.snapshotCandidate();
+    if (!this.sameIdentity(this.lastVerifiedIdentity, current)) throw new Error('Candidate changed after verification');
+    return current;
+  }
+
   runDevCheck(checkName: SandboxDevCheckName): DevCheckResult {
     this.attachNodeModules();
+    const before = checkName === 'full_verify' ? this.snapshotCandidate() : null;
     const res = runNamedSandboxCheck({
       sandboxDir: this.sandboxDir,
       scratchRoot: this.worktreeParent,
@@ -438,9 +494,8 @@ export class ProposalSandboxSession {
       getChangedFiles: () => this.getChangedFiles(),
     });
     if (checkName === 'full_verify') {
-      this.dirtySinceLastVerify = false;
-      this.lastVerifyPassed = res.ok;
-      this.lastVerifySummary = res.output;
+      const verified = this.recordVerification(res.ok, res.output, before!);
+      return { ...res, ok: verified.ok, output: verified.summary };
     }
     return res;
   }
@@ -452,29 +507,27 @@ export class ProposalSandboxSession {
 
   runSmartVerify(): { ok: boolean; summary: string; checksRun: readonly DevCheckResult[] } {
     this.attachNodeModules();
+    const before = this.snapshotCandidate();
     const res = runSmartFullVerify({
       sandboxDir: this.sandboxDir,
       scratchRoot: this.worktreeParent,
       changedFiles: this.getChangedFiles(),
       getLiveDiff: () => this.getLiveDiff(),
     });
-    this.dirtySinceLastVerify = false;
-    this.lastVerifyPassed = res.ok;
-    this.lastVerifySummary = res.summary;
-    return res;
+    return { ...res, ...this.recordVerification(res.ok, res.summary, before) };
   }
 
   runVerify(verifyCommand?: SandboxVerifyCommand): { ok: boolean; summary: string } {
     if (!verifyCommand) {
-      this.dirtySinceLastVerify = false;
-      this.lastVerifyPassed = true;
-      this.lastVerifySummary = 'Skipped (no verifyCommand configured)';
-      return { ok: true, summary: this.lastVerifySummary };
+      const result = this.runSmartVerify();
+      return { ok: result.ok, summary: result.summary };
     }
+    const before = this.snapshotCandidate();
     this.attachNodeModules();
     const sanitizedEnv = buildSanitizedSandboxEnv(this.sandboxDir, this.worktreeParent);
     try {
-      const output = execFileSync(verifyCommand.cmd, verifyCommand.args, {
+      const output = runCandidate(verifyCommand.cmd, verifyCommand.args, {
+        dependencyRoot: this.repoDir,
         cwd: this.sandboxDir,
         env: sanitizedEnv,
         encoding: 'utf8',
@@ -482,25 +535,73 @@ export class ProposalSandboxSession {
         stdio: ['ignore', 'pipe', 'pipe'],
         maxBuffer: 16 * 1024 * 1024,
       });
-      this.dirtySinceLastVerify = false;
-      this.lastVerifyPassed = true;
-      this.lastVerifySummary = output.trim().slice(-1500) || 'Verification exited 0';
-      return { ok: true, summary: this.lastVerifySummary };
+      return this.recordVerification(true, output.trim().slice(-1500) || 'Verification exited 0', before);
     } catch (err: unknown) {
-      this.dirtySinceLastVerify = false;
-      this.lastVerifyPassed = false;
       const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
-      this.lastVerifySummary = `${String(e.stdout ?? '')}\n${String(e.stderr ?? '')}\n${e.message ?? ''}`.trim().slice(-2400) || 'Verification failed';
-      return { ok: false, summary: this.lastVerifySummary };
+      const summary = `${String(e.stdout ?? '')}\n${String(e.stderr ?? '')}\n${e.message ?? ''}`.trim().slice(-2400) || 'Verification failed';
+      return this.recordVerification(false, summary, before);
     }
   }
 
   needsVerification(): boolean {
-    return this.dirtySinceLastVerify || !this.lastVerifyPassed;
+    if (this.dirtySinceLastVerify || !this.lastVerifyPassed) return true;
+    try { this.freezeCandidate(); return false; } catch { return true; }
   }
 
   getLastVerifyState(): { readonly passed: boolean; readonly summary: string } {
     return { passed: this.lastVerifyPassed, summary: this.lastVerifySummary };
+  }
+
+  exportForReview(expectedIdentity: CandidateIdentity): {
+    candidateCommit: string;
+    bundleBase64: string;
+    diffText: string;
+    changedFiles: string[];
+  } {
+    const frozen = this.freezeCandidate();
+    if (!this.sameIdentity(frozen, expectedIdentity)) throw new Error('Candidate identity differs from reviewed candidate');
+    const headBefore = runGit(this.sandboxDir, ['rev-parse', 'HEAD'], this.gitEnv);
+    const reviewEnv = {
+      ...this.gitEnv,
+      GIT_AUTHOR_NAME: 'Lexernel Governance',
+      GIT_AUTHOR_EMAIL: 'governance@lexernel.local',
+      GIT_COMMITTER_NAME: 'Lexernel Governance',
+      GIT_COMMITTER_EMAIL: 'governance@lexernel.local',
+      GIT_AUTHOR_DATE: '2000-01-01T00:00:00 +0000',
+      GIT_COMMITTER_DATE: '2000-01-01T00:00:00 +0000',
+    };
+    const candidateCommit = runGit(this.sandboxDir, [
+      'commit-tree', frozen.tree, '-p', this.baseCommit, '-m', `Review candidate ${this.proposalId}`,
+    ], reviewEnv);
+    const committed = candidateIdentity(this.sandboxDir, this.baseCommit, candidateCommit);
+    if (!this.sameIdentity(frozen, committed)) throw new Error('Review export changed candidate identity');
+    const diffText = candidateDiff(this.sandboxDir, this.baseCommit, candidateCommit);
+    const securityScan = scanUnifiedDiffForSecurity(diffText);
+    if (!securityScan.ok) throw new Error('Static security scan rejected review candidate');
+    const reviewRef = `refs/review/${this.proposalId.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+    runGit(this.sandboxDir, ['update-ref', reviewRef, candidateCommit], this.gitEnv);
+    const bundlePath = join(this.worktreeParent, 'review.bundle');
+    runGit(this.sandboxDir, ['bundle', 'create', bundlePath, reviewRef, `^${this.baseCommit}`], this.gitEnv);
+    // Watchdog's importer fetches the advertised HEAD. Rename only the bundle
+    // header ref; the pack and the clone's HEAD remain untouched.
+    const packed = readFileSync(bundlePath);
+    const headerEnd = packed.indexOf(Buffer.from('\n\n'));
+    if (headerEnd < 0) throw new Error('Invalid review bundle header');
+    const header = packed.subarray(0, headerEnd + 2).toString('utf8');
+    const oldHead = `${candidateCommit} ${reviewRef}\n`;
+    if (!header.includes(oldHead)) throw new Error('Review bundle does not advertise candidate');
+    writeFileSync(bundlePath, Buffer.concat([
+      Buffer.from(header.replace(oldHead, `${candidateCommit} HEAD\n`)),
+      packed.subarray(headerEnd + 2),
+    ]));
+    runGit(this.sandboxDir, ['bundle', 'verify', bundlePath], this.gitEnv);
+    if (runGit(this.sandboxDir, ['rev-parse', 'HEAD'], this.gitEnv) !== headBefore) throw new Error('Review export moved sandbox HEAD');
+    if (!this.sameIdentity(frozen, this.snapshotCandidate())) throw new Error('Candidate changed during review export');
+    const changedFiles = runGitNulPaths(this.sandboxDir,
+      ['diff', '--no-renames', '--name-only', '-z', this.baseCommit, candidateCommit], this.gitEnv);
+    const finalBundle = readFileSync(bundlePath);
+    if (finalBundle.length > 10 * 1024 * 1024) throw new Error('Review bundle exceeds import size limit');
+    return { candidateCommit, bundleBase64: finalBundle.toString('base64'), diffText, changedFiles };
   }
 
   commitAndFinalize(options: {
@@ -508,6 +609,7 @@ export class ProposalSandboxSession {
     readonly verifyCommand?: SandboxVerifyCommand;
     readonly authorName?: string;
     readonly authorEmail?: string;
+    readonly expectedIdentity?: CandidateIdentity;
   }): SandboxPatchResult {
     try {
       if (this.dirtySinceLastVerify) {
@@ -516,6 +618,10 @@ export class ProposalSandboxSession {
         } else {
           this.runSmartVerify();
         }
+      }
+      const frozen = this.freezeCandidate();
+      if (options.expectedIdentity && !this.sameIdentity(options.expectedIdentity, frozen)) {
+        throw new Error('Candidate identity differs from reviewed candidate');
       }
       this.detachNodeModules();
       runGit(this.sandboxDir, ['add', '-A'], this.gitEnv);
@@ -570,6 +676,10 @@ export class ProposalSandboxSession {
         { cwd: this.sandboxDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: this.gitEnv },
       );
       const candidateCommit = runGit(this.sandboxDir, ['rev-parse', 'HEAD'], this.gitEnv);
+      const committed = candidateIdentity(this.sandboxDir, this.baseCommit, candidateCommit);
+      if (!this.sameIdentity(frozen, committed) || (options.expectedIdentity && !this.sameIdentity(options.expectedIdentity, committed))) {
+        throw new Error('Committed candidate identity differs from reviewed candidate');
+      }
 
       // Export a compact Git bundle so unprivileged polity-runtime can ship candidate commits
       // to privileged root Watchdog over Unix-socket IPC without needing repo write access.
@@ -640,7 +750,7 @@ export function createAndVerifyProposalPatch(options: {
       const res =
         edit.op === 'delete'
           ? session.deleteFile(edit.path, true)
-          : session.writeFile(edit.path, edit.content ?? '', true);
+          : session.writeFile(edit.path, edit.content ?? '');
       if (!res.ok) {
         return {
           ok: false,

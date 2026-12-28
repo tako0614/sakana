@@ -4,8 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",
-    "migrate:local": "wrangler d1 migrations apply sakana-laws --local",
-    "migrate": "wrangler d1 migrations apply sakana-laws --remote",
+    "migrate:local": "wrangler d1 migrations apply LAWS --local",
+    "migrate": "wrangler d1 migrations apply LAWS --remote",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

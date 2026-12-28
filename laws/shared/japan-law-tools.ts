@@ -120,3 +120,18 @@ export async function executeJapanLawTool(
     };
   }
 }
+
+// A search result, a table of contents, or a failed lookup is not an article.
+// Keep citations local to the decision that actually requested the text.
+export function verifiedArticleCitations(name: string, result: Record<string, unknown>): string[] {
+  if (name !== 'read_japan_law_article' || !result.ok || result.source !== 'e-gov-v2' ||
+      (result.matchedBy !== 'article' && result.matchedBy !== 'keyword') ||
+      typeof result.lawTitle !== 'string' || !result.lawTitle.trim() || !Array.isArray(result.articles)) return [];
+  const citations: string[] = [];
+  for (const article of result.articles) {
+    if (typeof article?.text !== 'string' || !article.text.trim()) continue;
+    const title = typeof article.articleTitle === 'string' ? article.articleTitle.trim() : '';
+    if (title) citations.push(result.lawTitle + title);
+  }
+  return citations;
+}

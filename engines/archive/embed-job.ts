@@ -28,6 +28,7 @@ import {
 import { db, getEmbedState, listEmbedGuilds, setEmbedState } from './db.js';
 import { errorMessage, field } from './guards.js';
 import { claimJob, getRunningJob, releaseJob } from './indexer.js';
+import { isAllowedGuild } from '../shared/guilds.js';
 import type { EmbedJob } from './types.js';
 import { ensureModelId } from './vectors.js';
 
@@ -184,6 +185,7 @@ export interface EmbedJobOptions {
 }
 
 export async function runEmbedJob(guild: Guild, { mode = 'forward', rebuild = false, onProgress = () => {} }: EmbedJobOptions = {}): Promise<EmbedJob> {
+  if (!isAllowedGuild(guild.id)) throw new Error(`Guild ${guild.id} is not allowed for archive embedding`);
   const job: EmbedJob = {
     guildId: guild.id,
     mode: `embed:${mode}`,
@@ -350,6 +352,7 @@ export async function sweepEnabledGuilds(client: Client): Promise<void> {
   if (!embedConfig.enabled) return;
 
   for (const row of listEmbedGuilds()) {
+    if (!isAllowedGuild(row.guild_id)) continue;
     const guild = client.guilds.cache.get(row.guild_id);
     if (!guild) continue;
     if (getRunningJob(guild.id)) continue;

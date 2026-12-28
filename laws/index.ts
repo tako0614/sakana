@@ -12,7 +12,7 @@ import { createWebPortalLaw } from './society/web-portal/index.js';
  *
  * Clean Two-World Architecture (7 Law Modules total):
  *  - Real-time Discord Society (4): archive, community-life, web-portal, vex-bot
- *  - Real-time Protective Reflexes (1): police (deterministic $0 rules + private DM defense)
+ *  - Real-time Protective Reflexes (1): police (deterministic $0 rules + court submissions)
  *  - Context Democracy (1): democracy (Layer 1 intact C(u) + Layer 2 topic index + Layer 3 final ballot)
  *  - Periodic Batch Governance (1): governance (single linear cycle: prepare -> plan/act -> legislate -> report)
  */

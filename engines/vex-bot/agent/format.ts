@@ -829,6 +829,6 @@ export function chunkForDiscord(text: unknown, limit = 1900, maxChunks = 3): str
 }
 
 /** 出典の変換前に切り、送る本文に出てくる根拠だけを残す。 */
-export function clipChatReply(text: string, footerChars = 0): string {
-  return chunkForDiscord(stripTrailingSubtext(text), CHAT_REPLY_CHARS - footerChars, 1)[0] ?? '';
+export function clipChatReply(text: string, footerChars = 0, limit = CHAT_REPLY_CHARS): string {
+  return chunkForDiscord(stripTrailingSubtext(text), limit - footerChars, 1)[0] ?? '';
 }

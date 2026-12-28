@@ -41,7 +41,9 @@ export function cosineSimilarity(a: readonly number[], b: readonly number[]): nu
 export function extractSearchPointers(wholeText: string): string[] {
   const trimmed = wholeText.trim();
   if (!trimmed) return [];
-  const chunks: string[] = [trimmed];
+  // The topic index is a retrieval aid. Keep provider inputs bounded even
+  // when the ballot has a much larger budget for the original conversation.
+  const chunks: string[] = [trimmed.slice(0, 2000)];
   if (trimmed.length <= PARAGRAPH_SPLIT_THRESHOLD_CHARS) return chunks;
 
   const paras = trimmed
@@ -50,7 +52,8 @@ export function extractSearchPointers(wholeText: string): string[] {
     .filter((p) => p.length >= 16);
   if (paras.length <= 1) return chunks;
 
-  for (const para of paras.slice(0, MAX_PARAGRAPH_POINTERS - 1)) {
+  for (let i = 0; i < Math.min(paras.length, MAX_PARAGRAPH_POINTERS - 1); i++) {
+    const para = paras[Math.round(i * (paras.length - 1) / Math.min(paras.length - 1, MAX_PARAGRAPH_POINTERS - 2))]!;
     if (para !== trimmed) chunks.push(para.slice(0, 600));
   }
   return chunks;
@@ -69,7 +72,7 @@ export async function syncLayer2TopicIndex(options: {
   const activeByUser = new Map<string, { slot: CitizenContextSlot; hash: string }>();
   for (const slot of activeSlots) {
     if (!slot.effectiveText.trim()) continue;
-    activeByUser.set(slot.userId, { slot, hash: sha256Short(slot.effectiveText) });
+    activeByUser.set(slot.userId, { slot, hash: sha256Short('public-v1:' + slot.effectiveText) });
   }
 
   const existingRows = db
@@ -176,7 +179,7 @@ export async function syncLayer2TopicIndex(options: {
 
 interface VectorCitizen {
   readonly userId: string;
-  readonly source: 'human' | 'auto_draft';
+  readonly source: 'public';
   readonly text: string;
   readonly vector: readonly number[];
 }
@@ -315,7 +318,7 @@ export async function browseLayer2WillTree(options: {
   const dimFreq = new Map<number, number>();
   for (const r of rows) {
     const slot = slotByUser.get(r.user_id);
-    if (!slot || !slot.effectiveText || slot.source === 'unknown') continue;
+    if (!slot || !slot.effectiveText) continue;
     let vec: number[] = [];
     try {
       vec = JSON.parse(r.embedding_json) as number[];
@@ -425,7 +428,7 @@ export async function searchLayer2Will(options: {
 
   const hits: WillSearchHit[] = [];
   for (const slot of activeSlots) {
-    if (slot.source === 'unknown' || !slot.effectiveText.trim()) continue;
+    if (!slot.effectiveText.trim()) continue;
     const kw = keywordScoreByUser.get(slot.userId) ?? 0;
     const vs = Math.max(0, vectorScoreByUser.get(slot.userId) ?? 0);
     if (kw === 0 && vs < 0.22) continue;

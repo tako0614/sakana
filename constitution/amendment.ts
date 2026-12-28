@@ -1,3 +1,7 @@
+import { checkMandateScope } from './mandate-scope.js';
+import { stabilityDecision } from './stability.js';
+import { meanApprovalPct } from './approval.js';
+import { isProposalPath } from './source-scope.js';
 import { execFileSync } from 'node:child_process';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -49,12 +53,13 @@ export function verifyPhysicalSignature(action: ConstitutionalHumanAction, signi
 }
 
 function runGit(repoDir: string, args: readonly string[]): string {
-  return execFileSync('git', args, {
+  const output = execFileSync('git', args, {
     cwd: repoDir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 16 * 1024 * 1024,
-  }).trim();
+  });
+  return args.includes('-z') ? output : output.trim();
 }
 
 const RESTRICTED_DIFF_PATTERN =
@@ -68,6 +73,7 @@ export function classifyAmendmentTier(
   if (changedFiles.length === 0) return 'ordinary';
 
   for (const file of changedFiles) {
+    if (!isProposalPath(file)) return 'forbidden';
     for (const prefix of policy.forbiddenPatchPrefixes) {
       if (file === prefix || file.startsWith(prefix)) return 'forbidden';
     }
@@ -84,6 +90,7 @@ export function classifyAmendmentTier(
   for (const file of changedFiles) {
     if (
       file.startsWith('laws/police/') ||
+      file.startsWith('laws/conduct/') ||
       file.startsWith('laws/democracy/') ||
       file.startsWith('laws/governance/') ||
       file.startsWith('worker/') ||
@@ -101,13 +108,16 @@ export function classifyAmendmentTier(
 export function verifyPatchSecurityGate(repoDir: string, oldCommit: string, newCommit: string): ConstitutionalGateCheck {
   let diff = '';
   try {
-    diff = runGit(repoDir, ['diff', '--unified=0', `${oldCommit}..${newCommit}`]);
+    diff = runGit(repoDir, ['diff', '--no-renames', '--unified=0', `${oldCommit}..${newCommit}`]);
   } catch (error) {
     return {
       name: 'patch_security_scan',
       passed: false,
       detail: `Failed to diff commits for security scan: ${error instanceof Error ? error.message : String(error)}`,
     };
+  }
+  if (/^(?:new file mode|new mode) (?:120000|160000)$/m.test(diff) || /^Binary files .* differ$/m.test(diff)) {
+    return { name: 'patch_security_scan', passed: false, detail: 'Only regular text source changes are allowed' };
   }
   const res = scanUnifiedDiffForSecurity(diff);
   if (!res.ok) {
@@ -127,7 +137,7 @@ export function verifyPatchSecurityGate(repoDir: string, oldCommit: string, newC
 /**
  * Tallies verified physically signed Observer votes for a given proposal.
  * - Each Observer's latest signed action wins (allowing vote changes during the window).
- * - Unverified signatures or actors lacking `observerRoleId` (when configured) are ignored.
+ * - Unverified signatures or votes without a verified Observer role are ignored.
  */
 export function tallyVerifiedObserverVotes(
   actions: readonly ConstitutionalHumanAction[],
@@ -154,7 +164,7 @@ export function tallyVerifiedObserverVotes(
       continue;
     }
     if (!verifyPhysicalSignature(action, options.signingKey)) continue;
-    if (options.observerRoleId && !action.actorRoleIds.includes(options.observerRoleId)) continue;
+    if (!options.observerRoleId?.trim() || !action.actorRoleIds.includes(options.observerRoleId)) continue;
 
     const choice: 'approve' | 'reject' = action.kind === 'observer_vote_approve' ? 'approve' : 'reject';
     const prev = latestByUser.get(action.actorUserId);
@@ -190,7 +200,7 @@ export function evaluateGateRequest(
       ? evidence.postVetoDeadlineMs
       : null;
 
-  const tally = tallyVerifiedObserverVotes(evidence.signedActions, {
+  let tally = tallyVerifiedObserverVotes(evidence.signedActions, {
     guildId: evidence.guildId,
     proposalId: evidence.proposalId,
     observerRoleId: evidence.observerRoleId,
@@ -234,13 +244,13 @@ export function evaluateGateRequest(
     passed: isLinearAncestor,
     detail: isLinearAncestor
       ? `oldCommit ${request.oldCommit.slice(0, 7)} is a direct ancestor of ${request.newCommit.slice(0, 7)}`
-      : `Stale commit: activeCommit ${request.oldCommit.slice(0, 7)} is NOT an ancestor of ${request.newCommit.slice(0, 7)}; clean rebase required`,
+      : `Stale commit: activeCommit ${request.oldCommit.slice(0, 7)} is NOT an ancestor of ${request.newCommit.slice(0, 7)}; fresh review required`,
   });
   if (!isLinearAncestor) {
     return {
       approved: false,
       tier: 'ordinary',
-      reason: `Stale candidate commit (${request.newCommit.slice(0, 7)}): activeCommit ${request.oldCommit.slice(0, 7)} is not an ancestor; rebase required`,
+      reason: `Stale candidate commit (${request.newCommit.slice(0, 7)}): activeCommit ${request.oldCommit.slice(0, 7)} is not an ancestor; new proposal required`,
       changedFiles: [],
       tally,
       checks,
@@ -250,8 +260,8 @@ export function evaluateGateRequest(
 
   let changedFiles: string[] = [];
   try {
-    const diffOut = runGit(request.repoDir, ['diff', '--name-only', `${request.oldCommit}..${request.newCommit}`]);
-    changedFiles = diffOut.split('\n').map((s) => s.trim()).filter(Boolean);
+    const diffOut = runGit(request.repoDir, ['diff', '--name-only', '--no-renames', '-z', `${request.oldCommit}..${request.newCommit}`]);
+    changedFiles = diffOut.split('\0').filter(Boolean);
   } catch (error) {
     return {
       approved: false,
@@ -278,12 +288,14 @@ export function evaluateGateRequest(
 
   let fullDiffText = '';
   try {
-    fullDiffText = runGit(request.repoDir, ['diff', '--unified=0', `${request.oldCommit}..${request.newCommit}`]);
+    fullDiffText = runGit(request.repoDir, ['diff', '--no-renames', '--unified=0', `${request.oldCommit}..${request.newCommit}`]);
   } catch {
     fullDiffText = '';
   }
 
-  const tier = classifyAmendmentTier(changedFiles, policy, fullDiffText);
+  const classified = classifyAmendmentTier(changedFiles, policy, fullDiffText);
+  const scope = classified === 'forbidden' ? null : checkMandateScope(request.repoDir, request.oldCommit, request.newCommit, changedFiles);
+  const tier = scope?.protected ? 'constitutional' : classified;
   const reject = (reason: string): ConstitutionalGateVerdict => ({
     approved: false,
     tier,
@@ -295,11 +307,12 @@ export function evaluateGateRequest(
   });
 
   if (tier === 'forbidden') {
-    const forbiddenHits = changedFiles.filter((f) => policy.forbiddenPatchPrefixes.some((p) => f === p || f.startsWith(p)));
-    checks.push({ name: 'host_immutability', passed: false, detail: `AI patches may not modify host paths: ${forbiddenHits.join(', ')}` });
-    return reject(`Forbidden modification of host/immutable paths: ${forbiddenHits.join(', ')}`);
+    const forbiddenHits = changedFiles.filter((f) => !isProposalPath(f) || policy.forbiddenPatchPrefixes.some((p) => f === p || f.startsWith(p)));
+    checks.push({ name: 'source_scope', passed: false, detail: `Not amendment source: ${forbiddenHits.join(', ')}` });
+    return reject(`Forbidden modification of protected paths: ${forbiddenHits.join(', ')}`);
   }
 
+  if (scope?.invalid) return reject('Cannot resolve current evaluation dependencies: ' + scope.invalid);
   const closureCheck = verifyConstitutionalClosure(request.repoDir, request.newCommit);
   checks.push(closureCheck);
   if (!closureCheck.passed) return reject(closureCheck.detail);
@@ -332,6 +345,16 @@ export function evaluateGateRequest(
   if (!timestampsValid) return reject('Invalid or non-finite proposal/evaluation timestamps (fail-closed)');
 
   const elapsedMs = Math.max(0, evidence.evaluatedAtMs - evidence.proposedAtMs);
+  const preWindowMs = tier === 'constitutional' ? policy.constitutionalApprovalWindowMs :
+    tier === 'restricted' ? policy.restrictedPreVetoWindowMs : 0;
+  if (preWindowMs > 0) {
+    tally = tallyVerifiedObserverVotes(evidence.signedActions.filter(action =>
+      Number.isSafeInteger(action.timestampMs) && action.timestampMs >= evidence.proposedAtMs &&
+      action.kind !== 'observer_rollback'), {
+      guildId: evidence.guildId, proposalId: evidence.proposalId, observerRoleId: evidence.observerRoleId,
+      signingKey, maxTimestampMs: Math.min(evidence.evaluatedAtMs, evidence.proposedAtMs + preWindowMs),
+    });
+  }
 
   checks.push({
     name: 'court_review',
@@ -340,30 +363,55 @@ export function evaluateGateRequest(
   });
   if (!evidence.courtApproved) return reject(`Court review did not approve patch: ${evidence.courtNotes.slice(0, 200)}`);
 
-  if (evidence.socialBallot && evidence.socialBallot.consistencyChecksPassed === false) {
+  {
+    const ballot = evidence.socialBallot;
+    const present = !!ballot && Number.isSafeInteger(ballot.totalActiveCitizens) && ballot.totalActiveCitizens > 0 &&
+      Number.isSafeInteger(ballot.evaluatedCitizens) && ballot.evaluatedCitizens > 0 &&
+      ballot.evaluatedCitizens <= ballot.totalActiveCitizens && ballot.approvalRatePct <= 100 &&
+      [ballot.approvalRatePct, ballot.weightedMargin].every(Number.isFinite);
+    checks.push({ name: 'citizen_ballot_present', passed: present, detail: 'All amendments require a populated citizen ballot' });
+    if (!present) return reject('A citizen ballot is required for every amendment');
+  }
+
+  if (evidence.socialBallot && evidence.socialBallot.consistencyChecksPassed !== true) {
     checks.push({ name: 'context_democracy_consistency', passed: false, detail: 'Ballot failed consistency/probe check' });
     return reject('Context Democracy ballot failed consistency/probe checks (fail-closed)');
   }
 
   if (evidence.socialBallot && evidence.socialBallot.totalActiveCitizens > 0) {
     const b = evidence.socialBallot;
-    const remaining = Math.max(0, b.totalActiveCitizens - b.evaluatedCitizens);
-    const worstCaseGuaranteedPass = Boolean(b.earlyStopped) && b.weightedMargin - 50 * remaining > 0;
-    const completeOk = b.evaluatedCitizens >= b.totalActiveCitizens || worstCaseGuaranteedPass;
+    const completeOk = b.evaluatedCitizens === b.totalActiveCitizens;
     checks.push({
       name: 'context_democracy_completeness',
       passed: completeOk,
-      detail: `evaluated=${b.evaluatedCitizens}/${b.totalActiveCitizens}${b.earlyStopped ? ' (early_stop)' : ''}`,
+      detail: `evaluated=${b.evaluatedCitizens}/${b.totalActiveCitizens}`,
     });
-    if (!completeOk) return reject(`Incomplete citizen ballot tally (${b.evaluatedCitizens}/${b.totalActiveCitizens} evaluated without mathematical lock)`);
+    if (!completeOk) return reject(`Incomplete citizen ballot tally (${b.evaluatedCitizens}/${b.totalActiveCitizens} evaluated)`);
 
-    const approvedOk = b.relevantWeight > 0 && b.weightedMargin > 0 && b.approvalRatePct > 50;
+    if (b.approvalRatePct !== meanApprovalPct(b.weightedMargin, b.totalActiveCitizens)) {
+      return reject('Context Democracy ballot failed consistency check: incorrect mean');
+    }
+    if (b.stability && policy.stabilityMode === 'off') return reject('Unexpected stability evidence for the active law');
+    if (policy.stabilityMode !== 'off') {
+      const paired = b.stability;
+      if (!paired || paired.count !== b.totalActiveCitizens ||
+          paired.aTenths !== b.totalActiveCitizens * 500 + Math.round(b.weightedMargin * 10)) {
+        return reject('Missing or inconsistent stability evidence');
+      }
+      try {
+        const decision = stabilityDecision(paired, policy.stabilityMode);
+        checks.push({ name: 'mandate_stability', passed: decision === 'pass', detail: decision });
+        if (decision === 'hold') return reject('Mandate held for deliberation');
+        if (decision === 'reject') return reject('Context Democracy ballot rejected patch');
+      } catch { return reject('Invalid stability evidence'); }
+    }
+    const approvedOk = b.approvalRatePct > 50 && b.weightedMargin > 0;
     checks.push({
       name: 'context_democracy_mandate',
       passed: approvedOk,
-      detail: `approval=${b.approvalRatePct}% (support=${b.supportCount}, oppose=${b.opposeCount}, abstain=${b.abstainCount}, margin=${b.weightedMargin})`,
+      detail: `mean=${b.approvalRatePct}% (members=${b.totalActiveCitizens})`,
     });
-    if (!approvedOk) return reject(`Context Democracy ballot rejected patch (approval=${b.approvalRatePct}% <= 50% against Status Quo)`);
+    if (!approvedOk) return reject(`Context Democracy ballot rejected patch (approval=${b.approvalRatePct}% <= 50%)`);
   }
 
   if (tier === 'constitutional') {

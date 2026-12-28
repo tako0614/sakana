@@ -1,8 +1,9 @@
+import { validatePolicyRationale } from '../../constitution/policy-rationale.js';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, chownSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
-import { POLITY_CONFIG, resolveInternalChannelId } from '../../config.js';
+import { POLITY_CONFIG, resolveInternalChannelId, resolveObserverRoleId } from '../../config.js';
 import { signHumanAction, verifyHumanAction } from '../physics/signing.js';
 import type { PolityStorage } from '../physics/storage.js';
 import type { GateEvidence, HumanActionPayload, SignedHumanAction } from '../physics/types.js';
@@ -17,6 +18,7 @@ export type WatchdogIpcOp =
   | 'execute_dual_observer_ban'
   | 'cancel_dual_observer_ban'
   | 'import_proposal_bundle'
+  | 'review_proposal'
   | 'activate_proposal'
   | 'evaluate_post_veto';
 
@@ -261,10 +263,7 @@ export class WatchdogIpcDispatcher {
     this.signingKey = options.signingKey;
     this.discordToken = options.discordToken ?? process.env.DISCORD_TOKEN?.trim() ?? '';
     this.applicationId = options.applicationId ?? (process.env.DISCORD_CLIENT_ID?.trim() || POLITY_CONFIG.discord.clientId);
-    this.observerRoleId =
-      options.observerRoleId !== undefined
-        ? options.observerRoleId
-        : (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null;
+    this.observerRoleId = options.observerRoleId === undefined ? resolveObserverRoleId() : options.observerRoleId;
     this.internalChannelId =
       options.internalChannelId !== undefined ? options.internalChannelId : resolveInternalChannelId();
     this.roleFetcher =
@@ -371,13 +370,6 @@ export class WatchdogIpcDispatcher {
     return [...byId.values()].sort((a, b) => a.timestampMs - b.timestampMs);
   }
 
-  private resolveAuthoritativeObserverRoleId(): string | null {
-    return (
-      this.observerRoleId ??
-      ((process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? '').trim() || null)
-    );
-  }
-
   async dispatch(req: IpcRpcRequest): Promise<IpcRpcResponse> {
     const id = String(req.id ?? '');
     const payload = req.payload ?? {};
@@ -395,7 +387,7 @@ export class WatchdogIpcDispatcher {
             return {
               id,
               ok: false,
-              error: 'Observer actions cannot be sealed via unsigned child IPC; use signed Web OAuth (verify_web_action)',
+              error: 'Observer actions cannot be sealed via unsigned child IPC; use verify_discord_observer_vote or signed Web OAuth (verify_web_action)',
             };
           }
           const sealed = signHumanAction(
@@ -438,8 +430,8 @@ export class WatchdogIpcDispatcher {
             );
             return { id, ok: false, error: 'Failed to independently verify Observer roles via Discord REST API' };
           }
-          const requiredRole = this.resolveAuthoritativeObserverRoleId();
-          if (requiredRole && !fetchedRoles.includes(requiredRole)) {
+          const requiredRole = this.observerRoleId;
+          if (!requiredRole || !fetchedRoles.includes(requiredRole)) {
             await this.interactionResponder(
               this.applicationId,
               interactionToken,
@@ -491,6 +483,7 @@ export class WatchdogIpcDispatcher {
           }
           let finalAction: SignedHumanAction = candidate;
           if (OBSERVER_ACTION_KINDS.has(candidate.kind)) {
+            if (!this.observerRoleId) return { id, ok: false, error: 'Observer role not configured' };
             const fetched = await this.roleFetcher(candidate.guildId, candidate.actorUserId);
             if (fetched === null) {
               return { id, ok: false, error: 'Failed to independently verify Observer roles via Discord REST API' };
@@ -544,8 +537,8 @@ export class WatchdogIpcDispatcher {
             );
             return { id, ok: false, error: 'Failed to verify requester Observer role' };
           }
-          const requiredRole = this.resolveAuthoritativeObserverRoleId();
-          if (requiredRole && !requesterRoles.includes(requiredRole)) {
+          const requiredRole = this.observerRoleId;
+          if (!requiredRole || !requesterRoles.includes(requiredRole)) {
             await this.interactionResponder(
               this.applicationId,
               interactionToken,
@@ -631,8 +624,8 @@ export class WatchdogIpcDispatcher {
               );
               return { id, ok: false, error: 'Failed to verify approver Observer role' };
             }
-            const requiredRole = this.resolveAuthoritativeObserverRoleId();
-            if (requiredRole && !approverRoles.includes(requiredRole)) {
+            const requiredRole = this.observerRoleId;
+            if (!requiredRole || !approverRoles.includes(requiredRole)) {
               await this.interactionResponder(this.applicationId, interactionToken, 'Observer ロール保持者のみ承認できます。');
               return { id, ok: false, error: 'Approver does not hold Observer role' };
             }
@@ -763,8 +756,8 @@ export class WatchdogIpcDispatcher {
               return { id, ok: false, error: 'Cancel button clicked outside configured #internal channel' };
             }
             const actorRoles = await this.roleFetcher(guildId, actorUserId);
-            const requiredRole = this.resolveAuthoritativeObserverRoleId();
-            if (!actorRoles || (requiredRole && !actorRoles.includes(requiredRole))) {
+            const requiredRole = this.observerRoleId;
+            if (!actorRoles || !requiredRole || !actorRoles.includes(requiredRole)) {
               await this.interactionResponder(this.applicationId, interactionToken, 'Observer ロール保持者のみ操作できます。');
               return { id, ok: false, error: 'Actor does not hold Observer role' };
             }
@@ -802,6 +795,35 @@ export class WatchdogIpcDispatcher {
           }
         }
 
+        case 'review_proposal': {
+          if (!this.watchdog) return { id, ok: false, error: 'Watchdog not attached' };
+          // Never forward a caller-supplied verifier, flags, roster or scores.
+          const rationale = validatePolicyRationale(payload.rationale);
+          if (!rationale) return { id, ok: false, error: 'Missing policy rationale' };
+          if (payload.sourceMessageIds !== undefined && !Array.isArray(payload.sourceMessageIds)) {
+            return { id, ok: false, error: 'Invalid review sources' };
+          }
+          const reference = payload.policyReference as Record<string, unknown> | undefined;
+          if (!reference || typeof reference.frameId !== 'string' || typeof reference.digest !== 'string' ||
+              (reference.planningFrameId !== undefined && typeof reference.planningFrameId !== 'string')) {
+            return { id, ok: false, error: 'Invalid review policy reference' };
+          }
+          const admitted = { rationale,
+            policyReference: {
+              frameId: String(reference.frameId), digest: String(reference.digest),
+              ...(reference.planningFrameId ? { planningFrameId: String(reference.planningFrameId) } : {}),
+            },
+            guildId: String(payload.guildId ?? ''), proposalId: String(payload.proposalId ?? ''),
+            baseCommit: String(payload.baseCommit ?? ''), candidateCommit: String(payload.candidateCommit ?? ''),
+            bundleBase64: String(payload.bundleBase64 ?? ''), title: String(payload.title ?? ''),
+            summary: String(payload.summary ?? ''), evidenceSummary: String(payload.evidenceSummary ?? ''),
+            deliberationId: String(payload.deliberationId ?? ''), petitionId: String(payload.petitionId ?? ''),
+            sourceMessageIds: Array.isArray(payload.sourceMessageIds) ? payload.sourceMessageIds : [],
+          };
+          const result = await this.watchdog.reviewProposal(admitted, this.now);
+          return { id, ok: true, result };
+        }
+
         case 'import_proposal_bundle': {
           if (!this.watchdog) return { id, ok: false, error: 'Watchdog not attached' };
           const proposalId = String(payload.proposalId ?? '');
@@ -826,26 +848,34 @@ export class WatchdogIpcDispatcher {
           const newCommit = String(payload.newCommit ?? '');
           const evidence = payload.evidence as GateEvidence | undefined;
           if (!newCommit || !evidence) return { id, ok: false, error: 'Missing newCommit or evidence' };
+          if (evidence.mode !== 'enact') return { id, ok: false, error: 'Activation requires enact evidence' };
+          if (typeof evidence.proposalId !== 'string' || !evidence.proposalId.trim()) {
+            return { id, ok: false, error: 'Missing proposalId for activation' };
+          }
+          // Only a verified bundle import may establish the candidate and start its voting clock.
+          const recordedFirstSeen = this.watchdog.getProposalFirstSeenAtMs(evidence.proposalId, newCommit);
+          if (recordedFirstSeen === null || !Number.isFinite(recordedFirstSeen)) {
+            return { id, ok: false, error: 'Activation requires a matching registered proposal candidate' };
+          }
           const nowMs = this.now();
-          const currentState = this.watchdog.readState();
-          const recordedFirstSeen =
-            this.watchdog.getProposalFirstSeenAtMs(evidence.proposalId, newCommit) ??
-            this.watchdog.recordProposalSeen(evidence.proposalId, currentState?.activeCommit ?? newCommit, newCommit, nowMs);
           const rawProposed =
             typeof evidence.proposedAtMs === 'number' && Number.isFinite(evidence.proposedAtMs) && evidence.proposedAtMs > 0
               ? evidence.proposedAtMs
               : recordedFirstSeen;
           const clampedProposedAtMs = Math.max(recordedFirstSeen, Math.min(rawProposed, nowMs));
           const hostActions = this.listPrivilegedActions(evidence.guildId, evidence.proposalId);
-          const authoritativeObserverRole = this.resolveAuthoritativeObserverRoleId();
+          const authoritativeObserverRole = this.observerRoleId;
           const mergedEvidence: GateEvidence = {
             ...evidence,
             proposedAtMs: clampedProposedAtMs,
             evaluatedAtMs: nowMs,
-            observerRoleId: authoritativeObserverRole ?? evidence.observerRoleId ?? null,
+            observerRoleId: authoritativeObserverRole,
             signedActions: hostActions,
           };
-          const result = this.watchdog.activateProposal(newCommit, mergedEvidence);
+          const result = await this.watchdog.activateFromIpc(newCommit, mergedEvidence, () => ({
+            ...mergedEvidence, evaluatedAtMs: this.now(),
+            signedActions: this.listPrivilegedActions(evidence.guildId, evidence.proposalId),
+          }));
           return { id, ok: true, result };
         }
 
@@ -854,12 +884,12 @@ export class WatchdogIpcDispatcher {
           const evidence = payload.evidence as GateEvidence | undefined;
           if (!evidence) return { id, ok: false, error: 'Missing evidence' };
           const hostActions = this.listPrivilegedActions(evidence.guildId, evidence.proposalId);
-          const authoritativeObserverRole = this.resolveAuthoritativeObserverRoleId();
+          const authoritativeObserverRole = this.observerRoleId;
           const currentState = this.watchdog.readState();
           const mergedEvidence: GateEvidence = {
             ...evidence,
             evaluatedAtMs: this.now(),
-            observerRoleId: authoritativeObserverRole ?? evidence.observerRoleId ?? null,
+            observerRoleId: authoritativeObserverRole,
             ...(currentState?.postVetoDeadlineMs ? { postVetoDeadlineMs: currentState.postVetoDeadlineMs } : {}),
             signedActions: hostActions,
             mode: 'post_veto_check',
@@ -921,6 +951,7 @@ export class WatchdogIpcServer {
     this.server = createServer((socket) => {
       socket.on('error', () => {});
       let buffer = '';
+      socket.setEncoding('utf8');
       socket.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
         if (Buffer.byteLength(buffer, 'utf8') > MAX_IPC_FRAME_BYTES) {
@@ -1033,6 +1064,7 @@ export class WatchdogIpcClient implements WatchdogIpcTransport {
         const req: IpcRpcRequest = { id, op, payload };
         socket.write(`${JSON.stringify(req)}\n`);
       });
+      socket.setEncoding('utf8');
       socket.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
         const idx = buffer.indexOf('\n');

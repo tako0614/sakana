@@ -1,3 +1,8 @@
+import { canonicalJson } from '../../constitution/audit.js';
+import { diffDigest, scoreDigest } from '../../host/watchdog/review-contract.js';
+import { clearPendingReview, pendingReview, requestMandateReview, reviewInFlight } from './mandate.js';
+import { readPolicyRecord } from './policy-context.js';
+import { publicBallot } from './approval-display.js';
 import { resolveObserverRoleId, resolveVoteChannelId } from '../../config.js';
 import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { OPEN_PROPOSAL_STATUSES } from '../../constitution/proposal-state.js';
@@ -9,6 +14,7 @@ import type { WatchdogIpcTransport } from '../../host/watchdog/ipc.js';
 import { safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { BrakeOutcome, ProposalRecord } from './api.js';
+import { markCourtPetitionRemediated } from './court-intake.js';
 import { postGovernanceChannelNotice, syncProposalPublicChannels } from './channels.js';
 
 export { postGovernanceChannelNotice };
@@ -17,7 +23,7 @@ export { postGovernanceChannelNotice };
  * Constitutional Gate Bridge, Watchdog A/B Enactment & Public Channel Synchronization (`laws/governance/brake.ts`).
  *
  * - Single privileged Watchdog path: ALWAYS invokes `ctx.host.watchdog.call(...)` (Watchdog IPC).
- * - Syncs proposals to public `#議会` (Forum with live voting buttons), `#投票` (Voting card),
+ * - Syncs proposals to public `#話し合い` (Forum with live voting buttons), `#投票` (Voting card),
  *   `#裁判所` (Constitutional Review Forum), and `#記録` (Archival outcome log).
  */
 
@@ -25,12 +31,31 @@ export function observerRoleIdFor(): string | null {
   return resolveObserverRoleId();
 }
 
+// The supervisor polls asynchronously. Until it stops this runtime even an
+// independent schedule tick must not start work on the outgoing parent.
+const outgoing = new WeakMap<LawExecutionContext['host'], string>();
+export function slotIsChanging(ctx: LawExecutionContext): boolean {
+  return outgoing.has(ctx.host) && outgoing.get(ctx.host) === ctx.host.activeCommit;
+}
+
+// Each review binds exactly one parent commit. Starting competing reviews
+// would invalidate the rest as soon as the first one took effect. An already
+// enacted law in its post-veto window does not reserve the new parent.
+export function reviewUsingBase(storage: PolityStorage, guildId: string, baseCommit: string) {
+  const row = storage.polityDb.prepare(
+    "SELECT proposal_id FROM proposals WHERE guild_id=? AND base_commit=? AND candidate_commit IS NOT NULL " +
+    "AND status IN ('review_pending','reviewed_approved','voting_window') ORDER BY created_at_ms, proposal_id LIMIT 1",
+  ).get(guildId, baseCommit) as { proposal_id: string } | undefined;
+  return row?.proposal_id;
+}
+
 export function persistProposalRecord(
   ctx: LawExecutionContext,
   storage: PolityStorage,
   rec: ProposalRecord,
+  options: { localOnly?: boolean } = {},
 ): void {
-  storage.polityDb
+  const saved = storage.polityDb
     .prepare(
       `INSERT INTO proposals (
         proposal_id, guild_id, tier, status, title, summary, proposer_domain,
@@ -38,6 +63,8 @@ export function persistProposalRecord(
         test_passed, test_summary, court_approved, court_notes, social_score_json, created_at_ms
       ) VALUES (?, ?, ?, ?, ?, ?, 'governance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(proposal_id) DO UPDATE SET
+        title = excluded.title, summary = excluded.summary, branch_name = excluded.branch_name,
+        created_at_ms = excluded.created_at_ms,
         tier = excluded.tier,
         status = excluded.status,
         candidate_commit = excluded.candidate_commit,
@@ -47,7 +74,10 @@ export function persistProposalRecord(
         test_summary = excluded.test_summary,
         court_approved = excluded.court_approved,
         court_notes = excluded.court_notes,
-        social_score_json = excluded.social_score_json`,
+        social_score_json = excluded.social_score_json
+      WHERE proposals.guild_id = excluded.guild_id AND proposals.base_commit = excluded.base_commit
+        AND proposals.status IN ('proposed', 'review_pending')
+        AND (proposals.candidate_commit IS NULL OR proposals.candidate_commit = excluded.candidate_commit)`,
     )
     .run(
       rec.proposalId,
@@ -69,6 +99,9 @@ export function persistProposalRecord(
       rec.createdAtMs,
     );
 
+  if (!saved.changes) throw new Error('Refusing to overwrite an existing proposal');
+  if (rec.status !== 'review_pending') clearPendingReview(storage, rec.guildId, rec.proposalId);
+  if (options.localOnly) return;
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (portal?.isConfigured()) {
     void portal
@@ -87,7 +120,7 @@ export function persistProposalRecord(
         testSummary: rec.testSummary,
         courtApproved: rec.courtApproved,
         courtNotes: rec.courtNotes,
-        socialScore: rec.socialScore ?? {},
+        socialScore: publicBallot(rec.socialScore),
         createdAtMs: rec.createdAtMs,
       })
       .catch(() => {});
@@ -108,28 +141,27 @@ function buildGateEvidence(
     const parsed = JSON.parse(String(row.social_score_json || '{}')) as Record<string, unknown>;
     if (typeof parsed.totalActiveCitizens === 'number') {
       const approvalRatePct = typeof parsed.approvalRatePct === 'number' ? parsed.approvalRatePct : 50;
-      const relevantWeight = typeof parsed.relevantWeight === 'number' ? parsed.relevantWeight : 0;
       const weightedMargin = typeof parsed.weightedMargin === 'number' ? parsed.weightedMargin : 0;
       socialBallot = {
         totalActiveCitizens: parsed.totalActiveCitizens,
-        evaluatedCitizens: typeof parsed.evaluatedCitizens === 'number' ? parsed.evaluatedCitizens : parsed.totalActiveCitizens,
+        evaluatedCitizens: typeof parsed.evaluatedCitizens === 'number' ? parsed.evaluatedCitizens : 0,
         approvalRatePct,
-        supportCount: Number(parsed.supportCount ?? 0),
-        opposeCount: Number(parsed.opposeCount ?? 0),
-        abstainCount: Number(parsed.abstainCount ?? 0),
-        relevantWeight,
         weightedMargin,
-        earlyStopped: Boolean(parsed.earlyStopped),
-        ...(typeof parsed.consistencyChecksPassed === 'boolean' ? { consistencyChecksPassed: parsed.consistencyChecksPassed } : {}),
+        ...(parsed.stability ? { stability: parsed.stability as NonNullable<GateEvidence['socialBallot']>['stability'] } : {}),
+        consistencyChecksPassed: parsed.consistencyChecksPassed === true && !("relevantWeight" in parsed),
       };
     }
   } catch {
     socialBallot = undefined;
   }
   const postVetoEndsAt = Number(row.post_veto_ends_at_ms ?? 0);
+  const review = readPolicyRecord(storage, guildId, proposalId)?.record.review;
   return {
     proposalId,
     guildId,
+    ...(review ? { reviewId: review.reviewId, reviewRevision: review.revision,
+      reviewScoreDigest: scoreDigest(safeJsonParse(String(row.social_score_json ?? '{}'), {})),
+      reviewDiffDigest: diffDigest(String(row.diff_text ?? '')) } : {}),
     proposerDomain: String(row.proposer_domain ?? 'governance'),
     title: String(row.title ?? ''),
     summary: String(row.summary ?? ''),
@@ -192,6 +224,12 @@ async function syncProposalStatus(
     );
 
   const row = storage.polityDb.prepare(`SELECT * FROM proposals WHERE proposal_id = ?`).get(proposalId) as Record<string, unknown> | undefined;
+  // Queuing, passing review and provisional enactment still permit rejection or rollback.
+  if (row && updates.status === 'finalized') {
+    const guildId = String(row.guild_id);
+    const petitionId = storage.getLawKv<string>('governance', `proposal_petition:${guildId}:${proposalId}`);
+    if (petitionId) markCourtPetitionRemediated(ctx, storage, guildId, petitionId);
+  }
   const portal = ctx.services.get<WebPortalSyncApi>('society/web-portal');
   if (row && portal?.isConfigured()) {
     const guildId = String(row.guild_id);
@@ -228,7 +266,7 @@ async function syncProposalStatus(
         testSummary: String(row.test_summary),
         courtApproved: Number(row.court_approved) === 1,
         courtNotes: String(row.court_notes),
-        socialScore: safeJsonParse<Record<string, unknown>>(String(row.social_score_json || '{}'), {}),
+        socialScore: publicBallot(safeJsonParse<Record<string, unknown>>(String(row.social_score_json || '{}'), {})),
         tally: updates.tally ?? {},
         windowEndsAtMs: deadlineMs,
         discordLinks,
@@ -285,15 +323,47 @@ export async function advanceSingleProposal(
   }
   if (!candidateCommit) return { proposalId, status, enacted: false, rolledBack: false, reason: 'No candidate commit' };
 
+  const guildId = String(row.guild_id);
+  const policy = readPolicyRecord(storage, guildId, proposalId)?.record;
+  const review = policy?.review;
+  const stop = async (next: string, reason: string): Promise<BrakeOutcome> => {
+    await syncProposalStatus(ctx, storage, proposalId, { status: next, resolvedAtMs: now });
+    clearPendingReview(storage, guildId, proposalId);
+    await syncProposalChannelsFromDb(ctx, storage, proposalId, { eventNote: reason, emitRecordLog: true });
+    return { proposalId, status: next, enacted: false, rolledBack: false, reason };
+  };
+  if (status === 'review_pending') {
+    const waiting = pendingReview(storage, guildId, proposalId);
+    if (!waiting || ctx.host.activeCommit !== row.base_commit) {
+      return stop('stale_conflict', '同じ候補と審査条件を再現できないため、この議案を終了しました。');
+    }
+    if (reviewInFlight(guildId, proposalId) || now < waiting.retryAtMs) return { proposalId, status, enacted: false, rolledBack: false, reason: '審査再開待ち' };
+    const { record, reason } = await requestMandateReview(ctx, storage, {
+      proposalId, guildId, candidateCommit, tier: tier as ProposalRecord['tier'], baseCommit: String(row.base_commit),
+      title: String(row.title), summary: String(row.summary), diffText: String(row.diff_text),
+      changedFiles: safeJsonParse<string[]>(String(row.changed_files_json), []),
+    }, waiting.request, waiting.attempts, waiting.identity);
+    persistProposalRecord(ctx, storage, record);
+    if (record.status === 'reviewed_approved') return advanceSingleProposal(ctx, storage, proposalId, options);
+    if (record.status !== status) await syncProposalChannelsFromDb(ctx, storage, proposalId, { eventNote: reason });
+    return { proposalId, status: record.status, enacted: false, rolledBack: false, reason };
+  }
+
   // Recovery guard if Watchdog reloaded Slot B before Slot A committed `syncProposalStatus`:
   if ((status === 'reviewed_approved' || status === 'voting_window') && candidateCommit === ctx.host.activeCommit) {
-    const postWindowMs = tier === 'ordinary' ? INITIAL_CONSTITUTION.ordinaryPostVetoWindowMs : 0;
-    const recoveredStatus = postWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
+    const wd = ctx.host.watchdog as WatchdogIpcTransport | undefined;
+    const recovered = await wd?.call<{ state: WatchdogSlotState | null }>('ping').catch(() => null);
+    const recorded = recovered?.state;
+    if (!recorded || recorded.activeCommit !== candidateCommit || recorded.activeProposalId !== proposalId ||
+        !Number.isSafeInteger(recorded.enactedAtMs)) {
+      return { proposalId, status, enacted: false, rolledBack: false, reason: '発効時の記録を確認しています。' };
+    }
+    const recoveredStatus = recorded.postVetoDeadlineMs ? 'enacted_post_veto' : 'finalized';
     await syncProposalStatus(ctx, storage, proposalId, {
       status: recoveredStatus,
-      enactedAtMs: now,
-      postVetoEndsAtMs: postWindowMs > 0 ? now + postWindowMs : null,
-      resolvedAtMs: recoveredStatus === 'finalized' ? now : null,
+      enactedAtMs: recorded.enactedAtMs,
+      postVetoEndsAtMs: recorded.postVetoDeadlineMs,
+      resolvedAtMs: recoveredStatus === 'finalized' ? recorded.enactedAtMs : null,
     });
     await syncProposalChannelsFromDb(ctx, storage, proposalId, {
       emitRecordLog: recoveredStatus === 'finalized',
@@ -308,6 +378,7 @@ export async function advanceSingleProposal(
     if (!rb) return { proposalId, status, enacted: true, rolledBack: false, reason: 'Watchdog unavailable in test mode' };
 
     if (rb.rolledBack) {
+      outgoing.set(ctx.host, ctx.host.activeCommit);
       await syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
       await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: rb.verdict.tally, eventNote: rb.verdict.reason, emitRecordLog: true });
       ctx.host.auditAppend?.({
@@ -349,6 +420,20 @@ export async function advanceSingleProposal(
     return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
   }
 
+  if (!review || review.baseCommit !== row.base_commit || ctx.host.activeCommit !== row.base_commit) {
+    return stop('stale_conflict', '現在の基点に対応する審査記録がありません。新しい議案として審査してください。');
+  }
+  const projectedScore = safeJsonParse<Record<string, unknown>>(String(row.social_score_json ?? '{}'), {});
+  if (!policy?.rationale || !projectedScore || projectedScore.policyDigest !== review.policyDigest ||
+      canonicalJson(projectedScore.policyRationale) !== canonicalJson(policy.rationale) ||
+      review.diffDigest !== diffDigest(String(row.diff_text ?? ''))) {
+    return stop('stale_conflict', '審査時の変更または政策理由と表示内容が一致しないため、施行を停止しました。');
+  }
+  const correction = storage.getLawKv<{ reviewId: string }>('governance', `policy_re_review:${guildId}:${proposalId}`);
+  if (correction?.reviewId === review.reviewId) {
+    return stop('mandate_held', '個人評価の訂正が認められたため、施行を保留して再審査に回しました。');
+  }
+
   // Enactment evaluation via isolated H_old Constitutional Gatekeeper
   const windowEnds = Number(row.window_ends_at_ms ?? 0);
   if (status === 'reviewed_approved' && (tier === 'restricted' || tier === 'constitutional')) {
@@ -369,22 +454,31 @@ export async function advanceSingleProposal(
   }
 
   const evidence = buildGateEvidence(ctx, storage, row, 'enact');
-  const activation = await callWatchdogActivate(ctx, candidateCommit, evidence);
+  let activation: SlotActivationResult | null;
+  try {
+    activation = await callWatchdogActivate(ctx, candidateCommit, evidence);
+  } catch (error) {
+    if (error instanceof Error && /Assessment correction upheld/.test(error.message)) {
+      return stop('mandate_held', '個人評価の訂正が認められたため、再審査に回しました。');
+    }
+    if (error instanceof Error && /Watchdog review|Reviewed tree|review identity|registered candidate|evidence changed/.test(error.message)) {
+      return stop('stale_conflict', '審査記録の一致と有効性を確認できないため、施行を停止しました。');
+    }
+    ctx.log('warn', 'Activation unavailable', { proposalId });
+    return { proposalId, status, enacted: false, rolledBack: false, reason: '施行処理の再接続を待っています。' };
+  }
   if (!activation) return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
 
   if (activation.ok) {
+    outgoing.set(ctx.host, ctx.host.activeCommit);
     const enactedCommit = activation.state.activeCommit || candidateCommit;
     const enactedBase = activation.state.previousCommit || String(row.base_commit);
-    if (enactedCommit !== candidateCommit) {
-      storage.polityDb
-        .prepare(`UPDATE proposals SET base_commit = ?, candidate_commit = ? WHERE proposal_id = ?`)
-        .run(enactedBase, enactedCommit, proposalId);
-    }
+    if (enactedCommit !== candidateCommit) throw new Error('Activation returned a different candidate');
     const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
     await syncProposalStatus(ctx, storage, proposalId, {
       status: nextStatus,
-      enactedAtMs: now,
-      postVetoEndsAtMs: activation.verdict.requiresPostVetoWindowMs > 0 ? now + activation.verdict.requiresPostVetoWindowMs : null,
+      enactedAtMs: activation.state.enactedAtMs,
+      postVetoEndsAtMs: activation.state.postVetoDeadlineMs,
       resolvedAtMs: nextStatus === 'finalized' ? now : null,
       tally: activation.verdict.tally,
     });
@@ -402,9 +496,9 @@ export async function advanceSingleProposal(
         proposalId,
         version: activation.version ?? activation.state.activeVersion ?? null,
         tier: activation.verdict.tier,
-        tally: activation.verdict.tally,
-        rebasedFromCommit: activation.rebasedFromCommit ?? null,
-        workerDeployed: activation.workerDeployed,
+        tally: { approve: activation.verdict.tally.approve, reject: activation.verdict.tally.reject },
+        workerDeployment: activation.state.workerDeployment?.status ?? null,
+        workerDeployed: activation.workerDeployed ?? false,
         workerDeployError: activation.workerDeployError ?? null,
       },
     });
@@ -447,6 +541,24 @@ export async function advanceSingleProposal(
   return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
 }
 
+// A real startup failure can happen after the submitting process has already
+// marked the proposal finalized. The restored slot must not try to enact it again.
+export async function reconcileStartupRollback(ctx: LawExecutionContext, storage: PolityStorage) {
+  const failure = ctx.host.startupRollback;
+  if (!failure) return;
+  const { proposalId, commit } = failure;
+  const row = storage.polityDb.prepare(
+    'SELECT guild_id, status FROM proposals WHERE proposal_id = ?',
+  ).get(proposalId) as { guild_id: string; status: string } | undefined;
+  if (!row || row.status === 'boot_rollback') return;
+  await syncProposalStatus(ctx, storage, proposalId, { status: 'boot_rollback', resolvedAtMs: ctx.now() });
+  ctx.host.auditAppend?.({ eventType: 'proposal_startup_rollback', guildId: row.guild_id,
+    oldCommit: commit, newCommit: ctx.host.activeCommit, payload: { proposalId } });
+  await syncProposalChannelsFromDb(ctx, storage, proposalId, {
+    eventNote: '新版の起動を確認できなかったため、前のバージョンに戻しました。', emitRecordLog: true,
+  });
+}
+
 export async function advanceAllOpenProposals(
   ctx: LawExecutionContext,
   storage: PolityStorage,
@@ -454,14 +566,15 @@ export async function advanceAllOpenProposals(
 ): Promise<BrakeOutcome[]> {
   const rows = guildId
     ? (storage.polityDb
-        .prepare(`SELECT proposal_id FROM proposals WHERE guild_id = ? AND status IN ('reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY created_at_ms ASC`)
-        .all(guildId) as Array<{ proposal_id: string }>)
+        .prepare(`SELECT proposal_id, status FROM proposals WHERE guild_id = ? AND status IN ('review_pending', 'reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY status='review_pending', created_at_ms ASC`)
+        .all(guildId) as Array<{ proposal_id: string; status: string }>)
     : (storage.polityDb
-        .prepare(`SELECT proposal_id FROM proposals WHERE status IN ('reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY created_at_ms ASC`)
-        .all() as Array<{ proposal_id: string }>);
+        .prepare(`SELECT proposal_id, status FROM proposals WHERE status IN ('review_pending', 'reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY status='review_pending', created_at_ms ASC`)
+        .all() as Array<{ proposal_id: string; status: string }>);
 
   const outcomes: BrakeOutcome[] = [];
   for (const r of rows) {
+    if (slotIsChanging(ctx)) break;
     outcomes.push(await advanceSingleProposal(ctx, storage, r.proposal_id, { isWindowTick: true }));
   }
   return outcomes;

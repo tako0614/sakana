@@ -456,13 +456,13 @@ export function renderGitCommitsView(input: {
         </div>`
       : `<div class="surface empty-card">
           <div class="empty-title">コミット履歴の同期待機中です</div>
-          <p class="empty-body">ホストの初回同期が完了すると、憲法・法律・Web コードの Git コミット履歴がここに表示されます。</p>
+          <p class="empty-body">ホストの初回同期が完了すると、憲法・法律・Web コードの Git 開発履歴がここに表示されます。</p>
         </div>`;
 
   const mainHtml = `
     <div class="crumb-bar">
       <div class="crumb-path">
-        <a href="${base}/code">コード</a><span>/</span><span class="crumb-current">コミット履歴</span>
+        <a href="${base}/code">コード</a><span>/</span><span class="crumb-current">コミット履歴（開発履歴・施行日時は別途記録）</span>
         ${input.pathFilter ? `<span>/</span><span class="mono">${esc(input.pathFilter)}</span><a class="quiet-link ml-xs" href="${base}/commits">絞り込み解除</a>` : ''}
       </div>
       <span class="faint num">${input.commits.length} コミット</span>
@@ -521,7 +521,7 @@ export function renderGitCommitDetailView(input: {
         input.linkedProposal
           ? `<div class="case-section">
               <a class="quiet-link" href="${base}/parliament/${esc(input.linkedProposal.proposal_id)}">
-                関連する議会議案: <strong>${esc(input.linkedProposal.title)}</strong> →
+                関連する改正案: <strong>${esc(input.linkedProposal.title)}</strong> →
               </a>
               <span class="ml-xs">${statusPill(input.linkedProposal.status, input.linkedProposal.tier)}</span>
             </div>`

@@ -1,7 +1,9 @@
 import 'dotenv/config';
+import { publicHistory } from './physics/enactment-history.js';
+import type { WatchdogSlotState } from './physics/types.js';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { POLITY_CONFIG } from '../config.js';
+import { POLITY_CONFIG, requireGuildScope, resolveObserverRoleId } from '../config.js';
 import { INITIAL_CONSTITUTION } from '../constitution/charter.js';
 import { ConstitutionalRuntime } from '../constitution/runtime.js';
 import type { HostRuntimeBridge } from '../constitution/types.js';
@@ -37,6 +39,7 @@ const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
  */
 export function createHostPolityStack(options: {
   readonly repoDir?: string;
+  readonly sourceDir?: string;
   readonly ipcClient?: WatchdogIpcTransport | null;
   readonly storage?: PolityStorage;
   readonly discord?: DiscordPhysicsGateway | null;
@@ -48,7 +51,8 @@ export function createHostPolityStack(options: {
   readonly ai: PhysicsAiClient;
   readonly cloudflare: CloudflarePhysicsBridge | null;
 } {
-  const repoDir = options.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || REPO_ROOT);
+  const gitRepoDir = options.repoDir ?? (process.env.POLITY_REPO_DIR?.trim() || REPO_ROOT);
+  const repoDir = options.sourceDir ?? (process.env.POLITY_ACTIVE_SLOT ? REPO_ROOT : gitRepoDir);
   const ipcClient = options.ipcClient ?? null;
   const storage = options.storage ?? new PolityStorage();
   const ai = new PhysicsAiClient({ storage });
@@ -80,8 +84,10 @@ export function createHostPolityStack(options: {
         : null;
 
   const host: HostRuntimeBridge = {
-    repoDir,
-    activeCommit: detectActiveCommit(repoDir),
+    repoDir, gitRepoDir,
+    activeCommit: detectActiveCommit(gitRepoDir),
+    ...(process.env.POLITY_ACTIVE_SLOT && process.env.POLITY_STARTUP_ROLLBACK_ID && process.env.POLITY_STARTUP_ROLLBACK_COMMIT
+      ? { startupRollback: { proposalId: process.env.POLITY_STARTUP_ROLLBACK_ID, commit: process.env.POLITY_STARTUP_ROLLBACK_COMMIT } } : {}),
     canonicalAi: (req) => ai.complete({ ...req, strictCanonical: true }),
     societyAi: (req) => ai.complete({ ...req, strictCanonical: false }),
     embedTexts: (texts, model) =>
@@ -103,7 +109,7 @@ export function createHostPolityStack(options: {
   });
 
   registerLivePolityInspector({
-    repoDir,
+    repoDir, gitRepoDir,
     activeCommit: host.activeCommit,
     listManifests: () => runtime.listManifests(),
     getHealthStatus: () => {
@@ -127,8 +133,8 @@ async function main(): Promise<void> {
     const status = runtime.getStatus();
     await runtime.shutdown();
     storage.close();
-    process.stdout.write(`${JSON.stringify({ ok: true, ...status })}\n`);
-    process.exit(0);
+    process.stdout.write(`${JSON.stringify({ ok: status.trippedDomains.length === 0, ...status })}\n`);
+    process.exit(status.trippedDomains.length ? 1 : 0);
   }
 
   const token = process.env.DISCORD_TOKEN?.trim();
@@ -143,19 +149,11 @@ async function main(): Promise<void> {
     console.warn('[host:boot] POLITY_WATCHDOG_SOCK not set; running without privileged Watchdog IPC (use npm run start:watchdog for production).');
   }
 
-  const storage = new PolityStorage();
-  const rawAllowedGuilds =
-    process.env.ALLOWED_GUILD_IDS ??
-    process.env.ALLOWED_GUILDS ??
-    process.env.DISCORD_GUILD_ID ??
-    process.env.POLITY_PRIMARY_GUILD_ID;
-  const allowedGuildIds =
-    rawAllowedGuilds !== undefined
-      ? rawAllowedGuilds
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [...POLITY_CONFIG.discord.allowedGuildIds];
+  const { allowedGuildIds } = requireGuildScope();
+  const slot = process.env.POLITY_ACTIVE_SLOT;
+  const state = slot && ipcClient ? (await ipcClient.call<{ state: WatchdogSlotState | null }>('ping')).state : null;
+  if (slot && (!state || state.activeSlot !== slot)) throw new Error('Watchdog の稼働スロットを確認できません。');
+  const storage = new PolityStorage({}, state ? publicHistory(state, process.env.POLITY_ACTIVE_COMMIT ?? '') : []);
 
   const discord = new DiscordPhysicsGateway({
     token,
@@ -168,10 +166,7 @@ async function main(): Promise<void> {
   const { runtime, cloudflare } = createHostPolityStack({ storage, discord, ipcClient });
   await runtime.reconcileAll();
 
-  const primaryGuildId =
-    process.env.POLITY_PRIMARY_GUILD_ID?.trim() || allowedGuildIds[0] || POLITY_CONFIG.discord.primaryGuildId;
-  const observerRoleId =
-    (process.env.POLITY_OBSERVER_ROLE_ID ?? process.env.GOVERNANCE_OBSERVER_ROLE_ID ?? POLITY_CONFIG.discord.observerRoleId).trim() || null;
+  const observerRoleId = resolveObserverRoleId();
 
   let webPollTimer: ReturnType<typeof setInterval> | null = null;
   let metaSyncTimer: ReturnType<typeof setInterval> | null = null;
@@ -189,7 +184,7 @@ async function main(): Promise<void> {
   discord.onEvent(async (event) => {
     await runtime.dispatchEvent(event);
     if (event.type === 'ready') {
-      const targetGuilds = primaryGuildId ? [primaryGuildId] : [...event.guildIds];
+      const targetGuilds = event.guildIds.filter(id => allowedGuildIds.includes(id));
       for (const g of targetGuilds) {
         await syncSlashCommandsIfChanged({ guildId: g, discord, runtime, storage })
           .then((r) => {
@@ -304,6 +299,15 @@ async function main(): Promise<void> {
 
   await discord.connect();
   runtime.startSchedules();
+  if (process.send && process.env.POLITY_ACTIVE_SLOT) {
+    const acknowledge = () => {
+      if (!shuttingDown && process.connected) {
+        process.send?.({ type: 'runtime-ready', commit: runtime.host.activeCommit, slot: process.env.POLITY_ACTIVE_SLOT });
+      }
+    };
+    if (discord.client.isReady()) acknowledge();
+    else discord.client.once('clientReady', acknowledge);
+  }
   console.log(
     `[host:boot] Lexernel online (constitution ${INITIAL_CONSTITUTION.version}, domains=${runtime.getStatus().loadedDomains.length}, ipcConnected=${Boolean(ipcClient)})`,
   );

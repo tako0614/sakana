@@ -1,3 +1,5 @@
+import type { Offense } from '../conduct/complaints.js';
+
 export type PoliceSanctionTier = 'arrest' | 'mute' | 'ban';
 
 export interface PoliceRuleMatch {
@@ -6,6 +8,7 @@ export interface PoliceRuleMatch {
   readonly severity: 'low' | 'medium' | 'high';
   readonly arrestRecommended?: boolean;
   readonly deleteMessageRecommended?: boolean;
+  readonly suppressCase?: boolean;
   readonly evidenceSummary: string;
 }
 
@@ -19,6 +22,8 @@ export interface PoliceMessageInput {
 }
 
 export interface PoliceCase {
+  readonly duplicate?: boolean;
+  readonly warningOnly?: boolean;
   readonly caseId: string;
   readonly guildId: string;
   readonly ruleId: string;
@@ -71,10 +76,18 @@ export interface PoliceLawApi {
     readonly messageId?: string | null;
     readonly severity: 'low' | 'medium' | 'high';
     readonly evidenceSummary: string;
-    readonly initialStatus?: 'awaiting_defense' | 'sanctioned' | 'acquitted';
+    readonly initialStatus?: 'awaiting_defense' | 'acquitted';
     readonly initialVerdictReason?: string;
+    /** Source event time, independent of filing and judgment. */
+    readonly occurredAtMs?: number;
+    readonly statuteId?: string;
+    readonly offense?: Offense;
     readonly arrested?: boolean;
     readonly arrestReason?: string | null;
+    readonly arrestCriterionIndex?: number;
+    readonly arrestEvidence?: string;
+    readonly arrestObservedText?: string;
+    readonly arrestRuleId?: string;
     readonly defenseDeadlineMs?: number;
     readonly plannedDurationMs?: number;
     readonly plannedIndefinite?: boolean;

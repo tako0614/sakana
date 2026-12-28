@@ -1,10 +1,9 @@
 import type { KernelMeta } from '../layout.ts';
-import { esc } from '../security.ts';
+import { esc, formatJst } from '../security.ts';
 import {
   renderRepoHeaderBar,
   renderRuleLineHtml,
   tierShortLabel,
-  type DeliberationMeta,
   type LawModuleMeta,
   type RuleGuideItemMeta,
 } from './shared.ts';
@@ -14,91 +13,38 @@ import {
  * Scannable 1-line rules at a glance, with collapsed transparent internal criteria per rule.
  */
 
-const FALLBACK_RULES: readonly RuleGuideItemMeta[] = [
-  {
-    id: 'japan-law-compliance',
-    articleNo: 1,
-    title: '違法行為・攻撃の手助けは禁止',
-    lines: ['脅迫・詐欺・個人情報の晒し・不正アクセス、攻撃の手配や悪用手順の共有は禁止です（雑談・ニュース・技術議論は対象外）。'],
-  },
-  {
-    id: 'no-od-drugs',
-    articleNo: 2,
-    title: 'OD・違法薬物の勧めは禁止',
-    lines: ['過量摂取（OD）・自傷・違法薬物の推奨や手配は禁止です（相談や助けを求める発言は対象外）。'],
-  },
-  {
-    id: 'anti-spam-harassment',
-    articleNo: 3,
-    title: '荒らし・スパムは禁止',
-    lines: ['連投・全体メンション乱用・画面埋め・悪質な勧誘連投など、会話を妨げる行為は禁止です。'],
-  },
-  {
-    id: 'ai-safety',
-    articleNo: 4,
-    title: 'AI への乗っ取り指示は禁止',
-    lines: ['AI のルールや権限を無視させる指示（プロンプトインジェクション）や不正操作の試みは禁止です。'],
-  },
-  {
-    id: 'sharing-and-promotion',
-    articleNo: 5,
-    title: '共有は自由（宣伝は専用へ）',
-    lines: ['記事や自作ツールの紹介・友達の招待は自由です。本格的な宣伝は <#1269637837041565769> へお願いします。'],
-  },
-];
-
 function renderRuleDetailFold(item: RuleGuideItemMeta): string {
-  const hasDetail =
-    Boolean(item.rationale) ||
-    (Array.isArray(item.elements) && item.elements.length > 0) ||
-    (Array.isArray(item.explicitExemptions) && item.explicitExemptions.length > 0) ||
-    Boolean(item.detectionSummary);
-  if (!hasDetail) return '';
-
   const rows: string[] = [];
   if (item.rationale) {
     rows.push(`<div class="rule-detail-group"><dt>目的（正当性）</dt><dd>${renderRuleLineHtml(item.rationale)}</dd></div>`);
   }
-  if (Array.isArray(item.elements) && item.elements.length > 0) {
-    rows.push(
-      `<div class="rule-detail-group"><dt>対象となる行為</dt><dd><ul class="rule-detail-list">${item.elements
-        .map((e) => `<li>${renderRuleLineHtml(e)}</li>`)
-        .join('')}</ul></dd></div>`,
-    );
+  const guidance = item.enforcementPosture === 'guidance_first';
+  const limits = [
+    guidance ? '初回は案内のみ。このルールだけで一時制限や無期限の隔離はしません。' : '',
+    item.firstOffense && `初回の目安　${item.firstOffense}`,
+    item.severeOrRepeat && `重大な場合・繰り返した場合　${item.severeOrRepeat}`,
+    item.japanLawVerifyRequired && '判断には e-Gov で実際の法令の条文を確認します。',
+  ].filter((line): line is string => Boolean(line));
+  for (const [label, lines] of [
+    ['対象となる行為', item.elements],
+    ['対象外（禁止されないこと）', item.explicitExemptions],
+    ['一時制限をしない場合', item.arrestForbid],
+    ['一時制限', item.temporaryRestriction?.split('\n') ?? (guidance ? [] : item.arrestAllow)],
+    ['裁判での判断の目安', limits.flatMap(line => line.split('\n'))],
+  ] as const) {
+    if (!Array.isArray(lines) || !lines.length) continue;
+    rows.push(`<div class="rule-detail-group"><dt>${label}</dt><dd><ul class="rule-detail-list">${lines
+      .map((line) => `<li>${renderRuleLineHtml(line)}</li>`).join('')}</ul></dd></div>`);
   }
-  if (Array.isArray(item.explicitExemptions) && item.explicitExemptions.length > 0) {
-    rows.push(
-      `<div class="rule-detail-group"><dt>対象外（禁止されないこと）</dt><dd><ul class="rule-detail-list">${item.explicitExemptions
-        .map((e) => `<li>${renderRuleLineHtml(e)}</li>`)
-        .join('')}</ul></dd></div>`,
-    );
-  }
-  const enforcementLines: string[] = [];
-  if (item.enforcementPosture === 'guidance_first') {
-    enforcementLines.push('運用方針：案内優先（初回は処罰せず案内のみ・単独での逮捕および終身刑は不可）');
-  } else {
-    enforcementLines.push('運用方針：裁判の有罪判決後にのみ可逆ロールで処分（原則は逮捕しない在宅起訴）');
-  }
-  if (item.firstOffense) {
-    enforcementLines.push(`初犯目安：${item.firstOffense}`);
-  }
-  if (item.japanLawVerifyRequired) {
-    enforcementLines.push('法令審査：公式 e-Gov 法令 API で実在条文を確認した上で判断');
-  }
-  if (Array.isArray(item.arrestAllow) && item.arrestAllow.length > 0) {
-    enforcementLines.push(`逮捕（仮拘束・最大24時間）の例外条件：${item.arrestAllow.join(' / ')}`);
-  }
-  if (enforcementLines.length > 0) {
-    rows.push(
-      `<div class="rule-detail-group"><dt>運用・処分の基準</dt><dd><ul class="rule-detail-list">${enforcementLines
-        .map((line) => `<li>${renderRuleLineHtml(line)}</li>`)
-        .join('')}</ul></dd></div>`,
-    );
+  if (item.effectiveAtMs && Number.isSafeInteger(item.effectiveAtMs)) {
+    rows.push('<div class="rule-detail-group"><dt>現行の基準の施行日時</dt><dd>' +
+      esc(formatJst(item.effectiveAtMs)) + ' JST</dd></div>');
   }
   if (item.detectionSummary) {
     rows.push(`<div class="rule-detail-group"><dt>自動検知</dt><dd>${renderRuleLineHtml(item.detectionSummary)}</dd></div>`);
   }
 
+  if (!rows.length) return '';
   return `<details class="rule-detail-fold">
     <summary>詳しい基準・対象外を見る</summary>
     <dl class="rule-detail-dl">${rows.join('')}</dl>
@@ -107,14 +53,20 @@ function renderRuleDetailFold(item: RuleGuideItemMeta): string {
 
 export function renderRulesView(input: {
   readonly guildId: string;
-  readonly kernel: KernelMeta;
   readonly rules: readonly RuleGuideItemMeta[];
-  readonly activeProposalCount: number;
-  readonly openDeliberations: readonly DeliberationMeta[];
-  readonly activeVoterCount: number;
+  readonly stale?: boolean;
+  readonly dryRun?: boolean;
+  readonly temporalRule?: string;
 }): string {
   const base = `/${esc(input.guildId)}`;
-  const items = input.rules.length > 0 ? input.rules : FALLBACK_RULES;
+  const items = input.rules;
+  const notice = !items.length
+    ? 'ルールをまだ取得できていません。Discord の #ルール をご確認ください。'
+    : input.stale
+      ? '更新前の内容を表示しています。最新の内容は Discord の #ルール をご確認ください。'
+      : input.dryRun
+        ? '前回の同期時点ではテスト中です。自動検知による新たな制限ロールの付与と投稿の削除を停止しています。'
+        : '';
 
   const rulesListHtml = items
     .map((item) => {
@@ -122,9 +74,9 @@ export function renderRulesView(input: {
         item.enforcementPosture === 'guidance_first'
           ? '<span class="pill">案内優先</span>'
           : '';
-      return `<div class="rule-list-item">
+      return `<div class="rule-list-item" id="rule-${esc(item.id)}">
         <div class="prop-top">
-          <h3>${esc(item.title)}</h3>
+          <h2><a class="rule-anchor" href="#rule-${esc(item.id)}">${item.articleNo ? `<span class="rule-number">第${esc(String(item.articleNo))}条</span>` : ''}${esc(item.title)}</a></h2>
           ${postureTag}
         </div>
         ${item.lines.map((line) => `<p>${renderRuleLineHtml(line)}</p>`).join('')}
@@ -137,29 +89,27 @@ export function renderRulesView(input: {
     <div class="wrap-home">
       <div class="page-header">
         <h1>ルール</h1>
-        <p class="page-lead">このサーバーで現在有効なルールです。各項目の詳細な基準と対象外も開いて確認できます。</p>
+        <p class="page-lead"><a href="#help">通報のしかた</a> ・ <a href="${base}/court">自分の案件を確認する</a></p>
       </div>
+      ${input.temporalRule ? `<p class="page-lead">${esc(input.temporalRule)}</p>` : ''}
+      ${notice ? `<p class="notice" role="status">${notice}</p>` : ''}
+      ${items.length ? `<section class="block" aria-label="サーバーのルール">
+        <div class="surface list-surface">${rulesListHtml}</div>
+      </section>` : ''}
 
-      <section class="block">
-        <div class="surface list-surface">
-          ${rulesListHtml}
-        </div>
-      </section>
-
-      <section class="block">
-        <div class="block-head">
-          <h2>参加・通報・裁判</h2>
-          <div class="repo-meta">
-            <a class="quiet-link" href="${base}/laws">法律一覧 →</a>
-            <a class="quiet-link" href="${base}/blob/laws/police/statutes.ts">内部法典コード →</a>
-          </div>
-        </div>
+      <section class="block" id="help">
+        <div class="block-head"><h2>参加・通報・裁判</h2></div>
         <div class="surface surface-pad-sm">
           <ul class="tier-guide-list">
-            <li><strong>参加</strong>：考えや好みを <a href="${base}/context">マイ方針</a> に書いておくと、議会の採決に 1人1票 で反映されます。</li>
-            <li><strong>通報</strong>：明らかな違反はチャンネルで <code>@通報</code> を送ってください（返信なしでも直近の会話を確認します）。</li>
-            <li><strong>裁判</strong>：処罰は必ず裁判で決まります。弁明や異議は <a href="${base}/court">裁判所</a>・<code>#裁判所</code>・Bot DM からいつでも送れます。</li>
+            <li><strong>通報する</strong>　Discord の投稿メニューから「アプリ」→「このメッセージを通報」を選びます。受付結果は自分だけに届きます。<code>@通報</code> と返信する方法もあります。</li>
+            <li><strong>検知されたら</strong>　軽い違反には注意で対応します。被害を止めるための一時制限の条件と上限は、各ルールで確認できます。弁明の時間は24時間あります。</li>
+            <li><strong>事情を伝える</strong>　<a href="${base}/court">裁判所</a>で弁明期限を確認してください。提出する弁明と判決は公開されます。弁明を出さずに処分された場合、原則として案件の作成から7日以内に1回、異議を申し立てられます。無期限の隔離が続く間は7日を過ぎても申立てができます。</li>
+            <li><strong>ルールを変えたい</strong>　<a href="${base}">話し合い</a>で議案を確認できます。自動投票は全員の適合度を単純平均します。50%は中立です。自動投票の停止・再開は Discord の #ルール「自動投票」投稿から切り替えできます。</li>
           </ul>
+        </div>
+        <div class="repo-meta mt-md">
+          <a class="quiet-link" href="${base}/laws">法律一覧</a>
+          <a class="quiet-link" href="${base}/blob/laws/conduct/index.ts">ルールの定義を見る</a>
         </div>
       </section>
     </div>

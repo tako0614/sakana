@@ -4,68 +4,65 @@
 // (tools.js が semantic.js を読み込んでいるので、逆向きに import すると循環する)。
 
 import { db as archiveDb } from '../../archive/db.js';
-import { isChannelAllowed } from '../../archive/search.js';
+import { buildSearch } from '../../archive/search.js';
+import type { GuildMember } from 'discord.js';
 import type { AgentContext } from './types.js';
 
 // channelScope は呼んだ人に見えるチャンネル。退出済みの人をアーカイブの表示名から引くときに、
 // 見えないチャンネルにしか書いていない人の名前と ID を引き当てないために要る。
 type MemberContext = Pick<AgentContext, 'guild' | 'channelScope'>;
 
-/**
- * 表示名から ID を引く。
- *
- * Discord の検索 API は author_id しか受けないので、ここで詰まると検索が成立しない。
- * キャッシュに載っていないだけの人や退出済みの人で行き止まりにしないよう、
- * メンバー検索とアーカイブまで見る。
- */
-export async function resolveMemberId(ctx: MemberContext, value: unknown): Promise<string | null> {
-  if (!value) return null;
-
-  const id = /(\d{16,21})/.exec(String(value))?.[1];
-  if (id) return id;
-
-  // モデルが渡す文字列なので長さを抑える (ID は上で取り出し済み。表示名は100字もあれば足りる)
-  const name = String(value).replace(/^@/, '').toLowerCase().slice(0, 100);
-  if (!name) return null;
-
-  const member = ctx.guild.members.cache.find((candidate) => (
-    candidate.displayName?.toLowerCase() === name
-    || candidate.user.username?.toLowerCase() === name
-    || candidate.user.globalName?.toLowerCase() === name
-  )) ?? ctx.guild.members.cache.find((candidate) => (
-    candidate.displayName?.toLowerCase().includes(name)
-    || candidate.user.username?.toLowerCase().includes(name)
-  ));
-
-  if (member) return member.id;
-
-  // キャッシュに載っていないだけの在籍者。REST の検索1回で拾える
-  // (GuildMembers intent は既に有効なので追加の権限は要らない)。
-  const found = await ctx.guild.members.search({ query: name, limit: 1 })
-    .then((result) => result.first())
-    .catch(() => null);
-  if (found) return found.id;
-
-  // 退出済みはメンバー検索にも出ない。アーカイブは当時の表示名を覚えている。
-  // ただし呼んだ人に見えるチャンネルの発言だけを手がかりにする。見えないチャンネルに
-  // しか書いていない人の名前から ID を引けると、そこに誰がいるかを探る道具になる。
-  try {
-    const pattern = `%${name.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-    const rows = archiveDb.prepare<[string, string], { author_id: string | null; channel_id: string }>(`
-      SELECT author_id, channel_id FROM messages
-      WHERE guild_id = ? AND author_name LIKE ? ESCAPE '\\'
-      ORDER BY created_at DESC LIMIT 50
-    `).all(ctx.guild.id, pattern);
-
-    const row = rows.find((candidate) => (
-      candidate.author_id && isChannelAllowed(candidate.channel_id, ctx.channelScope)
-    ));
-    if (row?.author_id) return row.author_id;
-  } catch {
-    // アーカイブが無い構成でも動くようにする
+const ambiguous = Symbol('ambiguous');
+function identify(candidates: Iterable<GuildMember>, name: string) {
+  const exact = new Set<string>(), partial = new Set<string>();
+  for (const member of candidates) {
+    for (const field of [member.displayName, member.user.username, member.user.globalName]) {
+      const value = field?.toLowerCase();
+      if (value === name) exact.add(member.id);
+      else if (value?.includes(name)) partial.add(member.id);
+    }
   }
+  const ids = exact.size ? exact : partial;
+  return ids.size > 1 ? ambiguous : ids.values().next().value;
+}
 
-  return null;
+async function resolve(ctx: MemberContext, value: unknown): Promise<string | typeof ambiguous | null> {
+  if (!value) return null;
+  const explicit = [...new Set(String(value).match(/\d{16,21}/g))];
+  if (explicit.length > 1) return ambiguous;
+  if (explicit.length) return explicit[0]!;
+
+  const name = String(value).trim().replace(/^@/, '').toLowerCase().slice(0, 100);
+  if (!name) return null;
+  // A partial cache cannot prove a name is unique. Match the union, so a
+  // second person returned by Discord cannot be hidden by a cached homonym.
+  const { members, memberCount } = ctx.guild;
+  const complete = Number.isInteger(memberCount) && memberCount > 0 && members.cache.size >= memberCount;
+  const remote = complete ? null : await members.search({ query: name, limit: 10 }).catch(() => null);
+  if (remote?.size === 10) return ambiguous;
+  const candidate = identify(remote ? [...members.cache.values(), ...remote.values()] : members.cache.values(), name);
+  if (candidate === ambiguous) return ambiguous;
+  if (!complete && !remote && candidate) return ambiguous;
+  if (candidate) return candidate;
+
+  // Distinct authors must be counted after applying visibility. A fixed number
+  // of recent rows can all belong to the same person and hide the second match.
+  try {
+    const { where, params } = buildSearch({ guildId: ctx.guild.id, channelScope: ctx.channelScope });
+    const pattern = '%' + name.replace(/[\\%_]/g, '\\$&') + '%';
+    const rows = archiveDb.prepare(
+      'SELECT DISTINCT m.author_id FROM messages m WHERE ' + where +
+      " AND m.author_id IS NOT NULL AND m.author_name LIKE ? ESCAPE '\\' LIMIT 2",
+    ).all(...params, pattern) as { author_id: string }[];
+    return rows.length > 1 ? ambiguous : rows[0]?.author_id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveMemberId(ctx: MemberContext, value: unknown): Promise<string | null> {
+  const result = await resolve(ctx, value);
+  return result === ambiguous ? null : result;
 }
 
 /**
@@ -78,5 +75,7 @@ export async function resolveMemberId(ctx: MemberContext, value: unknown): Promi
  */
 export async function resolveAuthorFilter(ctx: MemberContext, value: unknown): Promise<unknown> {
   if (!value) return value;
-  return (await resolveMemberId(ctx, value)) ?? value;
+  const result = await resolve(ctx, value);
+  if (result === ambiguous) throw new Error('名前だけでは一人に特定できません。メンションかユーザーIDで指定してください。');
+  return result ?? value;
 }
