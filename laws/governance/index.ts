@@ -338,14 +338,16 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
                   .get(interaction.guildId, ...OPEN_PROPOSAL_STATUSES_LIST) as { c?: number } | undefined
               )?.c ?? 0,
             );
-            const pendingCount = api.listPendingAmendments(interaction.guildId).length;
+            const pending = readPendingAmendmentPlans(getStorage(), interaction.guildId);
+            const pendingCount = pending.length;
+            const prepared = pending.filter(p => p.prepared?.baseCommit === ctx.host.activeCommit).length;
             const state = isGovernanceLoopBusy() ? '実行中' : continuing(interaction.guildId) ? '審議を再開します' : '待機中';
             const statusEmbed = new EmbedBuilder()
               .setColor(isGovernanceLoopBusy() ? '#3b82f6' : '#111827')
               .setTitle('ルールと機能の見直し状況')
               .addFields(
                 { name: '状態', value: state, inline: true },
-                { name: '審議中の議案 / 起草予定', value: `${openCount}件 / ${pendingCount}件`, inline: true },
+                { name: '審議中の議案 / 起草予定', value: `${openCount}件 / ${pendingCount}件（検証済み ${prepared}件）`, inline: true },
                 { name: '周期', value: `${intervalHours}時間ごと`, inline: true },
                 { name: '前回 / 次回', value: `${lastMs > 0 ? formatJstShort(lastMs) : '未実行'} / ${nextText}` },
                 {
@@ -655,7 +657,11 @@ export function createGovernanceLaw(): LawModule<GovernanceLawApi> {
       if (!guildId) return;
 
       if (scheduleId === 'proposal-windows') {
-        await api.advanceOpenProposals(guildId);
+        const outcomes = await api.advanceOpenProposals(guildId);
+        if (outcomes.length && !slotIsChanging(ctx) && !isGovernanceLoopBusy() &&
+            nextDraftIndex(getStorage(), guildId, ctx.host.activeCommit, ctx.now()) >= 0) {
+          void api.drainPendingAmendments(guildId).catch(() => ctx.log('warn', 'Saved draft deferred after review'));
+        }
         return;
       }
 

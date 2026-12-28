@@ -1,3 +1,5 @@
+import { ballotChange } from '../../constitution/assessment-change.js';
+import { readFileAtCommit } from '../../host/watchdog/sandbox.js';
 import { policyDigest } from '../../host/watchdog/review-contract.js';
 import { buildPolicyContext, preparePolicyReview, validatePolicyRationale, type PolicyContext } from './policy-context.js';
 import { classifyAmendmentTier } from '../../constitution/amendment.js';
@@ -7,7 +9,7 @@ import type { PolityStorage } from '../../host/physics/storage.js';
 import type { ProposalSandboxSession, SandboxVerifyCommand } from '../../host/watchdog/sandbox.js';
 import type { DeterministicSocialScore } from '../democracy/api.js';
 import type { ProposalRecord } from './api.js';
-import { advanceSingleProposal, persistProposalRecord } from './brake.js';
+import { advanceSingleProposal, persistProposalRecord, reviewUsingBase, slotIsChanging } from './brake.js';
 import { bindDeliberationThreadToProposal, listPublicDeliberations, syncProposalPublicChannels } from './channels.js';
 import { clearPendingReview, requestMandateReview, stageReview } from './mandate.js';
 import { reviewRulings } from './petition-visibility.js';
@@ -35,7 +37,21 @@ export interface RejectedDraftSnapshot {
   readonly deliberationId?: string;
 }
 
+// Unapproved work only. Never carry a review, a signature or a ballot across bases.
+export interface PreparedDraft {
+  baseCommit: string;
+  tree: string;
+  change: string;
+  title: string;
+  summary: string;
+  rationale: import('./api.js').PolicyRationale;
+  evidenceSummary?: string;
+  sourceMessageIds?: readonly string[];
+  files?: { path: string; content: string | null }[];
+}
+
 export interface SubmissionGateOutcome {
+  readonly deferred?: boolean;
   readonly ok: boolean;
   readonly finalized: boolean;
   readonly stage: 'verify' | 'security' | 'court' | 'ballot' | 'enacted';
@@ -119,6 +135,8 @@ export async function evaluateAndFinalizeSandboxSubmission(
     readonly planningFrameId?: string;
     readonly attemptNumber: number;
     readonly maxAttempts?: number;
+    readonly defer?: (draft: PreparedDraft) => void;
+    readonly expectedTree?: string;
   },
 ): Promise<SubmissionGateOutcome> {
   const maxAttempts = input.maxAttempts ?? MAX_PROPOSAL_SUBMIT_ATTEMPTS;
@@ -213,6 +231,8 @@ export async function evaluateAndFinalizeSandboxSubmission(
       feedback: { ok: false, stage: 'verify', error: '検証した変更を確定できませんでした。再検証してください。' } };
   }
   const { guildId, proposalId, baseCommit } = input;
+  if (input.expectedTree && input.expectedTree !== frozen.tree) throw new Error('Prepared draft changed');
+  if (slotIsChanging(ctx) || ctx.host.activeCommit !== baseCommit) throw new Error('Draft base changed');
   const discussion = input.deliberationId
     ? listPublicDeliberations(storage, guildId).find(d => d.deliberationId === input.deliberationId && d.guildId === guildId)
     : undefined;
@@ -236,6 +256,25 @@ export async function evaluateAndFinalizeSandboxSubmission(
     if (storage.polityDb.prepare('SELECT 1 FROM proposals WHERE proposal_id=?').get(proposalId)) {
       throw new Error('Proposal already submitted');
     }
+    const waitingFor = reviewUsingBase(storage, guildId, baseCommit);
+    if (waitingFor) {
+      const change = ballotChange(exported.diffText);
+      if (!input.defer || !change) return { waitingFor, saved: false } as const;
+      // Read immutable Git blobs, never a live sandbox path. Large drafts
+      // retain only the bounded change for a fresh pass through the drafter.
+      const files: NonNullable<PreparedDraft['files']> = [];
+      let bytes = 0;
+      for (const path of exported.changedFiles) {
+        const content = readFileAtCommit(session.sandboxDir, exported.candidateCommit, path);
+        bytes += Buffer.byteLength(content ?? '');
+        if (bytes > 1024 * 1024) break;
+        files.push({ path, content });
+      }
+      input.defer({ baseCommit, tree: frozen.tree, change, title: request.title, summary: request.summary,
+        evidenceSummary: request.evidenceSummary, sourceMessageIds: input.sourceMessageIds, rationale,
+        files: files.length === exported.changedFiles.length ? files : undefined });
+      return { waitingFor, saved: true } as const;
+    }
     const prepared = preparePolicyReview(ctx, storage, frame, input, exported.diffText, discussion, ruling);
     // A missing citation goes back to the drafter. Never silently remove a
     // reference while leaving a claim in the evidence summary.
@@ -254,6 +293,11 @@ export async function evaluateAndFinalizeSandboxSubmission(
   })();
   if (!submitted) return { ok: false, finalized: false, stage: 'verify', retryable: true,
     feedback: { ok: false, stage: 'verify', error: '根拠の発言、話し合い、判決を確認できません。公開中の資料を確認し、引用と説明を修正してください。' } };
+  if ('waitingFor' in submitted) return {
+    ok: false, finalized: false, stage: 'verify', deferred: submitted.saved, retryable: !submitted.saved,
+    feedback: { waitingFor: submitted.waitingFor, saved: submitted.saved,
+      message: submitted.saved ? '検証した草案を保存しました。' : '同じ基点の審査中です。変更範囲を確認してください。' },
+  };
   const { policy, payload } = submitted;
   const { record, reason } = await requestMandateReview(ctx, storage, draft, payload, 0, frozen);
   if (attemptsRemaining && ['sandbox_failed', 'court_rejected'].includes(record.status)) {

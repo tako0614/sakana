@@ -19,6 +19,8 @@ try {
   git('init');
   git('config', 'user.name', 'Enactment Fixture');
   git('config', 'user.email', 'enactments@example.invalid');
+  mkdirSync(join(repo, 'worker'));
+  writeFileSync(join(repo, 'worker', 'entry.ts'), 'export {};');
   writeFileSync(join(repo, 'health.ts'), 'console.log("healthy");\n');
   git('add', '.'); git('commit', '-m', 'genesis fixture');
   const a = git('rev-parse', 'HEAD');
@@ -30,6 +32,7 @@ try {
   const c = git('rev-parse', 'HEAD');
   symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(repo, 'node_modules'), 'dir');
 
+  mkdirSync(join(repo, 'worker/node_modules'));
   const genesisAtMs = 50;
   const genesis = appendEnactment(null, { kind: 'genesis', effectiveAtMs: genesisAtMs,
     commit: a, previousCommit: null, version: 'v1.0.0', reasonType: 'genesis', reason: 'fixture' }, 100);
@@ -75,6 +78,8 @@ try {
   assert.equal(watchdog.readEnactmentHistory()[0].kind, 'genesis');
   assert.throws(() => watchdog.initializeGenesis(a), /already initialized/);
   assert.equal(initial.activeCommit, a);
+  assert.equal(realpathSync(join(watchdog.slotDir(initial.activeSlot), 'worker/node_modules')),
+    realpathSync(join(repo, 'worker/node_modules')));
   materializeSlotCommit(repo, runtime, 'slot-b', watchdog.slotDir('slot-b'), b);
   atomicSymlink(watchdog.slotDir('slot-b'), watchdog.activeLinkPath);
   const enactedState = { ...initial, activeSlot: 'slot-b', activeCommit: b, previousCommit: a,

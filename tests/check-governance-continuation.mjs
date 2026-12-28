@@ -8,7 +8,7 @@ import { PolityStorage } from '../host/physics/storage.ts';
 import { PolityWatchdog } from '../host/watchdog/index.ts';
 import { createInProcessWatchdogIpc } from '../host/watchdog/ipc.ts';
 import { createGovernanceLaw } from '../laws/governance/index.ts';
-import { readCycleContinuation, readPendingAmendmentPlans } from '../laws/governance/cycle.ts';
+import { readCycleContinuation, readPendingAmendmentPlans, writePendingAmendmentPlans } from '../laws/governance/cycle.ts';
 import { bindFixtureReviewer } from './trusted-watchdog.mjs';
 import { memoryArchive } from './public-memory.mjs';
 
@@ -267,6 +267,63 @@ try {
   assert.equal(mixedTurn, 4);
   assert.deepEqual(separate.initiatedProposalIds, []);
   console.log('[PASS] Multiple submissions in one response cannot silently combine unrelated changes');
+  // An existing veto window blocks new votes, not independent draft work.
+  const parallel = slot();
+  const parent = parallel.ctx.host.activeCommit;
+  storage.polityDb.prepare(
+    "INSERT INTO proposals (proposal_id,guild_id,tier,status,title,summary,proposer_domain,base_commit,candidate_commit,created_at_ms) VALUES (?,?, 'restricted','voting_window','held','','governance',?,?,?)",
+  ).run('held', guildId, parent, 'b'.repeat(40), now);
+  const titles = ['red', 'blue', 'green', 'next'];
+  const pending = titles.map(t => JSON.parse(queue(t).function.arguments));
+  pending[3].targetPaths = pending[0].targetPaths;
+  writePendingAmendmentPlans(parallel.ctx, storage, guildId, pending);
+  const started = [], finished = [], release = new Map();
+  parallel.ctx.host.canonicalAi = async req => {
+    assert.equal(req.role, 'draft_code_patch');
+    const t = titles.find(t => req.messages[1].content.includes('題名: ' + t));
+    started.push(t);
+    if (t === 'next') assert.ok(finished.includes('red'), 'overlapping paths must wait');
+    else await new Promise(resolve => release.set(t, resolve));
+    finished.push(t);
+    return propose(t);
+  };
+  const draining = parallel.api.drainPendingAmendments(guildId, { verifyCommand });
+  const waitUntil = async check => {
+    for (let i=0; i<100 && !check(); i++) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(check());
+  };
+  await waitUntil(() => release.size === 3);
+  assert.deepEqual(started, ['red', 'blue', 'green']);
+  release.get('green')();
+  await waitUntil(() => parallel.api.listPendingAmendments(guildId).some(p => p.prepared?.title === 'green'));
+  assert.equal(started.length, 3);
+  release.get('red')();
+  release.get('blue')();
+  assert.equal((await draining).proposals.length, 0);
+  assert.equal(finished[0], 'green');
+  const deferred = parallel.api.listPendingAmendments(guildId);
+  assert.equal(new Set(deferred.map(p => p.proposalId)).size, titles.length);
+  assert.deepEqual(deferred.map(p => p.prepared.title), titles);
+  assert.ok(deferred.every(p => p.prepared.baseCommit === parent));
+  await parallel.api.drainPendingAmendments(guildId, { verifyCommand });
+  assert.equal(started.length, titles.length, 'a blocked draft is not regenerated every tick');
+  storage.polityDb.prepare("UPDATE proposals SET status='vetoed' WHERE proposal_id='held'").run();
+  const resume = slot();
+  scores.push(25,25,25,25);
+  const prevCalls = calls.length;
+  for (let i=0; i<titles.length && resume.api.listPendingAmendments(guildId).length; i++) {
+    await resume.api.drainPendingAmendments(guildId, { verifyCommand });
+  }
+  assert.deepEqual(resume.api.listPendingAmendments(guildId), []);
+  assert.equal(calls.slice(prevCalls).filter(r => r === 'draft_code_patch').length, 0);
+  assert.equal(calls.slice(prevCalls).filter(r => r === 'citizen_slot_eval').length, titles.length);
+  for (const t of titles) {
+    const rows = storage.polityDb.prepare('SELECT * FROM proposals WHERE title=?').all(t);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, 'ballot_rejected');
+    assert.equal(rows[0].base_commit, parent);
+  }
+  console.log('[PASS] concurrent independent drafts, conflict exclusion, durable recovery, one review per draft');
 } finally {
   if (originalGuild === undefined) delete process.env.POLITY_PRIMARY_GUILD_ID;
   else process.env.POLITY_PRIMARY_GUILD_ID = originalGuild;

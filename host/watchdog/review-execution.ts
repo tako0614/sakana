@@ -2,10 +2,8 @@ import { communityVision } from '../../laws/governance/policy-context.js';
 import type { LawExecutionContext } from '../../constitution/types.js';
 import type { PolityStorage } from '../physics/storage.js';
 import { canonicalJson } from '../../constitution/audit.js';
-import { readBallotContexts } from '../../laws/democracy/store.js';
-import type { ArchiveLawApi } from '../../laws/society/archive/api.js';
+import { ballotChange, prepareIndividualProposalBallot } from '../../laws/democracy/ballot-evaluation.js';
 import type { readPublicDeliberationMessages } from '../../laws/governance/discussion-read.js';
-import { ballotChange, computeBallotAssessmentDigests, runFinalProposalBallot } from '../../laws/democracy/ballot.js';
 import { reviewPatchConstitutionality } from '../../laws/governance/court.js';
 import { judicialInputs } from './judicial-inputs.js';
 import { ProposalSandboxSession } from './sandbox.js';
@@ -31,13 +29,16 @@ export async function runIndependentReview(job: ReviewJob, deps: {
   const input = judicialInputs(job, ctx, storage, deps.readDiscussion);
   if (input.changed || (job.priorCourt && !await input.matches(job.priorCourt.inputs))) return { ...stopped, inputState: 'changed' };
   if (input.missing || (expected && !job.priorCourt)) return stopped;
+  const prepare = () => prepareIndividualProposalBallot({ ctx, storage, guildId, currentMemberIds,
+    proposal: { proposalId, title: '', summary: '', diffText: diff, evaluationAtMs: asOfMs, baseCommit, candidateTree: binding.tree },
+    savedProgress: job.progress,
+  });
+  let ballot: Awaited<ReturnType<typeof prepare>> | undefined;
   if (expected) {
     const correction = storage.getLawKv<{ reviewId: string }>('governance', `policy_re_review:${guildId}:${proposalId}`);
     if (correction?.reviewId === binding.reviewId) return { ...stopped, inputState: 'corrected' };
-    const slots = await readBallotContexts(storage, guildId, { nowMs: asOfMs, currentMemberIds,
-      archive: ctx.services.get<ArchiveLawApi>('society/archive') });
-    const assessment = computeBallotAssessmentDigests({ guildId, asOfMs, slots, diffText: diff,
-      impactBrief: expected.impactBrief, baseCommit, candidateTree: binding.tree });
+    ballot = await prepare();
+    const assessment = ballot.assessmentFor(expected.impactBrief);
     if (canonicalJson(assessment) !== canonicalJson(expected.assessment)) return { ...stopped, inputState: 'changed' };
     if (job.verifyOnly) return { ...stopped, inputState: 'matches' };
   }
@@ -61,9 +62,8 @@ export async function runIndependentReview(job: ReviewJob, deps: {
       court = { approved: true, notes: verdict.notes, inputs: input.snapshot() };
     } finally { candidate.close(); }
   }
-  const score = await runFinalProposalBallot({ ctx, storage, guildId, currentMemberIds,
-    proposal: { proposalId, title: '', summary: '', diffText: diff, evaluationAtMs: asOfMs, baseCommit, candidateTree: binding.tree },
-    savedProgress: job.progress,
+  ballot ??= await prepare();
+  const score = await ballot.run({
     onCheckpoint: event => deps.save(event.kind === 'begin' ? { ...event, court } : event) });
   return { ...result, courtApproved: true, courtNotes: court.notes, judicialInputs: court.inputs, score,
     incomplete: score.decision === 'incomplete',

@@ -1,3 +1,4 @@
+import type { PreparedDraft } from './submission-gate.js';
 import type { PolicyContext } from './policy-context.js';
 import { randomUUID } from 'node:crypto';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -101,6 +102,7 @@ export function persistCycleRun(
 }
 
 type PendingPlan = AmendmentPlan & {
+  readonly prepared?: PreparedDraft;
   readonly proposalId?: string;
   readonly retryAtMs?: number;
   readonly failures?: number;
@@ -189,7 +191,8 @@ export function nextDraftIndex(
 ) {
   if (!queue.length) return -1;
   const reserved = reviewUsingBase(storage, guildId, baseCommit);
-  return queue.findIndex(plan => (plan.retryAtMs ?? 0) <= nowMs && (!reserved || plan.proposalId === reserved));
+  return queue.findIndex(plan => (plan.retryAtMs ?? 0) <= nowMs &&
+    (!reserved || plan.proposalId === reserved || !plan.draftChange));
 }
 
 interface DrainOptions {
@@ -199,9 +202,8 @@ interface DrainOptions {
 }
 
 /**
- * Drains persisted amendment plans one-by-one against the CURRENT `activeCommit`.
- * Individual draft failures back off. A pending review reserves its parent;
- * an activation always yields the remaining work to the new runtime.
+ * Each draft has its own sandbox. Independent plans can make progress while
+ * the previous review is running. Only the gate reserves the current parent.
  */
 export async function drainPendingAmendmentPlans(
   ctx: LawExecutionContext,
@@ -228,68 +230,99 @@ async function drainQueue(
   let pausedForSlotSwitch = false;
   let firstFailure: unknown;
   let progressed = false;
-  // A long draft may take longer than the next retry delay. Visit a failed
-  // plan only once in this pass, without holding up independent work.
   const readyAtMs = ctx.now();
+  const running = new Map<string, PendingPlan>();
+  const visited = new Set<string>();
+  const overlaps = (a: PendingPlan, b: PendingPlan) =>
+    !!a.petitionId && a.petitionId === b.petitionId ||
+    !!a.deliberationId && a.deliberationId === b.deliberationId ||
+    !a.targetPaths.length || !b.targetPaths.length ||
+    a.targetPaths.some(x => b.targetPaths.some(y => x === y ||
+      (x + '/').startsWith(y.replace(/\/$/, '') + '/') || (y + '/').startsWith(x.replace(/\/$/, '') + '/')));
 
-  try {
-    while (!slotIsChanging(ctx)) {
-      const queue = readPendingAmendmentPlans(storage, guildId);
-      // Claim the head durably before drafting. On restart a committed proposal
-      // belongs to the proposal-window scheduler, never to a second draft.
-      const index = nextDraftIndex(storage, guildId, ctx.host.activeCommit, readyAtMs, queue);
-      if (index < 0) break;
-      const head = queue[index]!;
-      const proposalId = head.proposalId ?? `p-${ctx.now()}-${randomUUID().slice(0, 6)}`;
-      if (!head.proposalId) {
-        queue[index] = { ...head, proposalId };
-        writePendingAmendmentPlans(ctx, storage, guildId, queue);
-      }
-      const existing = storage.polityDb.prepare(
-        'SELECT title, status FROM proposals WHERE guild_id = ? AND proposal_id = ?',
-      ).get(guildId, proposalId) as { title: string; status: string } | undefined;
-      let prop: ProposalRecord | null = null;
-      if (!existing) {
-        try {
-          prop = await legislatePlanInSandbox(ctx, storage, guildId, head, {
-            verifyCommand: options.verifyCommand, proposalId,
-            frame: head.planningFrameId === options.frame?.id ? options.frame : undefined,
-          });
-        } catch (error) {
-          // A failed plan keeps its claim and yields to other work immediately.
-          const current = readPendingAmendmentPlans(storage, guildId);
-          if (current[index]?.proposalId !== proposalId) throw error;
-          const failures = (head.failures ?? 0) + 1;
-          const retryAtMs = Math.max(readyAtMs, ctx.now()) + Math.min(60, 2 ** Math.min(6, failures - 1)) * 60_000;
-          current[index] = { ...head, proposalId, failures, retryAtMs };
-          writePendingAmendmentPlans(ctx, storage, guildId, current);
-          if (head.cycleRunId) appendCycleAction(ctx, storage, guildId, head.cycleRunId, {
-            tool: 'defer_amendment', target: head.title, ok: false, detail: head.title + '（起草を再試行）', atMs: ctx.now(),
-          });
-          firstFailure ??= error;
-          ctx.log('warn', 'Amendment draft deferred', { proposalId });
+  function update(id: string, replacement?: PendingPlan) {
+    const queue = readPendingAmendmentPlans(storage, guildId);
+    const i = queue.findIndex(p => p.proposalId === id);
+    if (i < 0) throw new Error('Draft claim no longer exists');
+    if (replacement) queue[i] = replacement;
+    else queue.splice(i, 1);
+    writePendingAmendmentPlans(ctx, storage, guildId, queue);
+  }
+
+  // Claim synchronously before the first await. Never hold an array index
+  // across a model call: another draft may finish or back off before us.
+  function claim() {
+    const queue = readPendingAmendmentPlans(storage, guildId);
+    const candidates = queue.filter(plan => !(plan.proposalId && visited.has(plan.proposalId)) &&
+      ![...running.values()].some(active => overlaps(active, plan)));
+    const head = candidates[nextDraftIndex(storage, guildId, ctx.host.activeCommit, readyAtMs, candidates)];
+    if (!head) return;
+    const proposalId = head.proposalId ?? ('p-' + ctx.now() + '-' + randomUUID().slice(0, 6));
+    if (!head.proposalId) {
+      queue[queue.indexOf(head)] = { ...head, proposalId };
+      writePendingAmendmentPlans(ctx, storage, guildId, queue);
+    }
+    visited.add(proposalId);
+    running.set(proposalId, head);
+    return { head, proposalId };
+  }
+
+  async function worker() {
+    while (!pausedForSlotSwitch && !slotIsChanging(ctx)) {
+      const task = claim();
+      if (!task) return;
+      const { head, proposalId } = task;
+      let saved = false;
+      try {
+        const existing = storage.polityDb.prepare(
+          'SELECT title, status FROM proposals WHERE guild_id = ? AND proposal_id = ?',
+        ).get(guildId, proposalId) as { title: string; status: string } | undefined;
+        const prop = existing ? null : await legislatePlanInSandbox(ctx, storage, guildId, head, {
+          verifyCommand: options.verifyCommand, proposalId, prepared: head.prepared,
+          frame: head.planningFrameId === options.frame?.id ? options.frame : undefined,
+          defer(draft) {
+            update(proposalId, { ...head, proposalId, prepared: draft, draftChange: draft.change,
+              failures: undefined, retryAtMs: undefined });
+            saved = true;
+          },
+        });
+        progressed = true;
+        if (saved) {
+          // Once a competing review is resolved, pick up the saved work
+          // in this pass without waiting for another minute tick.
+          visited.delete(proposalId);
           continue;
         }
-      }
-      progressed = true;
-      const submitted = prop ?? (existing && { ...existing, proposalId });
-      if (head.cycleRunId) {
-        appendCycleAction(ctx, storage, guildId, head.cycleRunId, submitted
+        const submitted = prop ?? (existing && { ...existing, proposalId });
+        if (head.cycleRunId) appendCycleAction(ctx, storage, guildId, head.cycleRunId, submitted
           ? proposalAction(submitted, ctx.now())
           : { tool: 'abort_proposal', target: proposalId, ok: false, detail: head.title + '（起草中止）', atMs: ctx.now() });
-      }
-      if (prop) {
-        proposals.push(prop);
-        await options.onProposal?.(prop);
-      }
-      const pending = readPendingAmendmentPlans(storage, guildId);
-      if (pending[index]?.proposalId !== proposalId) throw new Error('Pending amendment changed while drafting');
-      writePendingAmendmentPlans(ctx, storage, guildId, pending.filter((_, i) => i !== index));
-      if (prop && (prop.status === 'enacted_post_veto' || prop.status === 'finalized')) {
-        pausedForSlotSwitch = true;
-        break;
+        if (prop) {
+          proposals.push(prop);
+          if (prop.status === 'enacted_post_veto' || prop.status === 'finalized') pausedForSlotSwitch = true;
+          await options.onProposal?.(prop);
+        }
+        update(proposalId);
+      } catch (error) {
+        if (saved || slotIsChanging(ctx)) continue;
+        const failures = (head.failures ?? 0) + 1;
+        const retryAtMs = Math.max(readyAtMs, ctx.now()) + Math.min(60, 2 ** Math.min(6, failures - 1)) * 60_000;
+        update(proposalId, { ...head, proposalId, prepared: undefined, failures, retryAtMs });
+        if (head.cycleRunId) appendCycleAction(ctx, storage, guildId, head.cycleRunId, {
+          tool: 'defer_amendment', target: head.title, ok: false, detail: head.title + '（起草を再試行）', atMs: ctx.now(),
+        });
+        firstFailure ??= error;
+        ctx.log('warn', 'Amendment draft deferred', { proposalId });
+      } finally {
+        running.delete(proposalId);
       }
     }
+  }
+
+  try {
+    const results = await Promise.allSettled(Array.from({ length: 3 }, worker));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    pausedForSlotSwitch ||= slotIsChanging(ctx);
   } finally {
     drainInProgress = false;
   }

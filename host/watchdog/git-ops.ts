@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -244,10 +244,16 @@ export function materializeSlotCommit(
   execFileSync('tar', ['-xf', tarPath, '-C', slotDirPath]);
   rmSync(tarPath, { force: true });
 
-  const hostModules = join(repoDir, 'node_modules');
-  const slotModules = join(slotDirPath, 'node_modules');
-  if (existsSync(hostModules) && !existsSync(slotModules)) {
-    symlinkSync(hostModules, slotModules, 'dir');
+  // Both links must exist even after a non-Web amendment: the next draft's
+  // sandbox resolves its trusted dependency roots through this active slot.
+  for (const sub of ['', 'worker']) {
+    const dir = join(slotDirPath, sub);
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    const source = join(repoDir, sub, 'node_modules');
+    const destination = join(dir, 'node_modules');
+    if (existsSync(source) && !lstatSync(destination, { throwIfNoEntry: false })) {
+      symlinkSync(source, destination, 'dir');
+    }
   }
   return slotDirPath;
 }

@@ -21,7 +21,7 @@ import {
   evaluateAndFinalizeSandboxSubmission,
   MAX_PROPOSAL_SUBMIT_ATTEMPTS,
   persistRejectedDraftSnapshot,
-  type RejectedDraftSnapshot,
+  type RejectedDraftSnapshot, type PreparedDraft,
 } from './submission-gate.js';
 
 // Runaway infinite-loop fuse only (practically uncapped; physical daily AI budget is the real economic brake)
@@ -229,11 +229,31 @@ export async function legislatePlanInSandbox(
   storage: PolityStorage,
   guildId: string,
   plan: AmendmentPlan,
-  options: { readonly verifyCommand?: SandboxVerifyCommand; readonly proposalId?: string; readonly frame?: PolicyContext } = {},
+  options: { readonly verifyCommand?: SandboxVerifyCommand; readonly proposalId?: string; readonly frame?: PolicyContext;
+    readonly defer?: (draft: PreparedDraft) => void; readonly prepared?: PreparedDraft } = {},
 ): Promise<ProposalRecord | null> {
   const now = ctx.now();
   const proposalId = options.proposalId ?? `p-${now}-${randomUUID().slice(0, 6)}`;
   const baseCommit = ctx.host.activeCommit;
+  const cached = options.prepared;
+  if (cached?.baseCommit === baseCommit && cached.files?.length) {
+    const session = new ProposalSandboxSession({ repoDir: ctx.host.gitRepoDir ?? ctx.host.repoDir, baseCommit, proposalId });
+    try {
+      for (const file of cached.files) {
+        const edit = file.content === null ? session.deleteFile(file.path) : session.writeFile(file.path, file.content);
+        if (!edit.ok) throw new Error('Cannot restore draft');
+      }
+      const gate = await evaluateAndFinalizeSandboxSubmission(ctx, storage, {
+        session, proposalId, guildId, baseCommit, title: cached.title, summary: cached.summary,
+        rationale: cached.rationale, evidenceSummary: cached.evidenceSummary, sourceMessageIds: cached.sourceMessageIds,
+        deliberationId: plan.deliberationId, petitionId: plan.petitionId, planningFrameId: plan.planningFrameId,
+        verifyCommand: options.verifyCommand, attemptNumber: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
+        defer: options.defer, expectedTree: cached.tree,
+      });
+      if (gate.deferred || gate.record) return gate.record ?? null;
+      throw new Error('Prepared draft requires fresh verification');
+    } finally { session.close(); }
+  }
   const democracy = ctx.services.get<DemocracyLawApi>('democracy');
   const willRoot = democracy ? await democracy.browseWillTree(guildId).catch(() => null) : null;
 
@@ -279,6 +299,7 @@ export async function legislatePlanInSandbox(
     let abortReason = '';
 
     type LoopResult =
+      | { kind: 'saved' }
       | { kind: 'finalized'; record: ProposalRecord }
       | { kind: 'json_fallback'; title: string; summary: string }
       | { kind: 'aborted'; reason: string };
@@ -414,9 +435,10 @@ export async function legislatePlanInSandbox(
               sourceMessageIds: sourceMessageIds(args.sourceMessageIds ?? plan.sourceMessageIds),
               deliberationId: plan.deliberationId,
               petitionId: plan.petitionId,
-              attemptNumber: submitAttempts,
+              attemptNumber: submitAttempts, defer: options.defer,
               maxAttempts: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
             });
+            if (gate.deferred) return { output: gate.feedback, done: true, result: { kind: 'saved' } };
             if (gate.rejectedSnapshot) lastRejected = gate.rejectedSnapshot;
             if (gate.finalized && gate.record) {
               return { output: gate.feedback, done: true, result: { kind: 'finalized', record: gate.record } };
@@ -463,6 +485,7 @@ export async function legislatePlanInSandbox(
       },
     });
 
+    if (outcome.result?.kind === 'saved') return null;
     if (outcome.result?.kind === 'finalized') {
       return outcome.result.record;
     }
@@ -482,9 +505,10 @@ export async function legislatePlanInSandbox(
         frame, planningFrameId: plan.planningFrameId, sourceMessageIds: plan.sourceMessageIds,
         deliberationId: plan.deliberationId,
         petitionId: plan.petitionId,
-        attemptNumber: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
+        attemptNumber: MAX_PROPOSAL_SUBMIT_ATTEMPTS, defer: options.defer,
         maxAttempts: MAX_PROPOSAL_SUBMIT_ATTEMPTS,
       });
+      if (gate.deferred) return null;
       if (gate.record) return gate.record;
       if (gate.rejectedSnapshot) {
         return await persistRejectedDraftSnapshot(ctx, storage, gate.rejectedSnapshot);

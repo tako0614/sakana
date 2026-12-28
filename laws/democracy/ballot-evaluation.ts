@@ -113,7 +113,7 @@ async function impactForChange(
   }
 }
 
-export async function runIndividualProposalBallot(options: {
+interface BallotOptions {
   readonly ctx: LawExecutionContext | null;
   readonly storage: PolityStorage;
   readonly guildId: string;
@@ -127,7 +127,18 @@ export async function runIndividualProposalBallot(options: {
   /** Legacy snapshot consumer. Receives one resumable snapshot per attempt. */
   readonly onProgress?: (progress: BallotProgress) => void | Promise<void>;
   readonly onCheckpoint?: (event: BallotCheckpoint) => void | Promise<void>;
-}): Promise<DeterministicSocialScore> {
+}
+
+export async function runIndividualProposalBallot(options: BallotOptions): Promise<DeterministicSocialScore> {
+  return (await prepareIndividualProposalBallot(options)).run(options);
+}
+
+type BallotCallbacks = Pick<BallotOptions, 'onProgress' | 'onCheckpoint'>;
+type BallotInputs = Omit<BallotOptions, keyof BallotCallbacks>;
+
+/** One review attempt owns the archive snapshot. Neither the request nor the
+ * checkpoint can supply slots, and a later verification reads the archive anew. */
+export async function prepareIndividualProposalBallot(options: BallotInputs) {
   const { ctx, storage, guildId, proposal } = options;
   const now = proposal.evaluationAtMs ?? ctx?.now() ?? Date.now();
   if (!Number.isSafeInteger(now) || now < 0) throw new Error('Invalid ballot evaluation time');
@@ -137,16 +148,27 @@ export async function runIndividualProposalBallot(options: {
     nowMs: now, archive: ctx?.services.get<ArchiveLawApi>('society/archive') ?? null,
     currentMemberIds: members,
   });
+  const assessmentFor = (impactBrief: string) => computeBallotAssessmentDigests({
+    guildId, asOfMs: now, slots: active, diffText: proposal.diffText, impactBrief,
+    baseCommit: proposal.baseCommit, candidateTree: proposal.candidateTree,
+  });
+  return {
+    assessmentFor,
+    run: (callbacks: BallotCallbacks) => evaluateBallot(options, callbacks, now, active, assessmentFor),
+  };
+}
+
+async function evaluateBallot(
+  options: BallotInputs, callbacks: BallotCallbacks, now: number, active: readonly CitizenContextSlot[],
+  assessmentFor: (impactBrief: string) => Assessment,
+): Promise<DeterministicSocialScore> {
+  const { ctx, storage, guildId, proposal } = options;
   const ids = active.map(s => s.userId).sort();
   const change = ballotChange(proposal.diffText);
   const mode = INITIAL_CONSTITUTION.stabilityMode ?? 'off';
   const model = ballotModelIdentity();
   const key = digest(JSON.stringify([BALLOT_AGENT, mode, model, now,
     proposal.baseCommit ?? '', proposal.candidateTree ?? '', change]));
-  const assessmentFor = (impactBrief: string) => computeBallotAssessmentDigests({
-    guildId, asOfMs: now, slots: active, diffText: proposal.diffText, impactBrief,
-    baseCommit: proposal.baseCommit, candidateTree: proposal.candidateTree,
-  });
   const candidateSaved = options.savedProgress;
   const savedValid = candidateSaved?.impactBrief && validImpactBrief(candidateSaved.impactBrief);
   const expected = savedValid ? assessmentFor(candidateSaved.impactBrief) : undefined;
@@ -170,12 +192,12 @@ export async function runIndividualProposalBallot(options: {
     if (restored.has(id)) throw new Error('Duplicate saved ballot reading');
     restored.set(id, record);
   }
-  const snapshot = options.onProgress ? [...restored.values()] : undefined;
+  const snapshot = callbacks.onProgress ? [...restored.values()] : undefined;
   const report = (record: BallotReading) => {
     snapshot?.push(record);
-    return options.onCheckpoint?.({ kind: 'reading', record });
+    return callbacks.onCheckpoint?.({ kind: 'reading', record });
   };
-  await options.onCheckpoint?.({ kind: 'begin', assessment, impactBrief: brief });
+  await callbacks.onCheckpoint?.({ kind: 'begin', assessment, impactBrief: brief });
   const lookup = storage.polityDb.prepare(
     'SELECT score, reason, presented_indices FROM citizen_eval_cache WHERE guild_id=? AND proposal_key=? AND user_id=? AND context_hash=?',
   );
@@ -236,7 +258,7 @@ export async function runIndividualProposalBallot(options: {
     if (failure) throw failure.reason;
     if (retryAfterMs !== undefined) break;
   }
-  if (snapshot) await options.onProgress!({ assessment, impactBrief: brief,
+  if (snapshot) await callbacks.onProgress!({ assessment, impactBrief: brief,
     records: snapshot.sort((a, b) => a.userId.localeCompare(b.userId) || a.reading.localeCompare(b.reading)) });
   const entries: CitizenEvaluationEntry[] = active.filter(s => votes.get(s.userId)?.A).map(slot => {
     const { A } = votes.get(slot.userId)!;
