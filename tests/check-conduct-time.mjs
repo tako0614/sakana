@@ -185,25 +185,34 @@ try {
   }), null);
   assert.equal(meta('valid-patrol').ongoingMessageIds, undefined);
 
+  // These sentencing fixtures need a verifiable source, independently of the patrol feed.
+  const trialPosts = new Map();
+  ctx.services.get('society/archive').getPublicMessagesAround = (_guildId, id) =>
+    trialPosts.has(id) ? [trialPosts.get(id)] : [];
+  const trialPost = (id, at, authorId) => {
+    trialPosts.set(id, { id, guildId, channelId, authorId, createdAtMs: at, content: '合成事例' });
+    return file(id, at, authorId);
+  };
+
   // Filing later cannot import a judgment that did not yet exist at the time of the post.
   process.env.POLITY_POLICE_DRY_RUN = '1';
   answer = () => decision(spam);
-  const first = await file('first', amendment + 2, 'repeat-user');
+  const first = await trialPost('first', amendment + 2, 'repeat-user');
   now += 100;
   await tryCase(first);
   assert.equal(meta('first').recommendedDurationMinutes, 60);
   now += 100;
-  const delayed = await file('delayed', amendment + 1, 'repeat-user');
+  const delayed = await trialPost('delayed', amendment + 1, 'repeat-user');
   await tryCase(delayed);
   assert.equal(meta('delayed').recommendedDurationMinutes, 60);
   assert.equal(meta('delayed').occurredAtMs, amendment + 1);
   now += 100;
-  const repeat = await file('repeat', now, 'repeat-user');
+  const repeat = await trialPost('repeat', now, 'repeat-user');
   await tryCase(repeat);
   assert.equal(meta('repeat').recommendedDurationMinutes, 180);
 
   hold(first, 'final');
-  const changing = await file('in-flight', now, 'in-flight');
+  const changing = await trialPost('in-flight', now, 'in-flight');
   answer = () => {
     now += 1;
     law.elements = [...elements, '審理中に別の改正が施行された'];
