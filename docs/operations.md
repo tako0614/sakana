@@ -61,3 +61,9 @@ MEMORY_DB_PATH=/var/lib/lexernel/data/memory.sqlite
 ## 検証と費用
 
 `npm run check:polity` では隔離 Git、模擬の時計・AI・投票を使って改正、拒否権、起動失敗時の復元を検証します。`npm run estimate:ballot -- --people 100 --proposals 30` は実データや API を使わず個人評価の費用を試算します。`npm run compare:mandates -- tests/fixtures/mandate-replay.json` は同一の資料を用いた比較用です。詳細は[民意評価の実装と検証](context-democracy-implementation.md)を参照してください。
+
+## 共通開発と施行
+
+Lexernel と evex の共通変更は、両リポジトリの `shared/parallel-governance` に同じコミットを公開します。公開後に両方のブランチの SHA を照合します。運用設定、署名鍵、投票記録は各環境で管理します。
+
+開発ブランチへの反映だけでは本番の法は変わりません。施行中の版を基点に審査し、先行案の施行で基点が変わった案は新しい基点で再検証します。先行適用には対応する Watchdog の起動も必要です。旧 Watchdog では通常の締切まで待ちます。
