@@ -24,12 +24,12 @@ function discordMediaUrl(value: string): URL | null {
   return url;
 }
 
-function discordPreview(value: string): URL | null {
+function discordPreview(value: string, gif: boolean): URL | null {
   const url = discordMediaUrl(value);
   if (!url) return null;
   if (url.hostname === 'cdn.discordapp.com') url.hostname = 'media.discordapp.net';
   url.searchParams.set('width', '1024');
-  url.searchParams.set('format', 'webp');
+  url.searchParams.set('format', gif ? 'png' : 'webp');
   url.searchParams.set('animated', 'false');
   return url;
 }
@@ -152,7 +152,7 @@ export async function readReportMedia(message: Message, visionEnabled: boolean) 
     for (const candidate of [mediaUrl, fallbackUrl]) {
       if (candidate && !entry.sources.some(existing => existing.href === candidate.href)) entry.sources.push(candidate);
       if (candidate && !mime && !entry.previews.some(existing => existing.href === candidate.href)) entry.previews.push(candidate);
-      const preview = candidate && (!mime || mime === 'image/gif') ? discordPreview(candidate.href) : null;
+      const preview = candidate && (!mime || mime === 'image/gif') ? discordPreview(candidate.href, mime === 'image/gif') : null;
       if (preview && !entry.previews.some(existing => existing.href === preview.href)) entry.previews.push(preview);
     }
     urls.set(key, entry);

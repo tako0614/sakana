@@ -87,7 +87,7 @@ try {
   assert.equal(row('b').status, 'acquitted');
   assert.match(await report(target('c',cdn + 'gif')), /静止画のみ/);
   assert.equal(row('c'), undefined);
-  assert.match(downloads.at(-1)[0], /media\.discordapp\.net.*format=webp/);
+  assert.match(downloads.at(-1)[0], /media\.discordapp\.net.*format=png/);
   mode = 'error';
   assert.match(await report(target('d','',[cdn + 'png'])), /画像をすべて確認できません/);
   assert.equal(row('d'), undefined);
