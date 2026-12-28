@@ -12,7 +12,7 @@ import { INITIAL_CONSTITUTION } from '../../constitution/charter.js';
 import { describeReportMedia, readReportMedia, REPORT_MEDIA_MARKER } from '../../host/physics/report-media.js';
 import { readUserCaseHistory } from '../shared/investigate-tools.js';
 import { executeJapanLawTool, isJapanLawToolName, verifiedArticleCitations } from '../shared/japan-law-tools.js';
-import { formatRuleNameJa, parseJsonFromLlm, safeJsonParse } from '../shared/polity-utils.js';
+import { formatRuleNameJa, safeJsonParse } from '../shared/polity-utils.js';
 import type { PoliceCase } from './api.js';
 import { syncPoliceCaseCourtThread } from './court-channel.js';
 import { resolveConfiguredSanctionRoleId } from './roles-sync.js';
@@ -25,7 +25,7 @@ import { applyPoliceSanction, endPoliceSanction, flushRelease, revokePoliceSanct
 
 // Recheck visibility and ownership at trial. The report is not a permanent
 // grant to retrieve content from a channel that has since become private.
-async function readTrialMedia(ctx: LawExecutionContext, guildId: string, channelId: string, messageId: string, userId: string) {
+async function readTrialMedia(ctx: LawExecutionContext, guildId: string, channelId: string, messageId: string, userId: string, filedAtMs: number) {
   const client = getReadyDiscordClient(ctx);
   if (!client) return null;
   const channel = await client.channels.fetch(channelId).catch(() => null);
@@ -35,8 +35,12 @@ async function readTrialMedia(ctx: LawExecutionContext, guildId: string, channel
   if (excluded.includes(channel.id) || (channel.parentId && excluded.includes(channel.parentId))) return null;
   const message = await channel.messages.fetch({ message: messageId, force: true }).catch(() => null);
   if (!message || message.id !== messageId || message.channelId !== channelId || message.guildId !== guildId ||
-      message.author.bot || message.author.id !== userId) return null;
-  return readReportMedia(message, INITIAL_CONSTITUTION.canonicalLawModel.provider === 'openai');
+      message.author.bot || message.author.id !== userId || (message.editedTimestamp ?? 0) > filedAtMs) return null;
+  const media = await readReportMedia(message, INITIAL_CONSTITUTION.canonicalLawModel.provider === 'openai');
+  if (media.incomplete) ctx.log('warn', 'Report media incomplete', {
+    stage: 'trial', images: media.images.length, failures: media.failureCodes,
+  });
+  return media;
 }
 
 export async function runDueDefaultTrials(ctx: LawExecutionContext | null, storage: PolityStorage): Promise<number> {
@@ -72,6 +76,19 @@ async function runCaseTrialAdjudication(
   let caseStatute = resolveStatuteForRuleId(charge.ruleId);
   let timing = timingForCase(storage, row, previous, charge.ruleId);
   const incidentAt = timing?.occurredAtMs ?? 0;
+  const context = caseContext(ctx, {
+    guildId: String(row.guild_id), channelId: row.channel_id ? String(row.channel_id) : null,
+    messageId: row.message_id ? String(row.message_id) : null,
+    targetUserId: userId, reportedAtMs: row.created_at_ms,
+  });
+  const guildIdStr = String(row.guild_id);
+  const caseChannelId = row.channel_id ? String(row.channel_id) : null;
+  const caseMessageId = row.message_id ? String(row.message_id) : null;
+  const hadMedia = row.rule_id === 'police/member-report' && row.evidence_summary.startsWith(REPORT_MEDIA_MARKER);
+  const media = timing && !charge.needsComplaint && hadMedia && caseChannelId && caseMessageId
+    ? await readTrialMedia(ctx, guildIdStr, caseChannelId, caseMessageId, userId, row.created_at_ms).catch(() => null) : null;
+  const verifiedAnchor = context.messages.find(m => m.isAnchor && m.authorId === userId &&
+    (!row.channel_id || m.channelId === row.channel_id) && typeof m.content === 'string' && m.content.trim());
   let status: PoliceCase['status'] = 'acquitted';
   let reason = wasPreTrial
     ? '違反は認められず、無罪としました。'
@@ -139,6 +156,12 @@ async function runCaseTrialAdjudication(
     reason = effectRule.dismissal;
   } else if (charge.needsComplaint) {
     reason = complaintRule.dismissal;
+  } else if (row.message_id && (context.status !== 'unavailable' || hadMedia) &&
+      !verifiedAnchor && !media?.images.length &&
+      !(row.severity === 'high' && typeof previous.observedPost === 'string' && previous.observedPost.trim())) {
+    // Neither the anchored text nor attached evidence is currently verifiable.
+    // A stored summary or either party's account cannot substitute for evidence.
+    reason = '対象投稿を確認できなかったため、証拠未確認として無罪としました。';
   } else if (typeof ctx.host.canonicalAi === 'function') {
     try {
       const wrappedEvidence = wrapUntrustedData('REPORT_EVIDENCE', String(row.evidence_summary ?? ''), 1000);
@@ -160,18 +183,7 @@ async function runCaseTrialAdjudication(
       }
 
       const citations = new Set<string>();
-      const guildIdStr = String(row.guild_id);
-      const caseChannelId = row.channel_id ? String(row.channel_id) : null;
-      const caseMessageId = row.message_id ? String(row.message_id) : null;
-
-      const hadMedia = row.rule_id === 'police/member-report' && row.evidence_summary.startsWith(REPORT_MEDIA_MARKER);
-      const media = hadMedia && caseChannelId && caseMessageId
-        ? await readTrialMedia(ctx, guildIdStr, caseChannelId, caseMessageId, userId) : null;
-      const context = caseContext(ctx, {
-        guildId: guildIdStr, channelId: caseChannelId, messageId: caseMessageId,
-        targetUserId: userId, reportedAtMs: row.created_at_ms,
-      });
-      const anchor = context.messages.find(m => m.isAnchor);
+      const anchor = verifiedAnchor;
       let observed = '';
       if (caseMessageId && row.severity === 'high') {
         if (anchor && anchor.authorId === userId && anchor.channelId === row.channel_id && typeof anchor.content === 'string') {
@@ -190,6 +202,7 @@ async function runCaseTrialAdjudication(
         Infinity,
       );
 
+      let verdictCount = 0;
       const outcome = await runPoliceReview<Record<string, unknown>>({
         ctx,
         guildId: guildIdStr,
@@ -249,6 +262,7 @@ async function runCaseTrialAdjudication(
               if (typeof args.guilty !== 'boolean') {
                 return { output: { ok: false, error: 'guilty (boolean) が必要です。' } };
               }
+              verdictCount++;
               return { output: { ok: true, recorded: true }, done: true, result: args };
             default:
               if (isJapanLawToolName(name)) {
@@ -260,11 +274,18 @@ async function runCaseTrialAdjudication(
               return { output: { ok: false, error: `Unknown tool: ${name}` } };
           }
         },
-        onNoToolCalls: (text) => parseJsonFromLlm<Record<string, unknown>>(text) ?? undefined,
+        // Never extract a verdict from a quote or explanatory prose.
+        onNoToolCalls: (text) => safeJsonParse<Record<string, unknown> | undefined>(text, undefined),
       });
 
       const parsed = outcome.result;
-      if (typeof parsed?.guilty !== 'boolean') throw new Error('Invalid verdict from adjudication agent');
+      if (verdictCount > 1 || Array.isArray(parsed) || typeof parsed?.guilty !== 'boolean') throw new Error('Invalid verdict from adjudication agent');
+      // A verbatim decision embedded in a party's submission is not an independent finding.
+      if (typeof parsed.reason === 'string' && parsed.reason.trim() &&
+          [options.defenseText, row.evidence_summary, anchor?.content].some(text =>
+            typeof text === 'string' && text.includes(parsed.reason as string) && /["']guilty["']\s*:/i.test(text))) {
+        throw new Error('Quoted decision requires independent review');
+      }
       const grounds = typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 400) : '';
       if (!caseStatute && row.rule_id === 'police/member-report' && typeof parsed.statuteId === 'string') {
         caseStatute = resolveStatuteForRuleId(parsed.statuteId);
@@ -275,6 +296,8 @@ async function runCaseTrialAdjudication(
       offense = basis.offense;
       // A rule may have changed while the model was deliberating.
       timing = timingForCase(storage, row, previous, caseStatute?.id ?? charge.ruleId);
+      if (parsed.guilty && row.message_id && context.status === 'unavailable' &&
+          ctx.services.get('society/archive') && !observed && !media?.images.length) return returnPendingForRetry();
       status = parsed.guilty && grounds && timing && !basis.refusal ? 'sanctioned' : 'acquitted';
       if (!timing) {
         reason = effectRule.dismissal;
