@@ -343,7 +343,20 @@ export async function advanceSingleProposal(
       title: String(row.title), summary: String(row.summary), diffText: String(row.diff_text),
       changedFiles: safeJsonParse<string[]>(String(row.changed_files_json), []),
     }, waiting.request, waiting.attempts, waiting.identity);
-    persistProposalRecord(ctx, storage, record);
+    // The original submitter can finish while this scheduler joins its review.
+    // Save only if this exact candidate still needs a result.
+    const winner = storage.polityDb.transaction(() => {
+      const current = storage.polityDb.prepare(
+        'SELECT status FROM proposals WHERE guild_id=? AND proposal_id=? AND base_commit=? AND candidate_commit=?',
+      ).get(guildId, proposalId, row.base_commit, candidateCommit) as { status: string } | undefined;
+      if (current?.status !== 'review_pending') {
+        if (current) clearPendingReview(storage, guildId, proposalId);
+        return current?.status ?? 'missing';
+      }
+      persistProposalRecord(ctx, storage, record);
+      return null;
+    }).immediate();
+    if (winner !== null) return { proposalId, status: winner, enacted: false, rolledBack: false, reason: '審査は別の処理で完了しました。' };
     if (record.status === 'reviewed_approved') return advanceSingleProposal(ctx, storage, proposalId, options);
     if (record.status !== status) await syncProposalChannelsFromDb(ctx, storage, proposalId, { eventNote: reason });
     return { proposalId, status: record.status, enacted: false, rolledBack: false, reason };

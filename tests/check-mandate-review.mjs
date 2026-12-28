@@ -160,6 +160,15 @@ try {
   appendFileSync(rowsFile, '{"json":"interrupted');
   wd = start();
   fail = ''; now = waiting.retryAtMs;
+  // A separate submitter closes the same review while the scheduled join is in flight.
+  const peer = { ...ctx, host: { ...ctx.host, watchdog: { call: async () => {
+    storage.polityDb.prepare("UPDATE proposals SET status='court_rejected' WHERE proposal_id='one'").run();
+    throw new Error('late RPC failure');
+  } } } };
+  assert.equal((await advanceSingleProposal(peer, storage, 'one')).status, 'court_rejected');
+  assert.equal(pendingReview(storage, guildId, 'one'), null);
+  storage.polityDb.prepare("UPDATE proposals SET status='review_pending' WHERE proposal_id='one'").run();
+  storage.setLawKv('governance','waiting_review:g:one',waiting,now);
   const reopened = await advanceAllOpenProposals(ctx, storage, guildId);
   assert.equal(reopened[0].status, 'voting_window');
   assert.equal(wd.getProposalFirstSeenAtMs('one'), now);
