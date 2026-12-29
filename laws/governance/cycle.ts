@@ -1,4 +1,4 @@
-import { readPendingAmendmentPlans, writePendingAmendmentPlans, type PendingPlan } from './draft-queue.js';
+import { AMENDMENT_CONCURRENCY, readPendingAmendmentPlans, writePendingAmendmentPlans, type PendingPlan } from './draft-queue.js';
 export { readPendingAmendmentPlans, writePendingAmendmentPlans, MAX_PENDING_PLANS } from './draft-queue.js';
 import type { PolicyContext } from './policy-context.js';
 import { randomUUID } from 'node:crypto';
@@ -302,7 +302,7 @@ async function drainQueue(
   }
 
   try {
-    const results = await Promise.allSettled(Array.from({ length: 3 }, worker));
+    const results = await Promise.allSettled(Array.from({ length: AMENDMENT_CONCURRENCY }, worker));
     for (const result of results) if (result.status === 'rejected') throw result.reason;
     pausedForSlotSwitch ||= slotIsChanging(ctx);
   } finally {

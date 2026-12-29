@@ -7,6 +7,8 @@ import type { PreparedDraft } from './submission-gate.js';
 import { readPolicyRecord } from './policy-store.js';
 import { changedPaths, scopesOverlap } from './review-scope.js';
 
+// Each pool refills a freed slot immediately. Voting windows do not occupy a worker.
+export const AMENDMENT_CONCURRENCY = 6;
 export const MAX_PENDING_PLANS = 15;
 export type PendingPlan = AmendmentPlan & {
   readonly prepared?: PreparedDraft;

@@ -1,4 +1,4 @@
-import { recoverParallelDraft } from './draft-queue.js';
+import { AMENDMENT_CONCURRENCY, recoverParallelDraft } from './draft-queue.js';
 import { canonicalJson } from '../../constitution/audit.js';
 import { diffDigest, scoreDigest } from '../../host/watchdog/review-contract.js';
 import { clearPendingReview, pendingReview, requestMandateReview, reviewInFlight } from './mandate.js';
@@ -627,7 +627,7 @@ export async function advanceAllOpenProposals(
         .all() as Array<{ proposal_id: string; status: string }>);
 
   const outcomes: BrakeOutcome[] = new Array(rows.length);
-  const concurrency = Math.min(3, rows.length);
+  const concurrency = Math.min(AMENDMENT_CONCURRENCY, rows.length);
   let next = 0;
   const worker = async () => {
     while (next < rows.length) {

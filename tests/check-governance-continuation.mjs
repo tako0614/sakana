@@ -270,16 +270,17 @@ try {
   assert.equal(mixedTurn, 4);
   assert.deepEqual(separate.initiatedProposalIds, []);
   console.log('[PASS] Multiple submissions in one response cannot silently combine unrelated changes');
-  // An existing veto window blocks new votes, not independent draft work.
+  // An old vote with unknown scope blocks submission but still permits drafting.
   const parallel = slot();
   const parent = parallel.ctx.host.activeCommit;
   storage.polityDb.prepare(
     "INSERT INTO proposals (proposal_id,guild_id,tier,status,title,summary,proposer_domain,base_commit,candidate_commit,created_at_ms) VALUES (?,?, 'restricted','voting_window','held','','governance',?,?,?)",
   ).run('held', guildId, parent, 'b'.repeat(40), now);
-  const titles = ['red', 'blue', 'green', 'next'];
+  const independent = ['red', 'blue', 'green', 'gold', 'silver', 'black', 'violet'];
+  const titles = [...independent, 'next'];
   const pending = titles.map(t => JSON.parse(queue(t).function.arguments));
-  for (let i = 0; i < 3; i++) pending[i].targetPaths = ['laws/governance/' + titles[i] + '.ts'];
-  pending[3].targetPaths = pending[0].targetPaths;
+  for (let i = 0; i < independent.length; i++) pending[i].targetPaths = ['laws/governance/' + titles[i] + '.ts'];
+  pending.at(-1).targetPaths = pending[0].targetPaths;
   writePendingAmendmentPlans(parallel.ctx, storage, guildId, pending);
   const started = [], finished = [], release = new Map();
   parallel.ctx.host.canonicalAi = async req => {
@@ -298,13 +299,13 @@ try {
     for (let i=0; i<100 && !check(); i++) await new Promise(resolve => setImmediate(resolve));
     assert.ok(check());
   };
-  await waitUntil(() => release.size === 3);
-  assert.deepEqual(started, ['red', 'blue', 'green']);
+  await waitUntil(() => release.size === 6);
+  assert.deepEqual(started, independent.slice(0, 6));
   release.get('green')();
   await waitUntil(() => parallel.api.listPendingAmendments(guildId).some(p => p.prepared?.title === 'green'));
-  assert.equal(started.length, 3);
-  release.get('red')();
-  release.get('blue')();
+  await waitUntil(() => release.has('violet'));
+  assert.deepEqual(started, independent, 'seventh draft starts as soon as one worker is free');
+  for (const title of independent) release.get(title)();
   assert.equal((await draining).proposals.length, 0);
   assert.equal(finished[0], 'green');
   const deferred = parallel.api.listPendingAmendments(guildId);
@@ -315,7 +316,7 @@ try {
   assert.equal(started.length, titles.length, 'a blocked draft is not regenerated every tick');
   storage.polityDb.prepare("UPDATE proposals SET status='vetoed' WHERE proposal_id='held'").run();
   const resume = slot();
-  scores.push(80,80,80,80);
+  scores.push(...independent.map(() => 80));
   const prevCalls = calls.length;
   for (let i=0; i<titles.length && resume.api.listPendingAmendments(guildId).length; i++) {
     await resume.api.drainPendingAmendments(guildId, { verifyCommand });
@@ -325,9 +326,9 @@ try {
   assert.equal(samePathWaiter[0].title, 'next');
   assert.deepEqual(samePathWaiter[0].targetPaths, ['laws/governance/red.ts']);
   assert.equal(calls.slice(prevCalls).filter(r => r === 'draft_code_patch').length, 0);
-  assert.equal(calls.slice(prevCalls).filter(r => r === 'citizen_slot_eval').length, 3);
+  assert.equal(calls.slice(prevCalls).filter(r => r === 'citizen_slot_eval').length, independent.length);
   const sharedBase = resume.ctx.host.activeCommit;
-  for (const t of titles.slice(0, 3)) {
+  for (const t of independent) {
     const rows = storage.polityDb.prepare('SELECT * FROM proposals WHERE title=?').all(t);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].status, 'voting_window');
@@ -335,8 +336,8 @@ try {
   }
   assert.equal(storage.polityDb.prepare('SELECT * FROM proposals WHERE title=?').get('next'), undefined,
     'a same-path proposal stays queued while the red proposal is under review');
-  assert.equal(new Set(titles.slice(0, 3).map(t => storage.polityDb.prepare('SELECT base_commit FROM proposals WHERE title=?').get(t).base_commit)).size, 1);
-  assert.equal(storage.polityDb.prepare("SELECT count(*) n FROM proposals WHERE base_commit=? AND status='voting_window'").get(sharedBase).n, 3,
+  assert.equal(new Set(independent.map(t => storage.polityDb.prepare('SELECT base_commit FROM proposals WHERE title=?').get(t).base_commit)).size, 1);
+  assert.equal(storage.polityDb.prepare("SELECT count(*) n FROM proposals WHERE base_commit=? AND status='voting_window'").get(sharedBase).n, independent.length,
     'independent files enter formal voting from the same base together');
   console.log('[PASS] concurrent independent drafts and same-base voting, conflict exclusion, durable recovery');
 } finally {

@@ -16,12 +16,13 @@ try {
   const insert = storage.polityDb.prepare(`INSERT INTO proposals
     (proposal_id,guild_id,tier,status,title,summary,proposer_domain,base_commit,candidate_commit,created_at_ms)
     VALUES (?, 'g', 'ordinary', 'reviewed_approved', ?, '', 'governance', ?, ?, ?)`);
-  for (let i = 0; i < 5; i++) insert.run(`p${i}`, `proposal ${i}`, baseCommit, baseCommit, i);
+  for (let i = 0; i < 15; i++) insert.run(`p${i}`, `proposal ${i}`, baseCommit, baseCommit, i);
 
   let entered = 0;
   let active = 0;
   let maxActive = 0;
-  let unblockFirst;
+  let unblockFirst, releaseBatch;
+  const batchBlocked = new Promise(resolve => { releaseBatch = resolve; });
   const firstBlocked = new Promise(resolve => { unblockFirst = resolve; });
   const ctx = {
     now: () => 10_000,
@@ -37,7 +38,7 @@ try {
           maxActive = Math.max(maxActive, active);
           try {
             if (entered === 1) await firstBlocked;
-            await new Promise(resolve => setTimeout(resolve, 5));
+            else await batchBlocked;
             return { state: null };
           } finally { active--; }
         },
@@ -46,13 +47,14 @@ try {
   };
 
   const advancing = advanceAllOpenProposals(ctx, storage, 'g');
-  for (let attempt = 0; entered < 3 && attempt < 100; attempt++) await new Promise(resolve => setTimeout(resolve, 2));
-  assert.equal(entered, 3, 'three proposals can advance while the first recovery probe is waiting');
-  assert.equal(maxActive, 3, 'scheduler concurrency is bounded to three');
+  assert.equal(entered, 6, 'six proposals begin before any recovery probe returns');
+  releaseBatch();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(entered, 15, 'a single slow proposal cannot stall the remaining queue');
+  assert.equal(maxActive, 6, 'scheduler concurrency is bounded to six');
   unblockFirst();
   const outcomes = await advancing;
-  assert.deepEqual(outcomes.map(result => result.proposalId), ['p0', 'p1', 'p2', 'p3', 'p4']);
-  assert.equal(entered, 5, 'queued proposals continue after a slow proposal completes');
+  assert.deepEqual(outcomes.map(result => result.proposalId), Array.from({ length: 15 }, (_, i) => 'p' + i));
   assert.ok(outcomes.every(result => result.status === 'reviewed_approved'));
 
   // A proposal-level failure becomes an outcome without rejecting the batch.
@@ -65,7 +67,7 @@ try {
     return originalPrepare(sql);
   };
   const isolated = await advanceAllOpenProposals(ctx, storage, 'g');
-  assert.equal(isolated.length, 5);
+  assert.equal(isolated.length, 15);
   assert.match(isolated.find(result => result.proposalId === 'p0').reason, /fixture read failure/);
   assert.ok(isolated.slice(1).every(result => result.status === 'reviewed_approved'));
   console.log('[PASS] bounded parallel proposal windows, queue progress, and per-proposal error isolation');
