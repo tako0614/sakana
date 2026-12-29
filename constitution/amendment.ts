@@ -198,7 +198,7 @@ export function evaluateGateRequest(
     typeof evidence.postVetoDeadlineMs === 'number' &&
     Number.isFinite(evidence.postVetoDeadlineMs) &&
     evidence.postVetoDeadlineMs > 0
-      ? request.earlyTier ? Math.min(evidence.evaluatedAtMs, evidence.postVetoDeadlineMs) : evidence.postVetoDeadlineMs
+      ? evidence.postVetoDeadlineMs
       : null;
 
   let tally = tallyVerifiedObserverVotes(evidence.signedActions, {
@@ -210,9 +210,7 @@ export function evaluateGateRequest(
   });
 
   if (evidence.mode === 'post_veto_check') {
-    const expiredTie = request.earlyTier === 'constitutional' &&
-      evidence.evaluatedAtMs >= (evidence.postVetoDeadlineMs ?? Infinity) && tally.approve === tally.reject;
-    const rollbackTriggered = tally.reject > tally.approve || expiredTie;
+    const rollbackTriggered = tally.reject > tally.approve;
     checks.push({
       name: 'observer_post_veto_majority',
       passed: !rollbackTriggered,
@@ -220,8 +218,8 @@ export function evaluateGateRequest(
     });
     return {
       approved: !rollbackTriggered,
-      tier: request.earlyTier ?? 'ordinary',
-      reason: expiredTie ? '憲法改正は期限までに賛成多数が得られなかったため、先行適用を取り消します。' : rollbackTriggered
+      tier: 'ordinary',
+      reason: rollbackTriggered
         ? `Observer post-veto majority rejected (${tally.reject} reject vs ${tally.approve} approve)`
         : `Post-veto check passed (${tally.approve} approve vs ${tally.reject} reject)`,
       changedFiles: [],
@@ -415,16 +413,6 @@ export function evaluateGateRequest(
       detail: `mean=${b.approvalRatePct}% (members=${b.totalActiveCitizens})`,
     });
     if (!approvedOk) return reject(`Context Democracy ballot rejected patch (approval=${b.approvalRatePct}% <= 50%)`);
-  }
-
-  // Early application shortens only the wait to run the reviewed code.
-  // The original absolute deadline and votes survive the slot switch.
-  if (request.earlyApplicationBase === request.oldCommit && evidence.reviewId &&
-      (tier === 'restricted' || tier === 'constitutional') && elapsedMs < preWindowMs &&
-      tally.approve >= (policy.earlyApprovals ?? Infinity) && tally.approve > tally.reject) {
-    checks.push({ name: 'early_observer_majority', passed: true, detail: 'Observer majority' });
-    return { approved: true, tier, reason: '先行適用。元の締切まで投票変更可。',
-      changedFiles, tally, checks, requiresPostVetoWindowMs: preWindowMs - elapsedMs };
   }
 
   if (tier === 'constitutional') {

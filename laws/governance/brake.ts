@@ -482,18 +482,8 @@ export async function advanceSingleProposal(
 
   // Avoid spawning isolated `H_old` + D1 full PUT 1,440x/day during an open voting window!
   if (options.isWindowTick && status === 'voting_window' && windowEnds > 0 && now < windowEnds) {
-    // The local mirror can wake the gate after a missed button event. Only
-    // the Watchdog's independent record can authorize an actual switch.
-    const latest = new Map<string, string>();
-    for (const a of storage.listSignedHumanActions(guildId, proposalId)) {
-      if (a.timestampMs >= Number(row.created_at_ms) && a.timestampMs <= now &&
-          (a.kind === 'observer_vote_approve' || a.kind === 'observer_vote_reject')) latest.set(a.actorUserId, a.kind);
-    }
-    const support = [...latest.values()].filter(k => k === 'observer_vote_approve').length;
-    if (support < 2 || support * 2 <= latest.size) {
-      await syncProposalChannelsFromDb(ctx, storage, proposalId);
-      return { proposalId, status, enacted: false, rolledBack: false, reason: 'Pre-enactment window still open' };
-    }
+    await syncProposalChannelsFromDb(ctx, storage, proposalId);
+    return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: 'Pre-enactment window still open' };
   }
 
   const releaseSlot = await acquireSlotMutation(ctx);

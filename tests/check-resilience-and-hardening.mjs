@@ -1041,13 +1041,14 @@ async function main() {
     assert.equal(wideCases[0].message_id, 'cm-bad-1');
     assert.equal(wideCases[0].status, 'awaiting_defense');
     assert.deepEqual(chanDeleted, ['cm-bad-1'], 'Offending message found via channel-wide @通報 with arrestNeeded=true must be deleted');
-    assert.deepEqual(chanReactions, ['⚖️']);
+    assert.deepEqual(chanReactions, []);
+    assert.equal(chanReplies[0].components, undefined);
     assert.equal(chanReplies.length, 1);
     assert.match(chanReplies[0].content, /1件を裁判へ送りました/);
     assert.doesNotMatch(chanReplies[0].content, /<@|悪質な攻撃扇動|DDoS/);
     assert.deepEqual(chanReplies[0].allowedMentions, { parse: [], repliedUser: false });
 
-    // Clean channel mention-free @通報 -> 0 new cases, reacts ⚖️ & replies clearly
+    // Clean channel mention-free @通報 -> 0 new cases, replies only once
     chanReportMode = 'clean';
     nowClock += 120_000;
     await chanPoliceRuntime.dispatchEvent({
@@ -1074,7 +1075,8 @@ async function main() {
       1,
       'Clean channel mention-free @通報 must file zero cases against innocent users',
     );
-    assert.deepEqual(chanReactions, ['⚖️', '⚖️']);
+    assert.deepEqual(chanReactions, []);
+    assert.equal(chanReplies[1].components, undefined);
     assert.equal(chanReplies.length, 2);
     assert.match(chanReplies[1].content, /明確なルール違反は見つかりませんでした/);
 

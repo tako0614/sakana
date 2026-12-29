@@ -232,9 +232,6 @@ export interface GateEvidence {
 export type ConstitutionalGateEvidence = GateEvidence;
 
 export interface GateRequest {
-  /** Only a Watchdog that can preserve pre-activation votes can offer this protocol. */
-  readonly earlyApplicationBase?: string;
-  readonly earlyTier?: 'restricted' | 'constitutional';
   readonly repoDir: string;
   readonly oldCommit: string;
   readonly newCommit: string;

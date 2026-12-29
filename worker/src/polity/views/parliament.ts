@@ -66,7 +66,7 @@ function renderDeadlineChip(p: ProposalSummary, nowMs: number): string {
   if ((st !== 'voting_window' && st !== 'enacted_post_veto') || !p.window_ends_at_ms) return '';
   const remaining = formatRemainingShort(p.window_ends_at_ms, nowMs);
   if (!remaining) return '';
-  const labelPrefix = st === 'enacted_post_veto' && p.tier === 'ordinary' ? '確定まで' : '締切';
+  const labelPrefix = st === 'enacted_post_veto' ? '確定まで' : '締切';
   return `<span class="deadline-chip num" data-deadline-ms="${p.window_ends_at_ms}" data-deadline-prefix="${esc(labelPrefix)}" title="${formatJst(p.window_ends_at_ms)}">${ICON_CLOCK}<span>${esc(labelPrefix)} ${esc(remaining)}</span></span>`;
 }
 
@@ -354,15 +354,11 @@ export function renderProposalDetailView(input: {
           ? '反対'
           : null;
 
-  const earlyEligible = p.tier === 'restricted' || p.tier === 'constitutional';
-  const timing = isPostVetoWindow
-    ? '先行適用後も当初の締切（投票開始から24時間）まで投票を続けます。反対多数になれば途中でも元に戻します。'
-    : 'Observer 2人以上が賛成し、賛成が反対を上回ると先行適用します。';
-  const outcome = p.tier === 'constitutional'
-    ? isPostVetoWindow ? '締切時に賛成多数でなければ、同数・無投票でも元に戻します。' : '締切時に賛成多数でのみ成立します。'
-    : isPostVetoWindow ? '締切時に同数でも確定します。' : '締切時に反対多数でなければ成立します。';
-  const tierRuleText = !canVote ? '' : earlyEligible ? timing + outcome
-    : p.tier === 'ordinary' ? '通常改正は適用後72時間以内に反対が賛成を上回ると元に戻します。' : '';
+  const tierRuleText = p.tier === 'constitutional'
+    ? '憲法改正：24時間以内に Observer の賛成が反対を上回れば成立（無投票は否決）。'
+    : isPostVetoWindow || p.tier === 'ordinary'
+      ? '通常改正は適用後72時間以内に反対が賛成を上回らなければ確定します。'
+      : '重要改正：24時間以内に反対が賛成を上回らなければ成立。';
 
   // Unified Sidebar Region 1: Ballot + Checks + Observer Vote
   const observerActionHtml =
@@ -434,7 +430,7 @@ export function renderProposalDetailView(input: {
               <li><span class="check-label">独立法案評価</span><span class="check-val">${courtVerdictPill(p)}</span></li>
               <li><span class="check-label">Observer</span><span class="check-val num" id="observer-tally-summary">${input.voted ? '同期中…' : `賛成 ${tally.approve ?? 0} / 反対 ${tally.reject ?? 0}`}</span></li>
             </ul>
-            ${tierRuleText ? `<p class="faint mt-sm">${esc(tierRuleText)}</p>` : ''}
+            <p class="faint mt-sm">${esc(tierRuleText)}</p>
             ${observerActionHtml}
           </div>
           ${personalReview}

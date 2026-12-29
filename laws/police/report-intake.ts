@@ -1,10 +1,7 @@
 import { timingForCase } from '../conduct/effect.js';
-import { createHash } from 'node:crypto';
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageType, type ButtonInteraction, type Message } from 'discord.js';
-import { resolveCourtChannelId, resolveInternalChannelId } from '../../config.js';
-import { isPublicTextChannel } from '../shared/discord.js';
+import { MessageType, type Message } from 'discord.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
-import { bindCaseComplaint, caseCharge, complaintRule, reportStanding, type ComplaintCaseRow, type PersonalReport } from '../conduct/complaints.js';
+import { bindCaseComplaint, caseCharge, reportStanding, type ComplaintCaseRow, type PersonalReport } from '../conduct/complaints.js';
 import { safeJsonParse } from '../shared/polity-utils.js';
 
 // Discord's parsed mentions, not a name or a quoted ID in a report, establish
@@ -64,38 +61,4 @@ export function attachPendingReport(storage: PolityStorage, caseId: string, clai
   return storage.polityDb.prepare(
     "UPDATE law_cases SET verdict_json=?, updated_at_ms=? WHERE case_id=? AND status='awaiting_defense' AND verdict_json IS ?",
   ).run(JSON.stringify(updated), now, caseId, row.verdict_json).changes === 1;
-}
-
-// The button contains a post reference and an opaque fingerprint bound to the
-// recipient, route and revision, never a member ID, permission, verdict or report text.
-// Resolve the actual actor on every click.
-export const REQUEST_TRIAL_PREFIX = 'polity:police:claim:';
-
-function requesterFingerprint(post: Pick<Message, 'guildId' | 'channelId' | 'id' | 'editedTimestamp'>, userId: string) {
-  return createHash('sha256')
-    .update([post.guildId, post.channelId, post.id, post.editedTimestamp ?? 0, userId].join('\0'))
-    .digest('base64url').slice(0, 16);
-}
-
-export function requestTrialButton(post: Message, reporterId: string) {
-  const ref = 'v2:' + post.id + ':' + requesterFingerprint(post, reporterId);
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(REQUEST_TRIAL_PREFIX + ref).setLabel(complaintRule.action).setStyle(ButtonStyle.Primary),
-  );
-}
-
-export async function requestedPost(button: ButtonInteraction): Promise<Message | null> {
-  const [version, messageId, fingerprint, ...extra] = button.customId.slice(REQUEST_TRIAL_PREFIX.length).split(':');
-  const { channel, guild } = button;
-  const excluded = [resolveCourtChannelId(), resolveInternalChannelId()].filter(Boolean);
-  if (version !== 'v2' || extra.length || !messageId || !fingerprint || !guild || guild.id !== button.guildId ||
-      button.user.bot || !channel || channel.id !== button.channelId || channel.isDMBased() ||
-      !isPublicTextChannel(channel, guild) || excluded.includes(channel.id) || (channel.parentId && excluded.includes(channel.parentId))) return null;
-  const post = await channel.messages.fetch({ message: messageId, force: true }).catch(() => null);
-  if (!post || post.guildId !== guild.id || post.channelId !== channel.id || post.id !== messageId ||
-      post.author.bot || post.author.id === button.user.id || post.system ||
-      requesterFingerprint(post, button.user.id) !== fingerprint) return null;
-  const recipients = await recipientsOf(post);
-  if (recipients?.size !== 1 || !recipients.has(button.user.id) || recipients.has(post.author.id)) return null;
-  return post;
 }

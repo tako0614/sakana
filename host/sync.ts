@@ -1,3 +1,4 @@
+import { publicCaseNotice, verdictMetadata, webCaseSource } from '../laws/police/case-notifications.js';
 import { publicBallot } from '../laws/governance/approval-display.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -601,10 +602,12 @@ export async function syncWebPortalMetadata(options: {
         if (auditAllOk) storage.setLawKv('host', `audit_sync_hash:${options.guildId}`, latestAuditHash, now);
       }
 
-      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark_v3:${options.guildId}`) ?? 0;
+      // v4 deliberately replays old rows so sensitive summaries already synced by
+      // earlier versions are overwritten with the private-safe fields below.
+      const lastCaseSyncMs = storage.getLawKv<number>('host', `police_cases_sync_watermark_v4:${options.guildId}`) ?? 0;
       const caseRows = storage.polityDb
         .prepare(
-          `SELECT case_id, guild_id, rule_id, target_user_id, status, severity,
+          `SELECT case_id, guild_id, channel_id, message_id, rule_id, target_user_id, status, severity,
                   evidence_summary, defense_text, verdict_json, created_at_ms, updated_at_ms
            FROM law_cases
            WHERE guild_id = ? AND updated_at_ms >= ?
@@ -617,22 +620,13 @@ export async function syncWebPortalMetadata(options: {
       let maxCaseTs = lastCaseSyncMs;
       for (const lc of caseRows) {
         const caseId = String(lc.case_id);
-        let verdictReason = '';
-        let defenseDeadlineMs: number | null = null;
-        if (lc.verdict_json) {
-          try {
-            const parsed = JSON.parse(String(lc.verdict_json)) as { reason?: unknown; defenseDeadlineMs?: unknown };
-            if (typeof parsed.reason === 'string') verdictReason = parsed.reason.slice(0, 500);
-            if (typeof parsed.defenseDeadlineMs === 'number' && Number.isFinite(parsed.defenseDeadlineMs)) {
-              defenseDeadlineMs = parsed.defenseDeadlineMs;
-            }
-          } catch {
-            // ignore malformed verdict json
-          }
-        }
+        const meta = verdictMetadata(lc.verdict_json);
+        const defenseDeadlineMs = typeof meta.defenseDeadlineMs === 'number' ? meta.defenseDeadlineMs : null;
+        const notice = publicCaseNotice(String(lc.rule_id), String(lc.evidence_summary ?? ''),
+          typeof meta.reason === 'string' ? meta.reason : '', meta);
         const activeSanction = storage.polityDb
           .prepare(
-            `SELECT kind, role_id, reason, expires_at_ms FROM law_sanctions
+            `SELECT kind, role_id, expires_at_ms FROM law_sanctions
              WHERE guild_id = ? AND case_id = ? AND status = 'active'
                AND (expires_at_ms = 0 OR expires_at_ms > ?)
              ORDER BY CASE WHEN expires_at_ms = 0 THEN 1 ELSE 0 END DESC, expires_at_ms DESC
@@ -650,7 +644,7 @@ export async function syncWebPortalMetadata(options: {
                 : isArrestSanction
                   ? '仮拘束（逮捕ロール・裁判前）'
                   : '制限ロール（刑務所）'
-            }: ${String(activeSanction.reason ?? '')}`.slice(0, 300)
+            }`.slice(0, 300)
           : '';
         const activeSanctionExpiresAtMs =
           activeSanction !== undefined ? Number(activeSanction.expires_at_ms ?? 0) : null;
@@ -667,9 +661,9 @@ export async function syncWebPortalMetadata(options: {
             targetUserId: String(lc.target_user_id ?? ''),
             status: String(lc.status ?? 'awaiting_defense'),
             severity: String(lc.severity ?? 'medium'),
-            evidenceSummary: String(lc.evidence_summary ?? ''),
+            evidenceSummary: webCaseSource(lc, notice.evidenceSummary),
             defenseText: lc.defense_text != null ? String(lc.defense_text) : null,
-            verdictReason,
+            verdictReason: notice.verdictReason,
             defenseDeadlineMs,
             activeSanctionSummary,
             activeSanctionExpiresAtMs,
@@ -682,7 +676,7 @@ export async function syncWebPortalMetadata(options: {
         else caseAllOk = false;
       }
       if (caseAllOk && caseRows.length > 0) {
-        storage.setLawKv('host', `police_cases_sync_watermark_v3:${options.guildId}`, maxCaseTs + 1, now);
+        storage.setLawKv('host', `police_cases_sync_watermark_v4:${options.guildId}`, maxCaseTs + 1, now);
       }
 
       if (typeof storage.pruneOldProcessedWebActions === 'function') {

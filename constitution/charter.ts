@@ -14,7 +14,7 @@ import type { CanonicalModelSpec } from './types.js';
  * gatekeeper (closure check + static security gate + tests + 24h window
  * + explicit Observer majority `approve > reject`).
  */
-export const CONSTITUTION_VERSION = '4.5.0-early-application';
+export const CONSTITUTION_VERSION = '4.4.0-enactments';
 
 // One purpose clause for the charter, the public guide and each policy review.
 // Changes take the existing full constitutional ratification path.
@@ -65,7 +65,7 @@ export const CONSTITUTIONAL_ARTICLES: readonly ConstitutionalArticle[] = [
     number: 5,
     id: 'tiered_amendment_and_observer_veto',
     title: '三段階の改正手続と Observer の権限',
-    text: '審査は隔離された現行憲法 H_old に従う。起草者は対象者・採点資料・評価方法を選べない。検証、司法審査、市民評価を通過した同一の変更だけを施行できる。基点や根拠が変わった案は新たに審査する。通常法（Tier 1）は発効後72時間の事後拒否権、制限法（Tier 2）は24時間の事前拒否権を設け、いずれも反対多数で拒否する。憲法改正（Tier 3）は閉包検証に加えて24時間の投票期間と Observer の明示的な賛成多数（approve > reject）を要する。施行中の憲法に先行適用の規定がある場合に限り、制限法と憲法改正は異なるObserverの最新の有効な賛成が2人以上かつ反対を上回れば先行適用できる。元の24時間の締切まで投票と変更を受け付け、反対多数になれば取り消す。憲法改正は締切時に賛成多数を失った場合も取り消す。市民の範囲、根拠選択、評価モデル、集計、施行に必要な検証を変える改正も Tier 3 とする。',
+    text: '審査は隔離された現行憲法 H_old に従う。起草者は対象者・採点資料・評価方法を選べない。検証、司法審査、市民評価を通過した同一の変更だけを施行できる。基点や根拠が変わった案は新たに審査する。通常法（Tier 1）は発効後72時間の事後拒否権、制限法（Tier 2）は24時間の事前拒否権を設け、いずれも反対多数で拒否する。憲法改正（Tier 3）は閉包検証に加えて24時間の投票期間と Observer の明示的な賛成多数（approve > reject）を要する。市民の範囲、根拠選択、評価モデル、集計、施行に必要な検証を変える改正も Tier 3 とする。',
   },
   {
     number: 6,
@@ -127,7 +127,6 @@ export interface ConstitutionalPolicy {
 
   /** Tier 2 (citizen-restricting / public-interface / Web UI code): 24h pre-veto window (`reject > approve` blocks; 0 votes passes). */
   readonly restrictedPreVetoWindowMs: number;
-  readonly earlyApprovals?: number;
 
   /** Tier 3 (constitution code itself): 24h window + explicit Observer majority (`approve > reject`; 0 votes rejects). */
   readonly constitutionalApprovalWindowMs: number;
@@ -178,7 +177,6 @@ export const INITIAL_CONSTITUTION: ConstitutionalPolicy = {
   maxCitizenContextChars: 16_000,
   activeCitizenWindowMs: 30 * 24 * 60 * 60 * 1000,
   ordinaryPostVetoWindowMs: 72 * 60 * 60 * 1000,
-  earlyApprovals: 2,
   restrictedPreVetoWindowMs: 24 * 60 * 60 * 1000,
   constitutionalApprovalWindowMs: 24 * 60 * 60 * 1000,
   circuitBreakerThreshold: 5,

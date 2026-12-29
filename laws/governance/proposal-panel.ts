@@ -16,21 +16,6 @@ import { formatProposalStatusJa, formatTierJa, safeJsonParse } from '../shared/p
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import { formatAggregateApproval, publicPolicyRationale } from './approval-display.js';
 
-export function observerVoteRule(tier: string, status: string): string {
-  const change = '投票は変更できます。各Observerの最新の有効票だけを数えます。';
-  if (tier !== 'restricted' && tier !== 'constitutional') {
-    return '適用後72時間は反対多数で元に戻します。' + change;
-  }
-  const early = status === 'enacted_post_veto';
-  const timing = early
-    ? '先行適用後も当初の締切（投票開始から24時間）まで投票を続けます。反対多数になれば途中でも元に戻します。'
-    : '投票期間は24時間です。Observer 2人以上が賛成し、賛成が反対を上回ると先行適用します。';
-  const outcome = tier === 'constitutional'
-    ? early ? '締切時に賛成多数でなければ、同数・無投票でも元に戻します。' : '締切時に賛成多数でのみ成立します。'
-    : early ? '締切時に同数でも確定します。' : '締切時に反対多数でなければ成立します。';
-  return timing + outcome + change;
-}
-
 const PAGE_SIZE = 6;
 const SOURCES_PER_PAGE = 10;
 const messageUrl = (guildId: string, item: { channelId: string; id: string }) =>
@@ -98,7 +83,6 @@ function detailPanel(ctx: LawExecutionContext, storage: PolityStorage, guildId: 
   embed.setTitle(clip(row.title.trim() || '無題の議案', 250))
     .setDescription(clip(`**${status}**${timing}\n\n${row.summary}`, 900))
     .setFooter({ text: formatTierJa(row.tier) });
-  if (timing) embed.addFields({ name: 'Observer 投票', value: observerVoteRule(row.tier, row.status) });
   if (typeof score.impactBrief === 'string' && score.impactBrief.trim() && score.impactBrief.trim() !== row.summary.trim()) {
     embed.addFields({ name: 'この改正で変わること', value: clip(score.impactBrief.trim(), 830) });
   }

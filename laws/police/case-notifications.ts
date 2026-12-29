@@ -62,12 +62,19 @@ export function publicCaseNotice(ruleId: string, evidence = '', reason: string, 
   return { label, evidenceSummary, verdictReason };
 }
 
+// Only a Discord source reference is sent to the authenticated owner's Web view.
+export function webCaseSource(row: Record<string, unknown>, notice: string) {
+  const ids = [row.guild_id, row.channel_id, row.message_id];
+  return ids.every(id => typeof id === 'string' && /^\d{16,20}$/.test(id))
+    ? notice + '\nhttps://discord.com/channels/' + ids.join('/') : notice;
+}
+
 export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: PolityStorage, caseId: string): void {
   const portal = ctx?.services.get<WebPortalSyncApi>('society/web-portal');
   if (!portal?.isConfigured() || typeof portal.syncPoliceCase !== 'function') return;
   const row = storage.polityDb
     .prepare(
-      `SELECT case_id, guild_id, rule_id, target_user_id, status, severity,
+      `SELECT case_id, guild_id, channel_id, message_id, rule_id, target_user_id, status, severity,
               evidence_summary, defense_text, verdict_json, created_at_ms, updated_at_ms
        FROM law_cases WHERE case_id = ?`,
     )
@@ -114,7 +121,7 @@ export function syncPoliceCaseToWeb(ctx: LawExecutionContext | null, storage: Po
       targetUserId: String(row.target_user_id),
       status: String(row.status),
       severity: String(row.severity),
-      evidenceSummary,
+      evidenceSummary: webCaseSource(row, evidenceSummary),
       defenseText: row.defense_text != null ? String(row.defense_text) : null,
       verdictReason,
       defenseDeadlineMs,

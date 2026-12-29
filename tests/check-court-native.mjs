@@ -32,6 +32,9 @@ async function fixtureCase(targetUserId = ownerId) {
 try {
   const filed = await fixtureCase();
   const customId = `polity:court:defense:${guildId}:${filed.caseId}`;
+  const postId = '123456789012345679', channelId = '123456789012345680';
+  storage.polityDb.prepare('UPDATE law_cases SET evidence_summary=?,message_id=?,channel_id=? WHERE case_id=?')
+    .run('対象発言: 投稿時の本文\n通報メモ: 通報者の秘密',postId,channelId,filed.caseId);
   let openedModal;
   const courtButton = {
     guildId, user: { id: ownerId }, customId,
@@ -48,7 +51,14 @@ try {
     ...courtButton, customId: `polity:court:mycases:${guildId}`, reply: async (payload) => { mine = payload; },
   });
   assert.equal(mine.components[0].toJSON().components[0].custom_id, customId);
-  assert.doesNotMatch(JSON.stringify(mine), /https?:/);
+  const url = 'https://discord.com/channels/' + [guildId,channelId,postId].join('/');
+  assert.ok(mine.content.includes(url));
+  assert.equal(openedModal.components[0].type,10);
+  assert.ok(openedModal.components[0].content.includes(url));
+  assert.match(openedModal.components[0].content,/投稿時の本文/);
+  assert.match(openedModal.components[0].content,/弁明期限/);
+  assert.equal(openedModal.components[1].component.custom_id,'appeal_defense');
+  assert.doesNotMatch(JSON.stringify([mine,openedModal]), /通報者の秘密|通報メモ/);
   let denied;
   await handleCourtButtonInteraction(ctx, storage, {
     ...courtButton, user: { id: 'not-the-owner' }, reply: async (payload) => { denied = payload; },

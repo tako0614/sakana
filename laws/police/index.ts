@@ -1,6 +1,6 @@
 import { activateConduct, applicableStatutes, effectRule, eventTime, lawAtEvent, referralLaw } from '../conduct/effect.js';
 import { complaintRule } from '../conduct/complaints.js';
-import { attachPendingReport, readReportStanding, REQUEST_TRIAL_PREFIX, requestedPost, requestTrialButton } from './report-intake.js';
+import { attachPendingReport, readReportStanding } from './report-intake.js';
 import { queryUserOpenAppealableCases } from './trial-state.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -227,7 +227,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     guildId: string; channelId: string; reporterId: string; targetUserId: string; targetMsgId: string | null;
     reportedMessageSnippet: string; note: string; reportedRawMsg: Message | null; rawMsg?: Message;
     selectedPost: boolean; requestId?: string;
-    replyReport: (text: string, components?: ActionRowBuilder<ButtonBuilder>[]) => Promise<void>;
+    replyReport: (text: string) => Promise<void>;
   }) {
     const { guildId, channelId, reporterId, targetUserId, targetMsgId, reportedMessageSnippet, note,
       reportedRawMsg, rawMsg, replyReport } = report;
@@ -239,14 +239,12 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     if (!occurredAtMs || !applicableStatutes(storage, source, ctx.now()).length) return replyReport(effectRule.declined);
     const standing = await readReportStanding(report);
     const { claim } = standing;
-    if (report.requestId && !claim) return replyReport(complaintRule.ineligible);
     const askForComplaint = () => {
       if (!lawAtEvent(storage, source, complaintRule.statuteId, ctx.now())) return replyReport(effectRule.declined);
       if (!report.selectedPost || !reportedRawMsg) return replyReport(complaintRule.missing);
       if (!standing.addressed) return replyReport(complaintRule.unclear);
       if (!standing.eligible) return replyReport(complaintRule.ineligible);
-      const url = 'https://discord.com/channels/' + [guildId, channelId, reportedRawMsg.id].join('/');
-      return replyReport(complaintRule.confirm(url), [requestTrialButton(reportedRawMsg, reporterId)]);
+      return replyReport(complaintRule.missing);
     };
     const key = targetMsgId ? [guildId, targetMsgId, !!standing.eligible, !!claim].join(':') : null;
     if (key && reviewingMessages.has(key)) return replyReport('この投稿はすでに確認中です。');
@@ -256,7 +254,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
       const reporterKey = (claim ? 'claim:' : '') + guildId + ':' + reporterId;
       const lastReportAt = lastReportByReporter.get(reporterKey) ?? 0;
       if (nowMs - lastReportAt < REPORT_COOLDOWN_MS) {
-        if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+        if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
         await replyReport('少し時間を置いてからもう一度お試しください。');
         return;
       }
@@ -280,7 +278,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             return replyReport('この投稿への申し立てを、審理待ちの案件に追加しました。');
           }
         }
-        if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+        if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
         const dupStage = dupMsg.status === 'awaiting_defense' || dupMsg.status === 'adjudicating' ? '裁判待ち' : '審理済み';
         await replyReport(`この発言はすでに${dupStage}です。`);
         return;
@@ -380,29 +378,17 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         });
         detained = sanction.status === 'active';
       }
-      if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
+      if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
       if (shouldIndict) {
         const dryNote = resolvePoliceDryRun()
           ? '\n-# テスト運用中のため実際のロール変更・削除は行われません。'
           : '';
-        const thRef = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${filedReport.caseId}`);
-        const thBtns = thRef?.threadId
-          ? [
-              new ActionRowBuilder<ButtonBuilder>().addComponents(
-                new ButtonBuilder()
-                  .setStyle(ButtonStyle.Link)
-                  .setLabel('裁判スレッドを見る')
-                  .setURL(`https://discord.com/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(thRef.threadId)}`),
-              ),
-            ]
-          : undefined;
         await replyReport(
           [
             `**通報を確認し、裁判へ送りました**`,
             detained ? '被害を止めるため、一時的に参加を制限しました。' : '',
             `判断は ${courtMention} で確認できます。${dryNote}`,
           ].join('\n'),
-          thBtns,
         );
       } else {
         await replyReport('通報を確認しましたが、明確なルール違反は見つかりませんでした。');
@@ -412,17 +398,17 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
     }
   }
 
-  async function reviewSelectedPost(ctx: LawExecutionContext, interaction: MessageContextMenuCommandInteraction | ButtonInteraction,
-    guildId: string, target: Message, explicitRequest: boolean) {
+  async function reviewSelectedPost(ctx: LawExecutionContext, interaction: MessageContextMenuCommandInteraction,
+    guildId: string, target: Message) {
     try {
       const attachments = target.attachments.size;
       await reviewReportedMessage(ctx, {
         guildId, channelId: target.channelId, reporterId: interaction.user.id, targetUserId: target.author.id,
-        targetMsgId: target.id, reportedRawMsg: target, selectedPost: true, requestId: explicitRequest ? interaction.id : undefined,
-        note: explicitRequest ? '対象の投稿について本人から申し立て' : '投稿メニューからの通報',
+        targetMsgId: target.id, reportedRawMsg: target, selectedPost: true, requestId: interaction.id,
+        note: '投稿メニューからの通報',
         reportedMessageSnippet: `対象発言: ${target.content.trim().slice(0, 500) || '（本文なし）'}${attachments ? ` [添付${attachments}件]` : ''}`,
-        replyReport: async (content, components) => {
-          await interaction.editReply({ content, components, allowedMentions: { parse: [] } });
+        replyReport: async (content) => {
+          await interaction.editReply({ content, allowedMentions: { parse: [] } });
         },
       });
     } catch (error) {
@@ -480,7 +466,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             return;
           }
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-          await reviewSelectedPost(ctx, interaction, guildId, target, false);
+          await reviewSelectedPost(ctx, interaction, guildId, target);
         },
       },
       {
@@ -643,16 +629,6 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         const btn = event.raw as ButtonInteraction | undefined;
         if (!btn?.guildId) return;
         const cid = String(btn.customId ?? '');
-        if (cid.startsWith(REQUEST_TRIAL_PREFIX)) {
-          await btn.deferReply({ flags: MessageFlags.Ephemeral });
-          const target = await requestedPost(btn);
-          if (!target) {
-            await btn.editReply({ content: '通報した本人だけが使えるボタンです。元の投稿を確認できない場合や、編集された場合は使えません。' });
-            return;
-          }
-          await reviewSelectedPost(ctx, btn, btn.guildId, target, true);
-          return;
-        }
         if (!cid.startsWith(THREAD_CONFIRM_PREFIX) && !cid.startsWith(THREAD_CANCEL_PREFIX)) return;
         const isConfirm = cid.startsWith(THREAD_CONFIRM_PREFIX);
         const draftId = cid.slice((isConfirm ? THREAD_CONFIRM_PREFIX : THREAD_CANCEL_PREFIX).length).trim();
@@ -936,12 +912,11 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             }
           }
         }
-        const replyReport = async (content: string, components?: ActionRowBuilder<ButtonBuilder>[]): Promise<void> => {
+        const replyReport = async (content: string): Promise<void> => {
           if (rawMsg && typeof rawMsg.reply === 'function') {
             await rawMsg
               .reply({
                 content: content.slice(0, 1950),
-                ...(components && components.length > 0 ? { components } : {}),
                 allowedMentions: { parse: [], repliedUser: false },
               })
               .catch(() => {});
@@ -1010,7 +985,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
 
           const hasOtherHuman = candidates.some((c) => !c.isReporter);
           if (!hasOtherHuman) {
-            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
+            if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
             await replyReport(
               'このチャンネルに確認できる直近の他メンバーの発言が見つかりませんでした。該当メッセージに返信して `@通報` してください。',
             );
@@ -1021,7 +996,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
           const reporterKey = `${snap.guildId}:${snap.authorId}`;
           const lastReportAt = lastReportByReporter.get(reporterKey) ?? 0;
           if (nowMs - lastReportAt < REPORT_COOLDOWN_MS) {
-            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
+            if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('⏳').catch(() => {});
             await replyReport('少し時間を置いてからもう一度お試しください。');
             return;
           }
@@ -1035,7 +1010,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             candidates,
           });
           if (!investigation.ok) {
-            if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
+            if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('❓').catch(() => {});
             await replyReport('現在確認できませんでした。少し時間を置いてもう一度お試しください。');
             return;
           }
@@ -1089,7 +1064,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
             }
             indictedFindings.push(filed.caseId);
           }
-          if (rawMsg && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
+          if (rawMsg && !rawMsg.reply && typeof rawMsg.react === 'function') await rawMsg.react('⚖️').catch(() => {});
           if (indictedFindings.length > 0) {
             const dryNote = resolvePoliceDryRun()
               ? '\n-# テスト運用中のため実際のロール変更・削除は行われません。'
@@ -1098,22 +1073,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
               `**直近の会話を確認し、${indictedFindings.length}件を裁判へ送りました**`,
               `判断は ${courtMention} で確認できます。${dryNote}`,
             ];
-            const threadBtns: ButtonBuilder[] = [];
-            for (const caseId of indictedFindings.slice(0, 3)) {
-              const th = storage.getLawKv<{ threadId?: string }>('police', `police_court_thread:${caseId}`);
-              if (th?.threadId) {
-                threadBtns.push(
-                  new ButtonBuilder()
-                    .setStyle(ButtonStyle.Link)
-                    .setLabel(indictedFindings.length > 1 ? `裁判スレッド (${threadBtns.length + 1})` : '裁判スレッドを見る')
-                    .setURL(`https://discord.com/channels/${encodeURIComponent(snap.guildId)}/${encodeURIComponent(th.threadId)}`),
-                );
-              }
-            }
-            await replyReport(
-              lines.join('\n'),
-              threadBtns.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...threadBtns)] : undefined,
-            );
+            await replyReport(lines.join('\n'));
           } else if (investigation.needsComplaint) {
             await replyReport(complaintRule.missing);
           } else if (inapplicable) {
@@ -1133,6 +1093,7 @@ export function createPoliceLaw(): LawModule<PoliceLawApi> {
         await reviewReportedMessage(ctx, {
           guildId: snap.guildId, channelId: snap.channelId, reporterId: snap.authorId, targetUserId,
           targetMsgId: reportedMessageId, reportedMessageSnippet, reportedRawMsg, selectedPost: !!referenceId,
+          requestId: referenceId ? String(rawMsg?.id ?? snap.id ?? '') : undefined,
           note: trimmed, rawMsg, replyReport,
         });
       }

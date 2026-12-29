@@ -162,12 +162,13 @@ export async function syncPoliceCaseCourtThread(
     dryRunBanner,
     `状態: **${statusLabel}** / 対象: <@${policeCase.targetUserId}>`,
     sanctionLine,
+    Number.isSafeInteger(metadata.occurredAtMs) ? '対象の投稿日時　<t:' + Math.floor(Number(metadata.occurredAtMs) / 1000) + ':f>' : '',
     isPreTrial && deadlineUnix ? `弁明期限: <t:${deadlineUnix}:F>（<t:${deadlineUnix}:R>）` : '',
     `\n**${isPreTrial ? '内容' : '事案'}**\n${evidenceSummary}`,
     verdictReason ? `\n**${isPreTrial ? '起訴理由' : '判決理由'}**\n${verdictReason}` : '',
     policeCase.defenseText ? `\n**弁明・異議申し立て**\n${policeCase.defenseText.slice(0, 450)}` : '',
     isPreTrial
-      ? '\n-# 弁明は1回限りです。下のボタンで入力できます。提出内容と判決は公開されます。弁明がなくても期限後に証拠をもとに審理します。'
+      ? '\n-# 弁明は1回限りです。「証拠を見て弁明する」で対象投稿を確認してから入力できます。提出内容と判決は公開されます。弁明がなくても期限後に証拠をもとに審理します。'
       : !hasDefense && policeCase.status === 'sanctioned'
         ? isIndefinite ? '\n-# 終身隔離中は期限を過ぎても下のボタンから1回だけ異議を申し立てられます。' : '\n-# 下のボタンから1回だけ異議を申し立てられます。再審で処分が重くなることはありません。'
         : '',
@@ -179,7 +180,7 @@ export async function syncPoliceCaseCourtThread(
     actionButtons.push(
       new ButtonBuilder()
         .setCustomId(`polity:court:${isPreTrial ? 'defense' : 'appeal'}:${policeCase.guildId}:${policeCase.caseId}`)
-        .setLabel(isPreTrial ? '弁明する' : '異議申し立て')
+        .setLabel(isPreTrial ? '証拠を見て弁明する' : '証拠を見て異議申し立て')
         .setStyle(ButtonStyle.Primary),
     );
   }

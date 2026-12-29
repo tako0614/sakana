@@ -24,7 +24,7 @@ import { listAllowedPublicLawFiles } from '../../host/physics/public-code.js';
 import type { PolityStorage } from '../../host/physics/storage.js';
 import { assessmentIds, visibleAssessmentSources } from './assessment-sources.js';
 import { publicCaseNotice } from '../police/case-notifications.js';
-import { casePicker, pendingTrialNotice } from '../police/case-picker.js';
+import { casePicker, pendingTrialNotice, privateCaseEvidence } from '../police/case-picker.js';
 import type { PoliceLawApi } from '../police/api.js';
 import { getReadyDiscordClient, NO_MENTIONS, resolveForumTagIds } from '../shared/discord.js';
 import { runAgentLoop } from '../shared/agent-loop.js';
@@ -663,19 +663,15 @@ export async function handleCourtButtonInteraction(
     }
     const latest = openCases[0]!;
     const isPreTrial = latest.status === 'awaiting_defense';
-    const ruleLabel = formatRuleNameJa(latest.rule_id);
+    const evidence = privateCaseEvidence(guildId, latest);
     const modal = new ModalBuilder()
       .setCustomId(`polity:court:modal:${latest.status === 'awaiting_defense' ? 'defense' : 'appeal'}:${guildId}:${latest.case_id}`)
       .setTitle(isPreTrial ? '弁明を送る' : '異議申し立て');
-    // Discord enforces a hard 45-character maximum on TextInput labels.
-    const defenseInput = new TextInputBuilder()
-      .setCustomId('appeal_defense')
-      .setLabel('当時の状況や理由（提出は1回・裁判所で公開）')
-      .setPlaceholder(`${ruleLabel} について、前後の流れや誤検知と思う理由`)
-      .setStyle(TextInputStyle.Paragraph)
-      .setMaxLength(1800)
-      .setRequired(true);
-    modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(defenseInput));
+    modal.addTextDisplayComponents(text => text.setContent(evidence.detail))
+      .addLabelComponents(label => label.setLabel('当時の状況や理由（提出は1回・裁判所で公開）')
+        .setTextInputComponent(input => input.setCustomId('appeal_defense')
+          .setPlaceholder('前後のやりとりや、誤認だと思う点を説明してください')
+          .setStyle(TextInputStyle.Paragraph).setMaxLength(1800).setRequired(true)));
     await button.showModal(modal);
     return true;
   }

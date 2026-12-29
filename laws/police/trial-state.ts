@@ -41,7 +41,7 @@ export function queryUserOpenAppealableCases(
   caseId?: string | null, stage?: Stage,
 ) {
   return storage.polityDb.prepare(
-    `SELECT case_id, rule_id, severity, evidence_summary, status, created_at_ms
+    `SELECT case_id, rule_id, severity, evidence_summary, status, created_at_ms, channel_id, message_id, verdict_json
      FROM law_cases lc WHERE target_user_id = ? AND guild_id = ?
        AND (? IS NULL OR case_id = ?) AND (? IS NULL OR status = ?)
        AND status IN ('awaiting_defense','sanctioned') AND COALESCE(TRIM(defense_text),'') = ''
@@ -52,7 +52,7 @@ export function queryUserOpenAppealableCases(
        ))
      ORDER BY created_at_ms DESC, case_id DESC LIMIT 5`,
   ).all(userId, guildId, caseId ?? null, caseId ?? null, stage ?? null, stage ?? null,
-    now - APPEAL_WINDOW_MS) as Pick<TrialRow, 'case_id' | 'rule_id' | 'severity' | 'evidence_summary' | 'status' | 'created_at_ms'>[];
+    now - APPEAL_WINDOW_MS) as Pick<TrialRow, 'case_id' | 'rule_id' | 'severity' | 'evidence_summary' | 'status' | 'created_at_ms' | 'channel_id' | 'message_id' | 'verdict_json'>[];
 }
 
 export function dueTrials(storage: PolityStorage, now: number) {

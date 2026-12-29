@@ -174,7 +174,7 @@ export function formatTierJa(tier: string): string {
   }
 }
 
-export function formatProposalStatusJa(status: string, tier?: string): string {
+export function formatProposalStatusJa(status: string, _tier?: string): string {
   switch (status) {
     case 'deliberating':
       return '議論中';
@@ -189,7 +189,7 @@ export function formatProposalStatusJa(status: string, tier?: string): string {
     case 'voting_window':
       return '投票中';
     case 'enacted_post_veto':
-      return tier === 'restricted' || tier === 'constitutional' ? '先行適用中' : '反映済み・確認中';
+      return '反映済み・確認中';
     case 'finalized':
     case 'enacted':
       return '成立';

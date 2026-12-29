@@ -158,6 +158,7 @@ export function renderCourtView(input: {
       </section>`
     : `<section class="block" id="court-cases-panel" data-has-pending="${hasPendingAdjudication ? '1' : '0'}" data-updated-at="${latestCaseUpdatedAt}">
         <div class="block-head"><h2>自分の案件</h2><span class="muted num">${input.myCases.length}件</span></div>
+        <p class="muted">弁明を出す前に、Discord の <code>/appeal status</code> または各案件の <code>#裁判所</code> スレッドで対象投稿と証拠を確認してください。Web には証拠本文や通報メモを表示しません。</p>
         ${
           input.myCases.length === 0
             ? '<div class="surface surface-pad-sm muted">現在、あなた宛の案件はありません。</div>'
@@ -191,10 +192,15 @@ export function renderCourtView(input: {
                               : ''
                         }</p></div>`
                       : '';
-                    const verdictLine =
-                      !isAdjudicating && c.verdict_reason
-                        ? `<div class="case-section"><span class="case-meta-label">${isPreTrial ? '起訴理由' : '判決理由'}</span><p>${esc(c.verdict_reason)}</p></div>`
-                        : '';
+                    const source = c.evidence_summary?.split('\n').at(-1) ?? '';
+                    const sourceMatch = /^https:\/\/discord\.com\/channels\/(\d{16,20})\/\d{16,20}\/\d{16,20}$/.exec(source);
+                    const post = sourceMatch?.[1] === input.guildId
+                      ? `<a class="quiet-link" href="${esc(source)}" target="_blank" rel="noopener noreferrer">Discord で元の投稿を開く ${ICON_EXTERNAL}</a>`
+                      : 'Discord の「自分の案件」で記録を確認できます。';
+                    // Older projections may contain a reporter's free-form notes.
+                    const verdict = !isAdjudicating && c.verdict_reason &&
+                      c.evidence_summary?.split('\n')[0]?.endsWith('。投稿の原文と通報内容は公開しません。')
+                      ? `<div class="case-section"><span class="case-meta-label">${isPreTrial ? '起訴理由' : '判決理由'}</span><p>${esc(c.verdict_reason)}</p></div>` : '';
                     const defenseBlock = submission
                       ? `<form method="POST" action="${base}/court/cases/${esc(c.case_id)}/defense" class="case-section">
                           <div class="prop-top">
@@ -233,11 +239,11 @@ export function renderCourtView(input: {
                         <div class="repo-meta">${deadlineChip}${caseStatusPill(c.status, hasDefense)}<span class="faint num">${formatJst(c.created_at_ms)}</span></div>
                       </div>
                       <div class="case-section">
-                        <span class="case-meta-label">事案</span>
-                        <p>${esc(c.evidence_summary || '（詳細なし）')}</p>
+                        <span class="case-meta-label">証拠の確認</span>
+                        <p>${post}</p>
                       </div>
                       ${sanctionLine}
-                      ${verdictLine}
+                      ${verdict}
                       ${defenseBlock}
                       ${
                         c.court_thread_url

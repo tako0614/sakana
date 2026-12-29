@@ -27,7 +27,7 @@ import {
   safeJsonParse,
   sha256Short,
 } from '../shared/polity-utils.js';
-import { observerVoteRule, proposalDetailButton, proposalListButton } from './proposal-panel.js';
+import { proposalDetailButton, proposalListButton } from './proposal-panel.js';
 import type { PublicDeliberationRecord } from './api.js';
 import { formatAggregateApproval } from './approval-display.js';
 
@@ -266,7 +266,7 @@ export function buildVoteCardEmbed(input: {
       ? '[要承認]'
       : '[確認中]'
     : isPostVeto
-      ? input.tier === 'constitutional' || input.tier === 'restricted' ? '[先行適用中]' : '[反映済み]'
+      ? '[反映済み]'
       : `[${statusBadgeLabel(input.status, input.tier)}]`;
 
   const relDeadline = input.deadlineMs > 0 ? `<t:${Math.floor(input.deadlineMs / 1000)}:R>` : '';
@@ -277,10 +277,13 @@ export function buildVoteCardEmbed(input: {
       ? '審査が未完了です。再試行可能で、承認されるまで投票は始まりません。'
       : input.status === 'stale_conflict'
         ? '基点の変更と競合しました。この案は終了しており、再試行や投票はありません。'
-        : input.deadlinePassed ? '投票は終了しました。結果を確認しています。'
-          : isOpen
-            ? `${relDeadline ? `締切 ${relDeadline}\n` : ''}${observerVoteRule(input.tier, input.status)}`
-            : `${statusBadgeLabel(input.status, input.tier)}${input.cleanNote ? `\n${input.cleanNote.slice(0, 140)}` : ''}`;
+        : input.deadlinePassed ? '投票は終了しました。結果を確認しています。' : isVotingWindow
+    ? input.tier === 'constitutional'
+      ? `${relDeadline ? `${relDeadline} まで` : '投票中'}（賛成過半数で成立）`
+      : `${relDeadline ? `${relDeadline} に自動反映` : '確認中'}（反対多数で中止）`
+    : isPostVeto
+      ? `反映済み${relDeadline ? `・${relDeadline} に確定` : ''}（反対多数で戻す）`
+      : `${statusBadgeLabel(input.status, input.tier)}${input.cleanNote ? `\n${input.cleanNote.slice(0, 140)}` : ''}`;
 
   const ballotStatus = formatBallotSummaryLine(input.socialScoreJson) || '平均適合度: 集計なし';
 

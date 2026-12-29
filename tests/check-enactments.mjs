@@ -1,5 +1,3 @@
-import { evaluateGateRequest } from '../constitution/amendment.ts';
-import { INITIAL_CONSTITUTION } from '../constitution/charter.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -170,64 +168,6 @@ try {
     assert.equal(legal.readEnactmentHistory().length, beforeReplay);
     return patch.candidateCommit;
   };
-  for (const tier of ['restricted', 'constitutional']) {
-    const proposalId = 'early-' + tier, start = Date.now(), day = 86_400_000;
-    const config = { repoDir: legalRepo, runtimeRootDir: join(root, proposalId), signingKey: legalKey,
-      entryRelPath: 'health.ts', publicMirrorRemote: '', publicMirrorToken: null, autoDeployWorker: false };
-    const wd = new PolityWatchdog(config);
-    wd.initializeGenesis(legalGenesis);
-    const path = tier === 'restricted' ? 'laws/police/safety.ts' : 'constitution/early.ts';
-    const { candidateCommit: candidate } = createAndVerifyProposalPatch({ repoDir: legalRepo,
-      baseCommit: legalGenesis, proposalId, commitMessage: proposalId, edits: [{ path, op:'write', content:'export const rule = true;\n' }] });
-    assert.ok(candidate);
-    const evidence = await authorizeFixture(wd, candidate, {
-      proposalId, guildId, proposerDomain: 'fixture', title: proposalId, summary: proposalId, proposedAtMs: start,
-      evaluatedAtMs: start + 100, testsPassed:true, testSummary:'ok', courtApproved:true, courtNotes:'ok',
-      observerRoleId:voteRole, signedActions:[], mode:'enact',
-    });
-    const vote = (actorUserId, offset, kind='observer_vote_approve', roles=[voteRole]) => signHumanAction({
-      actionId: actorUserId+offset, kind, guildId, actorUserId, actorRoleIds:roles, targetId:proposalId,
-      source:'discord', timestampMs:start+offset, data:{},
-    },legalKey);
-    const a = vote('a',1), b = vote('b',2), reject = 'observer_vote_reject';
-    for (const votes of [[a,a,vote('a',3)], [a,vote('b',2,undefined,[])], [a,{...b,signature:'bad'}],
-        [a,vote('b',-1)], [a,vote('b',101)], [a,b,vote('b',3,reject)], [a,b,vote('c',4,reject),vote('d',5,reject)]]) {
-      const denied=wd.activateProposal(candidate, {...evidence,signedActions:votes});
-      assert.equal(denied.ok,false);
-      assert.equal(wd.readState().activeCommit,legalGenesis);
-    }
-    const gate = { repoDir:legalRepo, oldCommit:legalGenesis, newCommit:candidate,
-      evidence:{ ...evidence, signedActions:[a,b] }, earlyApplicationBase:legalGenesis };
-    assert.equal(evaluateGateRequest(gate,legalKey).approved,true);
-    assert.equal(evaluateGateRequest(gate,legalKey,{...INITIAL_CONSTITUTION,earlyApprovals:undefined}).approved,false);
-    assert.equal(evaluateGateRequest({...gate,earlyApplicationBase:candidate},legalKey).approved,false);
-    const applied=wd.activateProposal(candidate,{...evidence,signedActions:[a,b]});
-    assert.equal(applied.ok,true,applied.error);
-    assert.equal(applied.verdict.tier,tier);
-    assert.equal(applied.state.postVetoDeadlineMs,start+day);
-    const reopened=new PolityWatchdog(config);
-    const check=(elapsed, ballots)=>reopened.evaluatePostVetoAndMaybeRollback({
-      ...evidence, mode:'post_veto_check',targetCommit:candidate,evaluatedAtMs:start+elapsed,
-      signedActions:ballots,postVetoDeadlineMs:start+1,earlyTier:'restricted',
-    });
-    const tied=[a,b,vote('b',200,reject)];
-    const journal = join(config.runtimeRootDir,'reviews',evidence.reviewId);
-    const intact = readFileSync(journal);
-    rmSync(journal);
-    try { assert.throws(() => check(day,tied), /review|post-veto|ENOENT/i); }
-    finally { writeFileSync(journal,intact,{mode:0o600}); }
-    const interim=check(300,tied);
-    assert.equal(interim.rolledBack,false);
-    assert.equal(interim.verdict.tally.approve,1);
-    assert.equal(interim.verdict.tally.reject,1);
-    const final=check(day+20,[...tied,vote('b',day+1)]);
-    assert.equal(final.rolledBack,tier==='constitutional');
-    if (tier==='restricted') {
-      assert.equal(check(day+30,[...tied,vote('a',day-1,'observer_rollback')]).rolledBack,true);
-    }
-    assert.equal(reopened.readState().activeCommit,legalGenesis);
-  }
-  console.log('[PASS] Two verified Observers can apply early, preserving original votes, deadline, tie rules and rollback');
   const firstLaw = await enactLegal('law-one', legalGenesis,
     'laws/society/demo/one.ts', 'export const one = 2;\n');
   const secondLaw = await enactLegal('law-two', firstLaw,

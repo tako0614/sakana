@@ -497,7 +497,7 @@ export class PolityWatchdog {
     };
 
     const verdict = runIsolatedConstitutionalGate({
-      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence, earlyApplicationBase: current.activeCommit },
+      request: { repoDir: this.repoDir, oldCommit: current.activeCommit, newCommit: effectiveCommit, evidence: safeEvidence },
       signingKey: this.signingKey,
     });
     if (!verdict.approved) {
@@ -592,13 +592,11 @@ export class PolityWatchdog {
     const period = this.reviews.postVetoWindow(evidence.proposalId, evidence.guildId, targetCommit);
     if (period) {
       evidence = { ...evidence, postVetoDeadlineMs: period.end,
-        signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) &&
-          action.timestampMs >= period.start && (action.kind !== 'observer_rollback' || !period.earlyTier || action.timestampMs >= period.enactedAt)) };
+        signedActions: evidence.signedActions.filter(action => Number.isSafeInteger(action.timestampMs) && action.timestampMs >= period.start) };
     } else throw new Error('Unregistered post-veto target');
     const isLatestCommit = targetCommit === current.activeCommit;
     const targetPrev = current.previousCommit ?? current.commitHistory?.[0] ?? null;
 
-    if (period.earlyTier && isLatestCommit && targetPrev !== period.base) throw new Error('Missing rollback base');
     if (isLatestCommit && !targetPrev) {
       return {
         rolledBack: false,
@@ -619,8 +617,7 @@ export class PolityWatchdog {
     const verdict = runIsolatedConstitutionalGate({
       request: {
         repoDir: this.repoDir,
-        earlyTier: period?.earlyTier,
-        oldCommit: period?.earlyTier ? period.base : current.activeCommit,
+        oldCommit: current.activeCommit,
         newCommit: targetPrev ?? current.activeCommit,
         evidence: { ...evidence, mode: 'post_veto_check' },
       },

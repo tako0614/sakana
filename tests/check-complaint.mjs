@@ -13,14 +13,14 @@ const guildId = 'g', channelId = '111111111111111111';
 const accused = '222222222222222222', recipient = '333333333333333333', outsider = '444444444444444444';
 const guild = { id: guildId, roles: { everyone: {} }, members: { fetch: async id => ({ user: { id, bot: false } }) } };
 const posts = new Map(), replies = [], audits = [];
-let visible = true, investigations = 0, trials = 0, lastButton, nextId = 0;
+let investigations = 0, trials = 0, lastButton, lastReportId, nextId = 0;
 function capture(payload) {
   replies.push(payload.content);
   lastButton = payload.components?.[0]?.toJSON().components[0];
 }
 let now = 1_800_000_000_000, deleted = 0, article = '231';
 const channel = { id: channelId, type: ChannelType.GuildText, guild, guildId, isTextBased: () => true,
-  isDMBased: () => false, permissionsFor: () => ({ has: () => visible }),
+  isDMBased: () => false, permissionsFor: () => ({ has: () => true }),
   messages: { fetch: async id => typeof id === 'string' ? posts.get(id) : id.message ? posts.get(id.message) : posts } };
 function post(id, mentions = [recipient], extra = {}) {
   const msg = { id, type: MessageType.Default, channel, channelId, guild, guildId,
@@ -59,6 +59,7 @@ const meta = id => JSON.parse(row(id).verdict_json);
 const report = async (msg, authorId, text = '@通報', anchored = true) => {
   now += 61_000;
   const raw = { id: 'report-' + now, guild, channel, createdTimestamp: now, reply: async p => capture(p) };
+  lastReportId = raw.id;
   await police.onEvent({ type: 'messageCreate', message: { id: raw.id, raw, guildId, channelId,
     authorId, content: text, referenceMessageId: anchored ? msg.id : null } }, ctx);
   return replies.at(-1);
@@ -66,17 +67,8 @@ const report = async (msg, authorId, text = '@通報', anchored = true) => {
 const byMenu = async (msg, authorId) => {
   now += 61_000;
   const command = police.commands.find(c => c.name === 'このメッセージを通報');
-  await command.execute({ guild, guildId, channelId, user: { id: authorId }, targetMessage: msg,
+  await command.execute({ id: 'menu-' + ++nextId, guild, guildId, channelId, user: { id: authorId }, targetMessage: msg,
     deferReply: async p => assert.equal(p.flags, MessageFlags.Ephemeral), editReply: async p => capture(p), reply: async p => capture(p) }, ctx);
-  return replies.at(-1);
-};
-const click = async (customId, actor = recipient, extra = {}) => {
-  let deferred = false;
-  const raw = { id: 'request-' + ++nextId, guild, guildId, channelId, channel, customId, user: { id: actor, bot: false },
-    deferReply: async payload => { assert.equal(payload.flags, MessageFlags.Ephemeral); deferred = true; },
-    editReply: async p => { assert.equal(deferred, true); capture(p); }, ...extra };
-  await police.onEvent({ type: 'interaction', kind: 'button', raw }, ctx);
-  assert.equal(deferred, true);
   return replies.at(-1);
 };
 const file = extra => police.api.fileCase({ guildId, channelId, targetUserId: accused,
@@ -105,32 +97,19 @@ try {
     assert.equal(assessCharge({ reason, offense: 'other' }).needsComplaint, false, reason);
   }
 
-  // A bystander's report may sort independent harms, but cannot open a complaint
-  // or publish a button. The addressed member must report the selected post.
+  // A bystander's report cannot open a complaint. The addressed member's
+  // selected-post report establishes it immediately and returns only the result.
   const directed = post('directed');
   assert.match(await report(directed, outsider), /第三者.*親告/);
   assert.equal(investigations, 1);
   assert.equal(row(directed.id), undefined);
   assert.equal(lastButton, undefined);
-  assert.match(await report(directed, recipient), /本人からの通報/);
-  assert.equal(row(directed.id), undefined);
-  assert.ok(replies.at(-1).includes('discord.com/channels/' + guildId + '/' + channelId + '/' + directed.id));
-  assert.equal(lastButton.label, complaintRule.action);
-  const action = lastButton.custom_id;
-  assert.ok(action.length <= 100 && !action.includes(recipient) && !action.includes(outsider));
-  assert.match(await click(action, outsider), /確認できない/);
-  assert.equal(investigations, 2);
-  assert.equal(row(directed.id), undefined);
-  assert.equal(audits.some(a => a.eventType === 'rule_case_filed'), false);
-  const legacyButton = 'polity:police:claim:' + guildId + ':' + channelId + ':' + directed.id + ':' + (directed.editedTimestamp ?? 0);
-  assert.match(await click(legacyButton, recipient), /確認できない/);
-  assert.equal(investigations, 2);
-  assert.equal(row(directed.id), undefined);
-  assert.match(await click(action), /裁判へ/);
+  assert.match(await report(directed, recipient), /裁判へ/);
+  assert.equal(lastButton, undefined, 'report results must not ask for another action');
   assert.equal(row(directed.id).status, 'awaiting_defense');
   const receipt = meta(directed.id).complaint;
   assert.equal(receipt.caseId, row(directed.id).case_id);
-  assert.equal(receipt.requestId, 'request-' + nextId);
+  assert.equal(receipt.requestId, lastReportId);
   assert.deepEqual(complaintForCase(row(directed.id), receipt), receipt);
   for (const key of ['guildId', 'channelId', 'caseId', 'messageId', 'targetUserId', 'ruleId']) {
     assert.equal(complaintForCase(row(directed.id), { ...receipt, [key]: 'other' }), undefined);
@@ -152,12 +131,12 @@ try {
   assert.equal(meta(directed.id).appealed, true);
   assert.deepEqual(meta(directed.id).complaint, receipt);
 
-  // Even the affected member's own report is not yet a request for a public trial.
+  // The affected member's own post-menu report is immediate as well.
   const parent = post('parent', [], { author: { id: recipient, bot: false } });
   const reply = post('reply', [], { type: MessageType.Reply, reference: { guildId, channelId, messageId: parent.id } });
-  assert.match(await byMenu(reply, recipient), /本人.*裁判/);
-  assert.equal(row('reply'), undefined);
-  assert.match(await click(lastButton.custom_id), /裁判へ/);
+  assert.match(await byMenu(reply, recipient), /裁判へ/);
+  assert.equal(lastButton, undefined);
+  assert.equal(row('reply').status, 'awaiting_defense');
   assert.equal(meta('reply').complaint.messageId, 'reply');
   article = '222';
   await police.api.submitPrivateDefense(row('reply').case_id, accused, '別の条文だけでは判断できません');
@@ -175,17 +154,15 @@ try {
   assert.match(await byMenu(named, outsider), /本人/);
   assert.equal(lastButton, undefined);
   assert.equal(row(named.id), undefined);
-  assert.match(await report(named, recipient), /本人からの通報/);
-  assert.equal(row(named.id), undefined);
-  const forMe = lastButton.custom_id;
-  assert.match(await click(forMe), /裁判へ/);
+  assert.match(await report(named, recipient), /裁判へ/);
+  assert.equal(lastButton, undefined);
   assert.equal(meta(named.id).offense, 'defamation');
   assert.equal(meta(named.id).arrested, false);
   await police.api.submitPrivateDefense(row(named.id).case_id, accused, '確認をお願いします');
   assert.equal(row(named.id).status, 'sanctioned');
   assert.match(meta(named.id).reason, /刑法第230条/);
   now += 61_000;
-  assert.match(await click(forMe), /すでに/);
+  assert.match(await byMenu(named, recipient), /すでに/);
   assert.equal(storage.polityDb.prepare('SELECT COUNT(*) n FROM law_cases WHERE message_id=?').get(named.id).n, 1);
 
   // Other complaint-required offenses use the same mechanism. The original
@@ -195,8 +172,8 @@ try {
   assert.match(await report(another, outsider), /第三者.*親告/);
   assert.equal(lastButton, undefined);
   assert.equal(row(another.id), undefined);
-  await report(another, recipient);
-  assert.match(await click(lastButton.custom_id), /裁判へ/);
+  assert.match(await report(another, recipient), /裁判へ/);
+  assert.equal(lastButton, undefined);
   assert.equal(meta(another.id).offense, 'complaint_required');
   assert.equal(meta(another.id).arrested, false);
   article = '222';
@@ -205,24 +182,13 @@ try {
   assert.equal(row(another.id).status, 'acquitted');
   assert.match(meta(another.id).reason, /一致しない/);
 
-  // A confirmation refers to the same unedited post in the same public channel.
+  // Selected-post reporting returns the result directly without a follow-up control.
   initial = charge;
   verdict = { ...charge, statuteId: complaintRule.statuteId, durationMinutes: 0 };
   const changed = post('changed');
-  await report(changed, recipient);
-  const oldButton = lastButton.custom_id;
-  const before = investigations;
-  visible = false;
-  assert.match(await click(oldButton), /確認できない/);
-  visible = true;
-  assert.match(await click(oldButton, recipient, { channelId: 'elsewhere' }), /確認できない/);
-  assert.match(await click(oldButton, recipient, { guildId: 'elsewhere' }), /確認できない/);
-  changed.editedTimestamp = now;
-  assert.match(await click(oldButton), /編集/);
-  posts.delete('changed');
-  assert.match(await click(oldButton), /確認できない/);
-  assert.equal(investigations, before);
-  assert.equal(row('changed'), undefined);
+  assert.match(await byMenu(changed, recipient), /裁判へ/);
+  assert.equal(lastButton, undefined);
+  assert.equal(row('changed').status, 'awaiting_defense');
 
   // No user, forwarded reference, unverified mention or ambiguous recipient
   // can be substituted for the affected person. An inferred post is not selected.
@@ -279,7 +245,7 @@ try {
   assert.equal(sanction.status, 'failed');
   assert.equal(storage.polityDb.prepare('SELECT COUNT(*) n FROM law_sanctions WHERE case_id=?').get(legacy.caseId).n, 0);
 
-  // Only the affected member can add an explicit request to a pending legacy case.
+  // Only the affected member can add the report to a pending legacy case.
   // The source, deadline and the single case ID survive that report.
   const older = post('older');
   const opened = await file({ ruleId: 'police/patrol-harassment', messageId: older.id, initialVerdictReason: '旧審査' });
@@ -288,12 +254,8 @@ try {
     JSON.stringify({ ...meta(older.id), appliedLaw: undefined, reason: '刑法第231条による侮辱' }), opened.caseId);
   assert.match(await report(older, outsider), /第三者.*親告/);
   assert.equal(lastButton, undefined);
-  assert.match(await report(older, recipient), /本人からの通報/);
-  assert.equal(meta(older.id).complaint, undefined);
-  const pending = lastButton.custom_id;
-  assert.match(await click(pending, outsider), /確認できない/);
-  assert.equal(meta(older.id).complaint, undefined);
-  assert.match(await click(pending), /追加しました/);
+  assert.match(await report(older, recipient), /追加しました/);
+  assert.equal(lastButton, undefined);
   assert.equal(row(older.id).case_id, opened.caseId);
   assert.equal(meta(older.id).defenseDeadlineMs, deadline);
   assert.equal(meta(older.id).complaint.ruleId, 'police/patrol-harassment');
@@ -324,7 +286,7 @@ try {
   assert.equal(row('threat').status, 'sanctioned');
   assert.match(meta('threat').reason, /刑法第222条/);
   assert.equal(meta('threat').offense, 'other');
-  console.log('[PASS] public and private reports, explicit recipient request, immutable scope, legacy cases, trial, appeal, independent threat');
+console.log('[PASS] public and private reports, immediate recipient complaint, immutable scope, legacy cases, trial, appeal, independent threat');
 } finally {
   if (oldRunMode === undefined) delete process.env.POLITY_POLICE_DRY_RUN;
   else process.env.POLITY_POLICE_DRY_RUN = oldRunMode;
