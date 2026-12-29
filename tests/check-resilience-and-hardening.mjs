@@ -3440,7 +3440,8 @@ async function main() {
       );
       assert.equal(appealHandled, true);
       assert.ok(shownAppealModal, 'Appeal button must show modal for open case');
-      const modalLabels = shownAppealModal.components.flatMap((row) => row.components.map((c) => String(c.label ?? '')));
+      assert.equal(shownAppealModal.components[0].type, 10, 'private evidence appears before the input');
+      const modalLabels = shownAppealModal.components.filter(row => row.type === 18 && row.component.type === 4).map(row => String(row.label ?? ''));
       assert.ok(modalLabels.length >= 1 && modalLabels.every((l) => l.length > 0 && l.length <= 45), `Every Discord TextInput label must be <= 45 chars: ${JSON.stringify(modalLabels)}`);
 
       // 23b. Scoped Watchdog IPC denies `verify_discord_observer_vote` even for `governance` (which has watchdog.propose);
