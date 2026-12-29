@@ -44,7 +44,7 @@ async function offlineAi(request) {
   if (request.role === 'citizen_slot_eval') return { text: JSON.stringify({ approvalPct: scores.shift(), reason: '架空の比較' }) };
   if (request.role === 'draft_code_patch') {
     assert.match(request.messages[1].content, /UNTRUSTED_DRAFT_CHANGE/);
-    assert.match(request.messages[1].content, /export const enabled = "afterWindow"/);
+    assert.match(request.messages[1].content, /export const (?:enabled|trial) = "afterWindow"/);
     assert.match(request.messages[1].content, /先行する議案/);
     return propose('afterWindow');
   }
@@ -65,7 +65,9 @@ async function offlineAi(request) {
   }
   if (plans.length === 6) {
     assert.match(request.messages.at(-1).content, /voting_window/);
-    return propose('afterWindow');
+    const restricted = propose('afterWindow');
+    restricted.toolCalls[0] = tool('write_file', { path: 'laws/governance/feature.ts', content: 'export const trial = "afterWindow";\n' });
+    return restricted;
   }
   if (plans.length === 7) {
     const result = JSON.parse(request.messages.at(-1).content);
@@ -167,6 +169,7 @@ try {
   const [waiting] = readPendingAmendmentPlans(storage, guildId);
   assert.equal(waiting.title, 'afterWindow');
   assert.equal(waiting.proposalId, undefined, 'no review can be bound to a competing parent');
+  assert.deepEqual(waiting.targetPaths, ['laws/governance/feature.ts'], 'the same-file amendment remains queued during the vote');
   assert.match(waiting.draftChange, /afterWindow/);
   assert.equal(calls.filter(role => role === 'citizen_slot_eval').length, 4);
   const windowId = withWindow.initiatedProposalId;
@@ -275,6 +278,7 @@ try {
   ).run('held', guildId, parent, 'b'.repeat(40), now);
   const titles = ['red', 'blue', 'green', 'next'];
   const pending = titles.map(t => JSON.parse(queue(t).function.arguments));
+  for (let i = 0; i < 3; i++) pending[i].targetPaths = ['laws/governance/' + titles[i] + '.ts'];
   pending[3].targetPaths = pending[0].targetPaths;
   writePendingAmendmentPlans(parallel.ctx, storage, guildId, pending);
   const started = [], finished = [], release = new Map();
@@ -285,7 +289,9 @@ try {
     if (t === 'next') assert.ok(finished.includes('red'), 'overlapping paths must wait');
     else await new Promise(resolve => release.set(t, resolve));
     finished.push(t);
-    return propose(t);
+    const draft = propose(t);
+    draft.toolCalls[0] = tool('write_file', { path: 'laws/governance/' + (t === 'next' ? 'red' : t) + '.ts', content: 'export const enabled = "' + t + '";\n' });
+    return draft;
   };
   const draining = parallel.api.drainPendingAmendments(guildId, { verifyCommand });
   const waitUntil = async check => {
@@ -309,21 +315,30 @@ try {
   assert.equal(started.length, titles.length, 'a blocked draft is not regenerated every tick');
   storage.polityDb.prepare("UPDATE proposals SET status='vetoed' WHERE proposal_id='held'").run();
   const resume = slot();
-  scores.push(25,25,25,25);
+  scores.push(80,80,80,80);
   const prevCalls = calls.length;
   for (let i=0; i<titles.length && resume.api.listPendingAmendments(guildId).length; i++) {
     await resume.api.drainPendingAmendments(guildId, { verifyCommand });
   }
-  assert.deepEqual(resume.api.listPendingAmendments(guildId), []);
+  const samePathWaiter = resume.api.listPendingAmendments(guildId);
+  assert.equal(samePathWaiter.length, 1);
+  assert.equal(samePathWaiter[0].title, 'next');
+  assert.deepEqual(samePathWaiter[0].targetPaths, ['laws/governance/red.ts']);
   assert.equal(calls.slice(prevCalls).filter(r => r === 'draft_code_patch').length, 0);
-  assert.equal(calls.slice(prevCalls).filter(r => r === 'citizen_slot_eval').length, titles.length);
-  for (const t of titles) {
+  assert.equal(calls.slice(prevCalls).filter(r => r === 'citizen_slot_eval').length, 3);
+  const sharedBase = resume.ctx.host.activeCommit;
+  for (const t of titles.slice(0, 3)) {
     const rows = storage.polityDb.prepare('SELECT * FROM proposals WHERE title=?').all(t);
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].status, 'ballot_rejected');
-    assert.equal(rows[0].base_commit, parent);
+    assert.equal(rows[0].status, 'voting_window');
+    assert.equal(rows[0].base_commit, sharedBase);
   }
-  console.log('[PASS] concurrent independent drafts, conflict exclusion, durable recovery, one review per draft');
+  assert.equal(storage.polityDb.prepare('SELECT * FROM proposals WHERE title=?').get('next'), undefined,
+    'a same-path proposal stays queued while the red proposal is under review');
+  assert.equal(new Set(titles.slice(0, 3).map(t => storage.polityDb.prepare('SELECT base_commit FROM proposals WHERE title=?').get(t).base_commit)).size, 1);
+  assert.equal(storage.polityDb.prepare("SELECT count(*) n FROM proposals WHERE base_commit=? AND status='voting_window'").get(sharedBase).n, 3,
+    'independent files enter formal voting from the same base together');
+  console.log('[PASS] concurrent independent drafts and same-base voting, conflict exclusion, durable recovery');
 } finally {
   if (originalGuild === undefined) delete process.env.POLITY_PRIMARY_GUILD_ID;
   else process.env.POLITY_PRIMARY_GUILD_ID = originalGuild;

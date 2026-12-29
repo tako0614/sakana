@@ -21,7 +21,8 @@ import { formatRuleNameJa, safeJsonParse } from '../shared/polity-utils.js';
 import { quarantineReadUntrustedItems, readQuarantinedPage } from '../shared/quarantine-reader.js';
 import type { ArchiveLawApi, PublicSearch } from '../society/archive/api.js';
 import type { AmendmentPlan, GovernanceActionRecord } from './api.js';
-import { observerRoleIdFor, reviewUsingBase } from './brake.js';
+import { reviewsOnBase } from './review-scope.js';
+import { observerRoleIdFor } from './brake.js';
 import {
   closePublicDeliberationThread,
   listPublicDeliberations,
@@ -360,7 +361,7 @@ export function currentWork(
     deliberationId: plan.deliberationId, petitionId: plan.petitionId }));
   return wrapUntrustedData('CURRENT_WORK', JSON.stringify({
     laws, discussions, rulings, queued, active: links, interrupted,
-    reviewUsingCurrentBase: reviewUsingBase(storage, guildId, ctx.host.activeCommit),
+    reviewsUsingCurrentBase: reviewsOnBase(storage, guildId, ctx.host.activeCommit),
     thisCycle: previous.map(a => ({ tool: a.tool, target: a.target, ok: a.ok, detail: a.detail.slice(0, 160) })),
   }), Infinity).block;
 }

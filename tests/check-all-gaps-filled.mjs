@@ -533,7 +533,6 @@ process.on('SIGTERM', () => process.exit(0));
     const commitBeforeMulti = watchdog.readState().activeCommit;
     process.env.POLITY_ACTIVE_COMMIT = commitBeforeMulti;
     let multiPlanStep = 0;
-    let multiDraftNum = 0;
     const publicBallotStates = [];
     setPhysicsDecisionRequesterForTests(async () => assert.fail('No Decision API for final ballots'));
     setPhysicsAiRequesterForTests(async (req) => {
@@ -598,8 +597,8 @@ process.on('SIGTERM', () => process.exit(0));
         };
       }
       if (req.role === 'draft_code_patch') {
-        multiDraftNum += 1;
-        const part = multiDraftNum === 1 ? 'part1' : 'part2';
+        const plan = req.messages.find(m => m.role === 'user').content;
+        const part = plan.includes('題名: 連続改正パート1') || plan.includes('題名: 連続改正 part1') ? 'part1' : 'part2';
         return {
           provider: 'openai',
           model: INITIAL_CONSTITUTION.canonicalLawModel.model,
@@ -652,7 +651,10 @@ process.on('SIGTERM', () => process.exit(0));
       verifyCommand: { cmd: process.execPath, args: ['-e', 'process.exit(0)'], timeoutMs: 10_000 },
     });
     assert.equal(cycleOne.status, 'completed', `Trusted review cycle did not complete: ${JSON.stringify(cycleOne)}`);
-    assert.equal(publicBallotStates.length, 25);
+    assert.equal(publicBallotStates.length, 2 * publicRows.length, 'both independent proposals reach citizen assessment');
+    for (const { content } of publicRows) {
+      assert.equal(publicBallotStates.filter(text => text.includes(content)).length, 2, 'one assessment per person per proposal');
+    }
     for (const text of publicBallotStates) {
       assert.equal((text.match(/市民\d+：自由で活気あるコミュニティ/g) ?? []).length, 1);
       assert.doesNotMatch(text, /manualPolicies/);

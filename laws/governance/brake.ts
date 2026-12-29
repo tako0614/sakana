@@ -1,3 +1,4 @@
+import { recoverParallelDraft } from './draft-queue.js';
 import { canonicalJson } from '../../constitution/audit.js';
 import { diffDigest, scoreDigest } from '../../host/watchdog/review-contract.js';
 import { clearPendingReview, pendingReview, requestMandateReview, reviewInFlight } from './mandate.js';
@@ -34,20 +35,27 @@ export function observerRoleIdFor(): string | null {
 // The supervisor polls asynchronously. Until it stops this runtime even an
 // independent schedule tick must not start work on the outgoing parent.
 const outgoing = new WeakMap<LawExecutionContext['host'], string>();
+const slotMutationTails = new WeakMap<LawExecutionContext['host'], Promise<void>>();
+
+async function acquireSlotMutation(ctx: LawExecutionContext): Promise<() => void> {
+  const host = ctx.host;
+  const previous = slotMutationTails.get(host) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => current);
+  slotMutationTails.set(host, tail);
+  await previous;
+  return () => {
+    release();
+    if (slotMutationTails.get(host) === tail) slotMutationTails.delete(host);
+  };
+}
+
 export function slotIsChanging(ctx: LawExecutionContext): boolean {
   return outgoing.has(ctx.host) && outgoing.get(ctx.host) === ctx.host.activeCommit;
 }
 
-// Each review binds exactly one parent commit. Starting competing reviews
-// would invalidate the rest as soon as the first one took effect. An already
-// enacted law in its post-veto window does not reserve the new parent.
-export function reviewUsingBase(storage: PolityStorage, guildId: string, baseCommit: string) {
-  const row = storage.polityDb.prepare(
-    "SELECT proposal_id FROM proposals WHERE guild_id=? AND base_commit=? AND candidate_commit IS NOT NULL " +
-    "AND status IN ('review_pending','reviewed_approved','voting_window') ORDER BY created_at_ms, proposal_id LIMIT 1",
-  ).get(guildId, baseCommit) as { proposal_id: string } | undefined;
-  return row?.proposal_id;
-}
+export { reviewUsingBase } from './review-scope.js';
 
 export function persistProposalRecord(
   ctx: LawExecutionContext,
@@ -332,6 +340,10 @@ export async function advanceSingleProposal(
     await syncProposalChannelsFromDb(ctx, storage, proposalId, { eventNote: reason, emitRecordLog: true });
     return { proposalId, status: next, enacted: false, rolledBack: false, reason };
   };
+  if (status !== 'enacted_post_veto' && ctx.host.activeCommit !== row.base_commit &&
+      candidateCommit !== ctx.host.activeCommit && recoverParallelDraft(ctx, storage, row)) {
+    return stop('stale_conflict', '別の案が施行されたため、草案を保存しました。新しい法に基づき改めて審査します。');
+  }
   if (status === 'review_pending') {
     const waiting = pendingReview(storage, guildId, proposalId);
     if (!waiting || ctx.host.activeCommit !== row.base_commit) {
@@ -386,51 +398,59 @@ export async function advanceSingleProposal(
 
   // Post-veto window check for enacted Tier 1 patches
   if (status === 'enacted_post_veto') {
-    const deadline = Number(row.post_veto_ends_at_ms ?? 0);
-    const rb = await callWatchdogPostVeto(ctx, buildGateEvidence(ctx, storage, row, 'post_veto_check'));
-    if (!rb) return { proposalId, status, enacted: true, rolledBack: false, reason: 'Watchdog unavailable in test mode' };
+    const releaseSlot = await acquireSlotMutation(ctx);
+    try {
+      if (options.isWindowTick && slotIsChanging(ctx)) return { proposalId, status, enacted: true, rolledBack: false, reason: '発効処理の完了を待っています。' };
+      const latest = storage.polityDb.prepare('SELECT status FROM proposals WHERE proposal_id=?').get(proposalId) as { status: string } | undefined;
+      if (latest?.status !== 'enacted_post_veto') return { proposalId, status: latest?.status ?? 'missing', enacted: false, rolledBack: false, reason: '別の処理が議案を更新しました。' };
+      const deadline = Number(row.post_veto_ends_at_ms ?? 0);
+      const rb = await callWatchdogPostVeto(ctx, buildGateEvidence(ctx, storage, row, 'post_veto_check'));
+      if (!rb) return { proposalId, status, enacted: true, rolledBack: false, reason: 'Watchdog unavailable in test mode' };
 
-    if (rb.rolledBack) {
-      outgoing.set(ctx.host, ctx.host.activeCommit);
-      await syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
-      await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: rb.verdict.tally, eventNote: rb.verdict.reason, emitRecordLog: true });
-      ctx.host.auditAppend?.({
-        eventType: 'proposal_rolled_back',
-        guildId: String(row.guild_id),
-        oldCommit: candidateCommit,
-        newCommit: rb.state.activeCommit,
-        payload: { proposalId, reason: rb.verdict.reason, tally: rb.verdict.tally },
-      });
-      return { proposalId, status: 'rolled_back', enacted: false, rolledBack: true, reason: rb.verdict.reason };
+      if (rb.rolledBack) {
+        outgoing.set(ctx.host, ctx.host.activeCommit);
+        await syncProposalStatus(ctx, storage, proposalId, { status: 'rolled_back', resolvedAtMs: now, tally: rb.verdict.tally });
+        await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: rb.verdict.tally, eventNote: rb.verdict.reason, emitRecordLog: true });
+        ctx.host.auditAppend?.({
+          eventType: 'proposal_rolled_back',
+          guildId: String(row.guild_id),
+          oldCommit: candidateCommit,
+          newCommit: rb.state.activeCommit,
+          payload: { proposalId, reason: rb.verdict.reason, tally: rb.verdict.tally },
+        });
+        return { proposalId, status: 'rolled_back', enacted: false, rolledBack: true, reason: rb.verdict.reason };
+      }
+      if (rb.verdict.rollbackTriggered) {
+        // Automatic revert hit a Git merge conflict: NEVER silently mark an Observer-vetoed proposal `finalized`!
+        await syncProposalStatus(ctx, storage, proposalId, { status: 'rollback_conflict', resolvedAtMs: now, tally: rb.verdict.tally });
+        await syncProposalChannelsFromDb(ctx, storage, proposalId, {
+          tally: rb.verdict.tally,
+          eventNote: rb.verdict.reason,
+          emitRecordLog: true,
+        });
+        ctx.host.auditAppend?.({
+          eventType: 'proposal_rollback_conflict',
+          guildId: String(row.guild_id),
+          oldCommit: candidateCommit,
+          payload: { proposalId, reason: rb.verdict.reason, tally: rb.verdict.tally },
+        });
+        return { proposalId, status: 'rollback_conflict', enacted: true, rolledBack: false, reason: rb.verdict.reason };
+      }
+      if (deadline > 0 && now >= deadline) {
+        await syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
+        await syncProposalChannelsFromDb(ctx, storage, proposalId, {
+          tally: rb.verdict.tally,
+          eventNote: '確認期間が終わり、確定しました。',
+          emitRecordLog: true,
+        });
+        return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
+      }
+      await syncProposalStatus(ctx, storage, proposalId, { status, tally: rb.verdict.tally });
+      await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: rb.verdict.tally });
+      return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
+    } finally {
+      releaseSlot();
     }
-    if (rb.verdict.rollbackTriggered) {
-      // Automatic revert hit a Git merge conflict: NEVER silently mark an Observer-vetoed proposal `finalized`!
-      await syncProposalStatus(ctx, storage, proposalId, { status: 'rollback_conflict', resolvedAtMs: now, tally: rb.verdict.tally });
-      await syncProposalChannelsFromDb(ctx, storage, proposalId, {
-        tally: rb.verdict.tally,
-        eventNote: rb.verdict.reason,
-        emitRecordLog: true,
-      });
-      ctx.host.auditAppend?.({
-        eventType: 'proposal_rollback_conflict',
-        guildId: String(row.guild_id),
-        oldCommit: candidateCommit,
-        payload: { proposalId, reason: rb.verdict.reason, tally: rb.verdict.tally },
-      });
-      return { proposalId, status: 'rollback_conflict', enacted: true, rolledBack: false, reason: rb.verdict.reason };
-    }
-    if (deadline > 0 && now >= deadline) {
-      await syncProposalStatus(ctx, storage, proposalId, { status: 'finalized', resolvedAtMs: now, tally: rb.verdict.tally });
-      await syncProposalChannelsFromDb(ctx, storage, proposalId, {
-        tally: rb.verdict.tally,
-        eventNote: '確認期間が終わり、確定しました。',
-        emitRecordLog: true,
-      });
-      return { proposalId, status: 'finalized', enacted: true, rolledBack: false, reason: 'Post-veto window elapsed with no majority rejection' };
-    }
-    await syncProposalStatus(ctx, storage, proposalId, { status, tally: rb.verdict.tally });
-    await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: rb.verdict.tally });
-    return { proposalId, status, enacted: true, rolledBack: false, reason: 'Post-veto window open' };
   }
 
   if (!review || review.baseCommit !== row.base_commit || ctx.host.activeCommit !== row.base_commit) {
@@ -476,92 +496,103 @@ export async function advanceSingleProposal(
     }
   }
 
-  const evidence = buildGateEvidence(ctx, storage, row, 'enact');
-  let activation: SlotActivationResult | null;
+  const releaseSlot = await acquireSlotMutation(ctx);
   try {
-    activation = await callWatchdogActivate(ctx, candidateCommit, evidence);
-  } catch (error) {
-    if (error instanceof Error && /Assessment correction upheld/.test(error.message)) {
-      return stop('mandate_held', '個人評価の訂正が認められたため、再審査に回しました。');
+    if (slotIsChanging(ctx)) return { proposalId, status, enacted: false, rolledBack: false, reason: '発効処理の完了を待っています。' };
+    if (ctx.host.activeCommit !== row.base_commit) {
+      return { proposalId, status, enacted: false, rolledBack: false, reason: '別の議案の切替を確認し、次の処理周期に進行を再確認します。' };
     }
-    if (error instanceof Error && /Watchdog review|Reviewed tree|review identity|registered candidate|evidence changed/.test(error.message)) {
-      return stop('stale_conflict', '審査記録の一致と有効性を確認できないため、施行を停止しました。');
+    const latest = storage.polityDb.prepare('SELECT status FROM proposals WHERE proposal_id=?').get(proposalId) as { status: string } | undefined;
+    if (latest?.status !== status) return { proposalId, status: latest?.status ?? 'missing', enacted: false, rolledBack: false, reason: '別の処理が議案を更新しました。' };
+    const evidence = buildGateEvidence(ctx, storage, row, 'enact');
+    let activation: SlotActivationResult | null;
+    try {
+      activation = await callWatchdogActivate(ctx, candidateCommit, evidence);
+    } catch (error) {
+      if (error instanceof Error && /Assessment correction upheld/.test(error.message)) {
+        return stop('mandate_held', '個人評価の訂正が認められたため、再審査に回しました。');
+      }
+      if (error instanceof Error && /Watchdog review|Reviewed tree|review identity|registered candidate|evidence changed/.test(error.message)) {
+        return stop('stale_conflict', '審査記録の一致と有効性を確認できないため、施行を停止しました。');
+      }
+      ctx.log('warn', 'Activation unavailable', { proposalId });
+      return { proposalId, status, enacted: false, rolledBack: false, reason: '施行処理の再接続を待っています。' };
     }
-    ctx.log('warn', 'Activation unavailable', { proposalId });
-    return { proposalId, status, enacted: false, rolledBack: false, reason: '施行処理の再接続を待っています。' };
-  }
-  if (!activation) return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
+    if (!activation) return { proposalId, status: 'awaiting_watchdog', enacted: false, rolledBack: false, reason: 'No watchdog attached' };
 
-  if (activation.ok) {
-    outgoing.set(ctx.host, ctx.host.activeCommit);
-    const enactedCommit = activation.state.activeCommit || candidateCommit;
-    const enactedBase = activation.state.previousCommit || String(row.base_commit);
-    if (enactedCommit !== candidateCommit) throw new Error('Activation returned a different candidate');
-    const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
-    await syncProposalStatus(ctx, storage, proposalId, {
-      status: nextStatus,
-      enactedAtMs: activation.state.enactedAtMs,
-      postVetoEndsAtMs: activation.state.postVetoDeadlineMs,
-      resolvedAtMs: nextStatus === 'finalized' ? now : null,
-      tally: activation.verdict.tally,
-    });
+    if (activation.ok) {
+      outgoing.set(ctx.host, ctx.host.activeCommit);
+      const enactedCommit = activation.state.activeCommit || candidateCommit;
+      const enactedBase = activation.state.previousCommit || String(row.base_commit);
+      if (enactedCommit !== candidateCommit) throw new Error('Activation returned a different candidate');
+      const nextStatus = activation.verdict.requiresPostVetoWindowMs > 0 ? 'enacted_post_veto' : 'finalized';
+      await syncProposalStatus(ctx, storage, proposalId, {
+        status: nextStatus,
+        enactedAtMs: activation.state.enactedAtMs,
+        postVetoEndsAtMs: activation.state.postVetoDeadlineMs,
+        resolvedAtMs: nextStatus === 'finalized' ? now : null,
+        tally: activation.verdict.tally,
+      });
+      await syncProposalChannelsFromDb(ctx, storage, proposalId, {
+        tally: activation.verdict.tally,
+        eventNote: activation.verdict.reason,
+        emitRecordLog: nextStatus === 'finalized',
+      });
+      ctx.host.auditAppend?.({
+        eventType: 'proposal_enacted',
+        guildId: String(row.guild_id),
+        oldCommit: enactedBase,
+        newCommit: enactedCommit,
+        payload: {
+          proposalId,
+          version: activation.version ?? activation.state.activeVersion ?? null,
+          tier: activation.verdict.tier,
+          tally: { approve: activation.verdict.tally.approve, reject: activation.verdict.tally.reject },
+          workerDeployment: activation.state.workerDeployment?.status ?? null,
+          workerDeployed: activation.workerDeployed ?? false,
+          workerDeployError: activation.workerDeployError ?? null,
+        },
+      });
+      return { proposalId, status: nextStatus, enacted: true, rolledBack: false, reason: activation.verdict.reason };
+    }
+
+    // If `H_old` explicitly reports the Tier 2/3 window has not elapsed yet (including any T0/T1 registry skew),
+    // ALWAYS keep `status = 'voting_window'` and never prematurely fail the proposal!
+    const reasonLower = activation.verdict.reason.toLowerCase();
+    const windowStillOpenByGate =
+      reasonLower.includes('window has not elapsed') || reasonLower.includes('window still open');
+    if (
+      !activation.staleConflict &&
+      (tier === 'restricted' || tier === 'constitutional') &&
+      (windowStillOpenByGate || (windowEnds > 0 && now < windowEnds))
+    ) {
+      const nextWindowEnd = windowStillOpenByGate && now >= windowEnds ? now + 60_000 : undefined;
+      await syncProposalStatus(ctx, storage, proposalId, {
+        status: 'voting_window',
+        ...(nextWindowEnd ? { windowEndsAtMs: nextWindowEnd } : {}),
+        tally: activation.verdict.tally,
+      });
+      await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: activation.verdict.tally });
+      return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
+    }
+
+    const failStatus = activation.rolledBack
+      ? 'boot_rollback'
+      : activation.staleConflict
+        ? 'stale_conflict'
+        : reasonLower.includes('ballot')
+          ? 'ballot_rejected'
+          : 'rejected';
+    await syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
     await syncProposalChannelsFromDb(ctx, storage, proposalId, {
       tally: activation.verdict.tally,
       eventNote: activation.verdict.reason,
-      emitRecordLog: nextStatus === 'finalized',
+      emitRecordLog: true,
     });
-    ctx.host.auditAppend?.({
-      eventType: 'proposal_enacted',
-      guildId: String(row.guild_id),
-      oldCommit: enactedBase,
-      newCommit: enactedCommit,
-      payload: {
-        proposalId,
-        version: activation.version ?? activation.state.activeVersion ?? null,
-        tier: activation.verdict.tier,
-        tally: { approve: activation.verdict.tally.approve, reject: activation.verdict.tally.reject },
-        workerDeployment: activation.state.workerDeployment?.status ?? null,
-        workerDeployed: activation.workerDeployed ?? false,
-        workerDeployError: activation.workerDeployError ?? null,
-      },
-    });
-    return { proposalId, status: nextStatus, enacted: true, rolledBack: false, reason: activation.verdict.reason };
+    return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
+  } finally {
+    releaseSlot();
   }
-
-  // If `H_old` explicitly reports the Tier 2/3 window has not elapsed yet (including any T0/T1 registry skew),
-  // ALWAYS keep `status = 'voting_window'` and never prematurely fail the proposal!
-  const reasonLower = activation.verdict.reason.toLowerCase();
-  const windowStillOpenByGate =
-    reasonLower.includes('window has not elapsed') || reasonLower.includes('window still open');
-  if (
-    !activation.staleConflict &&
-    (tier === 'restricted' || tier === 'constitutional') &&
-    (windowStillOpenByGate || (windowEnds > 0 && now < windowEnds))
-  ) {
-    const nextWindowEnd = windowStillOpenByGate && now >= windowEnds ? now + 60_000 : undefined;
-    await syncProposalStatus(ctx, storage, proposalId, {
-      status: 'voting_window',
-      ...(nextWindowEnd ? { windowEndsAtMs: nextWindowEnd } : {}),
-      tally: activation.verdict.tally,
-    });
-    await syncProposalChannelsFromDb(ctx, storage, proposalId, { tally: activation.verdict.tally });
-    return { proposalId, status: 'voting_window', enacted: false, rolledBack: false, reason: activation.verdict.reason };
-  }
-
-  const failStatus = activation.rolledBack
-    ? 'boot_rollback'
-    : activation.staleConflict
-      ? 'stale_conflict'
-      : reasonLower.includes('ballot')
-        ? 'ballot_rejected'
-        : 'rejected';
-  await syncProposalStatus(ctx, storage, proposalId, { status: failStatus, resolvedAtMs: now, tally: activation.verdict.tally });
-  await syncProposalChannelsFromDb(ctx, storage, proposalId, {
-    tally: activation.verdict.tally,
-    eventNote: activation.verdict.reason,
-    emitRecordLog: true,
-  });
-  return { proposalId, status: failStatus, enacted: false, rolledBack: activation.rolledBack, reason: activation.verdict.reason };
 }
 
 // A real startup failure can happen after the submitting process has already
@@ -595,10 +626,26 @@ export async function advanceAllOpenProposals(
         .prepare(`SELECT proposal_id, status FROM proposals WHERE status IN ('review_pending', 'reviewed_approved', 'voting_window', 'enacted_post_veto') ORDER BY status='review_pending', created_at_ms ASC`)
         .all() as Array<{ proposal_id: string; status: string }>);
 
-  const outcomes: BrakeOutcome[] = [];
-  for (const r of rows) {
-    if (slotIsChanging(ctx)) break;
-    outcomes.push(await advanceSingleProposal(ctx, storage, r.proposal_id, { isWindowTick: true }));
-  }
+  const outcomes: BrakeOutcome[] = new Array(rows.length);
+  const concurrency = Math.min(3, rows.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < rows.length) {
+      const index = next++;
+      const r = rows[index]!;
+      if (slotIsChanging(ctx)) {
+        outcomes[index] = { proposalId: r.proposal_id, status: r.status, enacted: false, rolledBack: false, reason: '発効処理の完了を待っています。' };
+        continue;
+      }
+      try {
+        outcomes[index] = await advanceSingleProposal(ctx, storage, r.proposal_id, { isWindowTick: true });
+      } catch (error) {
+        ctx.log('warn', 'Proposal window advancement failed', { proposalId: r.proposal_id });
+        outcomes[index] = { proposalId: r.proposal_id, status: r.status, enacted: false, rolledBack: false,
+          reason: error instanceof Error ? error.message : '議案の進行に失敗しました。' };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
   return outcomes;
 }

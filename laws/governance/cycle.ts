@@ -1,4 +1,5 @@
-import type { PreparedDraft } from './submission-gate.js';
+import { readPendingAmendmentPlans, writePendingAmendmentPlans, type PendingPlan } from './draft-queue.js';
+export { readPendingAmendmentPlans, writePendingAmendmentPlans, MAX_PENDING_PLANS } from './draft-queue.js';
 import type { PolicyContext } from './policy-context.js';
 import { randomUUID } from 'node:crypto';
 import type { LawExecutionContext } from '../../constitution/types.js';
@@ -8,14 +9,14 @@ import type { DemocracyLawApi } from '../democracy/api.js';
 import { safeJsonParse } from '../shared/polity-utils.js';
 import type { WebPortalSyncApi } from '../society/web-portal/api.js';
 import type { AmendmentPlan, GovernanceActionRecord, GovernanceCycleRecord, ProposalRecord } from './api.js';
-import { advanceAllOpenProposals, reviewUsingBase, slotIsChanging } from './brake.js';
+import { reviewsOnBase, scopesOverlap } from './review-scope.js';
+import { advanceAllOpenProposals, advanceSingleProposal, slotIsChanging } from './brake.js';
 import { compileGovernanceChronicle } from './chronicle.js';
 import { legislatePlanInSandbox } from './legislator.js';
 import { proposalAction, runGovernancePlanner } from './planner.js';
 
 // A cycle is one deliberation, even across an activation. The planner chooses
 // how to use its tools. Only the Watchdog can actually switch the running law.
-export const MAX_PENDING_PLANS = 15;
 let cycleInProgress = false;
 let drainInProgress = false;
 
@@ -101,28 +102,6 @@ export function persistCycleRun(
   }
 }
 
-type PendingPlan = AmendmentPlan & {
-  readonly prepared?: PreparedDraft;
-  readonly proposalId?: string;
-  readonly retryAtMs?: number;
-  readonly failures?: number;
-};
-
-export function readPendingAmendmentPlans(storage: PolityStorage, guildId: string): PendingPlan[] {
-  const parsed = storage.getLawKv<unknown>('governance', `pending_amendment_plans:${guildId}`);
-  return Array.isArray(parsed) ? (parsed as PendingPlan[]) : [];
-}
-
-export function writePendingAmendmentPlans(
-  ctx: LawExecutionContext,
-  storage: PolityStorage,
-  guildId: string,
-  plans: readonly PendingPlan[],
-): void {
-  if (plans.length > MAX_PENDING_PLANS) throw new Error('改正の待ち行列が満杯です。');
-  storage.setLawKv('governance', `pending_amendment_plans:${guildId}`, plans, ctx.now());
-}
-
 export async function executeAmendmentPlan(
   ctx: LawExecutionContext,
   storage: PolityStorage,
@@ -190,9 +169,9 @@ export function nextDraftIndex(
   storage: PolityStorage, guildId: string, baseCommit: string, nowMs: number, queue = readPendingAmendmentPlans(storage, guildId),
 ) {
   if (!queue.length) return -1;
-  const reserved = reviewUsingBase(storage, guildId, baseCommit);
+  const reviews = reviewsOnBase(storage, guildId, baseCommit);
   return queue.findIndex(plan => (plan.retryAtMs ?? 0) <= nowMs &&
-    (!reserved || plan.proposalId === reserved || !plan.draftChange));
+    (!plan.draftChange || !reviews.some(r => plan.proposalId !== r.proposalId && scopesOverlap(plan, r))));
 }
 
 interface DrainOptions {
@@ -233,13 +212,6 @@ async function drainQueue(
   const readyAtMs = ctx.now();
   const running = new Map<string, PendingPlan>();
   const visited = new Set<string>();
-  const overlaps = (a: PendingPlan, b: PendingPlan) =>
-    !!a.petitionId && a.petitionId === b.petitionId ||
-    !!a.deliberationId && a.deliberationId === b.deliberationId ||
-    !a.targetPaths.length || !b.targetPaths.length ||
-    a.targetPaths.some(x => b.targetPaths.some(y => x === y ||
-      (x + '/').startsWith(y.replace(/\/$/, '') + '/') || (y + '/').startsWith(x.replace(/\/$/, '') + '/')));
-
   function update(id: string, replacement?: PendingPlan) {
     const queue = readPendingAmendmentPlans(storage, guildId);
     const i = queue.findIndex(p => p.proposalId === id);
@@ -254,7 +226,7 @@ async function drainQueue(
   function claim() {
     const queue = readPendingAmendmentPlans(storage, guildId);
     const candidates = queue.filter(plan => !(plan.proposalId && visited.has(plan.proposalId)) &&
-      ![...running.values()].some(active => overlaps(active, plan)));
+      ![...running.values()].some(active => scopesOverlap(active, plan)));
     const head = candidates[nextDraftIndex(storage, guildId, ctx.host.activeCommit, readyAtMs, candidates)];
     if (!head) return;
     const proposalId = head.proposalId ?? ('p-' + ctx.now() + '-' + randomUUID().slice(0, 6));
@@ -275,13 +247,20 @@ async function drainQueue(
       let saved = false;
       try {
         const existing = storage.polityDb.prepare(
-          'SELECT title, status FROM proposals WHERE guild_id = ? AND proposal_id = ?',
-        ).get(guildId, proposalId) as { title: string; status: string } | undefined;
+          'SELECT title, status, base_commit FROM proposals WHERE guild_id = ? AND proposal_id = ?',
+        ).get(guildId, proposalId) as { title: string; status: string; base_commit: string } | undefined;
+        if (existing && existing.base_commit !== ctx.host.activeCommit &&
+            ['review_pending', 'reviewed_approved', 'voting_window'].includes(existing.status)) {
+          const result = await advanceSingleProposal(ctx, storage, proposalId);
+          if (!readPendingAmendmentPlans(storage, guildId).some(p => p.proposalId === proposalId)) continue;
+          existing.status = result.status;
+        }
         const prop = existing ? null : await legislatePlanInSandbox(ctx, storage, guildId, head, {
           verifyCommand: options.verifyCommand, proposalId, prepared: head.prepared,
           frame: head.planningFrameId === options.frame?.id ? options.frame : undefined,
           defer(draft) {
             update(proposalId, { ...head, proposalId, prepared: draft, draftChange: draft.change,
+              targetPaths: draft.targetPaths,
               failures: undefined, retryAtMs: undefined });
             saved = true;
           },
@@ -293,6 +272,9 @@ async function drainQueue(
           visited.delete(proposalId);
           continue;
         }
+        // Keep the claim through handoff. The new slot decides whether a
+        // sibling needs a new draft, even if the original worker never returns.
+        if (slotIsChanging(ctx) && prop && ['review_pending', 'reviewed_approved', 'voting_window'].includes(prop.status)) continue;
         const submitted = prop ?? (existing && { ...existing, proposalId });
         if (head.cycleRunId) appendCycleAction(ctx, storage, guildId, head.cycleRunId, submitted
           ? proposalAction(submitted, ctx.now())

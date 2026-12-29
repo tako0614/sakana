@@ -302,9 +302,10 @@ export async function runGovernancePlanner(
           const rationale = validatePolicyRationale(args.rationale);
           if (!rationale) return { output: { ok: false, error: 'rationale に5項目を各500字以内で指定してください。' } };
 
-          const waitingFor = reviewUsingBase(storage, guildId, ctx.host.activeCommit);
+          const draft = activeSession.getStatusAndDiff();
+          const waitingFor = reviewUsingBase(storage, guildId, ctx.host.activeCommit,
+            { targetPaths: draft.changedFiles, deliberationId, petitionId });
           if (waitingFor && options.enqueue) {
-            const draft = activeSession.getStatusAndDiff();
             const change = ballotChange(activeSession.getLiveDiff());
             if (!change || draft.tier === 'forbidden' || !draft.securityScan.ok || draft.closureCheck?.ok === false) {
               return { output: { ok: false, error: '保存できる変更を確認できません。差分と検証結果を確認してください。' } };

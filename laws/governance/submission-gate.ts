@@ -39,6 +39,7 @@ export interface RejectedDraftSnapshot {
 
 // Unapproved work only. Never carry a review, a signature or a ballot across bases.
 export interface PreparedDraft {
+  targetPaths: readonly string[];
   baseCommit: string;
   tree: string;
   change: string;
@@ -256,7 +257,9 @@ export async function evaluateAndFinalizeSandboxSubmission(
     if (storage.polityDb.prepare('SELECT 1 FROM proposals WHERE proposal_id=?').get(proposalId)) {
       throw new Error('Proposal already submitted');
     }
-    const waitingFor = reviewUsingBase(storage, guildId, baseCommit);
+    const waitingFor = reviewUsingBase(storage, guildId, baseCommit, {
+      targetPaths: exported.changedFiles, deliberationId: input.deliberationId, petitionId: input.petitionId,
+    });
     if (waitingFor) {
       const change = ballotChange(exported.diffText);
       if (!input.defer || !change) return { waitingFor, saved: false } as const;
@@ -270,7 +273,7 @@ export async function evaluateAndFinalizeSandboxSubmission(
         if (bytes > 1024 * 1024) break;
         files.push({ path, content });
       }
-      input.defer({ baseCommit, tree: frozen.tree, change, title: request.title, summary: request.summary,
+      input.defer({ baseCommit, targetPaths: exported.changedFiles, tree: frozen.tree, change, title: request.title, summary: request.summary,
         evidenceSummary: request.evidenceSummary, sourceMessageIds: input.sourceMessageIds, rationale,
         files: files.length === exported.changedFiles.length ? files : undefined });
       return { waitingFor, saved: true } as const;
@@ -290,16 +293,20 @@ export async function evaluateAndFinalizeSandboxSubmission(
       courtApproved: false, courtNotes: '', createdAtMs: ctx.now(),
     }, { localOnly: true });
     return { policy: prepared, payload };
-  })();
+  }).immediate();
   if (!submitted) return { ok: false, finalized: false, stage: 'verify', retryable: true,
     feedback: { ok: false, stage: 'verify', error: '根拠の発言、話し合い、判決を確認できません。公開中の資料を確認し、引用と説明を修正してください。' } };
   if ('waitingFor' in submitted) return {
     ok: false, finalized: false, stage: 'verify', deferred: submitted.saved, retryable: !submitted.saved,
     feedback: { waitingFor: submitted.waitingFor, saved: submitted.saved,
-      message: submitted.saved ? '検証した草案を保存しました。' : '同じ基点の審査中です。変更範囲を確認してください。' },
+      message: submitted.saved ? '検証した草案を保存しました。' : '対象のファイル・話し合い・申立てが審査中の案と重なっています。変更範囲を確認してください。' },
   };
   const { policy, payload } = submitted;
   const { record, reason } = await requestMandateReview(ctx, storage, draft, payload, 0, frozen);
+  if (slotIsChanging(ctx) && record.status === 'stale_conflict') {
+    // The incoming slot will compare the persisted candidate with the actual winner.
+    throw new Error('Review interrupted by a change of parent');
+  }
   if (attemptsRemaining && ['sandbox_failed', 'court_rejected'].includes(record.status)) {
     storage.polityDb.transaction(() => {
       storage.polityDb.prepare(`DELETE FROM proposals WHERE guild_id=? AND proposal_id=?
