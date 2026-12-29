@@ -13,7 +13,7 @@ const html = renderCourtView({
   session: { g: 'guild', uid: 'case-owner', name: 'Owner', avatar: null, exp: Date.now() + 60_000 },
   myCases: [{
     case_id: 'case-1', rule_id: 'police/test', status: 'awaiting_defense', severity: 'medium',
-    evidence_summary: 'PRIVATE_EVIDENCE_SENTINEL', defense_text: null,
+    evidence_summary: '対象発言: 当事者の投稿\n通報メモ: PRIVATE_EVIDENCE_SENTINEL', defense_text: null,
     verdict_reason: 'PRIVATE_VERDICT_REASON_SENTINEL', defense_deadline_ms: null,
     active_sanction_summary: '', active_sanction_expires_at_ms: null,
     court_thread_url: 'https://discord.com/channels/guild/thread',
@@ -23,6 +23,7 @@ const html = renderCourtView({
 });
 assert.match(html, /\/appeal status/, 'owner should be told how to inspect the case in Discord');
 assert.match(html, /自分の案件/);
+assert.match(html, /当事者の投稿/);
 assert.match(html, /https:\/\/discord\.com\/channels\/guild\/thread/);
 assert.doesNotMatch(html, /PRIVATE_EVIDENCE_SENTINEL|PRIVATE_VERDICT_REASON_SENTINEL/);
 
